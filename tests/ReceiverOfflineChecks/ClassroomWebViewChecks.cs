@@ -42,13 +42,10 @@ internal static class ClassroomWebViewChecks
     {
         if (expected is not ("bundled" or "installed" or "recovery") || !File.Exists(cardVideo))
             throw new ArgumentException("Expected bundled, installed or recovery and a two-card Y4M file.");
-        // Only the capture device is simulated. WebView2 must still ask the native host for permission.
-        Environment.SetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            $"--use-fake-device-for-media-stream --use-file-for-fake-video-capture=\"{Path.GetFullPath(cardVideo)}\"");
         var thread = new Thread(() => AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect()
             .AfterSetup(_ => Dispatcher.UIThread.Post(async () =>
             {
-                try { await CheckAsync(expected, installed); }
+                try { await CheckAsync(expected, installed, cardVideo); }
                 catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
                 finally { ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(Environment.ExitCode); }
             })).StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown));
@@ -132,7 +129,7 @@ internal static class ClassroomWebViewChecks
         finally { await reading.ReturnHomeAsync(false); ReadingOfflineService.Stop(); }
     }
 
-    private static async Task CheckAsync(string expected, string? installed)
+    private static async Task CheckAsync(string expected, string? installed, string cardVideo)
     {
         try { Console.WriteLine("Installed candidate: " + CoreWebView2Environment.GetAvailableBrowserVersionString(installed)); }
         catch (WebView2RuntimeNotFoundException) { Console.WriteLine("Installed candidate missing."); }
@@ -168,6 +165,11 @@ internal static class ClassroomWebViewChecks
             quiz.CompanionStateChanged += update => state = update;
             quiz.FailedToLoad += message => failure = message;
             quiz.Browser.InstalledBrowserFolder = installed;
+            // Elevated WebView2 honors explicit options. Keep the real host permission callback active.
+            quiz.Browser.EnvironmentOptions = new CoreWebView2EnvironmentOptions
+            {
+                AdditionalBrowserArguments = $"--use-fake-device-for-media-stream --use-file-for-fake-video-capture=\"{Path.GetFullPath(cardVideo)}\""
+            };
             quizWindow.Content = quiz.Browser; quizWindow.Show();
             quiz.SetVisible(true);
             await quiz.InitializeAsync();
@@ -189,7 +191,15 @@ internal static class ClassroomWebViewChecks
             quiz.ActivateCompanionAction(new("setup-start", state!.Setup!.Selection, Key: state.Lesson.Key));
             await Until(() => state.Lesson is { Phase: "ready", Enabled: true }, "Open lesson");
             quiz.ActivateCompanionAction(new("collect", Key: state.Lesson.Key));
-            await Until(() => state is { CameraRunning: true, Preview: not null, Lesson.Received: 2, Lesson.Busy: false }, "Collect two cards");
+            try
+            {
+                await Until(() => state is { CameraRunning: true, Preview: not null, Lesson.Received: 2, Lesson.Busy: false }, "Collect two cards");
+            }
+            catch (TimeoutException error)
+            {
+                var feedback = await core.ExecuteScriptAsync("document.getElementById('feedback').textContent");
+                throw new InvalidOperationException($"Paper camera received {state.Lesson.Received} cards after {cameraDecisions.Count} permission requests. {feedback}", error);
+            }
             var firstRequests = cameraDecisions.Count;
             quiz.ActivateCompanionAction(new("preview-stop", Key: state.Preview!.Key));
             await Until(() => state is { CameraRunning: false, Lesson.Primary: "open-camera", Lesson.Enabled: true }, "Release camera");

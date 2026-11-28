@@ -7,10 +7,11 @@ namespace ICeClass.Receiver;
 internal sealed class ClassroomBrowser : ReadingBrowser
 {
     internal string? InstalledBrowserFolder { private get; set; }
+    internal CoreWebView2EnvironmentOptions? EnvironmentOptions { private get; set; }
     internal bool AllowReadingFrames { private get; init; }
 
     protected override Task<CoreWebView2Controller> CreateControllerAsync(IntPtr handle, string profileDirectory, CancellationToken token) =>
-        ClassroomWebViewRuntime.CreateControllerAsync(handle, profileDirectory, token, InstalledBrowserFolder, AllowReadingFrames);
+        ClassroomWebViewRuntime.CreateControllerAsync(handle, profileDirectory, token, InstalledBrowserFolder, AllowReadingFrames, EnvironmentOptions);
 }
 
 internal static class ClassroomWebViewRuntime
@@ -49,11 +50,12 @@ internal static class ClassroomWebViewRuntime
     }
 
     internal static async Task<CoreWebView2Controller> CreateControllerAsync(IntPtr parent, string profile,
-        CancellationToken token, string? installedBrowserFolder = null, bool allowReadingFrames = false)
+        CancellationToken token, string? installedBrowserFolder = null, bool allowReadingFrames = false,
+        CoreWebView2EnvironmentOptions? environmentOptions = null)
     {
         async Task<CoreWebView2Controller> OpenAsync(string? folder)
         {
-            var environment = await CoreWebView2Environment.CreateAsync(folder, profile);
+            var environment = await CoreWebView2Environment.CreateAsync(folder, profile, environmentOptions);
             token.ThrowIfCancellationRequested();
             // The loader can replace even an explicit folder through machine policy.
             if (!Suitable(environment.BrowserVersionString))
