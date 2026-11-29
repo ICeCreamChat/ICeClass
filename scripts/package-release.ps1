@@ -95,12 +95,10 @@ try {
     $clientDownloads = Join-Path $stage 'client-downloads'
     & $payloadPython (Join-Path $PSScriptRoot 'create-client-archives.py') $serverRoot $clientDownloads
     if ($LASTEXITCODE -ne 0) { throw '轻量或完整离线安装包校验失败。' }
-    foreach ($name in @('README.md', 'LICENSE', 'docs')) {
+    foreach ($name in @('README.md', 'LICENSE')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot $name) -Destination $serverRoot -Recurse
     }
-    # The repository's local operations guide is intentionally excluded from delivery as well as Git.
-    $localOperationsGuide = Join-Path $serverRoot 'docs\腾讯云API运维.md'
-    if (Test-Path -LiteralPath $localOperationsGuide) { Remove-Item -LiteralPath $localOperationsGuide -Force }
+    Copy-Item -LiteralPath (Join-Path $windowsRoot 'docs') -Destination $serverRoot -Recurse
     $windowsZip = Join-Path $releaseRoot "ICeClass-$version-windows-x64.zip"
     $serverZip = Join-Path $releaseRoot "ICeClass-$version-server.zip"
     Compress-Archive -LiteralPath $windowsRoot -DestinationPath $windowsZip -Force

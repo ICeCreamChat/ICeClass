@@ -194,7 +194,18 @@ Windows 教师端：安装“Windows教师端”文件夹中的应用，从桌�
 ICe 可创建、停用和删除账号；维护班级年度升班、更名、删除；核实电脑、改绑班级、停用和删除设备；按日期清理班级记录。升班保留原编号及历史，换教室时单独改绑电脑。
 '@
 Set-Content -LiteralPath (Join-Path $delivery '交付说明.txt') -Value $adminReadme -Encoding utf8
-Copy-Item -LiteralPath (Join-Path (Get-Location) 'docs') -Destination $delivery -Recurse -Force
+$documentationSource = Join-Path (Get-Location) 'docs'
+$deliveryDocumentation = Join-Path $delivery 'docs'
+New-Item -ItemType Directory -Path $deliveryDocumentation -Force | Out-Null
+$publicDocuments = Get-ChildItem -LiteralPath $documentationSource |
+    Where-Object { $_.Name -notin @('superpowers', '腾讯云API运维.md') }
+foreach ($document in $publicDocuments) {
+    Copy-Item -LiteralPath $document.FullName -Destination $deliveryDocumentation -Recurse -Force
+}
+# Operating guides can link to design records. Implementation plans stay local.
+$deliverySpecsParent = Join-Path $deliveryDocumentation 'superpowers'
+New-Item -ItemType Directory -Path $deliverySpecsParent -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $documentationSource 'superpowers\specs') -Destination $deliverySpecsParent -Recurse -Force
 Remove-Item -LiteralPath (Join-Path $delivery 'docs\腾讯云API运维.md') -Force -ErrorAction SilentlyContinue
 # Application and dependency notices are embedded in the EXE and available from “关于 ICeClass 班伴”.
 

@@ -10,6 +10,13 @@ node_modules/
 .wrangler/
 .wrangler-dry-run/
 .dev.vars
+.dev.vars.*
+!.dev.vars.example
+.env
+.env.*
+!.env*.example
+!.env*.sample
+!.env*.template
 .tools/
 dist/
 test-results/
@@ -22,8 +29,16 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 *.log
 config.json
+config.local.json
+credentials.json
+service-account.json
 banban-settings.json
 receiver_release/
 desktop_release/
@@ -33,6 +48,7 @@ desktop_release/
 /tmp/
 /图/
 /design-qa.md
+/docs/superpowers/plans/
 
 # Local Tencent Cloud API connection and handoff.
 /AGENTS.md
