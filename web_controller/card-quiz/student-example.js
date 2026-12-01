@@ -111,7 +111,7 @@
     try {
       const data = await request('report-example');
       if (version !== current) return;
-      if (!data) { location.replace('/student'); return; }
+      if (!data) { location.replace('/student' + location.search); return; }
       if (!report || data.csrfToken !== report.csrfToken) {
         index = 0; choices = []; el('all-answers').open = false;
         render(data);
@@ -134,7 +134,10 @@
     hide(); el('status').textContent = '正在退出…';
     try {
       const result = await request('logout', {method: 'POST', headers: {'X-CSRF-Token': report.csrfToken}});
-      location.replace(result ? '/?login=student&notice=signed-out' : '/student');
+      const params = new URLSearchParams(location.search);
+      if (report.schoolCode) params.set('school', report.schoolCode);
+      params.set('login', 'student'); params.set('notice', 'signed-out');
+      location.replace(result ? '/?' + params : '/student' + location.search);
     } catch {
       el('status').textContent = '退出未完成，请重新载入后再试。';
       el('retry').hidden = false;

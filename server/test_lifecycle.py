@@ -37,9 +37,9 @@ class ClassroomLifecycleTest(ServerTestCase):
         device = await self.enroll_test_device()
         db = self.app[service.STORE_KEY]
         sid, _ = test_management.ManagementTest.seed_reading(self, device)
-        await self.json_request('POST', '/api/enrollment/school-code', {'code': 'mas22', 'validDays': 30}, csrf=True)
+        await self.json_request('POST', '/api/enrollment/school-code', {'code': 'board22', 'validDays': 30}, csrf=True)
         response, second = await self.json_request('POST', '/api/device/enroll', {
-            'code': 'mas22', 'classId': device['classId'], 'deviceName': '另一台白板',
+            'code': 'board22', 'classId': device['classId'], 'deviceName': '另一台白板',
             'computer': {'computerName': 'CLASSROOM-PC', 'osVersion': 'Windows 11',
                          'localAddresses': ['192.168.1.20', '127.0.0.1', 'invalid', '8.8.8.8']}}, csrf=False)
         self.assertEqual(response.status, 200, second)
@@ -77,9 +77,9 @@ class ClassroomLifecycleTest(ServerTestCase):
 
     async def test_local_rebind_reuses_device_id_rotates_token_and_rejects_impersonation(self):
         device = await self.enroll_test_device()
-        await self.json_request('POST', '/api/enrollment/school-code', {'code': 'mas22'}, csrf=True)
+        await self.json_request('POST', '/api/enrollment/school-code', {'code': 'board22'}, csrf=True)
         _, target = await self.json_request('POST', '/api/classes', {'name': '高二（1）班'}, csrf=True)
-        body = {'code': 'mas22', 'classId': target['id'], 'replaceDeviceId': device['deviceId'], 'deviceName': '改绑后的电脑'}
+        body = {'code': 'board22', 'classId': target['id'], 'replaceDeviceId': device['deviceId'], 'deviceName': '改绑后的电脑'}
         response = await self.client.post('/api/device/enroll', json=body)
         self.assertEqual(response.status, 403)
         headers = {'Authorization': 'Bearer ' + device['deviceToken']}

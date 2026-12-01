@@ -12,7 +12,7 @@
   <script src="vendor/aruco.js?v=2" defer></script>
   <script src="scanner.js?v=8" defer></script>
   <script src="camera-preview.js?v=5" defer></script>
-  <script src="phone.js?v=17" defer></script>
+  <script src="phone.js?v=19" defer></script>
 </head>
 <body class="relay">
   <main class="relay-shell">
@@ -29,7 +29,10 @@
 
     <section id="login" class="sheet entry" hidden>
       <h2>教师登录</h2>
+      <p id="login-school-code" hidden></p>
       <form id="login-form">
+        <label id="login-school-field" hidden>学校<select id="login-school"></select></label>
+        <button id="retry-schools" type="button" hidden>重试读取学校</button>
         <label>账号<input id="username" name="username" autocomplete="username" required maxlength="64"></label>
         <label>密码<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
         <button class="primary" type="submit">登录并继续</button>
@@ -38,10 +41,12 @@
 
     <section id="pairing" class="sheet entry" hidden>
       <h2>连接白板</h2>
+      <p id="pair-school-code" hidden></p>
       <form id="pair-form">
         <label>白板配对码<input id="code" name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="128" required></label>
         <button type="submit" class="primary">连接课堂</button>
       </form>
+      <button id="change-school" type="button" hidden>切换登录学校</button>
     </section>
 
     <section id="capture" hidden>

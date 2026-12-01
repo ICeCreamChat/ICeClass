@@ -28,9 +28,9 @@ class TeacherRouteCoverageTest(unittest.TestCase):
         expected = {
             'notice.send': ('发送班级通知', 'POST', '/api/shouts',
                 'text alertLevel ttsVolume ttsSpeed displayDurationSec', 'class', False, ''),
-            'class.create': ('创建班级', 'POST', '/api/classes', 'name', '', True, ''),
+            'class.create': ('创建班级', 'POST', '/api/classes', 'name grade', '', True, ''),
             'class.batch-create': ('批量创建班级', 'POST', '/api/classes/batch', 'grade start end', '', True, ''),
-            'class.update': ('修改班级', 'PATCH', '/api/classes/{class_id}', 'name enabled', 'class', True,
+            'class.update': ('修改班级', 'PATCH', '/api/classes/{class_id}', 'name grade enabled', 'class', True,
                 '停用会断开该班设备；更名会同步到教室。'),
             'class.rename-batch': ('批量更名或升班', 'POST', '/api/classes/rename-batch', 'changes', '', True,
                 '将同时修改所列班级的名称和管理范围。'),

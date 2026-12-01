@@ -61,8 +61,10 @@
     for (const id of ['student-card-error','student-password-error','student-report-feedback']) feedback(id);
   }
   function returnToLogin(notice) {
+    const school = student?.schoolCode || new URLSearchParams(location.search).get('school');
     pageActive = false; sessionCheck = null; clearWorkspace();
     const params = new URLSearchParams({login:'student'});
+    if (school) params.set('school', school);
     if (notice) params.set('notice', notice);
     location.replace('/?' + params);
   }
@@ -525,7 +527,7 @@
       script('vendor/cv.js').then(() => script('vendor/aruco.js')).then(() => script('cards.js?v=2')),
       script('vendor/qrcodegen.js').then(() => script('qr-code.js'))
     ]);
-    await script('print-card.js?v=6');
+    await script('print-card.js?v=7');
   }
   $('student-card-form').onsubmit = async event => {
     event.preventDefault();

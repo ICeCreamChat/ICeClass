@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from card_quiz_events import public_state, replay
 from card_quiz_models import (DEVICE_REASON, MAX_EVENTS, PHONE_ACTIONS, PHONE_REASON, QuizError, array, dumps,
                               fail, fingerprint, identifier, integer, new_id, obj, string, unique)
+from schools import DEFAULT_SCHOOL
 from teacher_capabilities import teacher_manual
 
 
@@ -255,11 +256,13 @@ class RelayHandlers:
             digest = self.service.sha256(('scan:' if quick else '') + code)
             self.db.run('''INSERT INTO card_quiz_pairs(id,code_hash,session_id,class_id,device_id,code_expires_at)
                 VALUES(?,?,?,?,?,?)''', (pid, digest, sid, device['class_id'], device['id'], stamp + PAIR_CODE_MS))
+        school = {'school': self.db.school_code} if self.db.school_code != DEFAULT_SCHOOL else {}
         if quick:
             # The QR secret stays in the fragment, out of HTTP access logs and redirects.
+            query = '?' + urlencode(school) if school else ''
             return self.reply({'pairId': pid, 'mode': 'scan', 'expiresAt': stamp + PAIR_CODE_MS,
-                               'url': str(request.url.origin()) + '/card-quiz/phone.html#scan=' + code})
-        url = str(request.url.origin()) + '/card-quiz/phone/?' + urlencode({'code': code})
+                               'url': str(request.url.origin()) + '/card-quiz/phone.html' + query + '#scan=' + code})
+        url = str(request.url.origin()) + '/card-quiz/phone/?' + urlencode({'code': code, 'school': self.db.school_code})
         return self.reply({'pairId': pid, 'code': code, 'url': url, 'expiresAt': stamp + PAIR_CODE_MS})
 
     def scan_key_hash(self, request):
@@ -322,15 +325,13 @@ class RelayHandlers:
             return False
         if pair['scan_key_hash']:
             return bool(pair['activated'] or pair['code_expires_at'] > stamp)
-        user = self.db.one('SELECT id,role FROM users WHERE id=? AND enabled=1 AND deleted_at IS NULL', (pair['user_id'],))
-        login = self.db.one('SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND expires_at>?',
-                            (pair['login_hash'], pair['user_id'], stamp))
-        return bool(user and login and self.service.can_access_class(self.db, user, pair['class_id']))
+        user = self.platform.staff_session(self.db, pair['login_hash'], user_id=pair['user_id'])
+        return bool(user and self.service.can_access_class(self.db, user, pair['class_id']))
 
     @teacher_manual(PHONE_REASON)
     async def claim_pair(self, request):
         user = self.staff(request)
-        code = string((await self.body(request)).get('code'), '配对码', 128)
+        code = string((await self.body(request)).get('code'), '配对码', 128).upper()
         if not re.fullmatch(r'[0-9A-F]{12}', code):
             fail('配对码无效。', 404)
         login_hash = self.login_hash(request)
@@ -343,7 +344,9 @@ class RelayHandlers:
             if pair['revoked'] or pair['user_id'] is not None or pair['code_expires_at'] <= stamp:
                 fail('配对码已使用、撤回或过期。', 409)
             self.device_session(pair['session_id'], self.pair_device(pair), active=True)
-            login = self.db.one('SELECT expires_at FROM sessions WHERE token_hash=?', (login_hash,))
+            login = self.platform.staff_session(self.db, login_hash, user_id=user['id'])
+            if not login:
+                fail('登录已失效或学校已切换，请重新连接。', 401)
             expires = min(stamp + PAIR_SESSION_MS, login['expires_at'])
             self.db.run('UPDATE card_quiz_pairs SET user_id=?,login_hash=?,expires_at=? WHERE id=?',
                         (user['id'], login_hash, expires, pair['id']))

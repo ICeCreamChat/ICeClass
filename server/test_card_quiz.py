@@ -152,7 +152,9 @@ const Journal=require(path.join(input.root,'web_controller/card-quiz/journal.js'
         body = self.session(ended=False)
         await self.sync(body)
         pair = await self.api('POST', '/device/pair', {'sessionId': 'session-1'}, headers=self.dh)
-        claimed = await self.api('POST', '/pair', {'code': pair['code']})
+        self.assertEqual(parse_qs(urlsplit(pair['url']).query),
+                         {'code': [pair['code']], 'school': ['mas22']})
+        claimed = await self.api('POST', '/pair', {'code': pair['code'].lower()})
         self.assertEqual(claimed['pairId'], pair['pairId'])
         self.assertNotIn('deviceToken', json.dumps(pair))
         body = self.advance(body, 'end_round')

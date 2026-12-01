@@ -231,10 +231,8 @@
     photoController=new AbortController();
     const body=photo.querySelector('.dialog-body');
     try{
-      const blob=await app().withReadTimeout(photoController.signal,async signal=>{
-        const response=await fetch('/api/self-study/events/'+encodeURIComponent(id)+'/photo',{credentials:'same-origin',cache:'no-store',signal});
-        if(!response.ok)throw new Error('照片不可用或已过期，请重新载入记录。');
-        return response.blob();
+      const blob=await app().api('/api/self-study/events/'+encodeURIComponent(id)+'/photo',{
+        cache:'no-store',signal:photoController.signal,read:response=>response.blob()
       });
       if(current!==generation||version!==photoVersion||!photo.open||identity!==app()?.state.user?.id)return;
       photoUrl=URL.createObjectURL(blob);

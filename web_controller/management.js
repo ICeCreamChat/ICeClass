@@ -21,12 +21,12 @@
       <div class="dialog-actions"><button class="btn" type="button" data-close>取消</button><button class="btn danger" type="submit">确认清理</button></div>
     </form></dialog>
     <dialog id="schoolEnrollmentDialog" aria-labelledby="schoolEnrollmentTitle"><form id="schoolEnrollmentForm">
-      <div class="dialog-head"><h2 id="schoolEnrollmentTitle">全校快捷绑定</h2><button class="btn icon" type="button" data-close aria-label="关闭">×</button></div>
-      <div class="dialog-body"><p class="reading-note">一个绑定码供各教室使用。在新版教室端输入绑定码，选择自己的班级即可，无需逐班生成。</p><p id="schoolEnrollmentStatus" class="reading-rule-status" role="status">正在读取…</p>
-        <div class="field"><label for="schoolEnrollmentCode">设置全校绑定码</label><input id="schoolEnrollmentCode" autocomplete="off" minlength="5" maxlength="40" placeholder="填写自定义码，留空则随机生成"><p class="hint">5 至 40 位英文字母或数字，不区分大小写。保存后原全校码失效，已绑定设备不受影响。</p></div>
+      <div class="dialog-head"><h2 id="schoolEnrollmentTitle">白板绑定码</h2><button class="btn icon" type="button" data-close aria-label="关闭">×</button></div>
+      <div class="dialog-body"><p id="schoolEnrollmentSchool" class="muted" hidden></p><p class="reading-note">在教室端输入限时绑定码，即可选择本校启用中的班级。</p><p id="schoolEnrollmentStatus" class="reading-rule-status" role="status">正在读取…</p>
+        <div class="field"><label for="schoolEnrollmentCode">自定义绑定码（选填）</label><input id="schoolEnrollmentCode" autocomplete="off" minlength="5" maxlength="40" placeholder="留空则随机生成"><p class="hint">使用 5 至 40 位英文字母或数字，可加短横线。生成后会替换当前绑定码。</p></div>
         <div class="field"><label for="schoolEnrollmentDays">开放绑定的有效期</label><select id="schoolEnrollmentDays"><option value="1">1 天</option><option value="7">7 天</option><option value="30" selected>30 天</option><option value="90">90 天</option></select></div>
         <div id="schoolEnrollmentResult" class="hidden"><div id="schoolEnrollmentShownCode" class="code-box"></div><p class="hint">请记下并仅提供给需要绑定的教室。关闭后无法再查看完整绑定码。</p></div><p id="schoolEnrollmentError" class="form-error" role="alert"></p></div>
-      <div class="dialog-actions"><button id="schoolEnrollmentClose" class="btn danger" type="button">关闭快捷绑定</button><button class="btn primary" type="submit">保存并开放绑定</button></div>
+      <div class="dialog-actions"><button id="retrySchoolEnrollment" class="btn hidden" type="button">重试读取绑定状态</button><button id="schoolEnrollmentClose" class="btn danger" type="button">停用绑定码</button><button class="btn primary" type="submit">生成绑定码</button></div>
     </form></dialog>
     <dialog id="deviceBindingDialog" aria-labelledby="deviceBindingTitle"><form id="deviceBindingForm">
       <div class="dialog-head"><h2 id="deviceBindingTitle">核实电脑与班级归属</h2><button class="btn icon" type="button" data-close aria-label="关闭">×</button></div>
@@ -80,26 +80,85 @@
       $('cleanupDialog').close(); window.ICeClass.toast('所选记录已清理'); await window.ICeClass.refreshManagement();
     } catch (e) { $('cleanupError').textContent = e.message; } finally {button.disabled = false;}
   };
-  function schoolStatus(data) {
-    $('schoolEnrollmentStatus').textContent = data.enabled ? `快捷绑定已开放 · 有效至 ${format(data.expiresAt)}（北京时间）` : '快捷绑定已关闭或已过期';
-    $('schoolEnrollmentStatus').dataset.enabled = String(data.enabled); $('schoolEnrollmentClose').disabled = !data.enabled;
+  const enrollmentDialog = $('schoolEnrollmentDialog');
+  const enrollmentForm = $('schoolEnrollmentForm');
+  const enrollmentEndpoint = '/api/enrollment/school-code';
+  let enrollmentVersion = 0, enrollmentSaving = false, enrollmentStatus;
+  function enrollmentCurrent(version) { return enrollmentDialog.open && version === enrollmentVersion; }
+  function clearEnrollmentCode() {
+    $('schoolEnrollmentShownCode').textContent = '';
+    $('schoolEnrollmentResult').classList.add('hidden');
   }
-  $('schoolEnrollmentButton').onclick = async () => {
-    $('schoolEnrollmentForm').reset(); $('schoolEnrollmentError').textContent = ''; $('schoolEnrollmentResult').classList.add('hidden');
-    $('schoolEnrollmentDialog').showModal();
-    try {schoolStatus(await api('/api/enrollment/school-code'));} catch(e) {$('schoolEnrollmentError').textContent = e.message;}
-  };
-  $('schoolEnrollmentForm').onsubmit = async event => {
-    event.preventDefault(); const button = event.submitter; button.disabled = true; $('schoolEnrollmentError').textContent = '';
+  function enrollmentControls() {
+    $('schoolEnrollmentCode').disabled = $('schoolEnrollmentDays').disabled = enrollmentSaving;
+    enrollmentForm.querySelector('[type=submit]').disabled = enrollmentSaving || !enrollmentStatus;
+    $('schoolEnrollmentClose').disabled = enrollmentSaving || !enrollmentStatus?.enabled;
+  }
+  function schoolStatus(data) {
+    enrollmentStatus = data;
+    $('schoolEnrollmentStatus').textContent = data.enabled ? `绑定码已启用 · 有效至 ${format(data.expiresAt)}（北京时间）` : '绑定码已停用或已过期';
+    $('schoolEnrollmentStatus').dataset.enabled = String(data.enabled);
+  }
+  async function loadEnrollment() {
+    const version = ++enrollmentVersion;
+    enrollmentStatus = undefined;
+    enrollmentControls();
+    $('retrySchoolEnrollment').classList.add('hidden');
+    $('schoolEnrollmentError').textContent = '';
+    $('schoolEnrollmentStatus').textContent = enrollmentSaving ? '正在更新绑定码…' : '正在读取绑定状态…';
+    if (enrollmentSaving) return;
     try {
-      const data = await api('/api/enrollment/school-code', {method:'POST',body:JSON.stringify({code:$('schoolEnrollmentCode').value,validDays:Number($('schoolEnrollmentDays').value)})});
-      schoolStatus(data); $('schoolEnrollmentShownCode').textContent = data.code; $('schoolEnrollmentResult').classList.remove('hidden'); $('schoolEnrollmentCode').value = ''; window.ICeClass.toast('全校快捷绑定已开放');
-    } catch(e) {$('schoolEnrollmentError').textContent = e.message;} finally {button.disabled = false;}
+      const data = await api(enrollmentEndpoint);
+      if (enrollmentCurrent(version)) schoolStatus(data);
+    } catch (error) {
+      if (!enrollmentCurrent(version)) return;
+      $('schoolEnrollmentStatus').textContent = '绑定状态未能载入';
+      $('schoolEnrollmentError').textContent = error.message;
+      $('retrySchoolEnrollment').classList.remove('hidden');
+    } finally { if (enrollmentCurrent(version)) enrollmentControls(); }
+  }
+  $('schoolEnrollmentButton').onclick = () => {
+    if (enrollmentDialog.open) return;
+    enrollmentForm.reset();
+    const school = window.ICeClass.state.user?.school;
+    $('schoolEnrollmentSchool').textContent = school ? `${school.name}（${school.code}）` : '';
+    $('schoolEnrollmentSchool').hidden = !school;
+    clearEnrollmentCode();
+    enrollmentDialog.showModal();
+    void loadEnrollment();
   };
-  $('schoolEnrollmentClose').onclick = async () => {
-    try {await api('/api/enrollment/school-code',{method:'DELETE'}); schoolStatus({enabled:false}); $('schoolEnrollmentResult').classList.add('hidden'); window.ICeClass.toast('快捷绑定已关闭，已绑定设备继续使用');}
-    catch(e) {$('schoolEnrollmentError').textContent = e.message;}
+  $('retrySchoolEnrollment').onclick = loadEnrollment;
+  enrollmentDialog.addEventListener('close', () => { if (!enrollmentDialog.open) clearEnrollmentCode(); });
+  async function updateEnrollment(method, body) {
+    if (enrollmentSaving || !enrollmentStatus || method === 'DELETE' && !enrollmentStatus.enabled) return;
+    const version = enrollmentVersion;
+    enrollmentSaving = true;
+    enrollmentControls();
+    $('schoolEnrollmentError').textContent = '';
+    try {
+      const data = await api(enrollmentEndpoint, {method, body});
+      if (!enrollmentCurrent(version)) return;
+      schoolStatus(method === 'POST' ? data : {enabled:false});
+      clearEnrollmentCode();
+      if (method === 'POST') {
+        $('schoolEnrollmentShownCode').textContent = data.code;
+        $('schoolEnrollmentResult').classList.remove('hidden');
+        $('schoolEnrollmentCode').value = '';
+      }
+      window.ICeClass.toast(method === 'POST' ? '全校绑定码已启用' : '全校绑定码已停用，已绑定设备继续使用');
+    } catch (error) {
+      if (enrollmentCurrent(version)) $('schoolEnrollmentError').textContent = error.message;
+    } finally {
+      enrollmentSaving = false;
+      if (enrollmentCurrent(version)) enrollmentControls();
+      else if (enrollmentDialog.open) void loadEnrollment();
+    }
+  }
+  enrollmentForm.onsubmit = event => {
+    event.preventDefault();
+    void updateEnrollment('POST', JSON.stringify({code:$('schoolEnrollmentCode').value, validDays:Number($('schoolEnrollmentDays').value)}));
   };
+  $('schoolEnrollmentClose').onclick = () => void updateEnrollment('DELETE');
   let deviceTarget = null;
   function openDevice(device) {
     deviceTarget = device; $('deviceBindingForm').reset(); $('deviceBindingError').textContent = '';
@@ -126,7 +185,7 @@
     ['更新','当前名称','新的班级名称'].forEach(text=>{const th=document.createElement('th');th.textContent=text;th.scope='col';head.append(th);});
     const body=table.createTBody();
     window.ICeClass.state.classes.forEach(c=>{
-      const row=body.insertRow();row.dataset.classId=c.id;row.dataset.name=c.name;
+      const row=body.insertRow();row.dataset.classId=c.id;row.dataset.name=c.name;row.dataset.grade=c.grade || '';
       const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.setAttribute('aria-label','更新'+c.name);row.insertCell().append(checkbox);
       row.insertCell().textContent=c.name;
       const input=document.createElement('input');input.value=c.name;input.maxLength=40;input.setAttribute('aria-label',c.name+'的新名称');input.oninput=()=>{checkbox.checked=input.value.trim()!==c.name;};row.insertCell().append(input);
@@ -137,14 +196,30 @@
     const year=Number($('graduatingYear').value);if(!Number.isInteger(year)||year<2000||year>2100)return $('classRolloverError').textContent='请填写有效的毕业届别年份。';
     $('classRolloverError').textContent='';
     $('classRolloverRows').querySelectorAll('tbody tr').forEach(row=>{
-      const match=row.dataset.name.match(/^高([一二三])（(\d+)）班$/);if(!match)return;
-      row.querySelector('input[type=checkbox]').checked=true;
-      row.querySelector('input:not([type=checkbox])').value=match[1]==='三'?`${year}届毕业（${match[2]}）班`:`高${match[1]==='一'?'二':'三'}（${match[2]}）班`;
+      const {name, grade} = row.dataset;
+      const match = name.match(/^高([一二三])（(\d+)）班$/);
+      if (!match || grade && grade !== '高' + match[1]) return;
+      const next = {一:'高二', 二:'高三', 三:''}[match[1]];
+      const nextName = next ? `${next}（${match[2]}）班` : `${year}届毕业（${match[2]}）班`;
+      row.querySelector('input[type=checkbox]').checked = true;
+      row.querySelector('input:not([type=checkbox])').value = nextName;
+      row.dataset.presetName = nextName;
+      row.dataset.presetGrade = next;
     });
   };
   $('classRolloverForm').onsubmit=async event=>{
     event.preventDefault();const button=event.submitter;button.disabled=true;$('classRolloverError').textContent='';
-    const changes=[...$('classRolloverRows').querySelectorAll('tbody tr')].filter(row=>row.querySelector('input[type=checkbox]').checked).map(row=>({id:row.dataset.classId,name:row.querySelector('input:not([type=checkbox])').value.trim()}));
+    const {classGrade} = window.ICeClass;
+    const changes = [...$('classRolloverRows').querySelectorAll('tbody tr')]
+      .filter(row => row.querySelector('input[type=checkbox]').checked)
+      .map(row => {
+        const {classId, name:before, grade, presetName, presetGrade} = row.dataset;
+        const name = row.querySelector('input:not([type=checkbox])').value.trim();
+        const inferred = classGrade(name);
+        const changedHighSchoolGrade = grade && grade !== '其他' && grade === classGrade(before) && inferred !== '其他' && inferred !== grade;
+        const nextGrade = name === presetName ? presetGrade || null : changedHighSchoolGrade ? inferred : undefined;
+        return {id:classId, name, ...(grade && nextGrade !== undefined ? {grade:nextGrade} : {})};
+      });
     try {
       if(!changes.length)throw new Error('请先选择需要更新的班级。');
       const data=await api('/api/classes/rename-batch',{method:'POST',body:JSON.stringify({changes})});

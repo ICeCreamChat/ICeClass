@@ -12,10 +12,7 @@
     if (settingsDirty && config) { settingsDirty = false; renderSettings(true); }
     return true;
   }
-  const gradeOf = name => {
-    const match = String(name || '').normalize('NFKC').replace(/\s/g, '').match(/^高([一二三123])(?=[^0-9]|$)/);
-    return match ? '高' + ({1: '一', 2: '二', 3: '三'}[match[1]] || match[1]) : '其他';
-  };
+  const gradeOf = room => window.ICeClass.readingGrade(room);
   const api = (...args) => window.ICeClass.api(...args);
   const error = e => window.ICeClass.toast(e.message);
   const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
@@ -141,14 +138,8 @@
     const button = $('readingExport'), params = query(); params.set('format', 'xlsx');
     button.disabled = true; button.textContent = '正在导出…';
     try {
-      const response = await fetch('/api/reading/export?' + params, { credentials: 'same-origin' });
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(data.error || `导出失败 (${response.status})，请重试。`);
-      }
-      const url = URL.createObjectURL(await response.blob()), link = node('a');
-      link.href = url; link.download = `ICeClass 班伴-早读-${params.get('grades')?.replaceAll(',', '·') || '全部年级'}-${params.get('start')}-${params.get('end')}.xlsx`;
-      document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000);
+      const blob = await api('/api/reading/export?' + params, {read:response => response.blob()});
+      window.ICeClass.download(blob, `ICeClass 班伴-早读-${params.get('grades')?.replaceAll(',', '·') || '全部年级'}-${params.get('start')}-${params.get('end')}.xlsx`);
     } catch (e) { error(e); }
     finally { button.disabled = false; button.textContent = '导出 XLSX'; }
   }
@@ -220,10 +211,10 @@
   function syncClasses() {
     const reading = $('readingClass').value, control = $('controlClass').value;
     $('readingClass').replaceChildren(new Option(selectedGrades.size ? '所选年级全部班级' : '全部获授权班级', ''));
-    window.ICeClass.state.classes.filter(c => !selectedGrades.size || selectedGrades.has(gradeOf(c.name))).forEach(c => { $('readingClass').append(new Option(c.name, c.id)); });
+    window.ICeClass.state.classes.filter(c => !selectedGrades.size || selectedGrades.has(gradeOf(c))).forEach(c => { $('readingClass').append(new Option(c.name, c.id)); });
     if ([...$('readingClass').options].some(o => o.value === reading)) $('readingClass').value = reading;
     if ([...$('controlClass').options].some(o => o.value === control)) $('controlClass').value = control;
-    document.querySelector('[data-reading-grade="其他"]').classList.toggle('hidden', !window.ICeClass.state.classes.some(c => gradeOf(c.name) === '其他') && !selectedGrades.has('其他'));
+    document.querySelector('[data-reading-grade="其他"]').classList.toggle('hidden', !window.ICeClass.state.classes.some(c => gradeOf(c) === '其他') && !selectedGrades.has('其他'));
     window.ICeClassCalendar?.syncClasses();
   }
   function initialize() {

@@ -11,12 +11,13 @@ after(async()=>{await browser?.close();});
 const copy=x=>JSON.parse(JSON.stringify(x));
 const scanInvite='T'.repeat(32);
 async function open({unknown=false,status='pending',roundStatus='collecting',questionType='single',optionCount=4,
-  previousPair=false,manualLogin=false,setupCamera,scan,withoutQuerySize=false}={}){
+  previousPair=false,manualLogin=false,linkedSchool='', activeSchool='',setupCamera,scan,withoutQuerySize=false}={}){
   const context=await browser.newContext({viewport:{width:390,height:844},reducedMotion:'reduce'}),page=await context.newPage();
   const fixture={unknown,status,pollStatus:200,commands:[],receipts:[],errors:[],claims:[],state:{sessionId:'session-1',className:'测试班',subjectId:'math',questionId:'question-1',questionNumber:1,questionType:'single',optionCount:4,roundId:'round-1',roundStatus:'collecting',source:'phone',sourceId:'pair-1',generation:2,seq:3,received:0,expected:2,ended:false}};
   fixture.state.roundStatus=roundStatus;
   fixture.state.questionType=questionType;fixture.state.optionCount=optionCount;
   fixture.sessionChecks=0;fixture.scanKeys=[];fixture.scanClaims=[];fixture.waiting=scan?.waiting;
+  fixture.logins=[];fixture.pairSchools=[];
   if(questionType==='multiple'){fixture.state.activeOption='A';fixture.state.optionReceived=0;}
   if(withoutQuerySize)await page.addInitScript(()=>{delete URLSearchParams.prototype.size;});
   if(setupCamera)await page.addInitScript(setupCamera);
@@ -35,7 +36,7 @@ async function open({unknown=false,status='pending',roundStatus='collecting',que
   await context.route('**/*',async route=>{
     const url=new URL(route.request().url());assert.equal(url.origin,origin);
     const fulfill=(body,status=200)=>route.fulfill({status,json:body});
-    const user={id:'teacher',displayName:'教师',csrfToken:'csrf'};
+    const user={id:'teacher',displayName:'教师',csrfToken:'csrf',school:{code:activeSchool || 'mas22'}};
     if(url.pathname==='/api/session'){fixture.sessionChecks++;return fulfill({authenticated:!manualLogin,user:manualLogin?null:user});}
     if(scan && url.pathname.startsWith('/api/card-quiz/')){
       const headers=await route.request().allHeaders();
@@ -48,8 +49,14 @@ async function open({unknown=false,status='pending',roundStatus='collecting',que
       if(scan?.expired)return fulfill({error:'二维码已过期，请在白板重新打开扫码。'},410);
       return fulfill({pairId:'pair-1',mode:'scan',expiresAt:Date.now()+3600000});
     }
-    if(url.pathname==='/api/auth/login')return fulfill({user});
+    if(url.pathname==='/api/schools')return fulfill({schools:[{code:'mas22',name:'示例学校'}]});
+    if(url.pathname==='/api/auth/login'){
+      const {schoolCode}=route.request().postDataJSON();
+      fixture.logins.push(schoolCode);
+      return fulfill({user:{...user,school:{code:schoolCode}}});
+    }
     if(url.pathname==='/api/card-quiz/pair'){
+      fixture.pairSchools.push(route.request().headers()['x-iceclass-school']);
       fixture.claims.push(route.request().postDataJSON().code);
       return fulfill({pairId:'pair-1',classId:'class-1',sessionId:'session-1',expiresAt:Date.now()+3600000});
     }
@@ -83,6 +90,11 @@ async function open({unknown=false,status='pending',roundStatus='collecting',que
       await page.goto(origin+'/card-quiz/phone.html#scan='+scanInvite);
       return {page,context,fixture};
     }
+    if(linkedSchool){
+      await page.goto(origin+'/card-quiz/phone.html?code=abcdef123456&school='+linkedSchool);
+      await page.locator('#login-form').waitFor();
+      return {page,context,fixture};
+    }
     if(manualLogin){
       await page.goto(origin+'/card-quiz/phone.html?manual=1');
       await page.locator('#login-form').waitFor();
@@ -95,6 +107,21 @@ async function open({unknown=false,status='pending',roundStatus='collecting',que
   catch(error){await context.close();throw error;}
   return{page,context,fixture};
 }
+
+test('链接带默认校码时拒绝复用另一学校的手机会话，并按链接学校重新认证配对', async()=>{
+  const {page,context,fixture}=await open({linkedSchool:'MAS22',activeSchool:'other'});
+  try {
+    assert.equal(await page.locator('#login-school-code').innerText(),'学校编码 mas22');
+    assert.deepEqual(fixture.claims,[]);
+    await page.getByLabel('账号',{exact:true}).fill('teacher');
+    await page.getByLabel('密码',{exact:true}).fill('fixture-only');
+    await page.getByRole('button',{name:'登录并继续'}).click();
+    await page.locator('#capture:not([hidden])').waitFor();
+    assert.deepEqual(fixture.logins,['mas22']);
+    assert.deepEqual(fixture.pairSchools,['mas22']);
+    assert.deepEqual(fixture.claims,['ABCDEF123456']);
+  } finally { await context.close(); }
+});
 
 test('扫白板新码直接进入收答，丢失领取回执或刷新后仍使用同一把手机密钥',async()=>{
   const {page,context,fixture}=await open({previousPair:true,scan:{loseFirst:true,waiting:true},questionType:'multiple',withoutQuerySize:true});

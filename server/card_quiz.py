@@ -18,6 +18,7 @@ from card_quiz_recognition import CardQuizRecognition
 from card_quiz_relay import RelayHandlers
 from card_quiz_sessions import SessionHandlers
 from card_quiz_turn import PreviewTurn
+from schools import PLATFORM_KEY
 from teacher_capabilities import teacher_action, teacher_manual, teacher_read
 
 
@@ -31,6 +32,7 @@ def creation_id(user, kind, body):
 class CardQuiz(SessionHandlers, RelayHandlers):
     def __init__(self, app, service):
         self.service = service
+        self.platform = app[PLATFORM_KEY]
         self.db = app[service.STORE_KEY]
         self.preview_offers = {}
         self.preview_turn = PreviewTurn(os.environ.get('ICECLASS_VIDEOBOOTH_CONNECT_URL', ''))

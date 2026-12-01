@@ -11,6 +11,7 @@ from aiohttp import web
 
 from reading import class_grade
 from permissions import SCHOOL_ROLES
+from schools import DEFAULT_SCHOOL
 from teacher_capabilities import teacher_action, teacher_read
 
 DUTY_KINDS = {'midday': '午间静校', 'evening': '晚自习'}
@@ -79,6 +80,11 @@ def defaults(grade=None):
                            'offsetX': 0, 'offsetY': 0},
             'components': [{'id': 'date', 'type': 'date', 'enabled': True, 'title': '日期', 'text': '', 'date': ''}],
             'rotationSeconds': 8, 'automation': []}
+
+
+def class_defaults(db, classroom):
+    grade = class_grade(classroom['name'], classroom['grade']) if classroom and db.school_code == DEFAULT_SCHOOL else None
+    return defaults(grade)
 
 
 def text(value, label, limit=80, empty=False):
@@ -477,8 +483,8 @@ class IslandFeature:
             config = json.loads(row['value'])
             config.setdefault('appearance', {}).setdefault('material', 'glass')
         else:
-            classroom = self.db.one('SELECT name FROM classes WHERE id=?', (cid,))
-            config = defaults(class_grade(classroom['name']) if classroom else None)
+            classroom = self.db.one('SELECT name,grade FROM classes WHERE id=?', (cid,))
+            config = class_defaults(self.db, classroom)
         policy = self.school_visibility()
         config['visibility'] = class_visibility(config)
         if config['visibility']['followSchool']:
@@ -517,10 +523,10 @@ class IslandFeature:
             self.db.run('UPDATE island_visibility SET revision=?,value=? WHERE id=1',
                         (expected + 1, json.dumps(policy)))
             now = self.s.now_ms()
-            rows = self.db.all('''SELECT c.id,c.name,p.value,p.revision FROM classes c
+            rows = self.db.all('''SELECT c.id,c.name,c.grade,p.value,p.revision FROM classes c
                 LEFT JOIN island_profiles p ON p.class_id=c.id''')
             for row in rows:
-                config = json.loads(row['value']) if row['value'] else defaults(class_grade(row['name']))
+                config = json.loads(row['value']) if row['value'] else class_defaults(self.db, row)
                 if not class_visibility(config)['followSchool']:
                     continue
                 self.db.run('''INSERT INTO island_profiles VALUES(?,?,?,?,?) ON CONFLICT(class_id) DO UPDATE SET

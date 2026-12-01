@@ -15,10 +15,9 @@
     if (cls) item.className = cls;
     return item;
   }
-  function grade(name) {
-    const match = String(name).normalize('NFKC').replace(/\s/g, '').match(/^高([一二三123])(?=[^0-9]|$)/);
-    return match ? '高' + ({1: '一', 2: '二', 3: '三'}[match[1]] || match[1]) : '其他';
-  }
+  const highSchoolGrades = ['高一', '高二', '高三'];
+  const grade = room => window.ICeClass.classGrade(room?.name, room?.grade);
+  const sortGrade = name => highSchoolGrades.includes(name) ? highSchoolGrades.indexOf(name) : name === '其他' ? 4 : 3;
   function scope(user) {
     if (user.role === 'principal') return ['全校管理', ''];
     if (user.role === 'director') return ['高一 · 高二 · 高三', ''];
@@ -29,11 +28,11 @@
       : [teaching ? '任教：' + teaching : '待分配任教班级', ''];
   }
   function matchesGrade(user, selected) {
-    if (selected === 'all') return true;
+    if (!selected) return true;
     if (user.role === 'principal') return true;
     if (user.role === 'director') return ['高一', '高二', '高三'].includes(selected);
     if (user.role === 'grade_leader') return user.grade === selected;
-    return (user.classes || []).some(c => grade(c.name) === selected);
+    return (user.classes || []).some(c => grade(c) === selected);
   }
   function isUnassigned(user) {
     return user.role === 'teacher' && !user.headClasses?.length
@@ -106,7 +105,7 @@
       && (!keyword || [u.display_name, u.username, ...roles.filter(role => hasRole(u, role)).map(role => labels[role]), ...scope(u)].some(v => v.toLocaleLowerCase().includes(keyword)))
       && matchesGrade(u, selectedGrade)
       && (status === 'all' || status === 'unassigned' && isUnassigned(u) || status === 'enabled' && Number(u.enabled) === 1 || status === 'disabled' && Number(u.enabled) !== 1))
-      .sort((a, b) => roles.indexOf(a.role) - roles.indexOf(b.role) || Number(isUnassigned(b)) - Number(isUnassigned(a)) || ['高一','高二','高三','其他'].indexOf(a.grade || grade(a.classes?.[0]?.name)) - ['高一','高二','高三','其他'].indexOf(b.grade || grade(b.classes?.[0]?.name)) || scope(a)[0].localeCompare(scope(b)[0], 'zh-CN', {numeric: true}) || a.display_name.localeCompare(b.display_name, 'zh-CN'));
+      .sort((a, b) => roles.indexOf(a.role) - roles.indexOf(b.role) || Number(isUnassigned(b)) - Number(isUnassigned(a)) || sortGrade(a.grade || grade(a.classes?.[0])) - sortGrade(b.grade || grade(b.classes?.[0])) || scope(a)[0].localeCompare(scope(b)[0], 'zh-CN', {numeric: true}) || a.display_name.localeCompare(b.display_name, 'zh-CN'));
     const pages = Math.max(1, Math.ceil(result.length / pageSize)); filters.page = Math.min(filters.page, pages);
     $('userResultCount').textContent = `共 ${result.length} 位用户`;
     $('userUnassigned').textContent = `待分配 ${users.filter(isUnassigned).length}`;
@@ -154,7 +153,7 @@
     const wrap = node('div', undefined, 'table-wrap users-table-wrap'); wrap.tabIndex = 0;
     wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', '用户列表，可左右滚动'); wrap.append(table); container.append(wrap);
   }
-  function reset() { filters.role = 'all'; filters.page = 1; $('userSearch').value = ''; $('userGradeFilter').value = 'all'; $('userStatusFilter').value = 'all'; draw(); }
+  function reset() { filters.role = 'all'; filters.page = 1; $('userSearch').value = ''; $('userGradeFilter').value = ''; $('userStatusFilter').value = 'all'; draw(); }
   for (const id of ['userSearch', 'userGradeFilter', 'userStatusFilter']) $(id).addEventListener(id === 'userSearch' ? 'input' : 'change', () => { filters.page = 1; draw(); });
   $('userUnassigned').onclick = () => { $('userStatusFilter').value = 'unassigned'; filters.role = 'all'; filters.page = 1; draw(); };
   $('userClearFilters').onclick = reset;
@@ -172,6 +171,13 @@
   for (const event of ['iceclass-view-changed', 'iceclass-logout', 'iceclass-session-expired', 'pagehide']) {
     window.addEventListener(event, () => closeMenu());
   }
-  window.ICeClassUsers = {render(value) { context = value; draw(); }};
+  window.ICeClassUsers = {render(value) {
+    context = value;
+    const filter = $('userGradeFilter'), selected = filter.value;
+    const extra = [...new Set(value.classes.map(grade))].filter(name => !highSchoolGrades.includes(name) && name !== '其他');
+    filter.replaceChildren(new Option('全部年级', ''), ...[...highSchoolGrades, ...extra, '其他'].map(name => new Option(name)));
+    filter.value = [...filter.options].some(option => option.value === selected) ? selected : '';
+    draw();
+  }};
   window.dispatchEvent(new Event('iceclass-users-ready'));
 })();

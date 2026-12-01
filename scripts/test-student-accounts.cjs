@@ -215,12 +215,14 @@ test('real student page supports keyboard login, personal statuses, self print a
     await page.locator('#new-password').fill('000042');await page.locator('#confirm-password').fill('000042');
     await page.locator('#student-password-form button[type=submit]').click();
     await page.locator('#loginForm:not(.hidden)').waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('school'),'mas22');
     await page.locator('#loginUsername').fill(credentials[2].username);
     await page.locator('#loginPassword').fill('000042');await page.locator('#loginPassword').press('Enter');
     await page.locator('#student-workspace:not([hidden])').waitFor();
     assert.match(await page.locator('#student-identity').innerText(),new RegExp(credentials[2].username));
     await page.locator('#student-logout').click();await page.locator('#loginForm:not(.hidden)').waitFor();
     assert.match(await page.locator('#loginNotice').innerText(),/已退出学生账号/);
+    assert.equal(new URL(page.url()).searchParams.get('school'),'mas22');
     assert.equal((await api(context,'/api/session')).user.id,teacherAuth.user.id);
     assert.deepEqual(errors,[]);
   }finally{await context.close();}

@@ -133,12 +133,15 @@
     }
     return true;
   }
-  function reloadConfirmed() {
+  function navigateConfirmed(navigate) {
     leavingDocument = true;
-    location.reload();
-    // An intercepted or failed navigation must not disable the next unload guard.
+    // Restore the guard if navigation is intercepted or fails.
     setTimeout(() => { leavingDocument = false; }, 1000);
+    navigate();
   }
+  function reloadConfirmed() { navigateConfirmed(() => location.reload()); }
+  function replaceConfirmed(url) { navigateConfirmed(() => location.replace(url)); }
+  window.addEventListener('pageshow', event => { if (event.persisted) leavingDocument = false; });
   window.addEventListener('beforeunload', event => {
     if (leavingDocument) return;
     const state = leaveState();
@@ -197,7 +200,23 @@
     menu.setAttribute('role','menu');
     menu.querySelectorAll('button').forEach(item => item.setAttribute('role','menuitem'));
     const close = (restore = false) => { details.open = false; if (restore && canFocus(trigger)) trigger.focus({preventScroll:true}); };
-    const open = last => { if (!canFocus(trigger)) return; details.open = true; focusMenu(menu, last); };
+    const open = last => {
+      if (!canFocus(trigger)) return;
+      details.open = true;
+      if (details.id === 'classMore') {
+        const anchor = trigger.getBoundingClientRect(), box = menu.getBoundingClientRect();
+        menu.style.left = Math.max(8, Math.min(innerWidth - box.width - 8, anchor.right - box.width)) + 'px';
+        const top = anchor.bottom + box.height + 14 <= innerHeight ? anchor.bottom + 6 : anchor.top - box.height - 6;
+        menu.style.top = Math.max(8, Math.min(innerHeight - box.height - 8, top)) + 'px';
+      }
+      focusMenu(menu, last);
+    };
+    if (details.id === 'classMore') {
+      window.addEventListener('resize', () => close(menu.contains(document.activeElement)));
+      window.addEventListener('scroll', event => {
+        if (!menu.contains(event.target)) close(menu.contains(document.activeElement));
+      }, true);
+    }
     details.addEventListener('toggle', () => trigger.setAttribute('aria-expanded',String(details.open)));
     trigger.addEventListener('click', event => { event.preventDefault(); if (details.open) close(); else open(false); });
     trigger.addEventListener('keydown', event => {
@@ -247,7 +266,7 @@
     reloadConfirmed();
     return true;
   }
-  window.ICeClassUI = {icon, iconNode, meter, metric, ask, confirmLeave, leaveState, confirmRefresh, reloadAfterConfirmation, reloadConfirmed, preserveFocus, bindActionMenu, menuKeys, focusMenu,
+  window.ICeClassUI = {icon, iconNode, meter, metric, ask, confirmLeave, leaveState, confirmRefresh, reloadAfterConfirmation, reloadConfirmed, replaceConfirmed, preserveFocus, bindActionMenu, menuKeys, focusMenu,
     registerDraft(label, read) { drafts.set(label, read); }};
   window.ICeClassUI.registerDraft('禁言时间表', () => ({dirty:window.ICeClass.state.quietScheduleDirty, busy:$('saveQuietSchedule').disabled && window.ICeClass.state.quietScheduleDirty}));
   window.ICeClassUI.registerDraft('待发送通知', () => ({dirty:Boolean($('shoutText').value.trim() || window.ICeClass.state.voiceBlob),

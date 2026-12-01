@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 from aiohttp import web
 from reading import SHANGHAI
 from permissions import MANAGER_ROLES, SCHOOL_ROLES
+from schools import PLATFORM_KEY
 from teacher_capabilities import teacher_action, teacher_read
 
 
@@ -76,18 +77,22 @@ def school_code_valid(db, service, code):
 
 def check_school_code(request, service, code):
     db = request.app[service.STORE_KEY]
+    platform = request.app[PLATFORM_KEY]
+    if platform.fixed_code(code):
+        return service.json_response({'error': '请输入学校提供的限时白板绑定码。'}, 403)
+    attempts_db = platform.db
     source = request.headers.get('X-Real-IP') or request.remote or 'unknown'
     key, now = service.sha256('enrollment\n' + source), service.now_ms()
-    failure = db.one('SELECT * FROM login_failures WHERE key=?', (key,))
+    failure = attempts_db.one('SELECT * FROM login_failures WHERE key=?', (key,))
     if failure and (failure['blocked_until'] or 0) > now:
         return service.json_response({'error': '尝试过多，请稍后再试。'}, 429)
     if not school_code_valid(db, service, code):
         window = failure['window_started_at'] if failure and now-failure['window_started_at'] < 300000 else now
         attempts = failure['failures'] + 1 if failure and window == failure['window_started_at'] else 1
-        db.run('INSERT INTO login_failures VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET failures=excluded.failures,window_started_at=excluded.window_started_at,blocked_until=excluded.blocked_until',
+        attempts_db.run('INSERT INTO login_failures VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET failures=excluded.failures,window_started_at=excluded.window_started_at,blocked_until=excluded.blocked_until',
                (key, attempts, window, now+300000 if attempts >= 5 else None))
         return service.json_response({'error': '全校绑定码不正确、已关闭或已过期。'}, 403)
-    db.run('DELETE FROM login_failures WHERE key=?', (key,))
+    attempts_db.run('DELETE FROM login_failures WHERE key=?', (key,))
     return None
 
 
@@ -130,29 +135,37 @@ class Management:
                 return self.service.json_response({'error': '班级选择重复或无效。'}, 400)
             name = self.service.normalize_class_name(item.get('name'))
             if not name:
-                return self.service.json_response({'error': '班级名称应为 2 至 40 个字符。'}, 400)
-            proposed[item['id']] = name
-            if (not self.service.can_access_class(self.db, user, item['id'], include_disabled=True)
-                    or not self.service.can_manage_grade(self.db, user, self.service.class_grade(name))):
+                return self.service.json_response({'error': '班级名称应为 1 至 40 个字符。'}, 400)
+            existing = self.db.one('SELECT grade FROM classes WHERE id=?', (item['id'],))
+            if not existing or not self.service.can_access_class(self.db, user, item['id'], include_disabled=True):
                 return self.service.json_response({'error': '只能调整管理范围内的班级。'}, 403)
-        if len(set(proposed.values())) != len(proposed):
+            try:
+                grade = self.service.normalize_class_grade(item['grade']) if 'grade' in item else existing['grade']
+            except ValueError as error:
+                return self.service.json_response({'error': str(error)}, 400)
+            if not self.service.can_manage_grade(self.db, user, self.service.class_grade(name, grade)):
+                return self.service.json_response({'error': '只能调整管理范围内的班级。'}, 403)
+            proposed[item['id']] = (name, grade)
+        names = {name for name, _ in proposed.values()}
+        if len(names) != len(proposed):
             return self.service.json_response({'error': '更新后的班级名称不能重复。'}, 409)
         with self.db.transaction():
             original = {row['id']: row['name'] for row in self.db.all('SELECT id,name FROM classes')}
             if any(cid not in original for cid in proposed):
                 return self.service.json_response({'error': '有班级已不存在，请刷新后重试。'}, 404)
             occupied = set(name for cid, name in original.items() if cid not in proposed)
-            conflict = next((name for name in proposed.values() if name in occupied), None)
+            conflict = next((name for name in names if name in occupied), None)
             if conflict:
                 return self.service.json_response({'error': f'“{conflict}”仍由其他班级占用，请将那个班级一并更名。'}, 409)
             # Temporary unique names let several grades move together without colliding.
             for cid in proposed:
                 self.db.run('UPDATE classes SET name=? WHERE id=?', ('moving-' + str(uuid.uuid4()), cid))
-            for cid, name in proposed.items():
-                self.db.run('UPDATE classes SET name=?,updated_at=? WHERE id=?', (name, self.service.now_ms(), cid))
+            for cid, (name, grade) in proposed.items():
+                self.db.run('UPDATE classes SET name=?,grade=?,updated_at=? WHERE id=?',
+                            (name, grade, self.service.now_ms(), cid))
                 self.service.audit(self.db, user['id'], 'class.rename', 'class', cid,
                                    json.dumps({'previousName': original[cid], 'name': name}, ensure_ascii=False))
-        for cid, name in proposed.items():
+        for cid, (name, _) in proposed.items():
             await self.service.rooms(request).broadcast(cid, {'type': 'binding_updated', 'classId': cid, 'className': name})
         return self.service.json_response({'updated': len(proposed)})
 
@@ -309,15 +322,23 @@ class Management:
         user = self.service.require_admin(request)
         if isinstance(user, web.Response): return user
         body = await self.service.read_json(request) or {}
-        code = str(body.get('code') or '').strip()
-        if not code:
-            alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-            code = ''.join(secrets.choice(alphabet) for _ in range(10))
-        if not 5 <= len(code) <= 40 or not code.isascii() or not code.replace('-', '').isalnum():
-            return self.service.json_response({'error': '绑定码需要 5 至 40 位英文字母或数字，可包含短横线。'}, 400)
         days = body.get('validDays', 30)
         if type(days) is not int or days not in (1, 7, 30, 90):
             return self.service.json_response({'error': '请选择有效的绑定码有效期。'}, 400)
+        platform = request.app[PLATFORM_KEY]
+        code = str(body.get('code') or '').strip()
+        if code:
+            cleaned = self.service.normalize_code(code)
+            if not 5 <= len(cleaned) <= len(code) <= 40 or not code.isascii() or not code.replace('-', '').isalnum():
+                return self.service.json_response({'error': '绑定码需要 5 至 40 位英文字母或数字，可包含短横线。'}, 400)
+            if not platform.available_bind_code(cleaned, replacing=self.db.school_code):
+                return self.service.json_response({'error': '该码已用作学校编码或有效绑定码，请更换。'}, 409)
+        else:
+            alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+            while True:
+                code = ''.join(secrets.choice(alphabet) for _ in range(10))
+                if platform.available_bind_code(code):
+                    break
         now = self.service.now_ms()
         expires = now + days * 86400000
         with self.db.transaction():
@@ -343,6 +364,10 @@ class Management:
             return self.service.json_response({'error': '请输入有效的全校绑定码。'}, 400)
         denied = check_school_code(request, self.service, code)
         if denied is not None: return denied
-        rows = self.db.all('SELECT id,name FROM classes WHERE enabled=1 ORDER BY name')
-        rows.sort(key=lambda row: self.service.class_sort_key(row['name']))
-        return self.service.json_response({'classes': rows})
+        rows = self.db.all('SELECT id,name,grade FROM classes WHERE enabled=1')
+        rows.sort(key=self.service.class_row_sort_key)
+        for row in rows:
+            if not row['grade']:
+                inferred = self.service.class_grade(row['name'])
+                row['grade'] = inferred if inferred != '其他' else None
+        return self.service.json_response({'school': request.app[PLATFORM_KEY].school(self.db.school_code), 'classes': rows})

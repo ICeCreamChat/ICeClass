@@ -86,7 +86,9 @@ async function open(t, options = {}) {
     if (url.pathname === '/') return route.fulfill({ path: path.join(root, 'web_controller/index.html'), contentType: 'text/html' });
     if (staticFiles.has(url.pathname.slice(1))) return route.fulfill({ path: path.join(root, 'web_controller', url.pathname.slice(1)) });
     if (url.pathname === '/api/session') return route.fulfill({ json: { authenticated: true, user: { ...user, role: options.role || 'superadmin' } } });
-    if (url.pathname === '/api/classes') return route.fulfill({ json: { classes: clone(classes).map(c => ({ ...c, canEditIsland: !options.editableIds || options.editableIds.includes(c.id) })) } });
+    if (url.pathname === '/api/classes') return route.fulfill({ json: { classes: clone(classes).map(c => ({
+      ...c, grade:options.grades?.[c.id], canEditIsland: !options.editableIds || options.editableIds.includes(c.id)
+    })) } });
     // Synthetic class IDs must also stay out of the app shell's startup reads.
     if (method === 'GET' && url.pathname === '/api/history') return route.fulfill({ json: { history: [], hasMore: false } });
     if (method === 'GET' && url.pathname === '/api/classroom-voice') return route.fulfill({ json: { messages: [] } });
@@ -167,7 +169,7 @@ async function preview(dialog) {
 }
 
 const sectionNames = ['浮岛开关', '作息时间', '周课表', '值班安排', '临时调课', '提醒设置', '浮岛外观', '课堂隐藏', '轮播信息', '自动化'];
-async function selectTargets(dialog, grade = 'all') {
+async function selectTargets(dialog, grade = '') {
   await dialog.getByLabel('年级', { exact: true }).selectOption(grade);
   await dialog.getByRole('button', { name: '全选当前结果', exact: true }).click();
 }
@@ -217,6 +219,16 @@ test('Defaults select neither content nor school; grade groups support selecting
   assert.equal(await dialog.getByRole('checkbox', { name: '高二1班', exact: true }).isChecked(), true);
   await dialog.getByRole('button', { name: '清空选择', exact: true }).click();
   assert.match(await dialog.locator('.island-bulk-count').innerText(), /0 个/);
+});
+
+test('Bulk settings use the explicit grade for the source and its target group', async t => {
+  const {page, bulk} = await open(t, {grades:{'bulk-11':'all', 'bulk-22':'all'}});
+  const dialog = await dialogFor(page, bulk);
+  assert.equal(await dialog.getByLabel('年级', {exact:true}).inputValue(), 'all');
+  assert.equal(await dialog.getByRole('checkbox', {name:'高二2班', exact:true}).isVisible(), true);
+  assert.equal(await dialog.getByRole('checkbox', {name:'高一2班', exact:true}).isVisible(), false);
+  await dialog.getByLabel('年级', {exact:true}).selectOption('');
+  assert.equal(await dialog.getByRole('checkbox', {name:'高一2班', exact:true}).isVisible(), true);
 });
 
 test('Only authorized target classes appear', async t => {

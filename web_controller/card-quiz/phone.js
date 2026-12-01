@@ -140,7 +140,10 @@
     }
   });
   const entryQuery=new URLSearchParams(location.search);
+  const entrySchool=entryQuery.get('school')?.trim().toLowerCase() || '';
   let initialCode=entryQuery.get('code')||'';
+  const linkedSchool = entrySchool || (initialCode ? 'mas22' : '');
+  let staffSchool = linkedSchool;
   function savedPair() {
     try { return JSON.parse(sessionStorage.getItem(pairStorage)); } catch { return null; }
   }
@@ -153,14 +156,20 @@
   }
   async function api(path,body,timeout=15000){
     const headers=body?{'Content-Type':'application/json'}:{};
-    if(scan) headers['X-ICeClass-Scanner']=scan.key;
-    else if(body) headers['X-CSRF-Token']=user?.csrfToken||'';
+    if(scan) {
+      headers['X-ICeClass-Scanner']=scan.key;
+      if (scan.school) path += (path.includes('?') ? '&' : '?') + new URLSearchParams({school:scan.school});
+    }
+    else {
+      if (body) headers['X-CSRF-Token']=user?.csrfToken||'';
+      if (staffSchool && path.startsWith('/api/card-quiz/')) headers['X-ICeClass-School']=staffSchool;
+    }
     const abort = new AbortController(), timer = setTimeout(() => abort.abort(),timeout);
     try {
       const response=await fetch(path,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,
         credentials:scan?'omit':'same-origin',redirect:'error',cache:'no-store',signal:abort.signal});
       const value=await response.json().catch(()=>({}));
-      if(!response.ok){const error=new Error(value.error||'连接未完成，请重试。');error.status=response.status;throw error;}
+      if(!response.ok){const error=new Error(value.error||'连接未完成，请重试。');error.status=response.status;error.code=value.code;throw error;}
       return value;
     } finally { clearTimeout(timer); }
   }
@@ -234,8 +243,16 @@
     $('round').hidden = !state;
     $('account').hidden = !user || Boolean(pair);
     setText('account', user?.displayName || user?.username || '');
+    $('pair-school-code').hidden = !staffSchool;
+    setText('pair-school-code', staffSchool ? '学校编码 ' + staffSchool : '');
+    $('change-school').hidden = Boolean(linkedSchool || scan || !user || pair);
+    $('change-school').disabled = controlBusy;
+    $('login-school-code').hidden = !staffSchool;
+    setText('login-school-code', staffSchool ? '学校编码 ' + staffSchool : '');
+    $('login-school-field').hidden = Boolean(staffSchool);
+    $('login-school').required = !staffSchool;
     $('connection').hidden = !pair;
-    $('login-form').querySelector('button').disabled = controlBusy;
+    $('login-form').querySelector('[type=submit]').disabled = controlBusy || !staffSchool && !$('login-school').value;
     $('pair-form').querySelector('button').disabled = controlBusy;
     if (!state) {
       setText('connection', failures ? '正在重连' : waitingOffline ? '白板离线' : '正在连接白板');
@@ -480,10 +497,10 @@
       if(pair?.pairId!==pairId||disposed)return;
       if(error.status===429)return;
       failures=Math.min(failures+1,4);
-      if([401,403,404,410].includes(error.status)){
+      if(error.code==='school_changed' || [401,403,404,410].includes(error.status)){
         stopCamera();
         clearPending('连接已失效，未确认的作答请在白板核对。');
-        if(error.status===401)user=null;
+        if(error.status===401 || error.code==='school_changed')user=null;
         leavePair();
         show();
         feedback(scan ? '连接已结束。'+rescan : error.message,'error');
@@ -511,7 +528,13 @@
     show();return result;
   }
   async function claim(){
-    pair=await api('/api/card-quiz/pair',{code:$('code').value.trim().toUpperCase()});
+    try {
+      pair=await api('/api/card-quiz/pair',{code:$('code').value.trim().toUpperCase()});
+    } catch (error) {
+      if (error.status === 401 || error.code === 'school_changed') user = null;
+      throw error;
+    }
+    pair.school = staffSchool;
     remember(pair);state=null;connected=false;uncertain=0;feedback('');show();await poll();
   }
   async function claimScan() {
@@ -557,7 +580,44 @@
       }
     }
   }
-  $('login-form').onsubmit=event=>{event.preventDefault();void control(async()=>{const value=await api('/api/auth/login',{username:$('username').value,password:$('password').value});$('password').value='';user=value.user;show();if(initialCode){initialCode='';await claim();}});};
+  async function loadLoginSchools() {
+    const select = $('login-school'), retry = $('retry-schools');
+    retry.hidden = true;
+    select.disabled = true;
+    select.replaceChildren(new Option('正在读取学校…', ''));
+    try {
+      const {schools} = await api('/api/schools');
+      select.replaceChildren(new Option('请选择学校', ''), ...schools.map(({name, code}) => new Option(`${name}（${code}）`, code)));
+      select.value = schools.length === 1 ? schools[0].code : '';
+      select.disabled = false;
+    } catch (error) {
+      select.replaceChildren(new Option('学校名单未能载入', ''));
+      retry.hidden = false;
+      feedback(error.message, 'error');
+    }
+  }
+  $('retry-schools').onclick = () => void control(loadLoginSchools);
+  $('login-school').onchange = show;
+  $('change-school').onclick = () => void control(async () => {
+    staffSchool = ''; user = null;
+    show(); await loadLoginSchools();
+    $('login-school').focus();
+  });
+  $('login-form').onsubmit = event => {
+    event.preventDefault();
+    void control(async () => {
+      const schoolCode = staffSchool || $('login-school').value;
+      if (!schoolCode) return;
+      const value = await api('/api/auth/login', {
+        username:$('username').value, password:$('password').value, schoolCode
+      });
+      $('password').value = '';
+      user = value.user;
+      staffSchool = user.school?.code || schoolCode;
+      show();
+      if (initialCode) { initialCode = ''; await claim(); }
+    });
+  };
   $('pair-form').onsubmit=event=>{event.preventDefault();void control(claim);};
   $('start').onclick=()=>void control(async()=>{const intent=++cameraIntent,pairId=pair.pairId,questionId=state.questionId;await send(state.roundStatus==='paused'?'resume_round':'start_round');if(intent===cameraIntent&&!disposed&&!document.hidden&&connected&&pair?.pairId===pairId&&state.questionId===questionId&&state.sourceId===pairId&&state.roundStatus==='collecting')void openCamera();});
   $('stop').onclick=()=>{stopCamera();void control(()=>send('end_round'));};
@@ -615,8 +675,8 @@
     const manual=entryQuery.get('manual')==='1';
     if(invite!==null || (!initialCode && !manual && (saved?.mode==='scan' || !saved?.pairId))){
       scan=saved?.mode==='scan' ? saved : {mode:'scan'};
-      if(invite!==null && (!invite || invite!==scan.invite)){
-        scan={mode:'scan'};
+      if(invite!==null && (!invite || invite!==scan.invite || entrySchool!==(scan.school||''))){
+        scan={mode:'scan', ...(entrySchool?{school:entrySchool}:{})};
         if (/^[A-Za-z0-9_-]{32}$/.test(invite)) {
           const bytes=crypto.getRandomValues(new Uint8Array(32));
           scan.invite=invite;
@@ -632,16 +692,24 @@
       return;
     }
     if(initialCode){
-      $('code').value=initialCode;remember(null);history.replaceState(null,'',location.pathname);
+      $('code').value=initialCode;remember(null);
+      const query = new URLSearchParams({manual:'1', school:staffSchool});
+      history.replaceState(null,'',location.pathname + '?' + query);
     }
-    const value=await api('/api/session');user=value.authenticated?value.user:null;
+    if (!staffSchool && saved?.mode !== 'scan') staffSchool = saved?.school || '';
+    const value = await api('/api/session');
+    user = value.authenticated && (!staffSchool || (value.user.school?.code || 'mas22') === staffSchool) ? value.user : null;
+    if (user) staffSchool ||= user.school?.code || 'mas22';
     show();
     feedback('');
-    if(!user)return;
+    if (!user) {
+      if (!staffSchool) { await loadLoginSchools(); show(); }
+      return;
+    }
     if(initialCode){
       initialCode='';await claim();return;
     }
-    pair=saved?.mode==='scan'?null:saved;
+    pair = saved?.mode !== 'scan' && (!saved?.school || saved.school === staffSchool) ? saved : null;
     if(pair){show();await poll();}
   }catch(error){show();feedback(error.message,'error');}})();
 })();

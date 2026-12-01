@@ -148,7 +148,7 @@ class Banban:
         return self.s.can_access_class(db, user, class_id, include_disabled=include_disabled)
 
     def roster(self, user):
-        return [c for c in self.db.all('SELECT id,name FROM classes ORDER BY name')
+        return [c for c in self.db.all('SELECT id,name,grade FROM classes ORDER BY name')
                 if self.can_analyze_class(self.db, user, c['id'], include_disabled=True)]
 
     def snapshot(self, params, user):

@@ -21,6 +21,7 @@ function fixture(url, role = 'superadmin') {
   switch (url.pathname) {
     case '/api/session': return {authenticated:true,user};
     case '/api/bootstrap': return {required:false};
+    case '/api/schools': return {schools:[{code:'mas22',name:'马鞍山市第二十二中学'}]};
     case '/api/classes': return {classes};
     case '/api/history': return {history:[historyItem(url.searchParams.get('classId') || 'c1')],hasMore:true};
     case '/api/teachers': return {teachers:[{id:'staff-1',username:'teacher1',display_name:'林老师',role:'teacher',enabled:1,canManage:true,classes,headClasses:[classes[0]],teachingClasses:[classes[1]]}]};

@@ -29,7 +29,7 @@ with zipfile.ZipFile(package) as archive:
 root = stage / 'ICeClass-server'
 for required in ('server/desktop_release.py', 'server/permissions.py', 'server/island.py', 'server/island_xlsx.py', 'server/banban_operations.py', 'server/banban_speech.py', 'server/banban_math_speech.py', 'web_controller/banban-operations.js', 'web_controller/banban-operations.css', 'web_controller/banban-voice.js', 'web_controller/banban-voice.css', 'web_controller/island-admin.js', 'web_controller/island-admin.css', 'web_controller/island-ribbon.js', 'web_controller/island-ribbon.css'):
     assert (root / required).is_file(), required
-for name in ('server/app.py', 'server/reading.py', 'server/reading_xlsx.py', 'server/offline_reading.py', 'server/management.py', 'server/banban.py', 'server/banban_agent.py', 'server/banban_connections.py', 'server/banban_history.py', 'server/banban_platform.py', 'server/banban_policy.py', 'web_controller/banban.js', 'web_controller/banban.css', 'web_controller/assets/banban/portrait.webp', 'web_controller/reading/desktop.js', 'web_controller/reading/offline-integration.js', 'web_controller/reading/particle-relief.js'):
+for name in ('server/app.py', 'server/schools.py', 'server/database_backup.py', 'server/reading.py', 'server/reading_xlsx.py', 'server/offline_reading.py', 'server/management.py', 'server/banban.py', 'server/banban_agent.py', 'server/banban_connections.py', 'server/banban_history.py', 'server/banban_platform.py', 'server/banban_policy.py', 'web_controller/banban.js', 'web_controller/banban.css', 'web_controller/assets/banban/portrait.webp', 'web_controller/reading/desktop.js', 'web_controller/reading/offline-integration.js', 'web_controller/reading/particle-relief.js'):
     assert (root / name).is_file(), name
 for name in root.glob('server/*.py'):
     ast.parse(name.read_text('utf8'), filename=str(name))
@@ -62,8 +62,11 @@ install -d -m 0700 "$BACKUP/downloads"
 for kind in classroom classroom-offline teacher teacher-offline; do
     if [[ -f "$DOWNLOADS/ICeClass-$kind.zip" ]]; then cp -a "$DOWNLOADS/ICeClass-$kind.zip" "$BACKUP/downloads/"; fi
 done
+BACKUP_HELPER="$STAGE/database_backup.py"
+install -m 0600 "$STAGE/ICeClass-server/server/database_backup.py" "$BACKUP_HELPER"
 STOPPED=0
 SWAPPED=0
+DATABASE_BACKED_UP=0
 rollback() {
     rc=$?
     trap - ERR
@@ -74,12 +77,8 @@ rollback() {
             if [[ -d "$APP" ]]; then mv "$APP" "$BACKUP/failed-app"; fi
             mv "$PREVIOUS" "$APP"
         fi
-        if [[ -f "$BACKUP/iceclass.db" ]]; then
-            python3 - "$BACKUP/iceclass.db" "$DATABASE" <<'PY'
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as source, sqlite3.connect(sys.argv[2]) as target:
-    source.backup(target)
-PY
+        if [[ "$DATABASE_BACKED_UP" == 1 ]]; then
+            python3 "$BACKUP_HELPER" restore "$DATABASE" "$BACKUP"
         fi
         for kind in classroom classroom-offline teacher teacher-offline; do
             if [[ -f "$BACKUP/downloads/ICeClass-$kind.zip" ]]; then
@@ -96,24 +95,9 @@ PY
 trap rollback ERR
 STOPPED=1
 systemctl stop iceclass.service
-python3 - "$DATABASE" "$BACKUP" <<'PY'
-import json, sqlite3, sys
-from pathlib import Path
-backup = Path(sys.argv[2])
-with sqlite3.connect(sys.argv[1]) as source, sqlite3.connect(backup / 'iceclass.db') as target:
-    source.backup(target)
-    preserved = {}
-    for table, columns in (
-        ('users', 'id,username,password_hash,role,enabled'),
-        ('classes', 'id,name,enabled'),
-        ('devices', 'id,class_id,name,token_hash,enabled'),
-        ('reading_settings', 'id,value'),
-    ):
-        if source.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone():
-            preserved[table] = {'columns': columns, 'rows': source.execute('SELECT ' + columns + ' FROM ' + table + ' ORDER BY 1').fetchall()}
-    (backup / 'preserved.json').write_text(json.dumps(preserved), 'utf8')
-print('Existing database, credentials, bindings and reading rules backed up.', flush=True)
-PY
+python3 "$BACKUP_HELPER" snapshot "$DATABASE" "$BACKUP"
+DATABASE_BACKED_UP=1
+printf 'Platform and school databases and media backed up.\n'
 mv "$APP" "$PREVIOUS"
 # If the second move fails, the error handler can still restore the previous app.
 SWAPPED=1
@@ -128,20 +112,13 @@ for attempt in {1..30}; do
     if [[ "$attempt" == 30 ]]; then journalctl -u iceclass.service -n 40 --no-pager; false; fi
     sleep 1
 done
-python3 - "$DATABASE" "$BACKUP" "$STAGE" <<'PY'
-import json, sqlite3, sys
+python3 - "$STAGE" <<'PY'
+import json, sys
 from pathlib import Path
-database, backup, stage = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-bootstrap = json.loads((stage / 'bootstrap.json').read_text())
+bootstrap = json.loads((Path(sys.argv[1]) / 'bootstrap.json').read_text())
 assert bootstrap['platform'] == 'ICeClass' and bootstrap['required'] is False
-with sqlite3.connect(database) as connection:
-    assert connection.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-    assert not connection.execute('PRAGMA foreign_key_check').fetchall()
-    for table, expected in json.loads((backup / 'preserved.json').read_text()).items():
-        actual = [list(row) for row in connection.execute('SELECT ' + expected['columns'] + ' FROM ' + table + ' ORDER BY 1')]
-        assert actual == expected['rows'], 'Existing data changed: ' + table
-        print(table + ': existing records preserved (' + str(len(actual)) + ')', flush=True)
 PY
+python3 "$BACKUP_HELPER" verify "$DATABASE" "$BACKUP"
 curl -fsS http://127.0.0.1:8865/reading/desktop.js -o "$STAGE/desktop.js"
 cmp "$STAGE/desktop.js" "$APP/web_controller/reading/desktop.js"
 curl -fsS http://127.0.0.1:8865/reading-calendar.js -o "$STAGE/calendar.js"
@@ -151,6 +128,8 @@ for resource in integration.js resources.js; do
     cmp "$STAGE/$resource" "$APP/web_controller/reading/$resource"
 done
 systemctl is-active --quiet iceclass.service
+install -m 0755 "$APP/server/database_backup.py" /usr/local/sbin/iceclass-backup.new
+mv -fT /usr/local/sbin/iceclass-backup.new /usr/local/sbin/iceclass-backup
 STOPPED=0
 trap - ERR
 printf 'ICeClass %s deployed successfully.\nBackup: %s\nPrevious app: %s\n' "$VERSION" "$BACKUP" "$PREVIOUS"

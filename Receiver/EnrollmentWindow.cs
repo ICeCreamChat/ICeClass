@@ -38,7 +38,7 @@ public sealed class EnrollmentWindow : Window
     private readonly TextBlock _audioTestStatus = ClassroomStyle.Text("", 14, muted: true);
     private readonly List<ClassOption> _allClasses = new();
     private List<ClassOption> _visibleClasses = new();
-    private string _loadedCode = "", _loadedEndpoint = "";
+    private string _loadedCode = "", _loadedEndpoint = "", _loadedSchool = "";
     private int _classRequest;
     private bool _loadingClasses;
     private bool _revealUpdateProgress;
@@ -92,7 +92,6 @@ public sealed class EnrollmentWindow : Window
         _singleUse.IsCheckedChanged += (_, _) => _classFields.IsVisible = _singleUse.IsChecked != true;
         _code.TextChanged += (_, _) => InvalidateClasses();
         _endpoint.TextChanged += (_, _) => { InvalidateClasses(); UpdateStartupControl(); };
-        _grades.ItemsSource = new[] { "高一", "高二", "高三" };
         _grades.SelectionChanged += (_, _) => FilterClasses();
         AutomationProperties.SetName(_endpoint, "平台网址");
         AutomationProperties.SetName(_deviceName, "设备名称");
@@ -244,7 +243,7 @@ public sealed class EnrollmentWindow : Window
     private void InvalidateClasses()
     {
         ++_classRequest;
-        _loadedCode = ""; _loadedEndpoint = ""; _allClasses.Clear(); _visibleClasses.Clear();
+        _loadedCode = ""; _loadedEndpoint = ""; _loadedSchool = ""; _allClasses.Clear(); _visibleClasses.Clear();
         _grades.SelectedIndex = -1; _grades.IsEnabled = false; _grades.PlaceholderText = "请先读取班级";
         _classes.ItemsSource = null; _classes.IsEnabled = false; _classes.PlaceholderText = "请先选择年级";
         _lookup.Content = _loadingClasses ? "读取中…" : "读取班级";
@@ -261,13 +260,16 @@ public sealed class EnrollmentWindow : Window
     private void FilterClasses(string? selectedId = null)
     {
         var grade = _grades.SelectedItem as string;
-        _visibleClasses = _allClasses.Where(c => c.Grade == grade).OrderBy(c => c.Number).ThenBy(c => c.Name, StringComparer.Ordinal).ToList();
+        _visibleClasses = _allClasses.Where(c => c.GradeName == grade).OrderBy(c => c.Number).ThenBy(c => c.Name, StringComparer.Ordinal).ToList();
         _classes.ItemsSource = _visibleClasses.Select(c => c.Name).ToArray();
         _classes.SelectedIndex = _visibleClasses.FindIndex(c => c.Id == selectedId);
         _classes.IsEnabled = !_loadingClasses && _visibleClasses.Count > 0;
         _classes.PlaceholderText = grade is null ? "请先选择年级" : _visibleClasses.Count == 0 ? "该年级暂无启用班级" : "请选择本教室的班级";
         if (_allClasses.Count > 0)
-            _lookupStatus.Text = grade is null ? $"已同步 {_allClasses.Count} 个班级，请先选择年级。" : $"{grade} · {_visibleClasses.Count} 个班级，请核对本教室归属。";
+        {
+            var school = string.IsNullOrEmpty(_loadedSchool) ? "" : _loadedSchool + " · ";
+            _lookupStatus.Text = school + (grade is null ? $"已同步 {_allClasses.Count} 个班级，请先选择年级。" : $"{grade} · {_visibleClasses.Count} 个班级，请核对本教室归属。");
+        }
     }
     private bool TryEndpoint(out Uri endpoint)
     {
@@ -300,8 +302,10 @@ public sealed class EnrollmentWindow : Window
             var data = JsonSerializer.Deserialize<ClassList>(text, JsonOptions) ?? throw new InvalidOperationException("班级列表无法识别。");
             _allClasses.Clear(); _allClasses.AddRange(data.Classes.Where(c => !string.IsNullOrWhiteSpace(c.Id) && !string.IsNullOrWhiteSpace(c.Name)));
             _loadedCode = code; _loadedEndpoint = endpoint.ToString();
-            _grades.ItemsSource = _allClasses.Any(c => c.Grade == "其他班级") ? new[] { "高一", "高二", "高三", "其他班级" } : new[] { "高一", "高二", "高三" };
-            _grades.SelectedItem = selectedGrade ?? _allClasses.FirstOrDefault(c => c.Id == selectedId)?.Grade;
+            _loadedSchool = data.School?.Name ?? "";
+            var grades = _allClasses.Select(c => c.GradeName).Distinct().ToArray();
+            _grades.ItemsSource = grades;
+            _grades.SelectedItem = grades.Length == 1 ? grades[0] : selectedGrade ?? _allClasses.FirstOrDefault(c => c.Id == selectedId)?.GradeName;
             _grades.PlaceholderText = "请选择年级";
             FilterClasses(selectedId);
             if (_allClasses.Count == 0) _lookupStatus.Text = "平台还没有启用的班级，请联系管理员。";
@@ -373,9 +377,15 @@ public sealed class EnrollmentWindow : Window
     {
         public string Id { get; set; } = "";
         public string Name { get; set; } = "";
-        public string Grade => new[] { "高一", "高二", "高三" }.FirstOrDefault(grade => Name.StartsWith(grade, StringComparison.Ordinal)) ?? "其他班级";
+        public string? Grade { get; set; }
+        public string GradeName => Grade ?? new[] { "高一", "高二", "高三" }.FirstOrDefault(grade => Name.StartsWith(grade, StringComparison.Ordinal)) ?? "其他班级";
         public int Number => int.TryParse(Regex.Match(Name, @"\d+").Value, out var number) ? number : int.MaxValue;
     }
-    private sealed class ClassList { public List<ClassOption> Classes { get; set; } = new(); }
+    private sealed class EnrollmentSchool { public string Name { get; set; } = ""; }
+    private sealed class ClassList
+    {
+        public EnrollmentSchool? School { get; set; }
+        public List<ClassOption> Classes { get; set; } = new();
+    }
     private sealed class EnrollmentResponse { public string DeviceId { get; set; } = ""; public string DeviceToken { get; set; } = ""; public string ClassId { get; set; } = ""; public string ClassName { get; set; } = ""; }
 }

@@ -87,10 +87,12 @@
     const label = node('div', undefined, 'ranking-chart-label');
     label.append(node('strong', '班级成绩对比'), node('span', `${report.grades?.join(' + ') || '全部年级'} · ${report.rows.length} 个班级 · 点击打开日历`));
     const legend = node('span', undefined, 'ranking-grade-legend');
-    ['高一', '高二', '高三', '其他'].filter(grade => report.rows.some(row => row.grade === grade)).forEach(grade => {
+    const shownGrades = new Set(report.rows.map(row => row.grade || '其他'));
+    const orderedGrades = [...new Set(['高一', '高二', '高三', ...shownGrades])];
+    orderedGrades.filter(grade => shownGrades.has(grade)).forEach(grade => {
       const item = node('span', grade); item.dataset.grade = grade; legend.append(item);
     });
-    if (legend.children.length > 1) label.append(legend);
+    if (legend.children.length) label.append(legend);
     const controls = node('div', undefined, 'ranking-scroll-controls');
     for (const [direction, text] of [[-1, '←'], [1, '→']]) {
       const b = node('button', text); b.type = 'button'; b.dataset.direction = direction;

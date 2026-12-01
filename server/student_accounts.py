@@ -12,6 +12,7 @@ from aiohttp import web
 
 from card_quiz_models import QuizError, array, fail, identifier, integer, new_id, revision, unique
 from homework import SHANGHAI, school_year_start, today
+from schools import DEFAULT_SCHOOL, normalize_school_code, token_school
 from student_report_demo import PAGE as DEMO_PAGE, TOKEN_PREFIX as DEMO_TOKEN_PREFIX, StudentReportDemo
 from student_lesson_analysis import StudentLessonAnalysis
 from student_reports import StudentReports
@@ -149,6 +150,7 @@ class StudentAccounts(StudentReports):
         return {'accountId': account['id'], 'username': account['username'], 'password': password,
                 'classId': cid, 'className': self.class_info(cid)['name'], 'studentId': sid,
                 'cardNumber': number or self.quiz.cards(cid)[1]['bindings'].get(sid),
+                **({'schoolCode': self.db.school_code} if self.db.school_code != DEFAULT_SCHOOL else {}),
                 **({'numberCard': True} if number else {})}
 
     def class_code_at_issue(self, cid, issued_at, current_code):
@@ -414,6 +416,7 @@ class StudentAccounts(StudentReports):
         active = not number and sid in {s['id'] for s in self.quiz.roster(cid)[1]}
         return {'id': account['id'], 'username': account['username'], 'classId': cid,
                 'className': self.class_info(cid)['name'], 'csrfToken': account['csrf_token'],
+                'schoolCode': self.db.school_code,
                 'numberCard': bool(number),
                 'cardNumber': self.quiz.cards(cid)[1]['bindings'].get(sid) if active else number}
 
@@ -466,7 +469,7 @@ class StudentAccounts(StudentReports):
             AND (holder_card_number IS NULL OR {NUMBER_CARD_LOGIN})''', (username,))
         demo_hash = account['demo_hash'] if account else None
         demo = await self.check_password(request, account, body.get('password'), username, demo_hash=demo_hash)
-        token, csrf = self.service.random_token(), self.service.random_token(24)
+        token, csrf = self.db.issue_token(), self.service.random_token(24)
         timestamp = self.service.now_ms()
         expires = timestamp + self.service.SESSION_DAYS * 86_400_000
         with self.db.transaction():
@@ -477,7 +480,7 @@ class StudentAccounts(StudentReports):
             if demo:
                 token = DEMO_TOKEN_PREFIX + token
                 self.demo.start(account, demo_hash, token, csrf, expires)
-                student = {'username': username, 'reportExample': True, 'csrfToken': csrf}
+                student = {'username': username, 'reportExample': True, 'csrfToken': csrf, 'schoolCode': self.db.school_code}
             else:
                 self.db.run('INSERT INTO student_sessions(token_hash,account_id,csrf_token,expires_at,created_at) VALUES(?,?,?,?,?)',
                             (self.service.sha256(token), account['id'], csrf, expires, timestamp))
@@ -551,13 +554,24 @@ def install(app, service, quiz, banban):
     @web.middleware
     async def errors(request, handler):
         if request.method in {'GET', 'HEAD'}:
-            if request.path == DEMO_PAGE and not feature.demo.session(request):
-                raise web.HTTPFound(location='/student', headers={'Cache-Control': 'no-store'})
+            school = normalize_school_code(request.query.get('school'))
+            if request.path == DEMO_PAGE and (school and feature.db.school_code != school or not feature.demo.session(request)):
+                query = {'school': school} if school else {}
+                raise web.HTTPFound(location=request.rel_url.with_path('/student').with_query(query),
+                                    headers={'Cache-Control': 'no-store'})
             if request.path in {'/student', '/student/', '/card-quiz/student.html'}:
-                if not request.cookies.get(COOKIE):
-                    raise web.HTTPFound(location='/?login=student', headers={'Cache-Control': 'no-store'})
+                token = request.cookies.get(COOKIE, '')
+                if not token or school and token_school(token.removeprefix(DEMO_TOKEN_PREFIX)) != school:
+                    params = {'login': 'student'}
+                    if school:
+                        params['school'] = school
+                    raise web.HTTPFound(location=request.rel_url.with_path('/').with_query(params),
+                                        headers={'Cache-Control': 'no-store'})
                 if feature.demo.session(request):
-                    raise web.HTTPFound(location=DEMO_PAGE, headers={'Cache-Control': 'no-store'})
+                    code = feature.db.school_code
+                    query = {'school': code} if code != DEFAULT_SCHOOL or school else {}
+                    raise web.HTTPFound(location=request.rel_url.with_path(DEMO_PAGE).with_query(query),
+                                        headers={'Cache-Control': 'no-store'})
         if not request.path.startswith('/api/student/'):
             return await handler(request)
         try:

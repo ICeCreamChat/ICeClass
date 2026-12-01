@@ -47,6 +47,7 @@ from student_accounts import install as install_student_accounts
 from acknowledgements import install_acknowledgements
 from teacher_capabilities import teacher_action, teacher_read, teacher_manual
 from self_study import install_self_study
+from schools import DEFAULT_SCHOOL, PLATFORM_KEY, PLATFORM_PATHS, PLATFORM_SESSION_PATHS, SchoolPlatform, class_name_key, seed_default_classes, token_school
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -148,7 +149,17 @@ def normalize_class_name(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     name = " ".join(value.strip().split())
-    return name if 2 <= len(name) <= 40 else None
+    return name if 1 <= len(name) <= 40 else None
+
+
+def normalize_class_grade(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        grade = " ".join(value.split())
+        if len(grade) <= 20:
+            return grade or None
+    raise ValueError("年级最多可填 20 个字符。")
 
 
 def class_sort_key(name: Any) -> tuple[int, int, str]:
@@ -156,6 +167,12 @@ def class_sort_key(name: Any) -> tuple[int, int, str]:
     if not match:
         return (99, 0, str(name or ""))
     return ({"一": 1, "二": 2, "三": 3}[match.group(1)], int(match.group(2)), str(name))
+
+
+def class_row_sort_key(row):
+    grade = class_grade(row['name'], row['grade'])
+    grade_order = GRADES.index(grade) if grade in GRADES else len(GRADES) + (grade == '其他')
+    return grade_order, grade, class_sort_key(row['name'])
 
 
 def normalize_code(value: Any) -> str:
@@ -185,11 +202,12 @@ def row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, school_code: str = DEFAULT_SCHOOL):
+        self.school_code = school_code
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self.db.create_function('class_grade', 1, class_grade, deterministic=True)
+        self.db.create_function('class_grade', 2, class_grade, deterministic=True)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
@@ -227,6 +245,10 @@ class Store:
             self.db.execute("PRAGMA foreign_keys=ON")
 
     def _ensure_feature_schema(self) -> None:
+        if 'grade' not in {row['name'] for row in self.all('PRAGMA table_info(classes)')}:
+            self.run('ALTER TABLE classes ADD COLUMN grade TEXT')
+        if 'active_school' not in {row['name'] for row in self.all('PRAGMA table_info(sessions)')}:
+            self.run("ALTER TABLE sessions ADD COLUMN active_school TEXT NOT NULL DEFAULT 'mas22'")
         self.db.execute("""CREATE TABLE IF NOT EXISTS teaching_classes (
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             class_id TEXT NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
@@ -307,6 +329,10 @@ class Store:
 
     def close(self) -> None:
         self.db.close()
+
+    def issue_token(self) -> str:
+        token = random_token()
+        return token if self.school_code == DEFAULT_SCHOOL else f"{self.school_code}.{token}"
 
 
 class Rooms:
@@ -531,6 +557,7 @@ def classroom_identity(request: web.Request) -> tuple[dict[str, Any] | None, str
         'id': teacher['id'], 'username': '', 'displayName': teacher['class_name'],
         'role': 'teacher', 'csrfToken': proof, 'grade': None, 'permissions': capabilities(teacher),
         'classroom': {'deviceId': device['id'], 'classId': device['class_id'], 'className': teacher['class_name']},
+        'school': request.app[PLATFORM_KEY].school(store(request).school_code),
     }, ""
 
 
@@ -540,19 +567,21 @@ def current_user(request: web.Request) -> dict[str, Any] | None:
     token = request.cookies.get("iceclass_session")
     if not token:
         return None
-    row = store(request).one(
-        """SELECT u.id, u.username, u.display_name, u.role, u.enabled, s.csrf_token
-           FROM sessions s JOIN users u ON u.id=s.user_id
-           WHERE s.token_hash=? AND s.expires_at>?""",
-        (sha256(token), now_ms()),
-    )
-    if not row or row["enabled"] != 1:
+    db = store(request)
+    platform = request.app[PLATFORM_KEY]
+    if request.path in PLATFORM_PATHS:
+        db = platform.session_store(token)
+        if db is None:
+            return None
+    row = platform.staff_session(db, sha256(token), allow_platform=request.path in PLATFORM_SESSION_PATHS)
+    if not row:
         return None
     return {
         "id": row["id"], "username": row["username"], "displayName": row["display_name"],
         "role": row["role"], "csrfToken": row["csrf_token"],
-        "grade": (store(request).one('SELECT grade FROM user_grades WHERE user_id=?', (row['id'],)) or {}).get('grade'),
+        "grade": (db.one('SELECT grade FROM user_grades WHERE user_id=?', (row['id'],)) or {}).get('grade'),
         "permissions": capabilities(row),
+        "school": platform.school(row['active_school'] if row['role'] == 'superadmin' else db.school_code),
     }
 
 
@@ -784,10 +813,12 @@ async def bootstrap(request: web.Request) -> web.Response:
         return json_response({"error": error}, 400)
     timestamp = now_ms()
     try:
-        db.run(
-            "INSERT INTO users(id, username, display_name, role, password_hash, enabled, created_at, updated_at) VALUES (?, 'ICe', 'ICe', 'superadmin', ?, 1, ?, ?)",
-            (str(uuid.uuid4()), hash_password(password), timestamp, timestamp),
-        )
+        with db.transaction():
+            db.run(
+                "INSERT INTO users(id, username, display_name, role, password_hash, enabled, created_at, updated_at) VALUES (?, 'ICe', 'ICe', 'superadmin', ?, 1, ?, ?)",
+                (str(uuid.uuid4()), hash_password(password), timestamp, timestamp),
+            )
+            seed_default_classes(db, timestamp)
     except sqlite3.IntegrityError:
         return json_response({"error": "系统已由另一个请求完成初始化。"}, 409)
     return json_response({"ok": True})
@@ -811,12 +842,15 @@ async def login(request: web.Request) -> web.Response:
     failure_key = sha256(f"{source.lower()}\n{username.lower()}")
     timestamp = now_ms()
     db = store(request)
+    platform = request.app[PLATFORM_KEY]
     failure = db.one("SELECT failures, window_started_at, blocked_until FROM login_failures WHERE key=?", (failure_key,))
     if (failure and failure["failures"] >= LOGIN_FAILURE_LIMIT
             and failure["blocked_until"] and int(failure["blocked_until"]) > timestamp):
         return login_blocked_response(int(failure["blocked_until"]), timestamp)
     account = db.one("SELECT * FROM users WHERE username=? COLLATE NOCASE", (username,))
-    valid = bool(account and account["enabled"] == 1 and verify_password(password, account["password_hash"]))
+    valid = bool(account and account["enabled"] == 1 and account['deleted_at'] is None
+                 and (account['role'] != 'superadmin' or db.school_code == DEFAULT_SCHOOL)
+                 and verify_password(password, account["password_hash"]))
     if not valid:
         window_start = failure["window_started_at"] if failure and timestamp - failure["window_started_at"] < LOGIN_FAILURE_WINDOW_MS else timestamp
         failures = failure["failures"] + 1 if failure and window_start == failure["window_started_at"] else 1
@@ -833,18 +867,20 @@ async def login(request: web.Request) -> web.Response:
             "error": f"用户名或密码错误，已连续输错 {failures} 次，还可尝试 {LOGIN_FAILURE_LIMIT - failures} 次。",
         }, 401)
     db.run("DELETE FROM login_failures WHERE key=?", (failure_key,))
-    token = random_token()
+    token = db.issue_token()
     csrf = random_token(24)
     expires_at = timestamp + SESSION_DAYS * 86_400_000
+    active_school = platform.login_school(body) if account['role'] == 'superadmin' else db.school_code
     db.run(
-        "INSERT INTO sessions(token_hash, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
-        (sha256(token), account["id"], csrf, expires_at, timestamp),
+        "INSERT INTO sessions(token_hash,user_id,csrf_token,expires_at,created_at,active_school) VALUES (?,?,?,?,?,?)",
+        (sha256(token), account["id"], csrf, expires_at, timestamp, active_school),
     )
     response = json_response({"user": {
         "id": account["id"], "username": account["username"], "displayName": account["display_name"],
         "role": account["role"], "csrfToken": csrf,
         "grade": (db.one('SELECT grade FROM user_grades WHERE user_id=?', (account['id'],)) or {}).get('grade'),
         "permissions": capabilities(account),
+        "school": platform.school(active_school),
     }})
     response.set_cookie(
         "iceclass_session", token, path="/", httponly=True, secure=True, samesite="Strict",
@@ -907,7 +943,7 @@ async def list_classes(request: web.Request) -> web.Response:
                WHERE tc.class_id=c.id AND u.deleted_at IS NULL AND u.role='teacher') teacher_count,
                (SELECT MAX(last_seen_at) FROM devices d WHERE d.class_id=c.id AND d.enabled=1) last_seen_at
                FROM classes c WHERE {clause} ORDER BY c.name""", args)
-    rows.sort(key=lambda row: class_sort_key(row.get("name")))
+    rows.sort(key=class_row_sort_key)
     for row in rows:
         managed = can_access_class(db, user, row['id'], include_disabled=True, include_teaching=False)
         row['canEditIsland'] = managed
@@ -915,7 +951,7 @@ async def list_classes(request: web.Request) -> web.Response:
     return json_response({"classes": rows})
 
 
-@teacher_action('class.create', '创建班级', fields='name', roles=tuple(sorted(MANAGER_ROLES)))
+@teacher_action('class.create', '创建班级', fields='name grade', roles=tuple(sorted(MANAGER_ROLES)))
 async def create_class(request: web.Request) -> web.Response:
     user = require_manager(request)
     if isinstance(user, web.Response):
@@ -923,19 +959,24 @@ async def create_class(request: web.Request) -> web.Response:
     body = await read_json(request) or {}
     name = normalize_class_name(body.get("name"))
     if not name:
-        return json_response({"error": "班级名称应为 2 至 40 个字符。"}, 400)
+        return json_response({"error": "班级名称应为 1 至 40 个字符。"}, 400)
     class_id = str(uuid.uuid4())
     timestamp = now_ms()
     db = store(request)
-    if not can_manage_grade(db, user, class_grade(name)):
+    try:
+        grade = normalize_class_grade(body.get("grade"))
+    except ValueError as error:
+        return json_response({"error": str(error)}, 400)
+    if not can_manage_grade(db, user, class_grade(name, grade)):
         return json_response({'error': '只能在负责的年级创建班级。'}, 403)
     try:
         with db.transaction():
-            db.run("INSERT INTO classes(id, name, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)", (class_id, name, timestamp, timestamp))
+            db.run("INSERT INTO classes(id,name,grade,enabled,created_at,updated_at) VALUES (?,?,?,1,?,?)",
+                   (class_id, name, grade, timestamp, timestamp))
             audit(db, user["id"], "class.create", "class", class_id, name)
     except sqlite3.IntegrityError:
         return json_response({"error": "班级名称已经存在。"}, 409)
-    return json_response({"id": class_id, "name": name}, 201)
+    return json_response({"id": class_id, "name": name, "grade": grade}, 201)
 
 
 @teacher_action('class.batch-create', '批量创建班级', fields='grade start end', roles=tuple(sorted(MANAGER_ROLES)))
@@ -957,19 +998,21 @@ async def batch_create_classes(request: web.Request) -> web.Response:
     timestamp = now_ms()
     created: list[str] = []
     with db.transaction():
+        existing = {class_name_key(row["name"]) for row in db.all("SELECT name FROM classes")}
         for number in range(start, end + 1):
             name = f"{grade}（{number}）班"
-            cursor = db.run(
-                "INSERT OR IGNORE INTO classes(id, name, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)",
+            if class_name_key(name) in existing:
+                continue
+            db.run(
+                "INSERT INTO classes(id, name, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)",
                 (str(uuid.uuid4()), name, timestamp, timestamp),
             )
-            if cursor.rowcount > 0:
-                created.append(name)
+            created.append(name)
         audit(db, user["id"], "class.batch_create", "class", None, json.dumps(created, ensure_ascii=False))
     return json_response({"created": created, "skipped": end - start + 1 - len(created)})
 
 
-@teacher_action('class.update', '修改班级', fields='name enabled', target='class',
+@teacher_action('class.update', '修改班级', fields='name grade enabled', target='class',
                 roles=tuple(sorted(MANAGER_ROLES)), impact='停用会断开该班设备；更名会同步到教室。')
 async def update_class(request: web.Request) -> web.Response:
     user = require_manager(request)
@@ -977,7 +1020,7 @@ async def update_class(request: web.Request) -> web.Response:
         return user
     class_id = request.match_info["class_id"]
     db = store(request)
-    existing = db.one("SELECT name, enabled FROM classes WHERE id=?", (class_id,))
+    existing = db.one("SELECT name,grade,enabled FROM classes WHERE id=?", (class_id,))
     if not existing:
         return json_response({"error": "班级不存在。"}, 404)
     if not can_access_class(db, user, class_id, include_disabled=True):
@@ -985,15 +1028,24 @@ async def update_class(request: web.Request) -> web.Response:
     body = await read_json(request) or {}
     name = existing["name"] if "name" not in body else normalize_class_name(body.get("name"))
     if not name:
-        return json_response({"error": "班级名称应为 2 至 40 个字符。"}, 400)
-    if not can_manage_grade(db, user, class_grade(name)):
+        return json_response({"error": "班级名称应为 1 至 40 个字符。"}, 400)
+    try:
+        grade = normalize_class_grade(body["grade"]) if "grade" in body else existing["grade"]
+    except ValueError as error:
+        return json_response({"error": str(error)}, 400)
+    if not can_manage_grade(db, user, class_grade(name, grade)):
         return json_response({'error': '不能将班级移动到其他管理范围。'}, 403)
+    if 'enabled' in body and type(body['enabled']) is not bool and body['enabled'] not in (0, 1):
+        return json_response({'error': '请选择有效的班级状态。'}, 400)
     enabled = existing["enabled"] if "enabled" not in body else int(bool(body["enabled"]))
     try:
-        db.run("UPDATE classes SET name=?, enabled=?, updated_at=? WHERE id=?", (name, enabled, now_ms(), class_id))
+        with db.transaction():
+            db.run("UPDATE classes SET name=?,grade=?,enabled=?,updated_at=? WHERE id=?",
+                   (name, grade, enabled, now_ms(), class_id))
+            audit(db, user["id"], "class.update", "class", class_id,
+                  json.dumps({"name": name, "grade": grade, "enabled": bool(enabled)}, ensure_ascii=False))
     except sqlite3.IntegrityError:
         return json_response({"error": "班级名称已经存在。"}, 409)
-    audit(db, user["id"], "class.update", "class", class_id, json.dumps({"name": name, "enabled": bool(enabled)}, ensure_ascii=False))
     if enabled == 0 and existing["enabled"] != 0:
         await rooms(request).disconnect_all(class_id)
     elif name != existing['name']:
@@ -1027,7 +1079,11 @@ async def enrollment_code(request: web.Request) -> web.Response:
     if not target:
         return json_response({"error": "班级不存在或已停用。"}, 404)
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    code = "".join(secrets.choice(alphabet) for _ in range(8))
+    platform = request.app[PLATFORM_KEY]
+    while True:
+        code = "".join(secrets.choice(alphabet) for _ in range(8))
+        if platform.available_bind_code(code, single_use=True):
+            break
     shown = f"{code[:4]}-{code[4:]}"
     timestamp = now_ms()
     db.run(
@@ -1043,6 +1099,8 @@ async def enroll_device(request: web.Request) -> web.Response:
     device_name = str(body.get("deviceName", "")).strip()[:80] or "教室电脑"
     if not code:
         return json_response({"error": "请输入绑定码。"}, 400)
+    if request.app[PLATFORM_KEY].fixed_code(code):
+        return json_response({"error": "请输入学校提供的限时白板绑定码。"}, 403)
     school_class_id = body.get("classId")
     if school_class_id is not None:
         denied = check_school_code(request, sys.modules[__name__], code)
@@ -1051,7 +1109,7 @@ async def enroll_device(request: web.Request) -> web.Response:
     db = store(request)
     timestamp = now_ms()
     code_hash = sha256(code)
-    token = random_token()
+    token = db.issue_token()
     device_id = str(uuid.uuid4())
     previous = None
     try:
@@ -1059,8 +1117,12 @@ async def enroll_device(request: web.Request) -> web.Response:
         replacement = body.get('replaceDeviceId')
         if replacement is not None:
             authorization = request.headers.get('Authorization', '')
+            previous_token = authorization[7:] if authorization.startswith('Bearer ') else ''
+            if previous_token and token_school(previous_token) != db.school_code:
+                db.run('ROLLBACK')
+                return json_response({'error': '原设备与绑定码属于不同学校，请核对学校。'}, 403)
             previous = db.one('SELECT id,class_id,enabled FROM devices WHERE id=? AND token_hash=? AND deleted_at IS NULL',
-                              (str(replacement), sha256(authorization[7:]) if authorization.startswith('Bearer ') else ''))
+                              (str(replacement), sha256(previous_token) if previous_token else ''))
             if not previous or not previous['enabled']:
                 db.run('ROLLBACK')
                 return json_response({'error': '原设备身份无效或已被管理员停用。'}, 403)
@@ -1111,7 +1173,7 @@ async def list_teachers(request: web.Request) -> web.Response:
         if not editable and teacher['id'] != user['id']:
             continue
         clause, args = scope_sql(teacher)
-        teacher['classes'] = db.all(f'SELECT c.id,c.name,c.enabled FROM classes c WHERE {clause} ORDER BY c.name', args)
+        teacher['classes'] = db.all(f'SELECT c.id,c.name,c.enabled,c.grade FROM classes c WHERE {clause} ORDER BY c.name', args)
         teacher['classes'].sort(key=lambda c: class_sort_key(c['name']))
         for key, table in (('headClasses', 'teacher_classes'), ('teachingClasses', 'teaching_classes')):
             teacher[key] = db.all(f'''SELECT c.id,c.name,c.enabled FROM classes c
@@ -1848,8 +1910,8 @@ async def cleanup(app: web.Application) -> None:
                    m.expires_at<=? OR NOT EXISTS (
                        SELECT 1 FROM users u
                        WHERE u.enabled=1 AND u.deleted_at IS NULL AND (u.role IN ('principal','superadmin')
-                         OR (u.role='director' AND EXISTS (SELECT 1 FROM classes c WHERE c.id=m.class_id AND class_grade(c.name) IN ('高一','高二','高三')))
-                         OR (u.role='grade_leader' AND EXISTS (SELECT 1 FROM classes c JOIN user_grades ug ON ug.grade=class_grade(c.name) WHERE c.id=m.class_id AND ug.user_id=u.id))
+                         OR (u.role='director' AND EXISTS (SELECT 1 FROM classes c WHERE c.id=m.class_id AND class_grade(c.name,c.grade) IN ('高一','高二','高三')))
+                         OR (u.role='grade_leader' AND EXISTS (SELECT 1 FROM classes c JOIN user_grades ug ON ug.grade=class_grade(c.name,c.grade) WHERE c.id=m.class_id AND ug.user_id=u.id))
                          OR (u.role='teacher' AND EXISTS (
                            SELECT 1 FROM teacher_classes tc WHERE tc.user_id=u.id AND tc.class_id=m.class_id)))
                          AND NOT EXISTS (
@@ -1885,21 +1947,31 @@ async def on_cleanup(app: web.Application) -> None:
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
-    for class_sockets in list(app[ROOMS_KEY].sockets.values()):
-        for socket in list(class_sockets):
-            await socket.close(code=1001, message=b"Server shutdown")
     app[STORE_KEY].close()
 
 
+async def close_device_sockets(app: web.Application) -> None:
+    for class_sockets in list(app[ROOMS_KEY].sockets.values()):
+        for socket in list(class_sockets):
+            await socket.close(code=1001, message=b"Server shutdown")
+
+
 def create_app(database_path: Path | None = None, receiver_release_root: Path | None = None, desktop_release_root: Path | None = None) -> web.Application:
-    resolved_database = database_path or DATABASE_PATH
+    def build(path, code, platform):
+        return _create_school_app(path, receiver_release_root, desktop_release_root, code, platform, build)
+
+    return build(database_path or DATABASE_PATH, DEFAULT_SCHOOL, None)
+
+
+def _create_school_app(resolved_database, receiver_release_root, desktop_release_root, code, platform, build):
     audio_root = resolved_database.parent / "audio"
     app = web.Application(middlewares=[error_and_security_middleware], client_max_size=9 * 1024 * 1024)
-    app[STORE_KEY] = Store(resolved_database)
+    app[STORE_KEY] = Store(resolved_database, code)
     app[AUDIO_ROOT_KEY] = audio_root
     app[ROOMS_KEY] = Rooms(app[STORE_KEY], audio_root)
     app[LOGGER_KEY] = logging.getLogger("iceclass")
     app[RECEIVER_RELEASE_ROOT_KEY] = receiver_release_root or RECEIVER_RELEASE_ROOT
+    app[PLATFORM_KEY] = platform or SchoolPlatform(app, resolved_database, sys.modules[__name__], build)
     install_desktop_updates(app, desktop_release_root or ROOT / 'desktop_release', reply=json_response, parse_version=parse_release_version)
 
     app.router.add_get("/api/bootstrap", bootstrap_status)
@@ -1956,8 +2028,11 @@ def create_app(database_path: Path | None = None, receiver_release_root: Path | 
     card_quiz = install_card_quiz(app, sys.modules[__name__], banban)
     install_student_accounts(app, sys.modules[__name__], card_quiz, banban)
     install_acknowledgements(app, sys.modules[__name__])
+    if platform is None:
+        app[PLATFORM_KEY].install()
     app.router.add_get("/{path:.*}", static_file)
     app.on_startup.append(on_startup)
+    app.on_shutdown.append(close_device_sockets)
     app.on_cleanup.append(on_cleanup)
     return app
 

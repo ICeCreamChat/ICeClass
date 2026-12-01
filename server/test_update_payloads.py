@@ -471,7 +471,7 @@ class DesktopUpdateActivityTests(unittest.IsolatedAsyncioTestCase):
         db = self.app[service.STORE_KEY]
         db.run('''INSERT INTO users(id,username,display_name,role,password_hash,enabled,created_at,updated_at)
                   VALUES ('activity-teacher','activity-teacher','teacher',?,'unused',1,1,1)''', (role,))
-        db.run('INSERT INTO sessions VALUES (?, ?, ?, ?, 1)',
+        db.run('INSERT INTO sessions(token_hash,user_id,csrf_token,expires_at,created_at) VALUES (?, ?, ?, ?, 1)',
                (service.sha256('activity-test-session'), 'activity-teacher', 'test-csrf', 9_999_999_999_999))
         table = 'teaching_classes' if role == 'subject_teacher' else 'teacher_classes'
         db.run(f'INSERT INTO {table}(user_id,class_id) VALUES (?, ?)', ('activity-teacher', 'update-class'))
@@ -538,7 +538,7 @@ class DesktopUpdateActivityTests(unittest.IsolatedAsyncioTestCase):
         headers = self.teacher('subject_teacher')
         self.schedule()
         db = self.app[service.STORE_KEY]
-        db.run("INSERT INTO classes VALUES ('outside-class','outside',1,1,1)")
+        db.run("INSERT INTO classes(id,name,enabled,created_at,updated_at) VALUES ('outside-class','outside',1,1,1)")
         self.schedule('outside-class', start=540, end=580)
         response, _ = await self.activity('2026-11-02T09:00:00', headers)
         self.assertEqual(await response.json(), {'known': True, 'inClass': False,
@@ -555,7 +555,8 @@ class DesktopUpdateActivityTests(unittest.IsolatedAsyncioTestCase):
         self.schedule()
         db = self.app[service.STORE_KEY]
         for index in range(43):
-            db.run('INSERT INTO classes VALUES (?,?,1,1,1)', (f'unconfigured-{index}', f'高二（{index + 1}）班'))
+            db.run('INSERT INTO classes(id,name,enabled,created_at,updated_at) VALUES (?,?,1,1,1)',
+                   (f'unconfigured-{index}', f'高二（{index + 1}）班'))
         response, _ = await self.activity('2026-11-02T09:00:00', headers)
         data = await response.json()
         self.assertTrue(data['known'])
@@ -567,7 +568,7 @@ class DesktopUpdateActivityTests(unittest.IsolatedAsyncioTestCase):
         headers = self.teacher('superadmin')
         self.schedule()
         db = self.app[service.STORE_KEY]
-        db.run("INSERT INTO classes VALUES ('second-class','second',1,1,1)")
+        db.run("INSERT INTO classes(id,name,enabled,created_at,updated_at) VALUES ('second-class','second',1,1,1)")
         self.schedule('second-class')
         for value in ('{', json.dumps({'slots': []})):
             db.run('UPDATE island_profiles SET value=? WHERE class_id=?', (value, 'second-class'))
@@ -581,7 +582,8 @@ class DesktopUpdateActivityTests(unittest.IsolatedAsyncioTestCase):
         db = self.app[service.STORE_KEY]
         db.run("UPDATE classes SET name='高一（1）班' WHERE id='update-class'")
         for index in range(43):
-            db.run('INSERT INTO classes VALUES (?,?,1,1,1)', (f'unconfigured-{index}', f'高三（{index + 1}）班'))
+            db.run('INSERT INTO classes(id,name,enabled,created_at,updated_at) VALUES (?,?,1,1,1)',
+                   (f'unconfigured-{index}', f'高三（{index + 1}）班'))
         response, _ = await self.activity('2026-11-02T09:00:00', headers)
         data = await response.json()
         self.assertTrue(data['known'])

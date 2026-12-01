@@ -308,7 +308,7 @@ class UpdatePayloadTests(unittest.TestCase):
     def test_package_release_keeps_full_download_and_adds_core_plan(self):
         # Run the real packaging and delivery scripts in a tiny isolated checkout.
         workspace = self.root / "workspace"
-        for folder in ("scripts", "Receiver", "Desktop", "server", "web_controller", "cloud/migrations", "docs"):
+        for folder in ("scripts", "Receiver", "Desktop", "server", "web_controller", "cloud/migrations", "docs/superpowers/specs"):
             (workspace / folder).mkdir(parents=True, exist_ok=True)
         for name in ("package-release.ps1", "prepare-update-payloads.py", "prepare-delivery.ps1",
                      "install-classroom.ps1", "install-desktop.ps1", "install-voice-resources.ps1",
@@ -321,6 +321,8 @@ class UpdatePayloadTests(unittest.TestCase):
         }))
         shutil.copyfile(self.project, workspace / "Receiver/Receiver.csproj")
         shutil.copyfile(self.project, workspace / "Desktop/ICeClass.Desktop.csproj")
+        for name in ("schools.py", "database_backup.py"):
+            shutil.copyfile(ROOT / "server" / name, workspace / "server" / name)
         shutil.copytree(self.voice, workspace / "Receiver/Assets/Voice")
         shutil.copytree(ROOT / "docs/纸卡", workspace / "docs/纸卡")
         asr = workspace / 'Receiver/Assets/Voice/Asr'
@@ -332,7 +334,8 @@ class UpdatePayloadTests(unittest.TestCase):
         (asr / 'manifest.json').write_text(json.dumps({'files': asr_files}))
         for name in ("README.md", "LICENSE", "server/app.py", "server/requirements.txt", "server/install-ubuntu.sh",
                      "web_controller/index.html", "cloud/migrations/0001_initial.sql",
-                     "cloud/migrations/0002_reading.sql", "cloud/migrations/0003_classroom.sql", "docs/public.md"):
+                     "cloud/migrations/0002_reading.sql", "cloud/migrations/0003_classroom.sql", "docs/public.md",
+                     "docs/superpowers/specs/public-design.md"):
             (workspace / name).write_text("public fixture", encoding="utf-8")
         private = b"DO NOT DISTRIBUTE PRIVATE CREDENTIALS"
         for name in (".env", "AGENTS.md", "server/.env", "server/iceclass.db", "docs/腾讯云API运维.md"):
@@ -353,6 +356,8 @@ class UpdatePayloadTests(unittest.TestCase):
                                 capture_output=True, timeout=90, env=environment)
         self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors="replace"))
         with zipfile.ZipFile(distribution / "release/ICeClass-9.8.7-server.zip") as archive:
+            for name in ("schools.py", "database_backup.py"):
+                self.assertEqual(archive.read(f"ICeClass-server/server/{name}"), (ROOT / "server" / name).read_bytes())
             self.assertEqual(
                 sorted(name for name in archive.namelist() if name.startswith("ICeClass-server/cloud/migrations/")),
                 ["ICeClass-server/cloud/migrations/0001_initial.sql",

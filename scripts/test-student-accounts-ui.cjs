@@ -740,7 +740,9 @@ test('shared student login allows a retry and renders only student records and i
   await page.locator('#loginPassword').fill(password);
   await page.locator('#loginPassword').press('Enter');
   await page.getByRole('button',{name:'所有作答记录'}).click();await page.locator('.student-record').first().waitFor();
-  assert.equal(state.writes.filter(r=>r.path==='/api/student/login').at(-1).body.password,password);
+  const login = state.writes.filter(r=>r.path==='/api/student/login').at(-1);
+  assert.equal(login.body.password,password);
+  assert.equal(login.body.schoolCode,'mas22');
   assert.equal(await page.locator('.student-record').count(),8);
   assert.deepEqual(await page.locator('.student-status').allTextContents(),['正确','错误','未完成','未答','免答','未判定','练习','错误']);
   assert.match(await page.locator('#student-totals').innerText(),/50\.0%/);assert.match(await page.locator('.student-denominator').innerText(),/正确 \+ 错误/);
@@ -751,7 +753,7 @@ test('shared student login allows a retry and renders only student records and i
   assert.match(await page.locator('.student-record').last().innerText(),/非最终正式轮次.*不计入汇总/);
   await page.locator('[data-student-view=wrong]').focus();await page.keyboard.press('Enter');assert.equal(await page.locator('.student-record').count(),1);
   await page.locator('[data-student-view=knowledge]').click();assert.match(await page.locator('.student-table').innerText(),/集合/);
-  assert.equal(state.requests.some(r=>!r.path.startsWith('/api/student/')),false,'Student page never requests teacher data');
+  assert.equal(state.requests.some(r=>!r.path.startsWith('/api/student/') && !(r.method==='GET' && r.path==='/api/schools')),false,'Student page requests only student data and the public school list');
   await noOverflow(page);await noPersistentPassword(page);await page.emulateMedia({forcedColors:'active'});await page.keyboard.press('Tab');assert.ok(await page.evaluate(()=>document.activeElement!==document.body));
 });
 test('wrong current password preserves the student session; self print and change password use only current identity',async t=>{

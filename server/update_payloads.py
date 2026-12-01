@@ -214,9 +214,9 @@ def install_update_payloads(app, root, *, executable, prefix, reply, parse_versi
 
 def install_desktop_update_activity(app, service):
     async def activity(request):
-        from island import defaults, lessons_on, normalize
+        from island import class_defaults, lessons_on, normalize
         from permissions import scope_sql
-        from reading import SHANGHAI, class_grade
+        from reading import SHANGHAI
 
         user = service.require_user(request)
         if isinstance(user, web.Response):
@@ -224,7 +224,8 @@ def install_desktop_update_activity(app, service):
         if user.get('classroom'):
             return service.json_response({'error': '请使用教师账号登录。'}, 403)
         clause, params = scope_sql(user)
-        profiles = service.store(request).all(f'''SELECT c.name,p.value FROM classes c
+        db = service.store(request)
+        profiles = db.all(f'''SELECT c.name,c.grade,p.value FROM classes c
             LEFT JOIN island_profiles p ON p.class_id=c.id WHERE c.enabled=1 AND ({clause})''', params)
         now = service.now_ms()
         today = datetime.fromtimestamp(now / 1000, SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -235,7 +236,7 @@ def install_desktop_update_activity(app, service):
                 # Match IslandFeature.profile: unsaved classes use the grade's
                 # effective school defaults; saved profiles take precedence.
                 config = normalize(json.loads(profile['value']) if profile['value'] is not None
-                                   else defaults(class_grade(profile['name'])))
+                                   else class_defaults(db, profile))
                 if not config['slots']:
                     raise ValueError('Unavailable timetable')
                 lessons = lessons_on(config, today.date())

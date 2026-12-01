@@ -17,9 +17,9 @@ def scope_sql(user, class_id='c.id', *, include_teaching=True):
     if role in SCHOOL_ROLES:
         return '1', ()
     if role == 'director':
-        return f"EXISTS (SELECT 1 FROM classes scope_class WHERE scope_class.id={class_id} AND class_grade(scope_class.name) IN ('高一','高二','高三'))", ()
+        return f"EXISTS (SELECT 1 FROM classes scope_class WHERE scope_class.id={class_id} AND class_grade(scope_class.name,scope_class.grade) IN ('高一','高二','高三'))", ()
     if role == 'grade_leader':
-        return f'EXISTS (SELECT 1 FROM classes scope_class JOIN user_grades ug ON ug.grade=class_grade(scope_class.name) WHERE scope_class.id={class_id} AND ug.user_id=?)', (user['id'],)
+        return f'EXISTS (SELECT 1 FROM classes scope_class JOIN user_grades ug ON ug.grade=class_grade(scope_class.name,scope_class.grade) WHERE scope_class.id={class_id} AND ug.user_id=?)', (user['id'],)
     if role == 'teacher':
         head = f'EXISTS (SELECT 1 FROM teacher_classes scope_tc WHERE scope_tc.class_id={class_id} AND scope_tc.user_id=?)'
         if not include_teaching:

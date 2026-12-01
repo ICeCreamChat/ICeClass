@@ -5,7 +5,6 @@ import csv
 import io
 import json
 import math
-import secrets
 import re
 import unicodedata
 import uuid
@@ -44,7 +43,9 @@ def local_day(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp / 1000, SHANGHAI).date().isoformat()
 
 
-def class_grade(name: str) -> str:
+def class_grade(name: str, grade: str | None = None) -> str:
+    if grade:
+        return grade
     name = ''.join(unicodedata.normalize('NFKC', str(name)).split())
     match = re.match(r'^高([一二三123])(?=[^0-9]|$)', name)
     return '高' + {'1': '一', '2': '二', '3': '三'}.get(match[1], match[1]) if match else '其他'
@@ -159,7 +160,7 @@ class ReadingFeature:
         device = self.authenticate(request)
         if not device:
             return self.reply({"error": "教室设备未绑定或已停用。"}, 401)
-        token = secrets.token_urlsafe(32)
+        token = self.db.issue_token()
         now = self.clock()
         with self.db.transaction():
             self.db.run("DELETE FROM reading_launches WHERE expires_at<=?", (now,))
@@ -183,7 +184,7 @@ class ReadingFeature:
             if not device:
                 return self.reply({"error": "打开链接已过期，请在教室端重新打开。"}, 401)
             self.db.run("DELETE FROM reading_launches WHERE token_hash=?", (self.digest(token),))
-            browser_token = secrets.token_urlsafe(32)
+            browser_token = self.db.issue_token()
             self.db.run("INSERT INTO reading_browser_sessions VALUES(?,?,?)", (self.digest(browser_token), device["id"], now + 12 * 3600_000))
         response = self.reply({"className": device["name"], **self.payload()})
         response.set_cookie(COOKIE, browser_token, max_age=12*3600, httponly=True, samesite="Strict",
@@ -283,13 +284,14 @@ class ReadingFeature:
         if not grades.issubset(GRADES):
             raise ValueError('请选择有效的年级范围。')
         access = self.access if class_access is None else class_access
-        classes = [c for c in self.db.all("SELECT id,name,enabled FROM classes ORDER BY name")
+        classes = [c for c in self.db.all("SELECT id,name,enabled,class_grade(name,grade) AS grade FROM classes ORDER BY name")
                    if access(self.db, user, c['id'], include_disabled=True)]
         if class_id and not any(c['id'] == class_id for c in classes):
             raise PermissionError()
-        rows = {c["id"]: {"classId": c["id"], "className": c["name"], "grade": class_grade(c['name']), "enabled": c["enabled"], "activeSeconds": 0, "effectiveSeconds": 0,
+        rows = {c["id"]: {"classId": c["id"], "className": c["name"], "grade": c['grade'], "enabled": c["enabled"], "activeSeconds": 0, "effectiveSeconds": 0,
                          "sessions": 0, "days": 0, "modes": [], "completed": {k: 0 for k in sorted(EVENTS)}}
-                for c in classes if (not class_id or c["id"] == class_id) and (not grades or class_grade(c['name']) in grades)}
+                for c in classes if (not class_id or c["id"] == class_id)
+                and (not grades or (c['grade'] if c['grade'] in GRADES else '其他') in grades)}
         daily = {}
         def day_row(class_id, day):
             return daily.setdefault((class_id, day), {"className": rows[class_id]["className"], "day": day,

@@ -86,15 +86,12 @@
     return new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date());
   }
   function classesForAnalysis() { return analysisClasses || window.ICeClass.state.classes; }
-  function gradeOf(name) {
-    const m = String(name || '').normalize('NFKC').replace(/\s/g, '').match(/^高([一二三123])(?=[^0-9]|$)/);
-    return m ? '高' + ({1: '一', 2: '二', 3: '三'}[m[1]] || m[1]) : '其他';
-  }
+  const gradeOf = room => window.ICeClass.readingGrade(room);
   function canOpenScope(target) {
     if (!analysisClasses) return false;
     const own = new Set(window.ICeClass.state.classes.map(c => c.id));
     if (target.classId) return own.has(target.classId);
-    const selected = classesForAnalysis().filter(c => (!target.classId || c.id === target.classId) && (!target.grades?.length || target.grades.includes(gradeOf(c.name))));
+    const selected = classesForAnalysis().filter(c => (!target.classId || c.id === target.classId) && (!target.grades?.length || target.grades.includes(gradeOf(c))));
     return selected.length > 0 && selected.every(c => own.has(c.id));
   }
   function canOpenView(view) {
@@ -113,8 +110,8 @@
   function classOptions(selected) {
     const select = $('bbClass'); select.replaceChildren(new Option(grades.size ? '所选年级的全部班级' : schoolAnalysis ? '全校班级' : '我的全部班级', ''));
     const order = ['高一', '高二', '高三', '其他'];
-    classesForAnalysis().filter(c => !grades.size || grades.has(gradeOf(c.name)))
-      .sort((a, b) => order.indexOf(gradeOf(a.name)) - order.indexOf(gradeOf(b.name)) || a.name.localeCompare(b.name, 'zh-CN', {numeric:true}))
+    classesForAnalysis().filter(c => !grades.size || grades.has(gradeOf(c)))
+      .sort((a, b) => order.indexOf(gradeOf(a)) - order.indexOf(gradeOf(b)) || a.name.localeCompare(b.name, 'zh-CN', {numeric:true}))
       .forEach(c => select.append(new Option(c.name, c.id)));
     select.value = [...select.options].some(o => o.value === selected) ? selected : '';
   }
@@ -627,14 +624,9 @@
     }
     if (signal.aborted) throw abortReason();
     if (disposed || navigation !== navigationRevision) throw new Error('页面已切换，请在当前页面重新提问。');
-    const response = await fetch('/api/banban/chat/stream', {method: 'POST', credentials: 'same-origin', cache: 'no-store',
-      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': window.ICeClass.state.csrf}, body: JSON.stringify({message: text, scope: {...scope}, page, conversationId, ...(teacherClient ? {teacherClient} : {}), ...(inputMode === 'voice' ? {voice: voice?.context() || {mode:'voice'}} : {})}), signal});
-    if (!response.ok) {
-      if (response.status === 401) location.reload();
-      const error = await response.json().catch(() => ({}));
-      const failure = new Error(error.error || `请求失败 (${response.status})`);
-      failure.code = error.code; failure.quota = error.quota; throw failure;
-    }
+    const response = await window.ICeClass.api('/api/banban/chat/stream', {method: 'POST', cache: 'no-store',
+      body: JSON.stringify({message: text, scope: {...scope}, page, conversationId, ...(teacherClient ? {teacherClient} : {}), ...(inputMode === 'voice' ? {voice: voice?.context() || {mode:'voice'}} : {})}),
+      signal, read: value => value});
     if (!response.body || !response.headers.get('Content-Type')?.includes('application/x-ndjson')) throw new Error('连接未返回完整回复，请刷新后重试。');
     const reader = response.body.getReader(), decoder = new TextDecoder();
     let buffer = '', finished = false, received = 0;
@@ -808,9 +800,9 @@
       }, inputMode);
     } catch (e) {
       if (revision !== rev) return;
-      applyQuota(e.quota);
+      applyQuota(e.data?.quota);
       waiting.hidden = true;
-      $('bbHeaderStatus').textContent = e.code === 'banban_quota_exhausted' ? '本月班班次数已用完' : controller.signal.aborted && request.reason !== 'timeout' ? '问题还在，随时可以继续' : '这次没连上，陪您再试一次';
+      $('bbHeaderStatus').textContent = e.data?.code === 'banban_quota_exhausted' ? '本月班班次数已用完' : controller.signal.aborted && request.reason !== 'timeout' ? '问题还在，随时可以继续' : '这次没连上，陪您再试一次';
       if (!controller.signal.aborted || request.reason === 'timeout') character?.fail();
       else character?.reset();
       if (!completed) {
@@ -824,7 +816,7 @@
       const error = node('div', controller.signal.aborted ? (request.reason === 'timeout' ? '等待时间较长，问题已保留，可以稍后重试。' : '已停止等待，问题已保留。') : e.message, 'bb-error');
       if (inputMode === 'voice' && !controller.signal.aborted) voice?.failed(e.message);
       error.setAttribute('role', 'alert');
-      if (e.code !== 'banban_quota_exhausted') error.append(button('重试这个问题', 'bb-source', () => {
+      if (e.data?.code !== 'banban_quota_exhausted') error.append(button('重试这个问题', 'bb-source', () => {
         if (pending) return;
         lastIncomplete = reply; ask(text, true);
       })); reply.querySelector('.bb-message-body').append(error);

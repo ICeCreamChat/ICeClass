@@ -16,16 +16,16 @@ class ManagementTest(ServerTestCase):
                                                       {'grade': grade, 'start': 1, 'end': count}, csrf=True)
             self.assertEqual(response.status, 200, result)
             self.assertEqual(len(result['created']) + result['skipped'], count)
-        await self.json_request('POST', '/api/enrollment/school-code', {'code': 'mas22'}, csrf=True)
+        await self.json_request('POST', '/api/enrollment/school-code', {'code': 'board22'}, csrf=True)
 
         async def roster():
-            response = await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})
+            response = await self.client.post('/api/device/enrollment/classes', json={'code': 'board22'})
             self.assertEqual(response.status, 200)
             return (await response.json())['classes']
 
         initial = await roster()
         self.assertEqual(len(initial), 44)
-        self.assertEqual(initial[0], {'id': device['classId'], 'name': '高一（1）班'})
+        self.assertEqual(initial[0], {'id': device['classId'], 'name': '高一（1）班', 'grade': '高一'})
         self.assertEqual([c['name'] for c in initial[:16]], [f'高一（{n}）班' for n in range(1, 17)])
         last = initial[-1]
         await self.json_request('POST', '/api/classes/batch', {'grade': '高一', 'start': 17, 'end': 17}, csrf=True)
@@ -33,10 +33,10 @@ class ManagementTest(ServerTestCase):
         refreshed = await roster()
         self.assertEqual(len(refreshed), 45)
         self.assertEqual(refreshed[16]['name'], '高一（17）班')
-        self.assertEqual(refreshed[-1], {'id': last['id'], 'name': '高三（15）班'})
+        self.assertEqual(refreshed[-1], {'id': last['id'], 'name': '高三（15）班', 'grade': '高三'})
         await self.json_request('PATCH', '/api/classes/' + last['id'], {'enabled': False}, csrf=True)
         self.assertNotIn(last['id'], [c['id'] for c in await roster()])
-        response = await self.client.post('/api/device/enroll', json={'code': 'mas22', 'classId': last['id']})
+        response = await self.client.post('/api/device/enroll', json={'code': 'board22', 'classId': last['id']})
         self.assertEqual(response.status, 404)
         self.assertEqual(self.app[service.STORE_KEY].one('SELECT class_id FROM devices WHERE id=?',
                                                        (device['deviceId'],))['class_id'], device['classId'])
@@ -153,32 +153,32 @@ class ManagementTest(ServerTestCase):
     async def test_reusable_school_code_expiry_close_and_disabled_class(self):
         device = await self.enroll_test_device()
         path = '/api/enrollment/school-code'
-        response, _ = await self.json_request('POST', path, {'code': 'mas22', 'validDays': 30})
+        response, _ = await self.json_request('POST', path, {'code': 'board22', 'validDays': 30})
         self.assertEqual(response.status, 403)
-        response, data = await self.json_request('POST', path, {'code': 'mas22', 'validDays': 30}, csrf=True)
+        response, data = await self.json_request('POST', path, {'code': 'board22', 'validDays': 30}, csrf=True)
         self.assertEqual(response.status, 200, data)
         expires = data['expiresAt']
-        for code in ('mas22', 'MAS22'):
+        for code in ('board22', 'BOARD22'):
             response = await self.client.post('/api/device/enrollment/classes', json={'code': code})
             self.assertEqual(response.status, 200)
             self.assertEqual(len((await response.json())['classes']), 1)
             response = await self.client.post('/api/device/enroll', json={'code': code, 'classId': device['classId'], 'deviceName': '同码绑定教室'})
             self.assertEqual(response.status, 200, await response.text())
         await self.json_request('PATCH', '/api/classes/' + device['classId'], {'enabled': False}, csrf=True)
-        response = await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})
+        response = await self.client.post('/api/device/enrollment/classes', json={'code': 'board22'})
         self.assertEqual((await response.json())['classes'], [])
-        self.assertEqual((await self.client.post('/api/device/enroll', json={'code': 'mas22', 'classId': device['classId']})).status, 404)
+        self.assertEqual((await self.client.post('/api/device/enroll', json={'code': 'board22', 'classId': device['classId']})).status, 404)
         with patch.object(service, 'now_ms', return_value=expires+1):
-            self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})).status, 403)
+            self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'board22'})).status, 403)
         await self.json_request('DELETE', path, {}, csrf=True)
-        self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})).status, 403)
+        self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'board22'})).status, 403)
 
     async def test_enrollment_rate_limit_covers_direct_enroll(self):
         device = await self.enroll_test_device()
-        await self.json_request('POST', '/api/enrollment/school-code', {'code': 'mas22'}, csrf=True)
+        await self.json_request('POST', '/api/enrollment/school-code', {'code': 'board22'}, csrf=True)
         for _ in range(5):
             self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'wrong'})).status, 403)
-        self.assertEqual((await self.client.post('/api/device/enroll', json={'code': 'mas22', 'classId': device['classId']})).status, 429)
+        self.assertEqual((await self.client.post('/api/device/enroll', json={'code': 'board22', 'classId': device['classId']})).status, 429)
         db = self.app[service.STORE_KEY]
         self.assertEqual(db.one('SELECT COUNT(*) n FROM devices')['n'], 1)
 

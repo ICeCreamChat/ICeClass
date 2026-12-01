@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png?v=5">
   <title>ICeClass 班伴</title>
   <link nonce="__CSP_NONCE__" rel="stylesheet" href="/assets/typography.css">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" href="/ui.css?v=23">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" href="/ui.css?v=25">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="island" data-href="/island-admin.css?v=32">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="island" data-href="/island-ribbon.css?v=8">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="workbench" data-href="/reading-calendar.css?v=2">
@@ -111,6 +111,7 @@
             <span>学生</span>
           </label>
         </fieldset>
+        <div class="field"><label for="loginSchool">学校</label><select id="loginSchool" name="school" required disabled><option value="">正在读取学校…</option></select><button id="retryLoginSchools" class="btn" type="button" hidden>重试读取学校</button></div>
         <div class="field"><label id="loginUsernameLabel" for="loginUsername">用户名</label><input id="loginUsername" name="username" autocomplete="username" spellcheck="false" autocapitalize="none" required maxlength="64" aria-describedby="loginError"></div>
         <div class="field"><label for="loginPassword">密码</label><div class="password-field"><input id="loginPassword" name="password" type="password" autocomplete="current-password" required maxlength="128" aria-describedby="loginError"><button id="loginPasswordToggle" class="password-toggle" type="button" aria-label="显示密码" aria-pressed="false" aria-controls="loginPassword">显示</button></div></div>
         <button id="loginSubmit" class="btn primary block" type="submit">进入工作台</button>
@@ -193,7 +194,7 @@
     </aside>
     <main id="mainContent" tabindex="-1">
       <p id="previewNotice" class="preview-notice hidden">本地验收 · 当前展示演示数据。</p>
-      <div id="sessionExpired" class="list-feedback" hidden><p role="alert">登录已过期。您可以先复制未保存的内容。</p><button id="signInAgain" class="btn" type="button">重新登录</button></div>
+      <div id="sessionExpired" class="list-feedback" hidden><p id="sessionExpiredMessage" role="alert">登录已过期。您可以先复制未保存的内容。</p><button id="signInAgain" class="btn" type="button">重新登录</button></div>
       <div id="banbanLoadError" class="list-feedback" hidden><p role="alert">班班未能载入。</p><button id="retryBanban" class="btn" type="button">重新载入班班</button></div>
       <section id="view-homework" class="view hidden" aria-label="作业统计"><div id="homeworkAdminRoot" tabindex="-1"></div></section>
       <section id="view-card-quiz" class="view hidden" aria-label="纸卡答题"><div id="cardQuizRoot" tabindex="-1"></div></section>
@@ -453,13 +454,27 @@
 
       <section id="view-classes" class="view hidden">
         <div class="view-head">
-          <h1>班级管理</h1>
+          <h1 id="classManagementTitle" tabindex="-1">班级管理</h1>
           <button id="addClassButton" class="btn primary" type="button"><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-plus"/></svg>创建班级</button>
         </div>
-        <div class="class-toolbar" aria-label="班级筛选与工具">
-          <div id="classGradeFilter" class="grade-filter" role="group" aria-label="年级筛选"><button type="button" data-grade-filter="all" class="active" aria-pressed="true">全部</button><button type="button" data-grade-filter="高一" aria-pressed="false">高一</button><button type="button" data-grade-filter="高二" aria-pressed="false">高二</button><button type="button" data-grade-filter="高三" aria-pressed="false">高三</button></div>
-          <div class="class-tools"><button id="batchClassButton" class="btn" type="button"><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-grid"/></svg>批量创建</button><details class="action-menu"><summary class="btn">更多操作</summary><div class="action-menu-content"><button id="classRolloverButton" class="btn" type="button" data-admin>年度升班</button><button id="schoolEnrollmentButton" class="btn" type="button" data-admin>全校快捷绑定</button><button id="allClassesButton" class="btn" type="button" data-admin>创建预设班级</button></div></details></div>
+        <div id="classSchool" class="class-school" hidden>
+          <div class="class-school-name"><strong id="managedSchoolName"></strong><span class="muted">学校编码 <b id="managedSchoolCode"></b></span></div>
+          <div class="class-tools">
+            <form id="schoolSwitchForm" class="class-tools" hidden><div class="field"><label class="sr-only" for="schoolSwitch">管理学校</label><select id="schoolSwitch" disabled><option>正在读取学校…</option></select></div><button id="applySchoolSwitch" class="btn" type="submit" disabled>切换学校</button></form>
+            <button id="addSchoolButton" class="btn" type="button" hidden>新建学校</button>
+            <button id="copySchoolLink" class="btn" type="button">复制登录链接</button>
+          </div>
+          <p id="classSchoolError" class="form-error" role="alert" hidden></p>
         </div>
+        <div class="class-toolbar" role="group" aria-label="班级筛选与工具">
+          <div class="class-filters">
+            <div class="field"><label class="sr-only" for="classSearch">搜索班名</label><input id="classSearch" type="search" placeholder="搜索班名"></div>
+            <div class="field"><label class="sr-only" for="classGradeFilter">筛选年级</label><select id="classGradeFilter"><option value="">全部年级</option></select></div>
+            <div class="field"><label class="sr-only" for="classStatusFilter">筛选班级状态</label><select id="classStatusFilter"><option value="active">启用中</option><option value="disabled">已停用</option><option value="">全部状态</option></select></div>
+          </div>
+          <div class="class-tools"><button id="schoolEnrollmentButton" class="btn" type="button" data-admin>白板绑定码</button><button id="batchClassButton" class="btn" type="button"><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-grid"/></svg>批量创建</button><details id="classMore" class="action-menu" hidden><summary class="btn">更多操作</summary><div class="action-menu-content"><button id="classRolloverButton" class="btn" type="button" data-admin>年度升班</button><button id="allClassesButton" class="btn" type="button" data-admin>创建预设班级</button></div></details></div>
+        </div>
+        <p id="classCount" class="muted class-count" role="status"></p>
         <div id="classesContainer"></div>
       </section>
 
@@ -472,7 +487,7 @@
         <section class="users-panel" aria-label="学校用户">
           <div class="users-filterbar">
             <div class="user-search"><label class="sr-only" for="userSearch">搜索姓名、账号或班级</label><input id="userSearch" type="search" placeholder="搜索姓名、账号或班级" autocomplete="off"></div>
-            <label class="sr-only" for="userGradeFilter">年级范围</label><select id="userGradeFilter"><option value="all">全部年级</option><option>高一</option><option>高二</option><option>高三</option><option>其他</option></select>
+            <label class="sr-only" for="userGradeFilter">年级范围</label><select id="userGradeFilter"><option value="">全部年级</option><option>高一</option><option>高二</option><option>高三</option><option>其他</option></select>
             <label class="sr-only" for="userStatusFilter">账号状态</label><select id="userStatusFilter"><option value="all">全部状态</option><option value="enabled">启用</option><option value="disabled">已停用</option><option value="unassigned">待分配</option></select>
             <button id="userClearFilters" class="btn" type="button">清除筛选</button>
           </div>
@@ -609,10 +624,22 @@
     <div class="dialog-actions"><button id="cancelNoticeSend" class="btn" type="button" data-close autofocus>取消</button><button id="confirmSend" class="btn send" type="button">确认发送</button></div>
   </dialog>
 
+  <dialog id="schoolDialog" aria-labelledby="schoolDialogTitle">
+    <form id="schoolForm">
+      <div class="dialog-head"><h2 id="schoolDialogTitle">新建学校</h2><button class="btn icon" type="button" data-close aria-label="关闭">×</button></div>
+      <div class="dialog-body">
+        <div class="field"><label for="schoolName">学校名称</label><input id="schoolName" required maxlength="50" autocomplete="off" autofocus></div>
+        <div class="field"><label for="schoolCode">学校编码</label><input id="schoolCode" required maxlength="24" pattern="[A-Za-z0-9]+" placeholder="例如 maslg" autocapitalize="none" spellcheck="false" autocomplete="off" aria-describedby="schoolCodeHelp"><p id="schoolCodeHelp" class="hint">1 至 24 位英文字母或数字，用于选校登录。</p></div>
+        <p id="schoolError" class="form-error" role="alert"></p>
+      </div>
+      <div class="dialog-actions"><button class="btn" type="button" data-close>取消</button><button class="btn primary" type="submit">创建学校</button></div>
+    </form>
+  </dialog>
+
   <dialog id="classDialog" aria-labelledby="classDialogTitle">
     <form id="classForm">
       <div class="dialog-head"><h2 id="classDialogTitle">创建班级</h2><button class="btn icon" type="button" data-close aria-label="关闭">×</button></div>
-      <div class="dialog-body"><div class="field"><label for="className">班级名称</label><input id="className" required maxlength="40" placeholder="例如：高一（1）班"></div><p id="classError" class="form-error" role="alert"></p></div>
+      <div class="dialog-body"><p id="classDialogSchool" class="muted" hidden></p><div class="field"><label for="className">班级名称</label><input id="className" required maxlength="40" placeholder="例如 汽修一班、数学走班 A" autofocus></div><div class="field"><label for="classGrade">年级（选填）</label><input id="classGrade" maxlength="20" placeholder="例如 高一、2026 级" list="classGrades"></div><p id="classError" class="form-error" role="alert"></p></div>
       <div class="dialog-actions"><button class="btn" type="button" data-close>取消</button><button class="btn primary" type="submit">创建</button></div>
     </form>
   </dialog>
@@ -631,11 +658,12 @@
 
   <dialog id="renameClassDialog" aria-labelledby="renameClassDialogTitle">
     <form id="renameClassForm">
-      <div class="dialog-head"><h2 id="renameClassDialogTitle">班级升班与更名</h2><button class="btn icon" type="button" data-close aria-label="关闭">×</button></div>
-      <div class="dialog-body"><p class="wb-inline-note"><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-info"/></svg><span>更名会保留设备绑定、教师权限和历史记录。若更换教室，请在设备管理中改绑。</span></p><div class="field"><label for="renameClassName">新的班级名称</label><input id="renameClassName" required maxlength="40"></div><input id="renameClassId" type="hidden"><p id="renameClassError" class="form-error" role="alert"></p></div>
+      <div class="dialog-head"><h2 id="renameClassDialogTitle">编辑班级</h2><button class="btn icon" type="button" data-close aria-label="关闭">×</button></div>
+      <div class="dialog-body"><div class="field"><label for="renameClassName">班级名称</label><input id="renameClassName" required maxlength="40" autofocus></div><div class="field"><label for="renameClassGrade">年级（选填）</label><input id="renameClassGrade" maxlength="20" list="classGrades"></div><input id="renameClassId" type="hidden"><p id="renameClassError" class="form-error" role="alert"></p></div>
       <div class="dialog-actions"><button class="btn" type="button" data-close>取消</button><button class="btn primary" type="submit">保存</button></div>
     </form>
   </dialog>
+  <datalist id="classGrades"></datalist>
 
   <dialog id="teacherDialog" aria-labelledby="teacherDialogTitle">
     <form id="teacherForm">
@@ -692,10 +720,12 @@
       const pageNonce = document.currentScript.nonce;
       let script, styles;
       let navigationRequest = 0;
-      const state = { user: null, csrf: "", sessionExpired: false, classes: [], teachers: [], devices: [], history: [], historyOffset: 0, historyHasMore: false, recent: [], classroomVoice: [], classroomVoiceTimer: null, quietSchedule: { periods: [], activePeriod: null }, quietScheduleDirty: false, selectedShoutId: null, selectedShoutClassId: null, deliveryTimer: null, presenceTimer: null, quietTimer: null, durationManuallySet: false, inputMode: "text", voiceBlob: null, voiceObjectUrl: "", voiceDurationSec: 0, voiceStream: null, mediaRecorder: null, voiceBusy: false, classGradeFilter: "all" };
+      const state = { user: null, csrf: "", sessionExpired: false, classes: [], teachers: [], devices: [], history: [], historyOffset: 0, historyHasMore: false, recent: [], classroomVoice: [], classroomVoiceTimer: null, quietSchedule: { periods: [], activePeriod: null }, quietScheduleDirty: false, selectedShoutId: null, selectedShoutClassId: null, deliveryTimer: null, presenceTimer: null, quietTimer: null, durationManuallySet: false, inputMode: "text", voiceBlob: null, voiceObjectUrl: "", voiceDurationSec: 0, voiceStream: null, mediaRecorder: null, voiceBusy: false };
       const $ = id => document.getElementById(id);
       const nativeClassroom = window.ICeClassVoiceHost?.classroomAccount === true && Boolean(window.chrome?.webview);
       let loginRole = "teacher";
+      let schools = [];
+      let switchingSchool = false;
       let classroomIdentityTimer = null;
       const viewVisible = view => !document.hidden && !$(`view-${view}`).classList.contains('hidden');
       let voiceRequest = 0, recentRequest = 0, presenceRequest = 0, historyRequest = 0;
@@ -708,6 +738,7 @@
       const isSchoolAdmin = () => ["superadmin", "principal"].includes(state.user?.role);
       const isManager = () => ["superadmin", "principal", "director", "grade_leader"].includes(state.user?.role);
       const canReviewIdeas = () => state.user?.role === "superadmin" && !nativeClassroom;
+      const canManageSchools = () => state.user?.role === "superadmin" && Boolean(state.user.school) && !nativeClassroom;
       const statusLabels = { offline: "教室离线", sent: "已发往教室", received: "教室已收到", displayed: "已展示，待知晓", acknowledged: "教室已知晓", failed: "处理失败" };
       const deliveryStatus = item => item.acknowledged_at ? "acknowledged" : item.status;
       const statusIcons = {checking: "clock", offline: "monitor", sent: "send", received: "inbox", displayed: "eye", acknowledged: "checks", failed: "alert", enabled: "check", disabled: "close"};
@@ -719,9 +750,18 @@
 
       function selectedAlertLevel() { return document.querySelector('input[name="alertLevel"]:checked')?.value || "info"; }
 
-      function classGrade(name) {
-        const match = String(name || "").match(/^(高一|高二|高三)/);
-        return match ? match[1] : "其他";
+      function classGrade(name, grade) {
+        if (grade) return grade;
+        const match = String(name || "").normalize("NFKC").replace(/\s/g, "").match(/^高([一二三]|[123](?=[^0-9]|$))/);
+        return match ? "高" + ({1:"一", 2:"二", 3:"三"}[match[1]] || match[1]) : "其他";
+      }
+
+      function readingGrade(room) {
+        const grade = classGrade(room.name, room.grade);
+        const name = room.name.normalize("NFKC").replace(/\s/g, "");
+        // Keep the report API's existing groups, including legacy names such as 高一1班.
+        if (!room.grade && /^高[一二三]\d/.test(name)) return "其他";
+        return ["高一", "高二", "高三"].includes(grade) ? grade : "其他";
       }
 
       function isVoiceMode() { return state.inputMode === "voice"; }
@@ -930,39 +970,54 @@
         }
       }
 
-      async function api(path, options = {}) {
+      const readApiData = response => (response.headers.get("Content-Type") || "").includes("application/json") ? response.json() : response.text();
+
+      async function api(path, {read = readApiData, ...options} = {}) {
         const headers = new Headers(options.headers || {});
         if (options.body && !headers.has("Content-Type") && !(options.body instanceof FormData)) headers.set("Content-Type", "application/json");
         if (state.csrf && (nativeClassroom && path !== "/api/session" || !["GET", "HEAD"].includes(options.method || "GET"))) headers.set("X-CSRF-Token", state.csrf);
+        if (state.user?.school && path !== "/api/session") headers.set("X-ICeClass-School", state.user.school.code);
         const request = async signal => {
           const response = await fetch(path, { credentials: "same-origin", ...options, headers, signal });
           if (path === "/api/session") state.preview = response.headers.get("X-ICeClass-Preview") === "1";
-          const type = response.headers.get("Content-Type") || "";
-          const data = type.includes("application/json") ? await response.json() : await response.text();
-          if (response.status === 401 && !["/api/session", "/api/auth/login", "/api/auth/logout", "/api/auth/password", "/api/student/login"].includes(path)) {
+          if (response.ok) return read(response);
+          const data = await readApiData(response).catch(() => null);
+          const schoolChanged = data?.code === "school_changed";
+          const sessionExpired = response.status === 401 && !["/api/session", "/api/auth/login", "/api/auth/logout", "/api/auth/password", "/api/student/login"].includes(path);
+          if (schoolChanged || sessionExpired) {
             if (nativeClassroom) {
               window.chrome.webview.postMessage({type: "banban-voice", kind: "logout"});
               location.reload();
             } else if (state.user && !sessionEnding && !state.sessionExpired) {
               state.sessionExpired = true;
+              state.schoolChanged = schoolChanged;
               $("banbanLoadError").hidden = true;
+              if (schoolChanged) {
+                $("sessionExpiredMessage").textContent = "学校已在其他页面切换。您可以先复制未保存的内容。";
+                $("signInAgain").textContent = "打开当前学校";
+              }
               $("sessionExpired").hidden = false;
               window.dispatchEvent(new Event("iceclass-session-expired"));
             }
-            const error = new Error(nativeClassroom ? "班级关联已变化，正在重新连接。" : "登录已过期，请重新登录。");
-            error.status = response.status;
-            throw error;
           }
-          if (!response.ok) {
-            const error = new Error(data?.error || `请求失败 (${response.status})`);
-            error.data = data;
-            error.status = response.status;
-            throw error;
-          }
-          return data;
+          const error = new Error((sessionExpired && (nativeClassroom ? "班级关联已变化，正在重新连接。" : "登录已过期，请重新登录。")) || data?.error || `请求失败 (${response.status})`);
+          error.data = data;
+          error.status = response.status;
+          throw error;
         };
         return ["GET", "HEAD"].includes(options.method || "GET")
           ? withReadTimeout(options.signal, request) : request(options.signal);
+      }
+
+      function download(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = filename;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
       }
 
       async function loadWorkbench() {
@@ -979,9 +1034,9 @@
         ({script, styles} = window.ICeClassAssets);
         // These modules also handle background notifications, the initial reading view and settings links.
         const scripts = [
-          "/teacher-header.js?v=5", "/self-study-admin.js?v=9",
-          "/reading-calendar.js?v=4", "/reading-ranking.js?v=4", "/reading-admin.js?v=15",
-          "/management.js?v=4", "/account-settings.js?v=5"
+          "/teacher-header.js?v=5", "/self-study-admin.js?v=10",
+          "/reading-calendar.js?v=4", "/reading-ranking.js?v=5", "/reading-admin.js?v=16",
+          "/management.js?v=6", "/account-settings.js?v=5"
         ];
         return Promise.all([styles("workbench"), ...scripts.map(script)]);
       }
@@ -993,7 +1048,7 @@
         retry.setAttribute("aria-disabled", "true");
         try {
           const scripts = ["/banban-rig.js?v=2", "/banban-motion.js?v=4", "/banban-operations.js?v=10",
-            "/banban-voice.js?v=7", "/banban.js?v=54"];
+            "/banban-voice.js?v=7", "/banban.js?v=55"];
           await Promise.all([styles("banban"), ...scripts.map(script)]);
           if (!current()) return;
           window.ICeClassBanban.init();
@@ -1006,13 +1061,13 @@
         } finally { retry.removeAttribute("aria-disabled"); }
       }
       const viewAssets = {
-        teachers: () => script("/users.js?v=20261128.1"),
+        teachers: () => script("/users.js?v=20261201.1"),
         settings: () => Promise.all([styles("settings"), script("/client-diagnostics.js?v=3"),
           script("/acknowledgements.js?v=5"), script("/banban-quota.js?v=5")]),
         ideas: () => Promise.all([styles("ideas"), script("/ideas-admin.js?v=4")]),
         homework: () => Promise.all([styles("homework"), script("/homework-admin.js?v=4")]),
         "card-quiz": () => Promise.all([styles("card-quiz"), script("/card-quiz/model.js?v=2.5.24"),
-          script("/card-quiz/question-import.js?v=1")]).then(() => script("/card-quiz-admin.js?v=11")),
+          script("/card-quiz/question-import.js?v=1")]).then(() => script("/card-quiz-admin.js?v=12")),
         island: () => styles("island")
       };
 
@@ -1020,7 +1075,7 @@
         if (window.ICeClassIslandAdmin) return;
         try {
           await Promise.all([script("/island-ribbon.js?v=11"), script("/island-schedule.js?v=5")]);
-          await script("/island-admin.js?v=36");
+          await script("/island-admin.js?v=37");
         } catch {
           if (viewVisible("island")) {
             $("islandError").textContent = "浮岛管理未能载入，请重新进入教室浮岛重试。";
@@ -1053,7 +1108,8 @@
         }
         try {
           const session = await api("/api/session");
-          if (session.authenticated && session.user) await enterApp(session.user);
+          const selectedSchool = url.searchParams.get("school")?.trim().toLowerCase();
+          if (session.authenticated && session.user && (nativeClassroom || !selectedSchool || session.user.school?.code === selectedSchool)) await enterApp(session.user);
           else if (nativeClassroom) throw new Error("班主任账号暂时无法关联，请重新连接。");
           else {
             const boot = await api("/api/bootstrap");
@@ -1098,7 +1154,68 @@
       function showAuth(needsBootstrap) {
         $("loading").classList.add("hidden");
         $("authPage").classList.remove("hidden");
+        $(needsBootstrap ? "loginForm" : "bootstrapForm").classList.add("hidden");
         $(needsBootstrap ? "bootstrapForm" : "loginForm").classList.remove("hidden");
+        if (!needsBootstrap) void loadLoginSchools();
+      }
+
+      async function loadSchools() {
+        if (!schools.length) ({schools} = await api("/api/schools"));
+        return schools.map(({name, code}) => new Option(`${name}（${code}）`, code));
+      }
+
+      async function loadLoginSchools(event) {
+        const select = $("loginSchool"), retry = $("retryLoginSchools"), submit = $("loginSubmit");
+        select.disabled = submit.disabled = true;
+        retry.hidden = true;
+        select.replaceChildren(new Option("正在读取学校…", ""));
+        try {
+          const options = await loadSchools();
+          const query = new URLSearchParams(location.search).get("school")?.trim().toLowerCase();
+          select.replaceChildren(new Option("请选择学校", ""), ...options);
+          select.value = schools.some(school => school.code === query) ? query : options.length === 1 && !query ? options[0].value : "";
+          select.disabled = submit.disabled = false;
+          if (event) select.focus();
+        } catch {
+          select.replaceChildren(new Option("学校名单未能载入", ""));
+          retry.hidden = false;
+          if (event) retry.focus();
+        }
+      }
+
+      function showSchoolError(message = "") {
+        $("classSchoolError").textContent = message;
+        $("classSchoolError").hidden = !message;
+      }
+
+      async function loadSchoolManagement() {
+        if (!canManageSchools()) return;
+        const select = $("schoolSwitch");
+        if (!select.disabled || switchingSchool) return;
+        try {
+          select.replaceChildren(...await loadSchools());
+          select.value = state.user.school.code;
+          select.disabled = false;
+          $("applySchoolSwitch").disabled = true;
+          showSchoolError();
+        } catch (error) {
+          showSchoolError(error.message);
+        }
+      }
+
+      async function switchSchool(code) {
+        if (!canManageSchools() || switchingSchool || code === state.user.school.code) return false;
+        switchingSchool = true;
+        try {
+          if (!await window.ICeClassUI.confirmLeave("切换学校")) return false;
+          await api("/api/schools/current", {method:"PUT", body:JSON.stringify({code})});
+          sessionEnding = true;
+          const params = new URLSearchParams({school:code, view:"classes"});
+          window.ICeClassUI.replaceConfirmed("/?" + params);
+          return true;
+        } finally {
+          switchingSchool = false;
+        }
       }
 
       function clearLoginPassword() {
@@ -1143,12 +1260,28 @@
         }
         state.user = user;
         state.csrf = user.csrfToken;
+        const url = new URL(location.href);
+        const openClasses = url.searchParams.get("view") === "classes";
+        if (openClasses && !nativeClassroom) {
+          url.searchParams.delete("view");
+          history.replaceState(history.state, "", url);
+        }
+        if (user.school) {
+          $("headerConnection").textContent = user.school.name;
+          $("headerConnection").title = user.school.name;
+          $("classSchool").hidden = false;
+          $("managedSchoolName").textContent = user.school.name;
+          $("managedSchoolCode").textContent = user.school.code;
+          $("schoolSwitchForm").hidden = $("addSchoolButton").hidden = !canManageSchools();
+          $("allClassesButton").hidden = user.school.code !== "mas22";
+        }
         $("loading").classList.add("hidden");
         $("authPage").classList.add("hidden");
         $("userDisplayName").textContent = user.displayName;
         $("userRole").textContent = roleLabels[user.role] || "教师";
         $("settingsAccount").textContent = `${user.displayName}（${user.username}）`;
         document.querySelectorAll("[data-admin]").forEach(node => node.classList.toggle("hidden", !isSchoolAdmin()));
+        $("classMore").hidden = ![...$("classMore").querySelectorAll("button")].some(button => !button.hidden && !button.classList.contains("hidden"));
         document.querySelectorAll("[data-manager]").forEach(node => node.classList.toggle("hidden", !isManager()));
         document.querySelectorAll("[data-ideas-admin]").forEach(node => node.classList.toggle("hidden", !canReviewIdeas()));
         document.querySelector('[data-view="classroom-voice"]').classList.toggle('hidden', !user.permissions.receiveClassroomVoice);
@@ -1162,6 +1295,9 @@
         catch (error) { toast("班级载入失败，请刷新工作台后重试：" + error.message); }
         if (sessionEnding || state.sessionExpired || state.user !== user) return;
         window.dispatchEvent(new Event("iceclass-ready"));
+        if (isManager() && openClasses) {
+          if (await selectView($("mainNav").querySelector('[data-view="classes"]'))) $("classManagementTitle").focus();
+        }
         const banban = loadBanban();
         if (nativeClassroom) await banban;
         updatePresence();
@@ -1178,11 +1314,21 @@
           void load().catch(error => toast(error.message || "部分内容未能载入，请刷新后重试。"));
       }
 
+      async function refreshClasses() {
+        await loadClasses();
+        window.dispatchEvent(new Event("iceclass-classes-changed"));
+      }
+
       async function loadClasses() {
         const data = await api("/api/classes");
         const filters = [$("targetClass"), $("historyClass"), $("classroomVoiceClass")];
         const before = filters.map(select => select.value);
         state.classes = data.classes;
+        const gradeSelect = $("classGradeFilter"), previousGrade = gradeSelect.value;
+        const grades = [...new Set(state.classes.map(item => classGrade(item.name, item.grade)))];
+        gradeSelect.replaceChildren(new Option("全部年级", ""), ...grades.map(grade => new Option(grade === "其他" ? "其他班级" : grade, grade)));
+        gradeSelect.value = grades.includes(previousGrade) ? previousGrade : "";
+        $("classGrades").replaceChildren(...[...new Set(["高一", "高二", "高三", ...grades.filter(grade => grade !== "其他")])].map(grade => new Option(grade, grade)));
         fillClassSelects();
         if (before[0] !== filters[0].value) {
           cancelNoticePreparation();
@@ -1411,11 +1557,7 @@
             status.textContent = "正在加载语音…";
             try {
               if (!audio.hasAttribute("src")) {
-                const blob = await withReadTimeout(controller.signal, async signal => {
-                  const response = await fetch(item.audio_url, {credentials:"same-origin", cache:"no-store", signal});
-                  if (!response.ok) throw new Error(response.status === 404 || response.status === 410 ? "录音已不可用，请刷新列表。" : "语音载入失败，请重试。");
-                  return response.blob();
-                });
+                const blob = await api(item.audio_url, {cache:"no-store", signal:controller.signal, read:response => response.blob()});
                 if (!node.isConnected || controller.signal.aborted) return;
                 audio.src = URL.createObjectURL(blob);
                 audio.classList.remove("hidden");
@@ -1427,7 +1569,8 @@
               const cancelled = controller.signal.aborted;
               releaseClassroomVoiceAudio(audio); audio.classList.add("hidden");
               playLabel.textContent = "播放语音";
-              status.textContent = cancelled ? "尚未播放" : (error.name === "TimeoutError" ? "语音载入超时，请重试。" : error.message || "播放失败，请重试。");
+              status.textContent = cancelled ? "尚未播放" : error.name === "TimeoutError" ? "语音载入超时，请重试。" :
+                [404, 410].includes(error.status) ? "录音已不可用，请刷新列表。" : error.message || "播放失败，请重试。";
             } finally {
               pendingVoiceAudio.delete(audio);
               play.removeAttribute("aria-busy"); play.removeAttribute("aria-disabled");
@@ -1636,20 +1779,26 @@
       function renderClasses() {
         const container = $("classesContainer");
         if (!container || !isManager()) return;
-        const visible = state.classes.filter(item => state.classGradeFilter === "all" || classGrade(item.name) === state.classGradeFilter);
-        document.querySelectorAll("#classGradeFilter [data-grade-filter]").forEach(button => button.classList.toggle("active", button.dataset.gradeFilter === state.classGradeFilter));
-        if (!visible.length) return renderEmpty(container, state.classes.length ? "当前年级还没有班级" : "尚未创建班级", "grid");
+        const filterGrade = $("classGradeFilter").value, filterStatus = $("classStatusFilter").value;
+        const search = $("classSearch").value.trim().toLocaleLowerCase();
+        const visible = state.classes.filter(item => {
+          const status = Number(item.enabled) === 1 ? "active" : "disabled";
+          return (!filterStatus || status === filterStatus) && (!filterGrade || classGrade(item.name, item.grade) === filterGrade)
+            && item.name.toLocaleLowerCase().includes(search);
+        });
+        $("classCount").textContent = `显示 ${visible.length} 个班级 · 共 ${state.classes.length} 个`;
+        if (!visible.length) return renderEmpty(container, state.classes.length ? "没有符合条件的班级" : "尚未创建班级", "grid");
         const table = createTable(["班级", "状态", "教师数", "设备最近连接", "操作"]);
         table.classList.add('classes-table');
         let previousGrade = "";
         for (const item of visible) {
-          const grade = classGrade(item.name);
-          if (state.classGradeFilter === "all" && grade !== previousGrade) {
+          const grade = classGrade(item.name, item.grade);
+          if (!filterGrade && grade !== previousGrade) {
             const group = table.tBodies[0].insertRow();
             group.className = "grade-divider";
             const cell = group.insertCell();
             cell.colSpan = 5;
-            cell.textContent = grade;
+            cell.textContent = grade === "其他" ? "其他班级" : grade;
             previousGrade = grade;
           }
           const row = table.tBodies[0].insertRow();
@@ -1659,8 +1808,14 @@
           addCell(row, String(item.teacher_count || 0));
           addCell(row, item.last_seen_at ? formatTime(item.last_seen_at) : "从未连接");
           const actions = el("div", "row-actions");
-          actions.append(actionButton("升班 / 更名", () => openRenameClass(item)), actionButton("绑定码", () => generateEnrollment(item)), actionButton(Number(item.enabled) === 1 ? "停用" : "启用", () => toggleClass(item)), actionButton("清理记录", () => window.ICeClassAdmin.openCleanup(item)));
-          const remove = actionButton("删除", () => window.ICeClassAdmin.openDelete("class", item.id, item.name)); remove.classList.add("danger"); actions.append(remove);
+          const enabled = Number(item.enabled) === 1;
+          actions.append(actionButton("编辑", () => openRenameClass(item)));
+          if (enabled) actions.append(actionButton("绑定码", () => generateEnrollment(item)));
+          actions.append(actionButton(enabled ? "停用" : "启用", () => toggleClass(item)), actionButton("清理记录", () => window.ICeClassAdmin.openCleanup(item)));
+          if (!enabled) {
+            const remove = actionButton("删除", () => window.ICeClassAdmin.openDelete("class", item.id, item.name));
+            remove.classList.add("danger"); actions.append(remove);
+          }
           row.insertCell().append(actions);
         }
         container.replaceChildren(wrapTable(table, '班级列表，可左右滚动'));
@@ -1947,6 +2102,7 @@
       function openRenameClass(item) {
         $("renameClassId").value = item.id;
         $("renameClassName").value = item.name;
+        $("renameClassGrade").value = item.grade || "";
         $("renameClassError").textContent = "";
         $("renameClassDialog").showModal();
       }
@@ -1960,7 +2116,7 @@
         const selectedSet = new Set(selected);
         let lastGrade = "", group;
         for (const item of state.classes.filter(row => Number(row.enabled) === 1 || selectedSet.has(row.id))) {
-          const grade = classGrade(item.name);
+          const grade = classGrade(item.name, item.grade);
           if (grade !== lastGrade) { group = el("div", "staff-class-grade"); group.append(el("h3", "", grade)); container.append(group); lastGrade = grade; }
           const label = el("label", "check-item");
           const input = document.createElement("input");
@@ -1972,20 +2128,28 @@
       }
 
       async function toggleClass(item) {
+        const enabled = Number(item.enabled) === 1;
+        if (enabled && !await window.ICeClassUI.ask({title:"停用班级？", message:`停用「${item.name}」后，白板会断开连接，学生暂时无法登录该班。班级记录会保留。`, acceptLabel:"停用班级", danger:true})) return;
         try {
-          await api(`/api/classes/${encodeURIComponent(item.id)}`, { method: "PATCH", body: JSON.stringify({ enabled: Number(item.enabled) !== 1 }) });
-          toast(Number(item.enabled) === 1 ? "班级已停用" : "班级已启用");
-          await loadClasses();
+          await api(`/api/classes/${encodeURIComponent(item.id)}`, { method: "PATCH", body: JSON.stringify({ enabled: !enabled }) });
+          toast(enabled ? "班级已停用" : "班级已启用");
+          await window.ICeClass.refreshManagement();
+          $("classStatusFilter").focus({preventScroll:true});
         } catch (error) { toast(error.message); }
       }
 
+      let generatingEnrollment = false;
       async function generateEnrollment(item) {
+        if (generatingEnrollment || $("enrollDialog").open) return;
+        generatingEnrollment = true;
         try {
           const data = await api(`/api/classes/${encodeURIComponent(item.id)}/enrollment-code`, { method: "POST" });
+          if (sessionEnding || state.sessionExpired) return;
           $("enrollClass").textContent = `目标班级：${data.className}`;
           $("enrollCode").textContent = data.code;
           $("enrollDialog").showModal();
         } catch (error) { toast(error.message); }
+        finally { generatingEnrollment = false; }
       }
 
       async function toggleTeacher(teacher) {
@@ -2004,6 +2168,7 @@
         if (button === active) {
           if (view === 'settings') window.ICeClassSettings?.activate();
           if (view === 'island') void loadIslandEditor();
+          if (view === 'classes') void loadSchoolManagement();
           window.dispatchEvent(new Event('iceclass-view-changed'));
           return true;
         }
@@ -2040,6 +2205,7 @@
         if (view === 'self-study') window.ICeClassSelfStudy?.load().catch(error => toast(error.message));
         if (view === 'settings') window.ICeClassSettings?.activate();
         if (view === 'island') void loadIslandEditor();
+        if (view === 'classes') void loadSchoolManagement();
         window.dispatchEvent(new Event('iceclass-view-changed'));
         return true;
       }
@@ -2047,6 +2213,7 @@
       function bindEvents() {
         $("retryWorkbench").addEventListener("click", () => location.reload());
         $("retryBanban").addEventListener("click", loadBanban);
+        $("retryLoginSchools").addEventListener("click", loadLoginSchools);
         $("loginRoles").addEventListener("change", event => {
           setLoginRole(event.target.value);
           const url = new URL(location.href);
@@ -2059,26 +2226,32 @@
         });
         $("loginForm").addEventListener("submit", async event => {
           event.preventDefault();
-          const submit = $("loginSubmit"), form = event.currentTarget, roles = $("loginRoles");
+          const submit = $("loginSubmit"), form = event.currentTarget, roles = $("loginRoles"), school = $("loginSchool");
           if (submit.disabled) return;
           const student = loginRole === "student", errorNode = $("loginError"), label = submit.textContent;
-          const body = JSON.stringify({ username: $("loginUsername").value, password: $("loginPassword").value });
+          const body = JSON.stringify({ username: $("loginUsername").value, password: $("loginPassword").value, schoolCode: school.value });
           errorNode.textContent = "";
           $("loginNotice").hidden = true;
           if (student) clearLoginPassword();
-          roles.disabled = submit.disabled = true;
+          roles.disabled = submit.disabled = school.disabled = true;
           submit.textContent = "正在登录…";
           form.setAttribute("aria-busy", "true");
           try {
             const result = await api(student ? "/api/student/login" : "/api/auth/login", { method: "POST", body });
-            if (student) location.replace("/student");
-            else { clearLoginPassword(); await enterApp(result.user); }
+            if (student) location.replace("/student?" + new URLSearchParams({school:school.value}));
+            else {
+              const url = new URL(location.href);
+              if (result.user.school?.code) url.searchParams.set("school", result.user.school.code);
+              history.replaceState(history.state, "", url);
+              clearLoginPassword();
+              await enterApp(result.user);
+            }
           } catch (error) {
             errorNode.textContent = error instanceof TypeError ? "连接未完成，请检查网络后重试。" : error.message;
             if (student && error.data?.code === "invalid_credentials") $("loginPassword").setAttribute("aria-invalid", "true");
             errorNode.focus();
           } finally {
-            roles.disabled = submit.disabled = false;
+            roles.disabled = submit.disabled = school.disabled = false;
             submit.textContent = label;
             form.removeAttribute("aria-busy");
           }
@@ -2088,7 +2261,7 @@
           if ($("bootstrapPassword").value !== $("bootstrapPasswordConfirm").value) return $("bootstrapError").textContent = "两次输入的密码不一致。";
           try {
             await api("/api/bootstrap", { method: "POST", body: JSON.stringify({ bootstrapToken: $("bootstrapToken").value, password: $("bootstrapPassword").value }) });
-            $("bootstrapForm").classList.add("hidden"); $("loginForm").classList.remove("hidden"); $("loginUsername").value = "ICe"; toast("初始化完成，请登录");
+            showAuth(false); $("loginUsername").value = "ICe"; toast("初始化完成，请登录");
           } catch (error) { $("bootstrapError").textContent = error.message; }
         });
         $("logoutButton").addEventListener("click", async event => {
@@ -2113,12 +2286,69 @@
           if (button) void selectView(button);
         });
         $("targetClass").addEventListener("change", () => { void updatePresence(); void loadRecent(); });
-        $("classGradeFilter").addEventListener("click", event => {
-          const button = event.target.closest("[data-grade-filter]");
-          if (!button) return;
-          state.classGradeFilter = button.dataset.gradeFilter || "all";
-          $('classGradeFilter').querySelectorAll('button').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
-          renderClasses();
+        $("classSearch").addEventListener("input", renderClasses);
+        $("classGradeFilter").addEventListener("change", renderClasses);
+        $("classStatusFilter").addEventListener("change", renderClasses);
+        $("schoolSwitch").addEventListener("change", event => {
+          $("applySchoolSwitch").disabled = event.currentTarget.value === state.user.school.code;
+          showSchoolError();
+        });
+        $("schoolSwitchForm").addEventListener("submit", async event => {
+          event.preventDefault();
+          const select = $("schoolSwitch"), button = $("applySchoolSwitch");
+          if (select.disabled || button.disabled) return;
+          select.disabled = button.disabled = true;
+          showSchoolError();
+          try {
+            if (await switchSchool(select.value)) return;
+            select.value = state.user.school.code;
+          } catch (error) {
+            showSchoolError(error.message);
+          } finally {
+            if (!sessionEnding) {
+              select.disabled = false;
+              button.disabled = select.value === state.user.school.code;
+              select.focus({preventScroll:true});
+            }
+          }
+        });
+        $("copySchoolLink").addEventListener("click", async () => {
+          const url = new URL("/", location.origin);
+          url.searchParams.set("school", state.user.school.code);
+          try { await navigator.clipboard.writeText(url.href); toast("学校登录链接已复制"); }
+          catch { showSchoolError("无法访问剪贴板。学校登录链接为 " + url.href); }
+        });
+        $("addSchoolButton").addEventListener("click", () => {
+          if (switchingSchool || sessionEnding) return;
+          $("schoolForm").reset();
+          $("schoolError").textContent = "";
+          $("schoolDialog").showModal();
+        });
+        $("schoolForm").addEventListener("submit", async event => {
+          event.preventDefault();
+          const button = $("schoolForm").querySelector('[type="submit"]');
+          if (button.disabled || switchingSchool || sessionEnding) return;
+          button.disabled = true;
+          $("schoolError").textContent = "";
+          try {
+            const result = await api("/api/schools", {method:"POST", body:JSON.stringify({name:$("schoolName").value, code:$("schoolCode").value})});
+            $("schoolDialog").close();
+            schools = [];
+            $("schoolSwitch").disabled = true;
+            $("applySchoolSwitch").disabled = true;
+            try { if (await switchSchool(result.school.code)) return; }
+            catch (error) {
+              await loadSchoolManagement();
+              showSchoolError("学校已创建，切换未完成：" + error.message);
+              return;
+            }
+            await loadSchoolManagement();
+            toast("学校已创建，可以从学校列表切换");
+          } catch (error) {
+            $("schoolError").textContent = error.message;
+          } finally {
+            button.disabled = false;
+          }
         });
         $("textModeButton").addEventListener("click", () => setInputMode("text"));
         $("voiceModeButton").addEventListener("click", () => setInputMode("voice"));
@@ -2181,11 +2411,31 @@
           if (await selectView(entry)) filter.focus({preventScroll: true});
         });
         $("signInAgain").addEventListener("click", async () => {
-          if (!await window.ICeClassUI.confirmLeave('重新登录')) return;
+          const action = state.schoolChanged ? "打开当前学校" : "重新登录";
+          if (!await window.ICeClassUI.confirmLeave(action)) return;
           window.dispatchEvent(new Event("iceclass-logout"));
-          window.ICeClassUI.reloadConfirmed();
+          if (state.schoolChanged) {
+            const url = new URL(location.href);
+            url.searchParams.delete("school");
+            window.ICeClassUI.replaceConfirmed(url);
+          } else window.ICeClassUI.reloadConfirmed();
         });
-        $("exportHistory").addEventListener("click", () => { const classId = $("historyClass").value; location.href = `/api/history/export${classId ? `?classId=${encodeURIComponent(classId)}` : ""}`; });
+        $("exportHistory").addEventListener("click", async event => {
+          const button = event.currentTarget;
+          if (button.disabled) return;
+          button.disabled = true;
+          try {
+            const classId = $("historyClass").value;
+            const {blob, filename} = await api(`/api/history/export${classId ? `?classId=${encodeURIComponent(classId)}` : ""}`, {
+              read: async response => ({
+                blob: await response.blob(),
+                filename: response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] || "shout-history.csv"
+              })
+            });
+            download(blob, filename);
+          } catch (error) { toast(error.message); }
+          finally { button.disabled = false; }
+        });
         $("classroomVoiceClass").addEventListener("change", () => void loadClassroomVoice());
         $("refreshClassroomVoice").addEventListener("click", () => void loadClassroomVoice());
         $("addQuietPeriod").addEventListener("click", () => { $("quietScheduleList").append(createScheduleItem()); setQuietScheduleDirty(); });
@@ -2206,47 +2456,81 @@
         $("confirmDialog").addEventListener("close", event => {
           if (!event.currentTarget.open && !noticePreparing) pendingNotice = null;
         });
-         $("addClassButton").addEventListener("click", () => { $("classForm").reset(); $("classError").textContent = ""; $("classDialog").showModal(); });
+         $("addClassButton").addEventListener("click", () => {
+           $("classForm").reset();
+           $("classError").textContent = "";
+           $("classGrade").value = state.user.grade || "";
+           const school = $("classDialogSchool");
+           school.textContent = state.user.school?.name || "";
+           school.hidden = !school.textContent;
+           $("classDialog").showModal();
+         });
          $("batchGrade").addEventListener("change", () => { $("batchEnd").value = $("batchGrade").value === "高一" ? "16" : "14"; });
          $("batchClassButton").addEventListener("click", () => { $("batchError").textContent = ""; $("batchDialog").showModal(); });
-         $("allClassesButton").addEventListener("click", async () => {
-           if (!await window.ICeClassUI.ask({title:'创建预设班级？', message:'将创建高一 1-16 班、高二 1-14 班、高三 1-14 班，共 44 个班级。已有班级会跳过，原绑定和记录会保留。', acceptLabel:'创建班级'})) return;
-           const button = $("allClassesButton");
-           button.disabled = true;
-           const originalText = button.textContent;
-           button.textContent = "正在创建…";
-           try {
-             let created = 0;
-             let skipped = 0;
-             for (const [grade, end] of [["高一", 16], ["高二", 14], ["高三", 14]]) {
-               const result = await api("/api/classes/batch", { method: "POST", body: JSON.stringify({ grade, start: 1, end }) });
-               created += result.created.length;
-               skipped += result.skipped;
-             }
-             await loadClasses();
-             toast(`已准备高中 44 个班级：新建 ${created} 个，跳过 ${skipped} 个`);
-           } catch (error) {
-             toast(error.message);
-           } finally {
-             button.disabled = false;
-             button.textContent = originalText;
-           }
-         });
+        const batchSubmit = $("batchForm").querySelector('[type="submit"]'), preset = $("allClassesButton");
+        const setBatchBusy = value => {
+          batchSubmit.disabled = preset.disabled = value;
+          batchSubmit.textContent = value ? "正在创建…" : "批量创建";
+          preset.textContent = value ? "正在创建…" : "创建预设班级";
+        };
+        preset.addEventListener("click", async () => {
+          if (preset.disabled) return;
+          preset.disabled = batchSubmit.disabled = true;
+          let created = 0;
+          let skipped = 0;
+          let batchesComplete = false;
+          try {
+            if (!await window.ICeClassUI.ask({title:'创建预设班级？', message:'将创建高一 1-16 班、高二 1-14 班、高三 1-14 班，共 44 个班级。已有班级会跳过，原绑定和记录会保留。', acceptLabel:'创建班级'})) return;
+            setBatchBusy(true);
+            for (const [grade, end] of [["高一", 16], ["高二", 14], ["高三", 14]]) {
+              const result = await api("/api/classes/batch", { method: "POST", body: JSON.stringify({ grade, start: 1, end }) });
+              created += result.created.length;
+              skipped += result.skipped;
+            }
+            batchesComplete = true;
+            await refreshClasses();
+            toast(`已处理 44 个预设班级：新建 ${created} 个，跳过 ${skipped} 个`);
+          } catch (error) {
+            if (batchesComplete) toast("预设班级已处理，班级列表刷新失败：" + error.message);
+            else {
+              if (created) await refreshClasses().catch(e => toast(e.message));
+              toast(created ? `已新建 ${created} 个班级，其余创建未完成：${error.message}` : error.message);
+            }
+          } finally {
+            setBatchBusy(false);
+          }
+        });
          $("addTeacherButton").addEventListener("click", () => { $("teacherForm").reset(); $("teacherError").textContent = ""; renderClassChecks("newTeacherClasses", []); renderClassChecks("newTeachingClasses", []); updateStaffScope(); $("teacherDialog").showModal(); });
         $("classForm").addEventListener("submit", async event => {
           event.preventDefault(); $("classError").textContent = "";
-          try { await api("/api/classes", { method: "POST", body: JSON.stringify({ name: $("className").value }) }); $("classDialog").close(); await loadClasses(); toast("班级已创建"); }
+          const button = event.submitter;
+          button.disabled = true;
+          try { await api("/api/classes", { method: "POST", body: JSON.stringify({ name: $("className").value, grade: $("classGrade").value }) }); $("classDialog").close(); await refreshClasses(); toast("班级已创建"); }
           catch (error) { $("classError").textContent = error.message; }
+          finally { button.disabled = false; }
         });
         $("batchForm").addEventListener("submit", async event => {
-          event.preventDefault(); $("batchError").textContent = "";
-          try { const result = await api("/api/classes/batch", { method: "POST", body: JSON.stringify({ grade: $("batchGrade").value, start: Number($("batchStart").value), end: Number($("batchEnd").value) }) }); $("batchDialog").close(); await loadClasses(); toast(`已创建 ${result.created.length} 个班级`); }
-          catch (error) { $("batchError").textContent = error.message; }
+          event.preventDefault();
+          if (batchSubmit.disabled) return;
+          setBatchBusy(true);
+          $("batchError").textContent = "";
+          try {
+            const result = await api("/api/classes/batch", { method: "POST", body: JSON.stringify({ grade: $("batchGrade").value, start: Number($("batchStart").value), end: Number($("batchEnd").value) }) });
+            $("batchDialog").close();
+            await refreshClasses();
+            toast(`批量创建完成：新建 ${result.created.length} 个，跳过 ${result.skipped} 个`);
+          } catch (error) {
+            if ($("batchDialog").open) $("batchError").textContent = error.message;
+            else toast(error.message);
+          } finally { setBatchBusy(false); }
         });
         $("renameClassForm").addEventListener("submit", async event => {
           event.preventDefault(); $("renameClassError").textContent = "";
-          try { await api(`/api/classes/${encodeURIComponent($("renameClassId").value)}`, { method: "PATCH", body: JSON.stringify({ name: $("renameClassName").value }) }); $("renameClassDialog").close(); await window.ICeClass.refreshManagement(); toast("班级名称已更新，原绑定和记录已保留"); }
+          const button = event.submitter;
+          button.disabled = true;
+          try { await api(`/api/classes/${encodeURIComponent($("renameClassId").value)}`, { method: "PATCH", body: JSON.stringify({ name: $("renameClassName").value, grade: $("renameClassGrade").value }) }); $("renameClassDialog").close(); await window.ICeClass.refreshManagement(); toast("班级已更新"); }
           catch (error) { $("renameClassError").textContent = error.message; }
+          finally { button.disabled = false; }
         });
         $("teacherRole").addEventListener("change", () => updateStaffScope());
         $("permissionRole").addEventListener("change", () => updateStaffScope(true));
@@ -2306,10 +2590,9 @@
         toastTimers.set(node, setTimeout(() => { toastTimers.delete(node); node.remove(); }, 3500));
       }
 
-      window.ICeClass = { state, api, withReadTimeout, toast, classGrade, loadDevices, selectView, refreshManagement: async () => {
-        await loadClasses();
+      window.ICeClass = { state, api, download, withReadTimeout, toast, classGrade, readingGrade, loadDevices, selectView, refreshManagement: async () => {
+        await refreshClasses();
         await Promise.all([loadTeachers(), loadDevices(), loadHistory(), loadRecent(), loadClassroomVoice()]);
-        window.dispatchEvent(new Event('iceclass-classes-changed'));
       }};
       window.addEventListener("iceclass-users-ready", renderTeachers);
       window.addEventListener("iceclass-settings-ready", renderDevices);
@@ -2318,7 +2601,7 @@
       document.addEventListener("DOMContentLoaded", start, {once:true});
     })();
   </script>
-  <script nonce="__CSP_NONCE__" src="/ui.js?v=17" defer></script>
+  <script nonce="__CSP_NONCE__" src="/ui.js?v=18" defer></script>
   <script nonce="__CSP_NONCE__" src="/auth-mascot.js?v=6" defer></script>
 </body>
 </html>

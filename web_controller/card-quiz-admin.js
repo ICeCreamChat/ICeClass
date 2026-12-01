@@ -224,7 +224,7 @@
       <label>学科<select name="subjectId"${review||busy?' disabled':''}>${option(subjects,q.subjectId)}</select></label>
       <label>题型<select name="type"${review||busy?' disabled':''}>${option([['single','单选'],['boolean','判断（A 正确，B 错误）'],['multiple','多选']],q.type)}</select></label></div>
       <label>题干<textarea name="text" rows="4" maxlength="40000">${esc(q.text)}</textarea></label>
-      ${image&&!importing?`<img class="cq-image" src="/api/card-quiz/images/${encodeURIComponent(image)}" alt="题目配图">`:''}
+      ${image&&!importing?`<img class="cq-image" src="${imageUrl(image)}" alt="题目配图">`:''}
       ${!review&&!importing?`<label>题目图片（PNG、JPEG、WebP，最多 2 MiB）<input type="file" name="image" accept="image/png,image/jpeg,image/webp"></label>${image?button('remove-image','移除配图'):''}`:''}
       ${!review?`<label>选项数量<select name="count"${boolean||busy?' disabled':''}>${option([['2','2'],['3','3'],['4','4']],String(count))}</select></label>`:''}
       <div class="cq-fields">${q.options.map((text,i)=>`<label>选项 ${'ABCD'[i]}${!review&&!boolean&&(importing||/[\r\n]/.test(text))
@@ -296,7 +296,7 @@
       ${renderSessionKnowledge(detail.report.knowledge)}
       <section class="cq-panel"><h2>逐题记录与修订</h2>${detail.report.questions.map((q,i)=>{
       const snapshot=s.questions.find(value=>value.id===q.id), options=snapshot?.options||[];
-      return `<article class="cq-item"><div class="cq-item-head"><h3>第 ${i+1} 题</h3><div class="cq-actions">${s.endedAt?button('review-question','课后修订',false,`data-id="${esc(q.id)}"`):''}${button('copy-session','另存为我的题目',false,`data-id="${esc(q.id)}"`)}</div></div><p class="cq-question-preview">${esc(q.text|| (snapshot?.imageId?'图片题':'课件临时题'))}</p>${snapshot?.imageId?`<img class="cq-image" src="/api/card-quiz/images/${encodeURIComponent(snapshot.imageId)}" alt="本题配图">`:''}<ol type="A">${options.map(text=>`<li>${esc(text||'选项无文字')}</li>`).join('')}</ol><p class="cq-note">${q.answer?'标准答案 '+q.answer:'未设置答案'}${q.tags.length?' · '+esc(q.tags.join('、')):''}</p>${q.rounds.map((r,index)=>{
+      return `<article class="cq-item"><div class="cq-item-head"><h3>第 ${i+1} 题</h3><div class="cq-actions">${s.endedAt?button('review-question','课后修订',false,`data-id="${esc(q.id)}"`):''}${button('copy-session','另存为我的题目',false,`data-id="${esc(q.id)}"`)}</div></div><p class="cq-question-preview">${esc(q.text|| (snapshot?.imageId?'图片题':'课件临时题'))}</p>${snapshot?.imageId?`<img class="cq-image" src="${imageUrl(snapshot.imageId)}" alt="本题配图">`:''}<ol type="A">${options.map(text=>`<li>${esc(text||'选项无文字')}</li>`).join('')}</ol><p class="cq-note">${q.answer?'标准答案 '+q.answer:'未设置答案'}${q.tags.length?' · '+esc(q.tags.join('、')):''}</p>${q.rounds.map((r,index)=>{
       if(r.status!=='closed')return `<details class="cq-round"><summary>第 ${index+1} 轮 · ${r.purpose==='practice'?'练习':'正式'} · ${r.status==='paused'?'已暂停':'收答中'}</summary><p class="cq-note">本轮尚未封存，结束后显示作答结果。</p></details>`;
       const round=snapshot?.rounds?.find(item=>item.id===r.id);
       const multiple=snapshot?.type==='multiple', participants=r.students.filter(x=>x.status!=='exempt');
@@ -448,6 +448,11 @@
     }
   }
 
+  function imageUrl(id) {
+    const school = app().state.user?.school?.code;
+    return '/api/card-quiz/images/' + encodeURIComponent(id) + (school ? '?school=' + encodeURIComponent(school) : '');
+  }
+
   async function saveQuestion() {
     const target = editor, q = target.value, draft = target.kind === 'import' ? target.current : null;
     if (!currentBankEditor(target)) return;
@@ -460,11 +465,7 @@
         throw new Error('图片仅支持 PNG、JPEG、WebP，最多 2 MiB。');
       dataUrl = await fileData(target.file);
     } else if (target.sourceImageId) {
-      const blob = await app().withReadTimeout(null, async signal => {
-        const response = await fetch('/api/card-quiz/images/'+encodeURIComponent(target.sourceImageId),{credentials:'same-origin',signal});
-        if (!response.ok) throw new Error('配图未能复制，请重新载入后再试。');
-        return response.blob();
-      });
+      const blob = await app().api('/api/card-quiz/images/'+encodeURIComponent(target.sourceImageId), {read:response => response.blob()});
       dataUrl = await fileData(blob);
     }
     if (!currentBankEditor(target)) return;
@@ -491,7 +492,11 @@
     if(!cid)throw new Error('请选择班级。');
     if(!cards?.canEdit||!accounts?.canEdit)throw new Error('只有名单管理员可以代印纸卡和重置密码。');
     if(!accounts.students.some(s=>s.accountId&&s.activeHere&&s.cardNumber!=null&&(!number||s.cardNumber===Number(number))))throw new Error('请先为已分配卡号的学生生成或关联账号。');
-    window.open('/card-quiz/print.html?'+new URLSearchParams({classId:cid,...(number?{card:String(number)}:{})}),'_blank','noopener');
+    const params = new URLSearchParams({classId:cid});
+    if (number) params.set('card', String(number));
+    const school = app().state.user?.school?.code;
+    if (school) params.set('school', school);
+    window.open('/card-quiz/print.html?'+params, '_blank', 'noopener');
   }
   function copyQuestion(q) {tab='bank';const value={...q};delete value.id;delete value.ownerId;delete value.bankId;delete value.bankVersion;value.revision=1;const image=value.imageId;value.imageId=null;editQuestion(value,'question',image);changed=true;render();}
   root.addEventListener('input',event=>{

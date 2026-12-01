@@ -56,7 +56,8 @@ class StudentReportDemo:
         if not session:
             fail('请用备用密码登录后查看课后报告。', 401)
         return self.quiz.reply({'lesson': LESSON, 'username': session['username'], 'className': session['class_name'],
-                                'cardNumber': session['holder_card_number'], 'csrfToken': session['csrf_token']})
+                                'cardNumber': session['holder_card_number'], 'csrfToken': session['csrf_token'],
+                                'schoolCode': self.db.school_code})
 
     def logout(self, request):
         session = self.session(request)

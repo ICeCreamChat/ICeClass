@@ -16,6 +16,7 @@
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   let roster, selected = [], csrf = '', busy = false, prepared = false, lifecycle = 0;
   const classId = params.get('classId');
+  let school = params.get('school')?.trim().toLowerCase() || '';
   const endpoint = '/api/card-quiz/classes/' + encodeURIComponent(classId || '') + '/students';
   function feedback(text, error = false) {
     $('feedback').textContent = text;
@@ -33,9 +34,14 @@
     const controller = method === 'GET' ? new AbortController() : null;
     const timer = controller && setTimeout(() => controller.abort(), 15000);
     try {
+      const headers = new Headers();
+      if (school) headers.set('X-ICeClass-School', school);
+      if (method !== 'GET') {
+        headers.set('Content-Type', 'application/json');
+        headers.set('X-CSRF-Token', csrf);
+      }
       const response = await fetch(path, {
-        method, credentials:'same-origin', cache:'no-store', signal:controller?.signal,
-        headers:method === 'GET' ? {} : {'Content-Type':'application/json','X-CSRF-Token':csrf},
+        method, credentials:'same-origin', cache:'no-store', signal:controller?.signal, headers,
         ...(body ? {body:JSON.stringify(body)} : {})
       });
       const data = await response.json();
@@ -62,6 +68,11 @@
       const auth = await request('/api/session');
       if (current !== lifecycle) return;
       if (!auth.authenticated) throw new Error('请先在同一浏览器登录教师工作台，再重新载入名单。');
+      if (!school && auth.user.school?.code) {
+        school = auth.user.school.code;
+        params.set('school', school);
+        history.replaceState(history.state, '', location.pathname + '?' + params);
+      }
       csrf = auth.user.csrfToken;
       roster = await request(endpoint);
       if (current !== lifecycle) { roster = undefined; return; }

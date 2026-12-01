@@ -1343,7 +1343,7 @@
 
     function buildEditor() {
       const source = copyConfig(profile.config), sourceId = loadedClass, sourceRevision = profile.revision, sourceName = className();
-      const classes = bulkClasses().map(c => ({ ...c, grade: window.ICeClass.classGrade(c.name) }));
+      const classes = bulkClasses().map(c => ({ ...c, grade: window.ICeClass.classGrade(c.name, c.grade) }));
       const sectionNames = { enabled: '浮岛开关', slots: '作息时间', timetable: '周课表', duties: '值班安排', overrides: '临时调课',
         reminders: '提醒设置', appearance: '浮岛外观', visibility: '课堂隐藏', components: '轮播信息', automation: '自动化' };
       const replaceHint = (length, unit, name) => length ? `${length} ${unit}，替换目标班级的${name}` : `当前为空，勾选后清空目标班级的${name}`;
@@ -1400,8 +1400,9 @@
       targetsSection.append(el('legend', '目标班级'));
       const filters = el('div', undefined, 'island-bulk-filters');
       const grades = [...new Set(classes.map(c => c.grade))];
-      const sourceGrade = window.ICeClass.classGrade(sourceName);
-      const grade = select(grades.includes(sourceGrade) ? sourceGrade : 'all', [['all', '全部年级'], ...grades.map(g => [g, g])], updateTargets, null, false);
+      const sourceRoom = window.ICeClass.state.classes.find(c => c.id === sourceId);
+      const sourceGrade = window.ICeClass.classGrade(sourceName, sourceRoom?.grade);
+      const grade = select(grades.includes(sourceGrade) ? sourceGrade : '', [['', '全部年级'], ...grades.map(g => [g, g])], updateTargets, null, false);
       const search = input('', updateTargets, 'search', { placeholder: '例如：高一（2）班…' }, null, false);
       filters.append(field('年级', grade), field('查找班级', search));
       const choices = el('div', undefined, 'island-bulk-choices');
@@ -1458,7 +1459,7 @@
       function updateTargets() {
         const term = normalizeName(search.value.trim());
         rows.forEach(row => {
-          row.node.hidden = grade.value !== 'all' && row.grade !== grade.value || !normalizeName(row.name).includes(term);
+          row.node.hidden = grade.value && row.grade !== grade.value || !normalizeName(row.name).includes(term);
           row.control.checked = selected.has(row.id);
           row.node.classList.toggle('is-selected', row.control.checked);
         });

@@ -19,6 +19,7 @@ fail() {
 [[ "$DOMAIN" =~ ^([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$ ]] || fail "域名格式不正确：$DOMAIN"
 [[ ${#BOOTSTRAP_TOKEN} -ge 32 ]] || fail "初始化密钥无效。"
 [[ -f "$PACKAGE_ROOT/server/app.py" ]] || fail "安装包缺少 server/app.py。"
+[[ -f "$PACKAGE_ROOT/server/database_backup.py" ]] || fail "安装包缺少数据库备份工具。"
 [[ -f "$PACKAGE_ROOT/web_controller/index.html" ]] || fail "安装包缺少教师网页。"
 [[ -f "$PACKAGE_ROOT/cloud/migrations/0001_initial.sql" ]] || fail "安装包缺少数据库结构。"
 [[ -f "$PACKAGE_ROOT/receiver_release/manifest.json" ]] || fail "安装包缺少教室端更新信息。"
@@ -185,20 +186,7 @@ certbot --nginx --non-interactive --agree-tos --register-unsafely-without-email 
 systemctl enable --now certbot.timer
 
 echo "[8/8] 配置每日数据库备份..."
-cat > /usr/local/sbin/iceclass-backup <<'EOF'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-DATABASE=/var/lib/iceclass/iceclass.db
-BACKUP_DIR=/var/backups/iceclass
-[[ -f "$DATABASE" ]] || exit 0
-install -d -o iceclass -g iceclass -m 0750 "$BACKUP_DIR"
-TARGET="$BACKUP_DIR/iceclass-$(date +%Y%m%d-%H%M%S).db"
-sqlite3 "$DATABASE" ".backup '$TARGET'"
-chown iceclass:iceclass "$TARGET"
-chmod 0640 "$TARGET"
-find "$BACKUP_DIR" -type f -name 'iceclass-*.db' -mtime +14 -delete
-EOF
-chmod 0755 /usr/local/sbin/iceclass-backup
+install -o root -g root -m 0755 "$APP_DIR/server/database_backup.py" /usr/local/sbin/iceclass-backup
 
 cat > /etc/systemd/system/iceclass-backup.service <<'EOF'
 [Unit]

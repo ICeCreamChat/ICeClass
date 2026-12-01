@@ -51,11 +51,14 @@ class ServerTestCase(unittest.IsolatedAsyncioTestCase):
         data = await response.json()
         return response, data
 
-    async def bootstrap_and_login(self) -> None:
+    async def bootstrap_and_login(self, *, keep_presets: bool = False) -> None:
         response, data = await self.json_request(
             "POST", "/api/bootstrap", {"bootstrapToken": "test-bootstrap-token", "password": "AdminPassword123"}
         )
         self.assertEqual(response.status, 200, data)
+        if not keep_presets:
+            # Existing feature fixtures create their own class roster.
+            self.app[service.STORE_KEY].run('DELETE FROM classes')
         response, data = await self.json_request(
             "POST", "/api/auth/login", {"username": "ICe", "password": "AdminPassword123"}
         )
