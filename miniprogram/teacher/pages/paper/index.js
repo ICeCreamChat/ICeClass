@@ -77,7 +77,7 @@ Page({
       this._sessionCursors = cursors.slice(0, page);
       if (payload.nextCursor) this._sessionCursors.push(payload.nextCursor);
       this.setData({ sessionRows, sessionPage: page, sessionId: classId === previousClass ? selected : '', hasNextPage: !!payload.nextCursor,
-        sessionTotal: payload.total ?? sessionRows.length, loaded: true, loading: false });
+        sessionTotal: payload.total == null ? sessionRows.length : payload.total, loaded: true, loading: false });
       if (this.data.sessionId) await this.loadSession(this.data.sessionId);
     } catch (error) {
       if (reports.currentRead(this, generation)) {

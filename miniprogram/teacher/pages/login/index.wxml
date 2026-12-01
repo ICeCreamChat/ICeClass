@@ -9,8 +9,9 @@
         <text class="title" aria-role="heading" aria-level="1">欢迎回来</text>
         <text class="subtitle">使用学校账号，进入教师工作台。</text>
       </view>
-      <image wx:if="{{passwordFocus && passwordHidden}}" class="login-mascot" src="/assets/banban/login-cover.png" mode="aspectFit" aria-hidden="true" />
-      <image wx:else class="login-mascot" src="/assets/banban/login-rest.png" mode="aspectFit" aria-hidden="true" />
+      <view class="login-mascot login-mascot-pose-{{mascotPose}}" aria-hidden="true">
+        <image class="login-mascot-image login-mascot-frame-{{mascotFrame}}" src="/assets/banban/login-motion.png" mode="scaleToFill" />
+      </view>
     </view>
     <view>
       <label class="field">

@@ -4,7 +4,25 @@
 .login-panel { margin-bottom: 6px; }
 .login-intro { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 16px; }
 .login-intro view { min-width: 0; }
-.login-mascot { width: 80px; height: 90px; flex: none; }
+.login-mascot {
+  position: relative;
+  width: 60px;
+  height: calc(60px * 12 / 11);
+  flex: none;
+  overflow: hidden;
+  pointer-events: none;
+}
+.login-mascot-image { position: absolute; top: 0; left: 0; width: 300%; height: 200%; }
+.login-mascot-frame-1 { transform: translateX(-33.333333%); }
+.login-mascot-frame-2 { transform: translateX(-66.666667%); }
+.login-mascot-frame-3 { transform: translateY(-50%); }
+.login-mascot-frame-4 { transform: translate(-33.333333%, -50%); }
+.login-mascot-frame-5 { transform: translate(-66.666667%, -50%); }
+@media (prefers-reduced-motion: reduce) {
+  .login-mascot-pose-open .login-mascot-image { transform: none; }
+  .login-mascot-pose-cover .login-mascot-image { transform: translateY(-50%); }
+  .login-mascot-pose-peek .login-mascot-image { transform: translate(-33.333333%, -50%); }
+}
 .password-field { display: flex; gap: 4px; border-radius: 10px; background: var(--field); border: 1px solid var(--control-line); }
 .password-field:focus-within { box-shadow: var(--focus); }
 .password-field .input { flex: 1; min-width: 0; height: 44px; border: 0; background: transparent; box-shadow: none; }
@@ -14,4 +32,3 @@
 .agreement-links button { padding-right: 3px; padding-left: 3px; font-size: 15px; }
 .agreement-choice { display: flex; align-items: center; gap: 8px; min-height: 44px; color: var(--label); font-size: 15px; cursor: pointer; }
 .login-actions button { flex: 1 1 0; }
-@media (max-width: 350px) { .login-mascot { width: 64px; height: 74px; } }

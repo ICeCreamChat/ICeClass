@@ -69,6 +69,60 @@ test('teacher login preserves password characters and returns to the retained pa
   assert.deepEqual(actions, ['back']);
 });
 
+test('login mascot raises its hands, peeks while the password is visible, and lowers its hands', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { page } = loadPage('login');
+  const frameAfter = (duration, expected) => {
+    t.mock.timers.tick(duration);
+    assert.equal(page.data.mascotFrame, expected);
+  };
+
+  page.focusPassword();
+  assert.equal(page.data.mascotPose, 'cover');
+  frameAfter(70, 1);
+  frameAfter(145, 2);
+  frameAfter(145, 3);
+
+  page.blurPassword();
+  page.togglePassword();
+  assert.equal(page.data.mascotPose, 'peek');
+  assert.equal(page.data.mascotFrame, 3);
+  frameAfter(70, 4);
+  page.focusPassword();
+  page.blurPassword();
+  assert.equal(page.data.mascotFrame, 4);
+
+  page.togglePassword();
+  assert.equal(page.data.mascotPose, 'open');
+  frameAfter(70, 5);
+  frameAfter(110, 0);
+});
+
+test('login mascot reverses from the current frame and stops when the page hides or exits', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { page } = loadPage('login');
+  page.focusPassword();
+  t.mock.timers.tick(70);
+  assert.equal(page.data.mascotFrame, 1);
+  page.blurPassword();
+  assert.equal(page.data.mascotFrame, 1);
+  t.mock.timers.runAll();
+  assert.equal(page.data.mascotFrame, 0);
+
+  page.focusPassword();
+  t.mock.timers.tick(70);
+  page.onHide();
+  assert.equal(page.data.mascotFrame, 3);
+  t.mock.timers.runAll();
+  assert.equal(page.data.mascotFrame, 3);
+
+  page.togglePassword();
+  page.leave();
+  t.mock.timers.runAll();
+  assert.equal(page.data.mascotPose, 'open');
+  assert.equal(page.data.mascotFrame, 0);
+});
+
 test('both agreements open independently before login without checking consent', () => {
   const targets = [];
   const shared = sharedUi({}, { navigateTo: options => targets.push(options.url) }, []);
