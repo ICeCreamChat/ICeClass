@@ -4,22 +4,30 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
-const app = path.join(root, 'miniprogram', 'teacher');
-const output = path.join(root, 'output', 'wechat-native-check');
+const teacher = path.join(root, 'miniprogram', 'teacher');
+const candidate = process.argv[2] === '--banban' && process.argv[3];
+const app = candidate ? path.resolve(candidate) : teacher;
+const output = path.join(root, 'output', candidate ? 'wechat-banban-check' : 'wechat-native-check');
 const walk = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(path.join(dir, entry.name)) : [path.join(dir, entry.name)]);
 const files = walk(app);
 let checks = 0;
 const config = JSON.parse(fs.readFileSync(path.join(app, 'app.json'), 'utf8'));
 const routes = new Set(config.pages);
+if (candidate) {
+  const project = JSON.parse(fs.readFileSync(path.join(app, 'project.config.json'), 'utf8'));
+  const personal = JSON.parse(fs.readFileSync(path.join(teacher, 'project.config.json'), 'utf8'));
+  if (project.appid === personal.appid || !routes.has('pages/banban/index')) throw new Error('需要独立的班班候选包。');
+}
 const retired = /^(?:pages\/(?:banban|connection-settings|quota-settings|study)\/|lib\/(?:banban-data|banban-stream|study-settings)\.js$)/;
 for (const file of files) {
   const relative = path.relative(app, file).replaceAll('\\', '/');
   const text = /\.(js|json|wxml|wxss)$/.test(file) && relative !== 'project.private.config.json' ? fs.readFileSync(file, 'utf8') : '';
-  if (retired.test(relative)) throw new Error('已下线的功能仍在小程序源码包中：' + relative);
+  const banbanFile = /^(?:pages\/banban\/|lib\/(?:banban-data|banban-stream)\.js$)/.test(relative);
+  if (retired.test(relative) && !(candidate && banbanFile)) throw new Error('已下线的功能仍在小程序源码包中：' + relative);
   if (/^pages\/[^/]+\/index\.(?:js|json|wxml|wxss)$/.test(relative) && !routes.has(relative.slice(0, relative.lastIndexOf('.')))) {
     throw new Error('小程序源码包包含未注册页面：' + relative);
   }
-  if (/\/api\/(?:self-study\b|banban\/(?!operations\b))|\benableChunked\s*:/.test(text)) {
+  if (!(candidate && banbanFile) && /\/api\/(?:self-study\b|banban\/(?!operations\b))|\benableChunked\s*:/.test(text)) {
     throw new Error('小程序源码包包含已下线的模型或监测调用：' + relative);
   }
   if (file.endsWith('.js')) { new vm.Script(text, { filename: file }); checks++; }

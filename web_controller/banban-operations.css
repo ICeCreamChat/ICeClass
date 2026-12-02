@@ -2,6 +2,8 @@
 .bb-operation-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
 .bb-operation-heading strong { font-size: 14px; font-weight: 600; }
 .bb-operation-state { color: #285c89; font-size: 12px; }
+.bb-operation[data-state=running] .bb-operation-state { color: #07589c; background: #e6f1fd; border-radius: 6px; padding-inline: 6px; }
+.bb-page-highlight { text-decoration: underline #5693c9 2px; text-underline-offset: .2em; }
 .bb-operation[data-state=failed] .bb-operation-state { color: #a12f30; }
 .bb-operation[data-state=unconfirmed] .bb-operation-state { color: #88521e; }
 .bb-operation[data-state=succeeded] .bb-operation-state { color: #216444; }

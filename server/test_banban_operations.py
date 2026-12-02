@@ -1,11 +1,13 @@
 import asyncio
 import json
 import time
+from datetime import datetime
 from unittest.mock import patch
 
 import app as service
 from banban_operations import KEY
 from banban_agent import BanbanAgent
+from reading import SHANGHAI
 from test_app import ServerTestCase
 import test_banban as fixtures
 
@@ -60,6 +62,140 @@ class OperationTest(ServerTestCase):
         command = await ws.receive_json()
         await self.ack(ws, command, windows=[{'id':'window-one', 'title':'测试课件窗口'}])
         return operation
+
+    async def test_class_volume_saves_offline_and_reports_delivery_separately_from_application(self):
+        await self.setup_device()
+        invalid, _ = await self.platform('classroom.volume.save', {'volume': True}, classId=self.cid)
+        self.assertEqual(invalid.status, 400)
+        _, operation = await self.platform('classroom.volume.save', {'volume': 0}, classId=self.cid)
+        self.assertEqual((operation['status'], operation['parameters']), ('awaiting_confirmation', {'volume': 0}))
+        self.assertIsNone(self.db.one('SELECT volume FROM classroom_controls WHERE class_id=?', (self.cid,)))
+        _, done = await self.confirm(operation)
+        self.assertEqual((done['status'], done['result']['saved'], done['result']['delivered']), ('succeeded', True, 0))
+        self.assertIn('等待白板上线后应用', done['result']['detail'])
+        ws = await self.client.ws_connect('/ws/device?deviceId=' + self.device['deviceId'],
+                                         headers={'Authorization': 'Bearer ' + self.device['deviceToken']})
+        async with ws:
+            self.assertEqual((await ws.receive_json(timeout=2))['type'], 'connected')
+            replay = await ws.receive_json(timeout=2)
+            self.assertEqual((replay['commandId'], replay['volume']), (done['result']['commandId'], 0))
+            _, online = await self.platform('classroom.volume.save', {'volume': 32}, classId=self.cid)
+            _, sent = await self.confirm(online)
+            self.assertEqual(sent['result']['delivered'], 1)
+            self.assertIn('以白板回报为准', sent['result']['detail'])
+            command = await ws.receive_json(timeout=2)
+            self.assertEqual(command['commandId'], sent['result']['commandId'])
+            _, before = await self.json_request('GET', '/api/classroom-controls')
+            self.assertNotEqual(before['devices'][0]['command_id'], command['commandId'])
+            await ws.send_json({'type': 'device_command_ack', 'commandId': command['commandId'],
+                                'action': 'set_volume', 'success': True, 'outputVolume': 32})
+            await ws.send_json({'type': 'heartbeat'})
+            await ws.receive_json(timeout=2)
+            _, after = await self.json_request('GET', '/api/classroom-controls')
+            device = after['devices'][0]
+            self.assertEqual((device['command_id'], device['actual_volume'], device['desired_volume']), (command['commandId'], 32, 32))
+
+    async def test_history_policy_checks_admin_and_configuration_at_confirmation(self):
+        await self.seed()
+        clock = int(datetime(2026, 10, 18, 23, 59, tzinfo=SHANGHAI).timestamp() * 1000)
+        with patch.object(service, 'now_ms', return_value=clock):
+            _, operation = await self.platform('banban.history-policy.update', {'cycle': 'weekly'})
+            self.assertEqual((operation['status'], operation['parameters']['cycle']), ('awaiting_confirmation', '每周'))
+            _, done = await self.confirm(operation)
+            self.assertEqual(done['status'], 'succeeded')
+            self.assertIn('北京时间 2026-10-19 00:00', done['result']['detail'])
+            _, pending = await self.platform('banban.history-policy.update', {'cycle': 'monthly'})
+            _, current = await self.json_request('PUT', '/api/banban/history-policy', {'cycle': 'monthly'}, csrf=True)
+            self.assertEqual(current['cycle'], 'monthly')
+            _, stale = await self.confirm(pending)
+            self.assertEqual(stale['status'], 'failed')
+            _, catalog = await self.json_request('GET', '/api/banban/operations/catalog')
+            self.assertIn('banban.history-policy', {item['id'] for item in catalog['resources']})
+        await self.login_staff('teacher')
+        denied, _ = await self.platform('banban.history-policy.update', {'cycle': 'weekly'})
+        self.assertEqual(denied.status, 403)
+        _, catalog = await self.json_request('GET', '/api/banban/operations/catalog')
+        self.assertNotIn('banban.history-policy', {item['id'] for item in catalog['resources']})
+
+    async def test_paper_local_result_is_read_on_the_named_whiteboard_without_confirmation(self):
+        await self.setup_device()
+        async with await self.socket() as ws:
+            await ws.send_json({'type': 'device_status', 'capabilities': ['agent_control_v1', 'paper_classroom_v1']})
+            await ws.send_json({'type': 'heartbeat'})
+            await ws.receive_json(timeout=2)
+            invalid, _ = await self.computer('paper_result', paperParameters={'questionNumber': True})
+            self.assertEqual(invalid.status, 400)
+            _, result = await self.computer('paper_result', paperParameters={'questionNumber': 2, 'sessionId': 'paper-session'})
+            self.assertEqual(result['status'], 'running')
+            command = await ws.receive_json(timeout=2)
+            self.assertEqual(command['parameters'], {'action': 'paper_result', 'paperParameters': {
+                'questionNumber': 2, 'sessionId': 'paper-session'}})
+            await self.ack(ws, command, paperResult={'questionNumber': 2, 'received': 14, 'sync': '已存本机 · 待同步'})
+            result = await self.get(result)
+            self.assertEqual(result['status'], 'succeeded')
+            self.assertEqual(result['result']['paperResult']['received'], 14)
+            self.assertIn('待同步', result['result']['paperResult']['sync'])
+
+    async def test_paper_open_uses_a_fresh_receipt_and_requires_the_named_device_ack(self):
+        await self.setup_device()
+        ws = await self.socket()
+        async with ws:
+            denied, _ = await self.computer('paper_status')
+            self.assertEqual(denied.status, 400)
+            await ws.send_json({'type': 'device_status', 'capabilities': ['agent_control_v1', 'paper_classroom_v1']})
+            await ws.send_json({'type': 'heartbeat'})
+            await ws.receive_json()
+            _, check = await self.computer('paper_status')
+            command = await ws.receive_json(timeout=2)
+            self.assertEqual(command['parameters'], {'action': 'paper_status'})
+            setup = {'subject': '物理', 'template': '判断', 'cardMode': '个人卡'}
+            await self.ack(ws, command, paper={'stateKey': 'ready_1', 'actions': ['paper_start'], 'heading': '开课设置', 'setup': setup,
+                'selection': {'publication': '', 'subject': 'physics', 'template': 'boolean:2', 'cardMode': 'assigned'},
+                'setupChoices': {'subject': {'physics': '物理', 'math': '数学'}, 'template': {'boolean:2': '判断'}, 'cardMode': {'assigned': '个人卡'}}})
+            self.assertEqual((await self.get(check))['status'], 'succeeded')
+            rejected, _ = await self.computer('paper_start', paperStateKey='stale')
+            self.assertEqual(rejected.status, 400)
+            invalid, _ = await self.computer('paper_start', paperStateKey='ready_1', paperParameters={'subject': 'unknown'})
+            self.assertEqual(invalid.status, 400)
+            _, start = await self.computer('paper_start', paperStateKey='ready_1', paperParameters={'subject': 'math'})
+            self.assertEqual(start['status'], 'awaiting_confirmation')
+            self.assertEqual(start['parameters'], {'action': 'paper_start', 'deviceId': self.device['deviceId'],
+                                                   'classId': self.cid, **setup, 'subject': '数学', 'publication': '随课件出题'})
+            _, pending = await self.confirm(start)
+            self.assertEqual(pending['status'], 'running')
+            command = await ws.receive_json(timeout=2)
+            self.assertEqual(command['parameters'], {'action': 'paper_start', 'paperStateKey': 'ready_1', 'paperParameters': {'subject': 'math'}})
+            await self.ack(ws, command, paper={'stateKey': 'question_1', 'actions': ['paper_collect'], 'heading': '第 1 题'})
+            self.assertEqual((await self.get(start))['result']['paper']['stateKey'], 'question_1')
+            self.assertEqual((await self.confirm(start))[1]['status'], 'succeeded')
+
+    async def test_paper_exemption_uses_a_card_from_the_latest_receiver_state(self):
+        await self.setup_device()
+        ws = await self.socket()
+        async with ws:
+            await ws.send_json({'type': 'device_status', 'capabilities': ['agent_control_v1', 'paper_classroom_v1']})
+            await ws.send_json({'type': 'heartbeat'})
+            await ws.receive_json()
+            await self.computer('paper_status')
+            command = await ws.receive_json(timeout=2)
+            await self.ack(ws, command, paper={'stateKey': 'collect', 'actions': ['paper_set_exempt', 'paper_select_option'],
+                'heading': '第 1 题', 'cardNumbers': [1, 2], 'exemptCardNumbers': [2], 'activeOption': 'A', 'options': ['A', 'B']})
+            for action, params in [('paper_set_exempt', {'cardNumber': 3, 'exempt': True}),
+                                   ('paper_set_exempt', {'cardNumber': 2, 'exempt': True}),
+                                   ('paper_set_exempt', {'cardNumber': 1, 'exempt': 1}),
+                                   ('paper_select_option', {'option': 'A'}), ('paper_select_option', {'option': 'C'})]:
+                response, _ = await self.computer(action, paperStateKey='collect', paperParameters=params)
+                self.assertEqual(response.status, 400, (action, params))
+            _, operation = await self.computer('paper_set_exempt', paperStateKey='collect', paperParameters={'cardNumber': 1, 'exempt': True})
+            self.assertEqual(operation['status'], 'awaiting_confirmation')
+            self.assertEqual(operation['parameters']['cardNumber'], 1)
+            self.assertTrue(operation['parameters']['exempt'])
+            self.assertNotIn('previousExempt', operation['parameters'])
+            self.assertEqual((await self.confirm(operation))[1]['status'], 'running')
+            command = await ws.receive_json(timeout=2)
+            self.assertEqual(command['parameters']['paperParameters'], {'cardNumber': 1, 'exempt': True, 'previousExempt': False})
+            await self.ack(ws, command, paper={'stateKey': 'collect', 'exemptCardNumbers': [1, 2]})
+            self.assertEqual((await self.get(operation))['status'], 'succeeded')
 
     async def test_live_agent_continues_immediately_after_device_receipt(self):
         await self.setup_device()

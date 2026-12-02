@@ -1,4 +1,5 @@
 """The live teacher router is the capability catalog's source of truth."""
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +23,15 @@ class TeacherRouteCoverageTest(unittest.TestCase):
 
     def test_teacher_business_routes_are_declared(self):
         self.assertEqual(undeclared_routes(self.app), [])
+
+    def test_read_targets_supply_route_parameters(self):
+        for spec in reads(self.app).values():
+            with self.subTest(capability=spec.id):
+                fields = re.findall(r'{(\w+)}', spec.path)
+                if spec.target == 'record':
+                    self.assertEqual(len(fields), 1)
+                else:
+                    self.assertEqual(fields, ['class_id'] if spec.target == 'class' else [])
 
     def test_original_eighteen_action_contracts_are_preserved(self):
         # Compatibility contract for callers already using these action IDs.
@@ -102,13 +112,14 @@ class TeacherRouteCoverageTest(unittest.TestCase):
         for capability_id in managers:
             self.assertEqual(set(catalog[capability_id].roles), MANAGER_ROLES, capability_id)
         for capability_id in ('quiet.update', 'reading.update', 'island.visibility.update',
-                              'enrollment.school.create', 'enrollment.school.revoke'):
+                              'enrollment.school.create', 'enrollment.school.revoke', 'banban.history-policy.update'):
             self.assertEqual(set(catalog[capability_id].roles), SCHOOL_ROLES, capability_id)
         for capability_id in ('users', 'device.bindings'):
             self.assertEqual(set(resources[capability_id].roles), MANAGER_ROLES, capability_id)
-        for capability_id in ('reading', 'enrollment.school'):
+        for capability_id in ('reading', 'enrollment.school', 'banban.history-policy'):
             self.assertEqual(set(resources[capability_id].roles), SCHOOL_ROLES, capability_id)
-        for spec in (catalog['idea.review'], resources['ideas'], resources['ideas.summary']):
+        for spec in (catalog['idea.review'], resources['ideas'], resources['ideas.summary'],
+                     catalog['school.create'], catalog['school.switch'], resources['schools']):
             self.assertEqual(spec.roles, ('superadmin',))
         self.assertEqual(resources['island.visibility'].roles, ())
         for spec in (catalog['island.update'], catalog['island.import'], catalog['voice.delete'], resources['voice']):
@@ -153,6 +164,9 @@ class TeacherRouteCoverageTest(unittest.TestCase):
         self.assertIs(catalog['user.update'].handler, service.update_teacher)
         self.assertIs(catalog['user.classes'].handler, service.set_teacher_classes)
         self.assertIsNot(catalog['user.update'].handler, catalog['user.classes'].handler)
+        volume = catalog['classroom.volume.save']
+        self.assertEqual((volume.method, volume.path, volume.target, volume.fields, volume.confirm),
+                         ('POST', '/api/classes/{class_id}/control', 'class', 'volume', True))
 
     def test_audio_and_device_protocols_have_concrete_manual_reasons(self):
         expected = {
@@ -161,7 +175,6 @@ class TeacherRouteCoverageTest(unittest.TestCase):
             ('GET', '/api/classroom-voice/{message_id}/audio'),
             ('GET', '/api/reading/schedule'),
             ('POST', '/api/reading/launch'),
-            ('POST', '/api/classes/{class_id}/control'),
         }
         for route in self.app.router.routes():
             key = route.method, route.resource.canonical

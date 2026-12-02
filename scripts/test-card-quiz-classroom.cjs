@@ -78,6 +78,7 @@ async function open({width=1160,height=820,companion=false,journals=[],publicati
     window.chrome.webview={addEventListener(type,fn){if(type==='message')listeners.push(fn);},postMessage(message){
       if(message.type==='companion-state')window.__quizWheelState=message.state;
       if(message.type==='suspended')(window.__quizSuspendReplies??=[]).push(message);
+      if(message.type==='paper-receipt')(window.__quizPaperReceipts??=[]).push(message);
       if(message.action==='cancel-pair')(window.__quizCancelledPairs??=[]).push(message.body.pairId);
       window.__quizNative(message).then(value=>{if(message.id)window.__quizReceive({type:'response',id:message.id,value});}).catch(error=>{if(message.id)window.__quizReceive({type:'response',id:message.id,error:error.message});});
     }};
@@ -101,6 +102,133 @@ async function noOverflow(page){assert.ok(await page.evaluate(()=>document.docum
 
 async function sector(page,action,payload={}){await page.evaluate(value=>window.__quizReceive(value),{type:'companion-action',action,...payload});}
 async function wheel(page){return page.evaluate(()=>window.__quizWheelState);}
+async function paperAction(page, id, action, params = {}) {
+  await page.evaluate(value=>window.__quizReceive(value), {type:'paper-action', id, action, ...params});
+  const receipt = await page.waitForFunction(id=>window.__quizPaperReceipts?.find(item=>item.id===id), id);
+  return receipt.jsonValue();
+}
+test('班班用原生设置开课，拒绝旧状态，在本机保存后分别回报课堂和同步结果', async t => {
+  const {page, context, fixture} = await open({companion:true, scannerFixture:true, cardMode:null});
+  t.after(() => context.close());
+  await useNativeDisc(page);
+  const selection = {publication:'', subject:'physics', template:'boolean:2', cardMode:'assigned'};
+  const check = await paperAction(page, 'check', 'paper_status', {selection});
+  assert.equal(check.result.paper.setup.subject, '物理');
+  assert.ok(check.result.paper.actions.includes('paper_start'));
+  const stale = await paperAction(page, 'stale-start', 'paper_start', {
+    selection:{...selection, subject:'math'}, stateKey:check.result.paper.stateKey
+  });
+  assert.match(stale.error, /状态或轮次已变化/);
+  assert.equal(fixture.journals.length, 0);
+  const created = await paperAction(page, 'start', 'paper_start', {selection, stateKey:check.result.paper.stateKey});
+  assert.equal(created.result.verified, true);
+  assert.equal(fixture.journals[0].session.subjectId, 'physics');
+  assert.deepEqual(fixture.journals[0].session.roster.map(student => student.cardNumber), [1, 2]);
+  assert.equal(fixture.journals[0].session.questions[0].type, 'boolean');
+  const duplicate = await paperAction(page, 'duplicate-start', 'paper_start', {
+    selection, stateKey:check.result.paper.stateKey
+  });
+  assert.match(duplicate.error, /状态或轮次已变化/);
+  assert.equal(fixture.journals.length, 1);
+  await page.evaluate(() => {
+    window.quizScannerStart = window.testScanner.start;
+    window.testScanner.start = async () => { throw new Error('模拟相机不可用'); };
+  });
+  const cameraError = await paperAction(page, 'camera-error', 'paper_collect', {stateKey:created.result.paper.stateKey});
+  assert.match(cameraError.error, /相机未开启/);
+  assert.equal(fixture.journals[0].session.questions[0].rounds[0].status, 'paused');
+  await page.evaluate(() => { window.testScanner.start = window.quizScannerStart; });
+  const paused = await paperAction(page, 'check-pause', 'paper_status');
+  const collected = await paperAction(page, 'collect', 'paper_collect', {stateKey:paused.result.paper.stateKey});
+  assert.equal(collected.result.paper.phase, 'collect');
+  const sealed = await paperAction(page, 'seal', 'paper_seal', {stateKey:collected.result.paper.stateKey});
+  const next = await paperAction(page, 'next', 'paper_next', {stateKey:sealed.result.paper.stateKey});
+  assert.equal(next.result.paper.questionNumber, 2);
+  fixture.failSync = true;
+  const finished = await paperAction(page, 'finish', 'paper_finish', {stateKey:next.result.paper.stateKey});
+  assert.equal(finished.result.verified, true);
+  assert.equal(finished.result.paper.phase, 'done');
+  assert.match(finished.result.paper.sync, /待同步/);
+  assert.ok(fixture.journals[0].session.endedAt);
+  assert.equal(fixture.journals[0].events.at(-1).id, 'finish');
+});
+test('班班用课堂原命令选开课设置、改题、换项、核卡和重试同步', async t => {
+  const {page, context, fixture} = await open({companion:true, scannerFixture:true, cardMode:null});
+  t.after(() => context.close());
+  await useNativeDisc(page);
+  const selection = {publication:'', subject:'physics', template:'single:4', cardMode:'scanned'};
+  const home = (await paperAction(page, 'home', 'paper_status', {selection})).result.paper;
+  let state = (await paperAction(page, 'create', 'paper_start', {
+    selection, stateKey:home.stateKey, parameters:{subject:'math', template:'multiple:3', cardMode:'assigned'}
+  })).result.paper;
+  assert.equal(fixture.journals[0].session.subjectId, 'math');
+  async function action(id, name, parameters) {
+    assert.ok(state.actions.includes(name), name + ' is available');
+    const receipt = await paperAction(page, id, name, {stateKey:state.stateKey, parameters});
+    assert.ok(receipt.result?.verified, receipt.error || receipt.result?.detail);
+    state = receipt.result.paper;
+    return receipt.result.detail;
+  }
+  await action('answer', 'paper_set_answer', {answer:'CA'});
+  assert.equal(fixture.journals[0].session.questions[0].answer, 'AC');
+  await action('collect', 'paper_collect');
+  await action('option', 'paper_select_option', {option:'C'});
+  assert.equal(state.activeOption, 'C');
+  assert.equal(fixture.journals[0].session.questions[0].rounds[0].activeOption, 'C');
+  await action('camera-off', 'paper_camera_close');
+  assert.equal(state.cameraRunning, false);
+  await action('camera-on', 'paper_camera_open');
+  assert.equal(state.cameraRunning, true);
+  await action('exempt', 'paper_set_exempt', {cardNumber:1, exempt:true, previousExempt:false});
+  assert.deepEqual(state.exemptCardNumbers, [1]);
+  const stale = await paperAction(page, 'exempt-repeat', 'paper_set_exempt', {
+    stateKey:state.stateKey, parameters:{cardNumber:1, exempt:true, previousExempt:false}
+  });
+  assert.match(stale.error, /免答状态已变化/);
+  await action('seal', 'paper_seal');
+  await action('reveal', 'paper_reveal');
+  assert.equal(await page.locator('#answer-display').textContent(), '标准答案 AC');
+  assert.match(await action('phone', 'paper_phone_invite'), /等待手机扫码和相机授权/);
+  assert.equal(fixture.journals[0].session.source, 'board');
+  assert.equal(await page.locator('#pair-qr svg').count(), 1);
+  await page.evaluate(() => document.getElementById('pair-dialog').requestClose());
+  state = (await paperAction(page, 'after-invite', 'paper_status')).result.paper;
+  await action('new-question', 'paper_add_question', {type:'single', text:'隔离测试题', options:['甲','乙'], answer:'B'});
+  const oldQuestion = state;
+  await action('edit-question', 'paper_edit_question', {text:'更正后的测试题', tags:['集合']});
+  assert.equal(fixture.journals[0].session.questions[1].text, '更正后的测试题');
+  assert.match((await paperAction(page, 'stale-question', 'paper_edit_question', {
+    stateKey:oldQuestion.stateKey, parameters:{text:'旧确认中的题干'}
+  })).error, /状态或轮次已变化/);
+  await action('collect-second', 'paper_collect');
+  await page.evaluate(() => testScanner.options.onRead({cardNumber:1, option:'B'}));
+  await page.waitForFunction(() => window.__quizWheelState.lesson.received === 1);
+  await action('seal-second', 'paper_seal');
+  fixture.failSync = true;
+  assert.match(await action('finish', 'paper_finish'), /待同步/);
+  const {sessionId} = state.localClassrooms[0];
+  const read = await paperAction(page, 'local-result', 'paper_result', {parameters:{questionNumber:2}});
+  assert.equal(read.result.paperResult.sessionId, sessionId);
+  assert.equal(read.result.paperResult.received, 1);
+  assert.deepEqual(read.result.paperResult.bars.find(bar => bar.label === 'B'), {label:'B',count:1});
+  assert.match(read.result.paperResult.sync, /待同步/);
+  assert.doesNotMatch(JSON.stringify(read.result), /私密姓名|不应出现在|cardNumber/);
+  const missing = await paperAction(page, 'unknown-result', 'paper_result', {parameters:{questionNumber:3}});
+  assert.match(missing.error, /没有第 3 题/);
+  const offline = await paperAction(page, 'offline-sync', 'paper_retry_sync', {stateKey:state.stateKey});
+  assert.match(offline.error, /学校服务暂时离线/);
+  await action('return', 'paper_return');
+  assert.equal(state.pendingClassrooms, 1);
+  assert.match(state.sync, /1 节已结束课堂待同步或核对/);
+  const saved = await paperAction(page, 'local-result-after-return', 'paper_result', {parameters:{sessionId,questionNumber:2}});
+  assert.deepEqual(saved.result.paperResult, read.result.paperResult);
+  fixture.failSync = false;
+  assert.equal(await action('retry-history-sync', 'paper_retry_sync'), '已核对本机待同步课堂。');
+  assert.equal(state.pendingClassrooms, 0);
+  assert.ok(state.actions.includes('paper_start'));
+  assert.equal(fixture.journals.length, 1);
+  assert.deepEqual(fixture.errors, []);
+});
 async function suspendReply(page,id) {
   await page.evaluate(id=>__quizReceive({type:'suspend',suspendId:id}),id);
   const reply = await page.waitForFunction(id=>window.__quizSuspendReplies?.find(item=>item.suspendId===id),id);

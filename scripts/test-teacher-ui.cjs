@@ -49,9 +49,15 @@ function fixture(url, role = 'superadmin') {
   }
 }
 
-async function open(browser, {role = 'superadmin', width = 1280, height = 850, authenticated = true, handle} = {}) {
-  const context = await browser.newContext({viewport:{width,height},reducedMotion:'reduce'});
+async function open(browser, {role = 'superadmin', width = 1280, height = 850, authenticated = true, touch = false, nativeVoice = false, handle} = {}) {
+  const context = await browser.newContext({viewport:{width,height},hasTouch:touch,reducedMotion:'reduce'});
   const page = await context.newPage(), requests = [], errors = [];
+  if (nativeVoice) await page.addInitScript(() => {
+    window.ICeClassVoiceHost = {version:1, classroomAccount:true};
+    window.chrome.webview = new EventTarget();
+    window.chrome.webview.postMessage = () => {};
+    document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('bb-native-voice-page'), {once:true});
+  });
   page.on('pageerror', e => errors.push(e.message));
   await context.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url());
@@ -70,9 +76,9 @@ async function open(browser, {role = 'superadmin', width = 1280, height = 850, a
   });
   await page.goto(origin + '/');
   if (!authenticated) { await page.locator('#loginForm:not(.hidden)').waitFor(); return {page,context,requests,errors}; }
-  await page.locator('#appShell:not(.hidden)').waitFor();
+  await page.locator('#appShell:not(.hidden)').waitFor({state:nativeVoice ? 'attached' : 'visible'});
   await page.waitForFunction(() => !!window.ICeClass?.state.user);
-  await page.locator('#readingRanking[aria-busy="false"]').waitFor();
+  await page.locator('#readingRanking[aria-busy="false"]').waitFor({state:nativeVoice ? 'attached' : 'visible'});
   return {page,context,requests,errors};
 }
 async function navigate(page, view) {
@@ -156,6 +162,37 @@ if (require.main === module) {
     await page.locator('#loginPassword').fill('fixture-password');
     await page.locator('#loginPassword').press('Enter');
   }
+  test('选中学校后直接切换，失败时恢复原学校', async t => {
+    const first = {code:'mas22',name:'马鞍山市第二十二中学'};
+    const second = {code:'maslg',name:'马鞍山理工学校'};
+    let current = first;
+    const attempts = [];
+    const {page} = await setup(t, {handle:({url,request}) => {
+      if (url.pathname === '/api/session') {
+        const session = fixture(url);
+        session.user.school = current;
+        return {json:session};
+      }
+      if (url.pathname === '/api/schools') return {json:{schools:[first,second]}};
+      if (url.pathname === '/api/schools/current') {
+        attempts.push({method:request.method(),code:request.postDataJSON().code});
+        if (attempts.length === 1) return {status:503,json:{error:'学校切换暂时不可用。'}};
+        current = second;
+        return {json:{school:current}};
+      }
+    }});
+    await navigate(page, 'classes');
+    const school = page.getByRole('combobox', {name:/切换学校/});
+    assert.equal(await page.getByRole('button', {name:'切换学校',exact:true}).count(),0);
+    await school.selectOption(second.code);
+    await page.locator('#classSchoolError').filter({hasText:'学校切换暂时不可用。'}).waitFor();
+    assert.equal(await school.inputValue(),first.code);
+    await school.selectOption(second.code);
+    await page.waitForURL(url => url.searchParams.get('school') === second.code && url.searchParams.get('view') === 'classes');
+    await school.waitFor();
+    await page.waitForFunction(code => document.getElementById('schoolSwitch').value === code,second.code);
+    assert.deepEqual(attempts,[{method:'PUT',code:second.code},{method:'PUT',code:second.code}]);
+  });
   test('登录资源中断仍可提交，重试工作台重新核对账号且不重复登录', async t => {
     let user = null;
     const {page,requests} = await setup(t, {authenticated:false, handle:({url}) => {
@@ -235,6 +272,466 @@ if (require.main === module) {
     await loaded;
     assert.equal(await page.locator('#bbLauncher').count(), 0);
     assert.equal(requests.some(call => call.path.startsWith('/api/banban/')), false);
+  });
+  test('班班桌面面板可移动、独立调整宽高和恢复大小，收起后保留草稿', async t => {
+    const {page} = await setup(t, {handle:({url,request}) => {
+      if (url.pathname === '/api/banban/conversation') return {json:{id:'thread',messages:[]}};
+      if (url.pathname === '/api/banban/conversations') return {json:request.method() === 'GET'
+        ? {conversations:[]} : {id:'new-thread',messages:[]}};
+    }});
+    const panel = page.locator('#bbPanel'), more = panel.locator('#bbMore'), input = panel.locator('#bbInput');
+    const history = panel.locator('#bbHistory'), chat = panel.locator('#bbChatPane'), corner = panel.locator('#bbResizeCorner');
+    const heightGrip = panel.getByRole('button', {name:'调整窗口高度'});
+    const close = panel.getByRole('button', {name:'收起班班'});
+    const drag = async (handle, dx, dy) => {
+      const box = await handle.boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + dx, y + dy, {steps:8});
+      await page.mouse.up();
+    };
+    await page.locator('#bbLauncher').click();
+    await panel.locator('#bbNew:enabled').waitFor({state:'attached'});
+    await more.press('Enter');
+    assert.deepEqual(await panel.locator('.bb-window-tools > button, #bbMore').evaluateAll(buttons => buttons.map(button => button.id)), ['bbMore','bbClose']);
+    assert.equal(await panel.locator('#bbOptions button:focus').getAttribute('id'), 'bbNew');
+    await page.keyboard.press('Escape');
+    assert.equal(await more.evaluate(e => e === document.activeElement), true);
+    const draft = '仍在编辑的草稿';
+    await input.fill(draft);
+    const original = await panel.boundingBox();
+    await drag(panel.locator('#bbTitle'), -90, -115);
+    const moved = await panel.boundingBox();
+    assert.deepEqual(moved, {...original,x:original.x - 90,y:original.y - 115});
+
+    await drag(heightGrip, 90, 0);
+    assert.deepEqual(await panel.boundingBox(), moved);
+    await drag(heightGrip, 90, 100);
+    assert.deepEqual(await panel.boundingBox(), {...moved,y:moved.y + 100,height:moved.height - 100});
+    await drag(heightGrip, -90, -100);
+    assert.deepEqual(await panel.boundingBox(), moved);
+
+    await more.focus();
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await heightGrip.evaluate(e => e === document.activeElement && e.matches(':focus-visible')), true);
+    await page.keyboard.press('ArrowDown');
+    assert.deepEqual(await panel.boundingBox(), {...moved,y:moved.y + 24,height:moved.height - 24});
+    await page.keyboard.press('ArrowUp');
+    assert.deepEqual(await panel.boundingBox(), moved);
+
+    const bottom = moved.y + moved.height;
+    await heightGrip.click();
+    assert.deepEqual(await panel.boundingBox(), {...moved,y:bottom - 320,height:320});
+    await heightGrip.press('Enter');
+    assert.deepEqual(await panel.boundingBox(), {...moved,y:16,height:bottom - 16});
+    await drag(heightGrip, 0, moved.y - 16);
+    assert.deepEqual(await panel.boundingBox(), moved);
+
+    await drag(panel.locator('.bb-resize-width'), -130, 30);
+    let size = await panel.boundingBox();
+    assert.deepEqual(size, {...moved,x:moved.x - 130,width:moved.width + 130});
+    await drag(corner, -170, 80);
+    size = await panel.boundingBox();
+    assert.deepEqual(size, {...moved,x:moved.x - 300,width:moved.width + 300,height:moved.height + 80});
+
+    await more.press('Enter');
+    await page.keyboard.press('Tab');
+    assert.equal(await panel.locator('#bbOptions button:focus').getAttribute('id'), 'bbHistoryToggle');
+    await page.keyboard.press('Enter');
+    await history.getByText('还没有历史对话').waitFor();
+    assert.equal(await panel.locator('#bbHistoryClose').evaluate(e => e === document.activeElement), true);
+    assert.equal(await chat.evaluate(e => e.inert), false);
+    assert.equal(await history.evaluate(e => getComputedStyle(e).position), 'static');
+    await input.focus();
+    await page.setViewportSize({width:690,height:540});
+    await page.waitForFunction(() => document.getElementById('bbChatPane').inert);
+    assert.equal(await panel.locator('#bbHistoryClose').evaluate(e => e === document.activeElement), true);
+    const clamped = await panel.boundingBox();
+    assert.ok(clamped.x >= 0 && clamped.y >= 0 && clamped.x + clamped.width <= 690 && clamped.y + clamped.height <= 540);
+    await page.keyboard.press('Escape');
+    assert.equal(await more.evaluate(e => e === document.activeElement), true);
+    assert.equal(await chat.evaluate(e => e.inert), false);
+    await page.setViewportSize({width:390,height:560});
+    assert.equal(await corner.isVisible(), false);
+    assert.equal(await heightGrip.isVisible(), false);
+    const mobile = await panel.boundingBox();
+    assert.ok(mobile.width < 390 && mobile.y + mobile.height <= 560);
+    await page.setViewportSize({width:1280,height:850});
+    assert.deepEqual(await panel.boundingBox(), size);
+
+    await more.press('Enter');
+    await panel.locator('#bbResetSize').press('Enter');
+    const restored = await panel.boundingBox();
+    assert.equal(restored.width, original.width);
+    assert.equal(restored.height, original.height);
+    assert.equal(await more.evaluate(e => e === document.activeElement), true);
+    await corner.press('ArrowRight');
+    assert.equal((await panel.boundingBox()).width, restored.width - 24);
+    await corner.press('ArrowUp');
+    assert.equal((await panel.boundingBox()).height, restored.height - 24);
+    await corner.press('Enter');
+    assert.equal((await panel.boundingBox()).width, restored.width);
+    await corner.click();
+    assert.ok((await panel.boundingBox()).height > restored.height);
+
+    const large = await panel.boundingBox();
+    await drag(corner, large.width - 40, -large.height + 25);
+    const minimum = await panel.boundingBox();
+    assert.equal(minimum.width, 360);
+    assert.equal(minimum.height, 320);
+    const composer = await panel.locator('#bbComposer').boundingBox();
+    assert.ok(composer.y >= minimum.y && composer.y + composer.height <= minimum.y + minimum.height + 1);
+    assert.equal(await input.inputValue(), draft);
+    assert.equal(await close.locator('svg use').getAttribute('href'), '#settings-i-close');
+    await close.click();
+    assert.equal(await panel.isVisible(), false);
+    const launcher = page.locator('#bbLauncher');
+    assert.equal(await launcher.evaluate(e => e === document.activeElement), true);
+    await launcher.click();
+    assert.deepEqual(await panel.boundingBox(), minimum);
+    assert.equal(await input.inputValue(), draft);
+    await more.press('Enter');
+    await panel.locator('#bbNew').press('Enter');
+    await page.waitForFunction(() => document.activeElement.id === 'bbInput' && !document.activeElement.value);
+  });
+
+  test('触屏横屏和窄屏自适应，查看依据整行可点击和用键盘切换', async t => {
+    const scope = {start:'2026-12-02',end:'2026-12-02'};
+    const {page} = await setup(t, {width:850,height:400,touch:true,handle:({url}) => {
+      if (url.pathname === '/api/banban/conversation') return {json:{id:'thread',scope,messages:[
+        {role:'user',content:'今天晨读怎么样？'},
+        {role:'assistant',content:'有两条晨读记录。',mode:'local',cards:[{topic:'reading',title:'晨读记录',scope,
+          metrics:[{label:'晨读次数',unit:'times',value:2}],generatedAt:Date.parse(scope.start)}]}
+      ]}};
+    }});
+    assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse) and (hover: none)').matches), true);
+    await page.locator('#bbLauncher').tap();
+    const panel = page.locator('#bbPanel'), summary = panel.locator('.bb-evidence-toggle');
+    const details = panel.locator('.bb-results'), result = details.getByRole('region', {name:'晨读记录数据来源'});
+    for (const [width,height] of [[850,400],[320,560]]) {
+      await page.setViewportSize({width,height});
+      assert.equal(await panel.locator('#bbResizeCorner').isVisible(), false);
+      assert.equal(await panel.locator('#bbResizeHeight').isVisible(), false);
+      await panel.locator('#bbMore').tap();
+      assert.equal(await panel.locator('#bbResetSize').isVisible(), false);
+      assert.equal(await panel.locator('#bbHistoryToggle').isVisible(), true);
+      await panel.locator('#bbMore').tap();
+      const rect = await panel.boundingBox(), composer = await panel.locator('#bbComposer').boundingBox();
+      assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && composer.y + composer.height <= height);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    }
+    await summary.scrollIntoViewIfNeeded();
+    const body = await panel.locator('.bb-message-body').boundingBox(), box = await summary.boundingBox();
+    const mid = box.y + box.height / 2;
+    await page.touchscreen.tap(body.x + body.width - 12, mid);
+    await result.waitFor();
+    await summary.press('Space');
+    assert.equal(await details.getAttribute('open'), null);
+    await summary.press('Enter');
+    await result.waitFor();
+    await summary.scrollIntoViewIfNeeded();
+    const openBox = await summary.boundingBox();
+    await page.touchscreen.tap(openBox.x + 12, openBox.y + openBox.height / 2);
+    assert.equal(await details.getAttribute('open'), null);
+  });
+
+  test('原生语音宿主继续使用整窗布局和原有语音入口', async t => {
+    const personal = {configured:true,enabled:true,baseUrl:'https://api.deepseek.com',model:'deepseek-flash'};
+    const {page} = await setup(t, {role:'teacher',width:900,height:640,nativeVoice:true,handle:({url}) => {
+      if (url.pathname === '/api/banban/conversation') return {json:{id:'thread',messages:[]}};
+      if (url.pathname === '/api/banban/connection') return {json:{...personal,source:'personal',personal}};
+    }});
+    const panel = page.locator('#bbPanel');
+    await panel.waitFor();
+    assert.equal(await panel.locator('.bb-resize, #bbResetSize').count(), 0);
+    assert.equal(await panel.getByRole('button',{name:'开启语音对话'}).isVisible(), true);
+    for (const [width,height] of [[900,640],[560,480]]) {
+      await page.setViewportSize({width,height});
+      const documentWidth = await page.evaluate(() => document.documentElement.offsetWidth);
+      assert.deepEqual(await panel.boundingBox(), {x:0,y:0,width:documentWidth,height});
+    }
+    await panel.getByRole('button', {name:'班班更多选项'}).press('Enter');
+    await panel.getByRole('button', {name:'连接设置',exact:true}).press('Enter');
+    const settings = panel.locator('#bbSettings');
+    const title = panel.getByRole('heading', {name:'连接设置',exact:true});
+    const back = panel.getByRole('button', {name:'返回对话',exact:true});
+    const provider = settings.getByLabel('AI 服务商'), model = settings.getByLabel('模型 ID');
+    await provider.waitFor();
+    assert.equal(await panel.locator('#bbManageSchool').isVisible(), false);
+    assert.equal(await title.evaluate(el => el.closest('.bb-header')?.id), 'bbDragHandle');
+    assert.equal((await provider.boundingBox()).y, (await model.boundingBox()).y);
+    await page.setViewportSize({width:320,height:480});
+    assert.ok((await provider.boundingBox()).y < (await model.boundingBox()).y);
+    await back.press('Enter');
+    assert.equal(await panel.getByRole('button',{name:'开启语音对话'}).isVisible(), true);
+  });
+
+  test('班班连接设置按面板宽度排版，支持键盘切换、校验和保存测试', async t => {
+    const school = {configured:true,enabled:false,baseUrl:'https://school.example.test/v1',model:'school-fixture'};
+    let personal = {configured:true,enabled:true,baseUrl:'https://api.deepseek.com',model:'deepseek-flash'};
+    let finishSchoolRead;
+    const schoolRead = new Promise(resolve => { finishSchoolRead = resolve; });
+    const saves = [], tests = [];
+    const {page} = await setup(t, {handle:({url,request}) => {
+      if (url.pathname === '/api/banban/conversation') return {json:{id:'settings-thread',messages:[]}};
+      if (url.pathname === '/api/banban/settings') return schoolRead.then(() => ({json:school}));
+      if (url.pathname === '/api/banban/connection/test') {
+        tests.push(request.method());
+        return {json:{ok:true}};
+      }
+      if (url.pathname !== '/api/banban/connection') return;
+      if (request.method() === 'PUT') {
+        const change = request.postDataJSON();
+        saves.push(change);
+        personal = {configured:true,enabled:change.enabled,baseUrl:change.baseUrl,model:change.model};
+      }
+      return {json:{...personal,source:'personal',personal,school}};
+    }});
+    await page.locator('#bbLauncher').click();
+    const panel = page.locator('#bbPanel'), settings = panel.locator('#bbSettings');
+    const header = panel.locator('#bbSettingsHeading');
+    const back = header.getByRole('button', {name:'返回对话',exact:true});
+    const backToAccount = header.getByRole('button', {name:'返回个人设置',exact:true});
+    const manageSchool = settings.getByRole('button', {name:'管理学校服务'});
+    const title = header.locator('#bbSettingsTitle');
+    const provider = settings.getByLabel('AI 服务商'), model = settings.getByLabel('模型 ID');
+    const key = settings.getByLabel('API 密钥'), save = settings.getByRole('button', {name:'保存并测试'});
+    const providerGuide = settings.getByRole('link', {name:/服务商配置说明/});
+    const analysisSwitch = settings.getByRole('switch', {name:'启用智能分析'});
+    const status = settings.locator('#bbSettingsStatus'), badge = header.locator('#bbConnectionBadge');
+    const body = settings.locator('#bbSettingsBody'), footer = settings.locator('.bb-settings-footer');
+    const more = panel.locator('#bbMore'), draft = '返回后继续编辑的草稿';
+    await panel.locator('#bbInput').fill(draft);
+    const conversationWindow = await panel.boundingBox();
+    await more.press('Enter');
+    await panel.locator('#bbSettingsOpen').press('Enter');
+    await badge.getByText('已配置', {exact:true}).waitFor();
+    assert.equal(await back.evaluate(el => el === document.activeElement), true);
+    assert.equal(await panel.locator('#bbModeNote').isVisible(), false);
+    assert.equal(await more.isVisible(), false);
+    assert.equal(await title.textContent(), '连接设置');
+    const settingsWindow = await panel.boundingBox();
+    assert.ok(settingsWindow.height < conversationWindow.height);
+    assert.equal(settingsWindow.y + settingsWindow.height, conversationWindow.y + conversationWindow.height);
+    assert.equal(await save.isDisabled(), true);
+    assert.equal((await provider.boundingBox()).y, (await model.boundingBox()).y);
+    assert.equal((await provider.boundingBox()).height, (await model.boundingBox()).height);
+    assert.equal(await header.getByRole('button').count(), 1);
+    assert.equal(await back.textContent(), '');
+    assert.equal(await manageSchool.textContent(), '');
+    assert.equal((await manageSchool.boundingBox()).height, 44);
+    assert.equal(await settings.getByText('仅数据速览', {exact:true}).isVisible(), false);
+    assert.equal(await providerGuide.isVisible(), true);
+
+    await page.keyboard.press('Tab');
+    assert.equal(await panel.locator('#bbClose').evaluate(el => el === document.activeElement), true);
+    await page.keyboard.press('Tab');
+    const personalRadio = settings.getByRole('radio', {name:'自行配置'});
+    assert.equal(await personalRadio.evaluate(el => el === document.activeElement), true);
+    assert.equal(await personalRadio.evaluate(el => getComputedStyle(el.parentElement).outlineStyle), 'solid');
+    assert.equal(await personalRadio.evaluate(el => getComputedStyle(el.parentElement.querySelector('.bb-choice-check')).visibility), 'visible');
+    await page.keyboard.press('ArrowLeft');
+    await settings.getByText('学校智能分析已关闭').waitFor();
+    assert.equal(await provider.isVisible(), false);
+    assert.equal(await providerGuide.isVisible(), false);
+    assert.equal(await manageSchool.isDisabled(), true);
+    assert.equal(await badge.textContent(), '待保存');
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await provider.inputValue(), 'deepseek');
+    assert.equal(await save.isDisabled(), true);
+    await page.keyboard.press('Tab');
+    assert.equal(await manageSchool.evaluate(el => el === document.activeElement), true);
+
+    await page.setViewportSize({width:320,height:560});
+    assert.ok((await provider.boundingBox()).y < (await model.boundingBox()).y);
+    assert.equal(await body.evaluate(el => el.scrollWidth === el.clientWidth), true);
+    assert.equal(await settings.locator('.bb-connection-choice > span').evaluateAll(labels => labels.every(
+      label => label.getBoundingClientRect().height <= parseFloat(getComputedStyle(label).lineHeight) + 1
+    )), true);
+    const pinned = await footer.boundingBox();
+    await provider.selectOption('qwen');
+    assert.equal(await model.inputValue(), 'qwen-plus');
+    assert.equal(await settings.locator('#bbKeyState').textContent(), '需重新填写');
+    await save.click();
+    assert.match(await status.textContent(), /请重新填写对应的 API Key/);
+    assert.equal(await key.getAttribute('aria-invalid'), 'true');
+    assert.equal(await key.evaluate(el => el === document.activeElement), true);
+    const keyBox = await key.boundingBox();
+    assert.ok(keyBox.y >= (await body.boundingBox()).y && keyBox.y + keyBox.height <= (await footer.boundingBox()).y);
+    assert.equal(saves.length, 0);
+
+    await key.fill('fixture-only');
+    assert.deepEqual(await footer.boundingBox(), pinned);
+    await save.click();
+    await settings.getByText('设置已保存，连接测试通过。').waitFor();
+    assert.deepEqual(saves, [{source:'personal',enabled:true,baseUrl:'https://dashscope.aliyuncs.com/compatible-mode/v1',model:'qwen-plus',apiKey:'fixture-only'}]);
+    assert.deepEqual(tests, ['POST']);
+    assert.equal(await key.inputValue(), '');
+    const privacy = settings.locator('summary').filter({hasText:'数据与隐私'});
+    await privacy.press('Enter');
+    assert.equal(await privacy.evaluate(el => el.parentElement.open), true);
+    await privacy.press('Enter');
+
+    await manageSchool.press('Enter');
+    await header.getByRole('heading', {name:'学校服务设置'}).waitFor();
+    await badge.getByText('读取中…', {exact:true}).waitFor();
+    assert.equal(await provider.isVisible(), false, 'Loading does not show the previous page’s values');
+    finishSchoolRead();
+    await badge.getByText('已关闭', {exact:true}).waitFor();
+    assert.equal(await title.evaluate(el => el === document.activeElement), true);
+    assert.equal(await settings.getByRole('group', {name:'连接方式'}).isVisible(), false);
+    assert.equal(await settings.locator('#bbManageSchool').isVisible(), false);
+    assert.equal(await model.inputValue(), 'school-fixture');
+    assert.equal(await analysisSwitch.isChecked(), false);
+    assert.equal(await body.evaluate(el => el.scrollTop), 0);
+    assert.ok((await provider.boundingBox()).y < (await model.boundingBox()).y);
+    await page.setViewportSize({width:1280,height:850});
+    assert.equal((await provider.boundingBox()).y, (await model.boundingBox()).y);
+    await backToAccount.press('Enter');
+    await badge.getByText('已配置', {exact:true}).waitFor();
+    assert.equal(await title.textContent(), '连接设置');
+    assert.equal(await manageSchool.evaluate(el => el === document.activeElement), true);
+    await manageSchool.press('Enter');
+    await badge.getByText('已关闭', {exact:true}).waitFor();
+    await page.emulateMedia({forcedColors:'active'});
+    const switchColors = () => analysisSwitch.evaluate(el => ({
+      track: getComputedStyle(el).backgroundColor, thumb: getComputedStyle(el, '::after').backgroundColor
+    }));
+    const off = await switchColors();
+    await analysisSwitch.press('Space');
+    const on = await switchColors();
+    assert.notEqual(off.track, off.thumb);
+    assert.notEqual(on.track, on.thumb);
+    await page.emulateMedia({forcedColors:'none'});
+    await backToAccount.press('Enter');
+    const discard = page.getByRole('dialog', {name:'放弃修改？'});
+    await discard.getByRole('button', {name:'继续编辑'}).press('Enter');
+    await discard.waitFor({state:'hidden'});
+    assert.equal(await analysisSwitch.isChecked(), true);
+    await backToAccount.press('Enter');
+    await discard.getByRole('button', {name:'放弃修改',exact:true}).press('Enter');
+    await badge.getByText('已配置', {exact:true}).waitFor();
+    await panel.locator('#bbResizeCorner').press('ArrowDown');
+    const resizedHeight = (await panel.boundingBox()).height;
+    assert.ok(resizedHeight > settingsWindow.height);
+    await back.press('Enter');
+    assert.equal(await settings.isVisible(), false);
+    assert.equal((await panel.boundingBox()).height, resizedHeight);
+    assert.equal(await panel.locator('#bbInput').inputValue(), draft);
+    assert.equal(await panel.locator('#bbModeNote').isVisible(), true);
+    assert.equal(await more.evaluate(el => el === document.activeElement), true);
+  });
+
+  for (const width of [320, 1280]) test(`班班语音和 AI 校正只回填草稿，录音提示留在输入框内（${width}px）`, async t => {
+    const sent = [], corrected = [];
+    let completeCorrection, signalCorrection;
+    const correctionStarted = new Promise(resolve => { signalCorrection = resolve; });
+    const {page} = await setup(t, {width, height:640, handle:async ({url,request}) => {
+      if (url.pathname === '/api/banban/conversation') return {json:{id:'thread',messages:[]}};
+      if (url.pathname === '/api/banban/draft/correct') {
+        const text = request.postDataJSON().text;
+        corrected.push(text);
+        if (corrected.length === 2) return new Promise(resolve => {
+          completeCorrection = resolve;
+          signalCorrection();
+        });
+        if (corrected.length === 3) return {status:502,json:{error:'校正暂时不可用，请重试。'}};
+        return {json:{text:corrected.length === 1 ? '打开教室来音' : text}};
+      }
+      if (url.pathname === '/api/banban/chat/stream') {
+        sent.push(request.postDataJSON());
+        return {contentType:'application/x-ndjson',body: JSON.stringify({type:'done',conversationId:'thread',
+          message:{content:'已收到。',mode:'local',cards:[]}}) + '\n'};
+      }
+    }});
+    // Playwright's HTTP routing does not intercept a worklet's module fetch.
+    await page.evaluate(source => {
+      const addModule = AudioWorklet.prototype.addModule;
+      AudioWorklet.prototype.addModule = async function () {
+        const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+        try { await addModule.call(this, url); }
+        finally { URL.revokeObjectURL(url); }
+      };
+    }, fs.readFileSync(path.join(root, 'banban-pcm-worklet.js'), 'utf8'));
+    let finishTranscription = false;
+    await page.routeWebSocket('**/ws/banban-voice', socket => {
+      let captured = false;
+      socket.onMessage(message => {
+        if (message === 'fixture') socket.send(JSON.stringify({type:'ready'}));
+        else if (!captured && finishTranscription && Buffer.isBuffer(message)) {
+          captured = true;
+          socket.send(JSON.stringify({type:'partial',text:'打开教室'}));
+          socket.send(JSON.stringify({type:'final',text:'打开教室来英'}));
+        }
+      });
+    });
+    await page.getByRole('button',{name:'打开班班'}).click();
+    const input = page.locator('#bbInput'), send = page.locator('#bbSend'), status = page.locator('#bbDraftStatus');
+    const composer = page.locator('#bbComposer'), frame = composer.locator('.bb-input-box');
+    const correct = page.getByRole('button',{name:'AI 校正草稿',exact:true});
+    const mic = page.locator('.bb-web-voice-button');
+    await page.waitForFunction(() => document.querySelector('#bbHeaderStatus').textContent === '新对话');
+    assert.equal(await correct.isEnabled(), false);
+    assert.equal((await correct.textContent()).trim(), '');
+    assert.equal(await correct.locator('svg[aria-hidden="true"]').isVisible(), true);
+    assert.equal(await composer.locator(':scope > *').count(), 1);
+    const idleHeight = (await composer.boundingBox()).height;
+    await mic.press('Enter');
+    await mic.and(page.locator('[data-state="listening"]')).waitFor({timeout:8000});
+    assert.equal(await input.getAttribute('placeholder'), '正在听…');
+    assert.equal((await composer.boundingBox()).height, idleHeight);
+    finishTranscription = true;
+    await status.filter({hasText:'转写完成'}).waitFor({state:'attached',timeout:8000});
+    assert.equal(await input.inputValue(), '打开教室来英');
+    assert.equal(await input.isEditable(), true);
+    assert.equal(sent.length, 0);
+    const inputBox = await input.boundingBox(), correctBox = await correct.boundingBox(), sendBox = await send.boundingBox();
+    if (width === 320) assert.ok(correctBox.y >= inputBox.y + inputBox.height && correctBox.y === sendBox.y);
+    assert.ok(correctBox.height >= 44 && sendBox.x + sendBox.width <= width);
+    assert.ok((await status.boundingBox()).height <= 1);
+
+    await correct.press('Enter');
+    await status.filter({hasText:'校正完成'}).waitFor({state:'attached'});
+    assert.deepEqual(corrected, ['打开教室来英']);
+    assert.equal(await input.inputValue(), '打开教室来音');
+    assert.ok((await status.boundingBox()).height <= 1);
+    await input.press('End');
+    await input.press('Enter');
+    assert.equal(await input.inputValue(), '打开教室来音\n');
+    await page.locator('#bbComposer').evaluate(form => form.requestSubmit());
+    assert.equal(sent.length, 0);
+    await send.press('Enter');
+    await page.getByText('已收到。',{exact:true}).waitFor();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].message, '打开教室来音');
+    assert.equal(sent[0].voice.mode, 'voice');
+
+    await input.fill('下一条草稿');
+    await correct.click();
+    await status.filter({hasText:'正在校正'}).waitFor({state:'attached'});
+    assert.ok((await status.boundingBox()).height <= 1);
+    await correctionStarted;
+    const pendingResponse = page.waitForResponse(response => response.url().endsWith('/api/banban/draft/correct'));
+    await input.fill('刚刚编辑的正文');
+    completeCorrection({json:{text:'迟到的结果'}});
+    await pendingResponse;
+    await correct.click();
+    await frame.locator('#bbDraftStatus').filter({hasText:'校正暂时不可用'}).waitFor();
+    assert.ok((await status.boundingBox()).height > 1);
+    assert.equal(await input.inputValue(), '刚刚编辑的正文');
+    assert.equal(sent.length, 1);
+
+    const unchanged = '等差数列的前 n 项和呢？';
+    await input.fill(unchanged);
+    await correct.press('Enter');
+    await page.locator('#bbCorrect[aria-disabled="false"]').waitFor();
+    assert.equal(corrected.at(-1), unchanged);
+    assert.equal(await status.textContent(), '');
+    assert.equal(await input.inputValue(), unchanged);
+    assert.equal(sent.length, 1);
+
+    await input.fill('字'.repeat(1600));
+    await frame.getByText('1600 / 2000',{exact:true}).waitFor();
   });
   for (const [width,height] of [[1280,850],[390,740],[320,560]]) {
     test(`Login role switching holds the form in place at ${width} × ${height}`, async t => {

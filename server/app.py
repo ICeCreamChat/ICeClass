@@ -34,6 +34,7 @@ from management import install_management, check_school_code, record_computer_in
 from banban import install_banban
 from banban_math_reviews import install_math_reviews
 from banban_history import HISTORY_KEY as BANBAN_HISTORY_KEY
+from banban_web_asr import VOICE_SOCKET_PATH, WebVoiceRecognition, web_voice_origin
 from desktop_release import install_desktop_updates
 from update_payloads import install_update_payloads, install_desktop_update_activity
 from client_downloads import install_client_downloads
@@ -1835,8 +1836,10 @@ async def static_file(request: web.Request) -> web.Response:
         return web.FileResponse(target, headers=headers)
     response = web.Response(body=body, content_type=content_type)
     response.headers.update(SECURITY_HEADERS)
+    origin = web_voice_origin(request) if relative == 'index.html' else None
+    worklet = f' {origin}/banban-pcm-worklet.js' if origin else ''
     response.headers["Content-Security-Policy"] = (
-        f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' data: blob:; "
+        f"default-src 'self'; script-src 'nonce-{nonce}'{worklet}; style-src 'nonce-{nonce}'; img-src 'self' data: blob:; "
         "media-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     )
     if relative == "ideas/index.html":
@@ -1957,13 +1960,15 @@ async def close_device_sockets(app: web.Application) -> None:
 
 
 def create_app(database_path: Path | None = None, receiver_release_root: Path | None = None, desktop_release_root: Path | None = None) -> web.Application:
+    web_voice = WebVoiceRecognition(sys.modules[__name__])
+
     def build(path, code, platform):
-        return _create_school_app(path, receiver_release_root, desktop_release_root, code, platform, build)
+        return _create_school_app(path, receiver_release_root, desktop_release_root, code, platform, build, web_voice)
 
     return build(database_path or DATABASE_PATH, DEFAULT_SCHOOL, None)
 
 
-def _create_school_app(resolved_database, receiver_release_root, desktop_release_root, code, platform, build):
+def _create_school_app(resolved_database, receiver_release_root, desktop_release_root, code, platform, build, web_voice):
     audio_root = resolved_database.parent / "audio"
     app = web.Application(middlewares=[error_and_security_middleware], client_max_size=9 * 1024 * 1024)
     app[STORE_KEY] = Store(resolved_database, code)
@@ -2013,6 +2018,7 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     app.router.add_get("/api/history/export", export_history)
     app.router.add_delete("/api/history/{message_id}", delete_history)
     app.router.add_get("/ws/device", device_socket)
+    app.router.add_get(VOICE_SOCKET_PATH, web_voice.listen, allow_head=False)
     install_reading(app, app[STORE_KEY], app[ROOMS_KEY], user=require_user, admin=require_admin,
                     authenticate=authenticate_device, access=can_access_class, reply=json_response,
                     clock=lambda: now_ms(), digest=sha256, class_sort=class_sort_key)
@@ -2028,7 +2034,10 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     card_quiz = install_card_quiz(app, sys.modules[__name__], banban)
     install_student_accounts(app, sys.modules[__name__], card_quiz, banban)
     install_acknowledgements(app, sys.modules[__name__])
+    app[PLATFORM_KEY].register_routes(app)
     if platform is None:
+        app.on_startup.append(web_voice.start)
+        app.on_shutdown.append(web_voice.shutdown)
         app[PLATFORM_KEY].install()
     app.router.add_get("/{path:.*}", static_file)
     app.on_startup.append(on_startup)

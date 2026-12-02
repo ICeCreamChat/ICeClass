@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -68,7 +70,7 @@ public sealed partial class App : Application
         }
         InitializeClientDiagnostics();
         _speech = new SpeechService();
-        _receiver = new CloudReceiverService(_speech);
+        _receiver = new CloudReceiverService(_speech, new ClassroomAgentService(paperOperation: OperatePaperAsync));
         ReceiverConfig.TryLoad(out var workshopBinding);
         var workshopPreview = workshopBinding is not null && ReceiverConfig.IsPreview(workshopBinding);
         _workshop = new ClassroomWorkshopService(workshopPreview ? Path.Combine(AppContext.BaseDirectory, "Plugins") : null,
@@ -368,6 +370,23 @@ public sealed partial class App : Application
         if (config is null && !ReceiverConfig.TryLoad(out config)) { ShowEnrollment(); return false; }
         if (_banbanVoiceWindow is null || !_banbanVoiceWindow.Matches(config)) StartBanbanVoice(config, true);
         return _banbanVoiceWindow?.TryOpenClassroom() == true;
+    }
+
+    private async Task<JsonObject> OperatePaperAsync(ReceiverConfig binding, string id, JsonElement args, CancellationToken token)
+    {
+        return await Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            token.ThrowIfCancellationRequested();
+            var voice = _banbanVoiceWindow;
+            if (voice is null || !voice.Matches(binding))
+                throw new InvalidOperationException("班班尚未关联到这台白板，请先核对当前课堂绑定。");
+            var host = voice.ClassroomHost;
+            var needsWindow = args.GetProperty("action").GetString() is not ("paper_status" or "paper_result");
+            if ((host is null || needsWindow && !host.IsVisible) && !voice.TryOpenClassroom())
+                throw new InvalidOperationException("白板暂时无法打开纸卡课堂，请检查班班圆环。");
+            return await (voice.ClassroomHost ?? throw new InvalidOperationException("纸卡课堂尚未打开。"))
+                .RunPaperActionAsync(id, args, () => voice.ClassroomSetupSelection, token);
+        });
     }
 
     private async void ShowCreativeIdeas(string view)

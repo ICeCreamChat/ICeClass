@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS device_telemetry(device_id TEXT PRIMARY KEY REFERENCE
 """
 
 
+def valid_volume(value):
+    return type(value) is int and 0 <= value <= 100
+
+
 def local_day(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp / 1000, SHANGHAI).date().isoformat()
 
@@ -395,7 +399,8 @@ class ReadingFeature:
             row["capabilities"] = json.loads(row["capabilities"] or "[]")
         return self.reply({"devices": rows})
 
-    @teacher_manual('旧教室控制接口按班级广播并保存音量，不提供设备执行回执；调整音量和打开晨读使用单设备确认回执的电脑操作。')
+    @teacher_action('classroom.volume.save', '设置班级目标音量', target='class', fields='volume',
+                    impact='保存当前班级的播放音量，并发给在线白板。离线白板上线后应用。')
     async def command(self, request):
         user = self.user(request)
         if isinstance(user, web.Response):
@@ -414,7 +419,7 @@ class ReadingFeature:
         payload = {"type": "device_command", "commandId": str(uuid.uuid4()), "action": body["action"]}
         if body["action"] == "set_volume":
             value = body.get("volume")
-            if type(value) is not int or not 0 <= value <= 100:
+            if not valid_volume(value):
                 return self.reply({"error": "播放音量需要在 0 至 100 之间。"}, 400)
             payload["volume"] = value
             self.db.run("""INSERT INTO classroom_controls VALUES(?,?,?,?) ON CONFLICT(class_id)
@@ -429,10 +434,10 @@ class ReadingFeature:
 
     def telemetry(self, device_id, message):
         volume = message.get("outputVolume")
-        volume = volume if type(volume) is int and 0 <= volume <= 100 else None
+        volume = volume if valid_volume(volume) else None
         if message.get("type") == "device_status":
             capabilities = message.get("capabilities", [])
-            capabilities = [v for v in capabilities if isinstance(v, str) and v in {"reading", "volume", "agent_control_v1"}] if isinstance(capabilities, list) else []
+            capabilities = [v for v in capabilities if isinstance(v, str) and v in {"reading", "volume", "agent_control_v1", "paper_classroom_v1"}] if isinstance(capabilities, list) else []
             self.db.run("""INSERT INTO device_telemetry(device_id,volume,receiver_version,capabilities,reported_at) VALUES(?,?,?,?,?)
                 ON CONFLICT(device_id) DO UPDATE SET volume=excluded.volume,receiver_version=excluded.receiver_version,capabilities=excluded.capabilities,reported_at=excluded.reported_at""",
                 (device_id, volume, str(message.get("version", ""))[:30], json.dumps(capabilities), self.clock()))

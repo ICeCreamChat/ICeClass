@@ -393,6 +393,28 @@
     const classId=classes.some(c=>c.id===cid)?cid:classes[0]?.id||'';
     await work(()=>fetchTab({classId}));
   }
+  async function openIssuance(classId, readIssuance) {
+    const state = app().state, uid = state.user?.id;
+    if (!uid || state.sessionExpired || !state.classes.some(item => item.id === classId))
+      throw new Error('此班级已不在当前账号的管理范围内。');
+    if (owner !== uid) { destroy(); owner = uid; }
+    if (!await canLeave('打开发放表')) return false;
+    return work(async () => {
+      await fetchTab({classId, nextTab:'cards', replace:true});
+      const current = () => owner === uid && state.user?.id === uid && !state.sessionExpired && cid === classId &&
+        !document.getElementById('view-card-quiz').classList.contains('hidden');
+      if (!current() || !accounts?.canEdit) throw new Error('请先确认此班级的学生账号管理权限。');
+      const data = await readIssuance();
+      if (!current()) throw new Error('工作台已切换，请重新打开发放表。');
+      const versions = accountVersions();
+      if (data?.classId !== classId || Object.keys(versions).some(key => data[key] !== versions[key]) ||
+          !Array.isArray(data.credentials) || !data.credentials.length ||
+          data.credentials.some(item => item.classId !== classId || !/^[0-9]{6}$/.test(item.password)))
+        throw new Error('发放资料与当前班级账号不一致，请重新核对。');
+      credentials = data.credentials;
+      notify('发放表已就绪，可以打印本次纸卡或下载发放表。');
+    }, true);
+  }
   function editQuestion(value,kind='question',sourceImageId=null) {editor={kind,value:clone(value),sourceImageId};changed=false;conflict=false;render();root.querySelector('textarea')?.focus();}
   function syncEditor() {
     if(!editor?.value)return;
@@ -644,5 +666,5 @@
     if(cid && !app().state.classes.some(c=>c.id===cid))destroy();
     if(!document.getElementById('view-card-quiz')?.classList.contains('hidden')&&!busy)void load();
   });
-  window.ICeClassCardQuiz={load,canLeave,destroy};
+  window.ICeClassCardQuiz={load,canLeave,destroy,openIssuance};
 })();

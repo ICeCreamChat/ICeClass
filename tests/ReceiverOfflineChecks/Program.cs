@@ -44,6 +44,7 @@ if (args is ["--card-quiz-school-test"])
     return;
 }
 if (args is ["--card-quiz-wheel-checks", var wheelOutput]) { CardQuizWheelChecks.Run(wheelOutput); return; }
+if (args is ["--card-quiz-agent-checks", var paperAgentOutput]) { CardQuizWheelChecks.Run(paperAgentOutput, agentOnly: true); return; }
 if (args is ["--card-quiz-video-cadence", var cadenceOutput, var cadenceVideo])
 { CardQuizWheelChecks.Run(cadenceOutput,cadenceVideo,videoCadence:true); return; }
 if (args is ["--card-quiz-wheel-checks", var videoOutput, var twoCardVideo]) { CardQuizWheelChecks.Run(videoOutput, twoCardVideo); return; }

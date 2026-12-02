@@ -35,6 +35,7 @@
   --teacher-sticky: #edf7fff0;
   --teacher-overlay: #eef8ffd9;
   --teacher-banban-surface: #edf7ff;
+  --teacher-banban-canvas: #f7fbfe;
   --teacher-inset: 24px;
   --teacher-nav-width: 222px;
   font-family: var(--font-ui);
@@ -113,7 +114,7 @@
 .teacher-liquid .view-head p { font-size: 15px; max-width: 70ch; }
 
 /* Common controls also cover dynamic editors, operation cards and deep dialogs. */
-.teacher-liquid :is(.btn, .bb-send, .bb-tool, .bb-prompt, .bb-followup) {
+.teacher-liquid :is(.btn, .bb-send, .bb-tool) {
   min-height: 44px;
   padding: 10px 18px;
   border: 1px solid var(--teacher-control-line);
@@ -126,8 +127,8 @@
   box-shadow: var(--teacher-control-shadow);
   transition: background-color .16s, box-shadow .16s, color .16s;
 }
-.teacher-liquid :is(.btn, .bb-send, .bb-tool, .bb-prompt, .bb-followup):hover:not(:disabled) { color: #174e79; background: var(--teacher-control-hover); border-color: #7fa4c0; }
-.teacher-liquid :is(.btn, .bb-send, .bb-tool, .bb-prompt, .bb-followup):active:not(:disabled) { transform: none; box-shadow: inset 0 2px 5px #28577522; }
+.teacher-liquid :is(.btn, .bb-send, .bb-tool):hover:not(:disabled) { color: #174e79; background: var(--teacher-control-hover); border-color: #7fa4c0; }
+.teacher-liquid :is(.btn, .bb-send, .bb-tool):active:not(:disabled) { transform: none; box-shadow: inset 0 2px 5px #28577522; }
 .teacher-liquid :is(.btn.primary, .btn.send, .bb-send) { color: #ffffff; border-color: #005dbf; background: var(--teacher-primary); box-shadow: inset 0 1px #ffffff47, 0 3px 7px #075ba91c; }
 .teacher-liquid :is(.btn.primary, .btn.send, .bb-send):hover:not(:disabled) { color: #ffffff; background: var(--teacher-primary-hover); border-color: #0056ae; }
 .teacher-liquid :is(.btn.danger, .bb-danger) { color: var(--red); border-color: #e2b9b4; background: #fff6f4; }
@@ -157,6 +158,9 @@
   .teacher-liquid .bb-settings #bbProvider:not([multiple]):not([size]):not([hidden]) { display: inline-flex; align-items: center; gap: 12px; }
   .teacher-liquid select::picker(select) { margin-block: 7px; padding: 7px; max-height: min(400px, 65dvh); border: 1px solid #ffffffd9; border-radius: 16px; color: var(--text); background: linear-gradient(125deg, #f5fcffe8, #dcefffd4); box-shadow: 0 15px 38px #193c592c, inset 0 1px #fff; backdrop-filter: none; }
   .teacher-liquid select::picker-icon { color: var(--muted); margin-left: auto; }
+  .teacher-liquid .school-select selectedcontent { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .teacher-liquid .school-select::picker-icon { flex-shrink: 0; }
+  .teacher-liquid select:where(.school-select)::picker(select) { inline-size: anchor-size(self-inline); background: #edf7ff; }
   .teacher-liquid select option { min-height: 40px; padding: 9px 12px; border-radius: 9px; font-size: 15px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; white-space: normal; }
   .teacher-liquid select option:checked { background: var(--blue-soft); color: var(--blue-text); font-weight: 600; box-shadow: inset 0 0 0 1px #a9d6f8b3; }
   .teacher-liquid select option:hover, .teacher-liquid select option:focus { background: var(--teacher-control); outline: 1px solid #a9d6f8b3; outline-offset: -1px; box-shadow: var(--focus-shadow), inset 0 1px #ffffffed; }
@@ -302,7 +306,35 @@
 .teacher-liquid .dialog-actions { padding: 16px 24px; gap: 10px; background: var(--teacher-table-head); border-color: var(--line); flex-wrap: wrap; }
 .teacher-liquid .dialog-body > :last-child { margin-bottom: 0; }
 .teacher-liquid :is(#islandTabContent, .island-dialog) :is(input:not([type=checkbox]):not([type=radio]):not([type=range]), select, textarea) { font-size: 16px; }
-.teacher-liquid :is(.toast, .calendar-tooltip) { background: #eaf7fff2; color: #1d527b; border: 1px solid #ffffffde; border-radius: 17px; box-shadow: 0 12px 30px #193c5933; font-size: 15px; }
+.teacher-liquid .calendar-tooltip { background: #eaf7fff2; color: #1d527b; border: 1px solid #ffffffde; border-radius: 17px; box-shadow: 0 12px 30px #193c5933; font-size: 15px; }
+.teacher-liquid .toast-region {
+  --toast-right: max(16px, env(safe-area-inset-right));
+  right: var(--toast-right);
+  bottom: max(18px, env(safe-area-inset-bottom));
+  width: min(20rem, calc(100% - var(--toast-right) - max(16px, env(safe-area-inset-left))));
+  justify-items: end;
+  pointer-events: none;
+}
+.teacher-liquid:has(#bbLauncher:not([hidden])) .toast-region { --toast-right: max(152px, env(safe-area-inset-right)); }
+.teacher-liquid .toast {
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--teacher-sticky);
+  background-color: rgb(from var(--teacher-sticky) r g b / 1);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: .875rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+@media (max-width: 600px) {
+  .teacher-liquid:has(#bbLauncher:not([hidden])) .toast-region {
+    --toast-right: max(12px, env(safe-area-inset-right));
+    bottom: calc(max(12px, env(safe-area-inset-bottom)) + 146px);
+  }
+}
 
 /* Creative reviews, roster editors and acknowledgement maintenance. */
 .teacher-liquid .users-panel { border-radius: 16px; }
@@ -344,39 +376,51 @@
 .teacher-liquid :is(.client-diagnostic-detail pre, .client-diagnostic-detail textarea) { background: #f6fcff66; border: 1px solid #90b9d252; color: var(--text); border-radius: 16px; }
 
 /* Banban: launcher, conversation, settings, history, operations and nested prompts. */
-.teacher-liquid .banban-root { --bb-ink: #193c59; --bb-blue: #075cad; font-family: inherit; font-size: 16px; }
-.teacher-liquid .bb-panel { border-radius: 20px; background: var(--teacher-surface-highlight), var(--teacher-banban-surface); }
-.teacher-liquid :is(.bb-header, .bb-scope-bar, .bb-compose, .bb-settings-footer) { background: #f4fbff47; border-color: var(--line); }
-.teacher-liquid :is(.bb-scroll, .bb-welcome, .bb-settings-body, .bb-history-list) { background: transparent; color: var(--text); }
-.teacher-liquid :is(.bb-heading strong, .bb-welcome h2, .bb-settings h2) { color: var(--text); font-size: 22px; font-weight: 700; }
-.teacher-liquid .bb-welcome p { font-size: 15px; color: var(--muted); }
-.teacher-liquid :is(.bb-tool, .bb-icon-button, .bb-followup) { font-size: 14px; padding: 9px 12px; }
-.teacher-liquid .bb-icon-button { padding: 8px; width: 40px; min-height: 40px; box-shadow: none; background: transparent; border-color: transparent; }
-.teacher-liquid :is(.bb-message-content, .bb-answer-body) { font-size: 16px; line-height: 1.8; color: var(--text); }
-.teacher-liquid :is(.bb-message-body, .bb-message-user > .bb-message-content, .bb-result, .bb-operation) { color: var(--text); background: #f5fbff70; border-color: #90b9d245; border-radius: 15px; }
-.teacher-liquid .bb-message-user > .bb-message-content { background: #dcefff99; }
-.teacher-liquid :is(.bb-prompt, .bb-followup, .bb-connection-choice, .bb-enable-row, .bb-school-summary, .bb-scope-trigger, .bb-history-new, .bb-thread-row) { background: #f5fbff63; color: #234f73; border-color: #90b9d245; }
-.teacher-liquid .bb-prompt { font-size: 15px; text-align: left; }
-.teacher-liquid .bb-prompt strong { font-weight: 600; }
-.teacher-liquid :is(.bb-mode-note, .bb-menu-note, .bb-message-meta, .bb-prompt small, .bb-history-policy-note, .bb-settings-intro, .bb-key-hint, .bb-live-status, .bb-presence, .bb-settings-privacy) { color: var(--muted); font-size: 14px; }
-.teacher-liquid .bb-settings :is(.bb-settings-intro, .bb-field p, .bb-settings-privacy > summary, .bb-settings-privacy p) { color: var(--muted); font-size: 14px; }
-.teacher-liquid .bb-settings :is(.bb-connection-choice, .bb-enable-row) { background: #f5fbff63; border-color: #90b9d245; }
-.teacher-liquid .bb-settings .bb-connection-choice:has(input:checked) { background: #e6f6ffb5; border-color: #90bde09c; }
-.teacher-liquid :is(.bb-connection-choice strong, .bb-enable-row strong, .bb-thread strong, .bb-operation-heading strong) { color: var(--text); font-size: 16px; }
-.teacher-liquid :is(.bb-connection-choice small, .bb-enable-row small, .bb-field-heading label > span, .bb-key-state, .bb-settings-link, .bb-settings-result #bbSettingsStatus, .bb-scope-bar, .bb-scope-bar .bb-tool, .bb-compose-footer .bb-tool, .bb-input-actions small, .bb-message-author, .bb-answer-time, .bb-privacy) { font-size: 14px; }
-.teacher-liquid :is(.bb-connection-choice small, .bb-enable-row small, .bb-key-state, .bb-message-author, .bb-answer-time, .bb-privacy) { color: var(--muted); }
+.teacher-liquid .banban-root { --bb-ink: var(--text); --bb-blue: var(--blue-text); font-family: inherit; font-size: 16px; }
+.teacher-liquid .bb-panel { border-radius: 20px; background: var(--teacher-surface-highlight), var(--teacher-banban-surface); box-shadow: 0 16px 48px #20446526; }
+.teacher-liquid :is(.bb-header, .bb-compose, .bb-settings-footer) { background: transparent; border-color: var(--line); }
+.teacher-liquid .bb-scope-bar { border-color: var(--line); }
+.teacher-liquid .bb-scroll { background: var(--teacher-banban-canvas); }
+.teacher-liquid .bb-scroll:has(> .bb-settings:not([hidden])) { background: transparent; }
+.teacher-liquid :is(.bb-welcome p, .bb-mode-note, .bb-prompt small, .bb-compose-footer) { color: var(--muted); }
+.teacher-liquid .bb-mode-note[data-state=error] { color: var(--orange); }
+.teacher-liquid :is(.bb-window-tools .bb-tool, .bb-options .bb-tool, .bb-scope-editor .bb-tool, .bb-history-back, .bb-thread-delete, .bb-compose-footer .bb-tool, .bb-settings-back, .bb-settings-result .bb-tool) {
+  --teacher-control-shadow: none;
+  padding: 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  touch-action: manipulation;
+}
+.teacher-liquid :is(.bb-window-tools .bb-tool, .bb-options .bb-tool, .bb-scope-editor .bb-tool, .bb-history-back, .bb-compose-footer .bb-tool, .bb-settings-back, .bb-settings-result .bb-tool):is(:hover:not(:disabled, [aria-disabled=true]), [aria-expanded=true]) { background: var(--blue-soft); color: var(--blue-text); }
+.teacher-liquid .bb-thread-delete:hover:not(:disabled) { color: var(--red); background: var(--red-soft); border-color: transparent; }
+.teacher-liquid .bb-history .bb-history-new { --teacher-control-shadow: none; background: var(--blue-soft); border-color: transparent; color: var(--blue-text); font-size: 14px; }
+.teacher-liquid .bb-history .bb-history-new:hover:not(:disabled) { background: #dcecfb; }
+.teacher-liquid :is(.bb-result, .bb-operation) { color: var(--text); background: #edf5fc; border-color: #d6e5f1; border-radius: 12px; }
+.teacher-liquid :is(.bb-menu-note, .bb-message-meta, .bb-history-policy-note, .bb-live-status, .bb-presence) { color: var(--muted); font-size: 14px; }
+.teacher-liquid .bb-settings :is(.bb-settings-intro, .bb-field p, .bb-settings-privacy > summary) { color: var(--muted); }
+.teacher-liquid :is(.bb-thread strong, .bb-operation-heading strong) { color: var(--text); font-size: 16px; }
+.teacher-liquid .bb-message-author { font-size: 14px; }
+.teacher-liquid :is(.bb-enable-row small, .bb-key-state, .bb-message-author, .bb-answer-time, .bb-privacy) { color: var(--muted); }
 .teacher-liquid .bb-history { --bb-history-muted: #3e5b72; }
 .teacher-liquid :is(.bb-history-head p, .bb-history-day, .bb-thread-current, .bb-thread small, .bb-history-status, .bb-history-footer strong, .bb-history-footer > small, .bb-history-footer #bbHistoryAdmin, .bb-history-policy-intro, .bb-history-policy-plan, .bb-history-policy-help p, .bb-history-policy-actions p, .bb-history-delete-note) { font-size: 14px; }
 .teacher-liquid :is(.bb-operation-state, .bb-operation-target, .bb-operation-fields, .bb-operation-feedback, .bb-operation details) { font-size: 14px; }
 .teacher-liquid :is(.bb-operation-detail, .bb-document-text, .bb-operation-field, .bb-operation-field input[type=file]) { font-size: 16px; }
 .teacher-liquid :is(.bb-operation-target, .bb-operation-fields dt) { color: var(--muted); }
 .teacher-liquid :is(.bb-settings label, .bb-scope-editor label) { font-size: 15px; font-weight: 600; color: #34546c; }
-.teacher-liquid :is(.bb-input-box, .bb-operation-field input) { background: #f7fcff80; border: 1px solid #92b4cc8c; border-radius: 15px; }
+.teacher-liquid .bb-input-box { background: #fcfdff; border-color: var(--teacher-control-line); }
 .teacher-liquid .bb-input-box textarea { font-size: 16px; color: var(--text); background: transparent; box-shadow: none; border: 0; }
-.teacher-liquid :is(.bb-scope-editor, .bb-options, .bb-settings, .bb-session-popover, .bb-task-panel, .bb-confirm-dialog, .bb-history, .bb-history-delete-dialog) { border-radius: 20px; color: var(--text); background: var(--teacher-banban-surface); --teacher-pane: linear-gradient(125deg, #ffffff, var(--teacher-banban-surface)); }
+.teacher-liquid .bb-compose .bb-send { min-width: 60px; padding: 0 12px; font-size: 14px; }
+.teacher-liquid :is(.bb-compose, .bb-settings-actions) .bb-send:disabled { color: #536c82; background: #e2edf6; border-color: transparent; box-shadow: none; opacity: 1; }
+.teacher-liquid .bb-operation-field input { background: #f7fcff80; border: 1px solid #92b4cc8c; border-radius: 15px; }
+.teacher-liquid :is(.bb-scope-editor, .bb-options, .bb-session-popover, .bb-task-panel, .bb-confirm-dialog, .bb-history, .bb-history-delete-dialog) { color: var(--text); background: var(--teacher-banban-surface); --teacher-pane: linear-gradient(125deg, #ffffff, var(--teacher-banban-surface)); }
+.teacher-liquid :is(.bb-session-popover, .bb-task-panel, .bb-confirm-dialog, .bb-history-delete-dialog) { border-radius: 20px; }
 .teacher-liquid :is(.bb-session-row, .bb-thread-row):hover { background: #ffffff91; }
 .teacher-liquid :is(.bb-settings-actions .bb-tool, .bb-history-delete-actions .bb-tool) { background: var(--teacher-control); color: #234f73; }
-.teacher-liquid :is(.bb-settings-actions .bb-send, .bb-history-delete-actions .bb-send) { background: var(--teacher-primary); color: #ffffff; }
+.teacher-liquid .bb-settings-actions .bb-send { background: var(--teacher-primary); color: #ffffff; }
+.teacher-liquid .bb-history-delete-actions .bb-send { background: var(--red); border-color: transparent; color: #ffffff; }
+.teacher-liquid .bb-history-delete-actions .bb-send:hover:not(:disabled) { background: #7c3330; border-color: transparent; }
 .teacher-liquid .bb-launcher-name { background: #f7fcffb8; color: #234f73; border-color: #ffffffc2; }
 .teacher-liquid .bb-history-scrim { background: #23486226; backdrop-filter: none; }
 .teacher-liquid .bb-grade-picks button { color: var(--muted); background: #f7fcff59; font-size: 14px; }
@@ -423,6 +467,7 @@
   --teacher-table-head: #f4f8fc; --teacher-row-hover: #f4f8fc;
   --teacher-segment: #eff4f9; --teacher-sticky: #ffffff; --teacher-overlay: #ffffff;
   --teacher-banban-surface: #ffffff;
+  --teacher-banban-canvas: #ffffff;
 }
 [data-teacher-material="white"] .teacher-liquid { --bg: #f5f6f8; --text: #24364b; --muted: #526477; background: var(--bg); }
 [data-teacher-material="white"] .teacher-liquid::before { display: none; }
@@ -517,6 +562,7 @@
     --teacher-table-head: #f4f8fc; --teacher-row-hover: #f4f8fc;
     --teacher-segment: #eff4f9; --teacher-sticky: #ffffff; --teacher-overlay: #ffffff;
     --teacher-banban-surface: #ffffff;
+    --teacher-banban-canvas: #ffffff;
   }
   .teacher-liquid .lg-pane { background: #ffffff !important; border-color: #b7cddd !important; }
   .teacher-liquid .lg-pseudo::before, .teacher-liquid::before { display: none; }

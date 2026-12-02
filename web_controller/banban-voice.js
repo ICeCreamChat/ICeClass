@@ -1,6 +1,5 @@
 (() => {
   'use strict';
-  const wakeWords = ['你好班班', '你好斑斑', '你好班伴', '班班你好'];
   const normalize = text => String(text || '').replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
   const unrecognized = text => /(?:<|\[)\s*(?:unk|unknown)\s*(?:>|\])|\uFFFD/i.test(String(text || ''));
   const stopPhrases = ['停一下','停止播报','别说了','等一下','先停一下','暂停播报','别念了'];
@@ -30,33 +29,35 @@
   function mount(client) {
     current?.dispose();
     const native = window.ICeClassVoiceHost?.version === 1 && Boolean(window.chrome?.webview);
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!native) {
+      current = window.ICeClassBanbanWebVoice.mount(client);
+      return current;
+    }
     const input = client.root.querySelector('#bbInput');
     const inputPlaceholder = input.placeholder;
     const caption = client.root.querySelector('.bb-privacy');
     const mic = document.createElement('button');
     mic.type = 'button'; mic.className = 'bb-voice-button'; mic.setAttribute('aria-pressed', 'false');
-    mic.setAttribute('aria-label', '开启语音对话'); mic.title = native ? '开启后台语音唤醒' : '开启本页语音对话';
+    mic.setAttribute('aria-label', '开启语音对话'); mic.title = '开启后台语音唤醒';
     mic.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg>';
     input.before(mic);
     caption.setAttribute('role', 'status'); caption.setAttribute('aria-live', 'polite');
     let enabled = false, active = false, disposed = false, speaking = false, working = false, voiceTurn = false, speechPaused = false;
-    let state = 'off', binding = null, recognition = null, restart = 0, failures = 0, generation = 0, dismissed = false;
+    let binding = null, generation = 0, dismissed = false;
     let nativeConversation = 0;
-    let lastActivity = Date.now(), lastText = '', lastHeard = 0, prompt = null, cancelling = 0, consentBusy = false;
-    let inputSequence = 0, speechSequence = 0, ignoreUntil = 0, cancelTask = null, startTimeout = 0;
-    let speechStream = null, streamed = false, streamEnded = false, streamPlaying = false;
-    const speechQueue = [];
+    let prompt = null, cancelling = 0, consentBusy = false;
+    let inputSequence = 0, cancelTask = null;
+    let speechStream = null, streamed = false, streamEnded = false;
     const operations = new Map(), prompted = new Set();
-    const post = (kind, data = {}) => { if (native) window.chrome.webview.postMessage({type:'banban-voice', kind, ...data}); };
+    const post = (kind, data = {}) => window.chrome.webview.postMessage({type:'banban-voice', kind, ...data});
     function paint(next, text) {
       if (disposed) return;
-      state = next; speaking = next === 'speaking';
+      speaking = next === 'speaking';
       if (!enabled || !['listening','confirming','thinking'].includes(next)) input.placeholder = inputPlaceholder;
       mic.dataset.state = next; mic.setAttribute('aria-pressed', String(enabled));
       mic.setAttribute('aria-label', enabled ? '关闭语音对话' : '开启语音对话');
-      mic.title = enabled ? '关闭语音对话' : native ? '开启后台语音唤醒' : '开启本页语音对话';
-      caption.textContent = text || (enabled ? '等候“你好班班”' : native ? '开启后，说“你好班班”' : '按您的权限分析和操作');
+      mic.title = enabled ? '关闭语音对话' : '开启后台语音唤醒';
+      caption.textContent = text || (enabled ? '等候“你好班班”' : '开启后，说“你好班班”');
       caption.dataset.voiceState = next;
       if (!enabled || next === 'error') delete mic.dataset.level;
     }
@@ -66,10 +67,7 @@
       if (!speaking) paint(next, next === 'thinking' ? '正在处理…' : next === 'confirming' ? '等您确认' : '您说，我在听');
     }
     function stopSpeech(notify = true) {
-      speechSequence++;
-      speechQueue.length = 0; streamPlaying = false;
       if (notify) post('stop-speech');
-      if (!native) window.speechSynthesis?.cancel();
       speaking = false;
     }
     function interruptSpeech(nativeStopped = false) {
@@ -81,41 +79,8 @@
     function say(text) {
       if (!enabled || !active || disposed || speechPaused) return;
       text = spoken(text); if (!text) { work(); return; }
-      lastActivity = Date.now(); stopSpeech(); paint('speaking', '班班正在说…');
-      if (native) { post('speak', {text}); return; }
-      if (!window.speechSynthesis) { work(); return; }
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = 'zh-CN'; utterance.rate = 1.05;
-      const voice = speechSynthesis.getVoices().find(v => /^zh[-_]/i.test(v.lang));
-      if (voice) utterance.voice = voice;
-      const token = generation, speechToken = speechSequence;
-      utterance.onend = () => { if (token === generation && speechToken === speechSequence && !disposed) { speaking = false; lastActivity = Date.now(); ignoreUntil = Date.now() + 900; work(prompt ? 'confirming' : working ? 'thinking' : 'listening'); } };
-      utterance.onerror = e => { if (token === generation && speechToken === speechSequence && !disposed && e.error !== 'canceled' && e.error !== 'interrupted') paint('error', '播报失败，文字结果已保留'); };
-      speechSynthesis.speak(utterance);
-    }
-    function nextSentence() {
-      if (native || streamPlaying || !enabled || !active || disposed || speechPaused) return;
-      const text = speechQueue.shift();
-      if (!text) {
-        if (streamEnded) { speaking = false; ignoreUntil = Date.now() + 900; work(prompt ? 'confirming' : working ? 'thinking' : 'listening'); }
-        return;
-      }
-      if (!window.speechSynthesis) { speechQueue.length = 0; work(); return; }
-      streamPlaying = true; paint('speaking', '班班正在说…'); lastActivity = Date.now();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = 'zh-CN'; utterance.rate = 1.03;
-      const voice = speechSynthesis.getVoices().find(v => /^zh[-_]/i.test(v.lang));
-      if (voice) utterance.voice = voice;
-      const token = generation, speechToken = speechSequence;
-      utterance.onend = () => {
-        if (token !== generation || speechToken !== speechSequence || disposed) return;
-        streamPlaying = false; lastActivity = Date.now(); nextSentence();
-      };
-      utterance.onerror = e => {
-        if (token !== generation || speechToken !== speechSequence || disposed || ['canceled','interrupted'].includes(e.error)) return;
-        speechQueue.length = 0; streamPlaying = false; paint('error', '播报失败，文字结果已保留');
-      };
-      speechSynthesis.speak(utterance);
+      stopSpeech(); paint('speaking', '班班正在说…');
+      post('speak', {text});
     }
     function sentence(event) {
       if (!enabled || !active || disposed || speechPaused || !/^[a-f0-9]{32}$/.test(event.turnId || '') || !Number.isInteger(event.sequence)) return;
@@ -126,17 +91,10 @@
       if (event.turnId !== speechStream.id || event.sequence < speechStream.sequence || streamEnded) return;
       if (event.sequence !== speechStream.sequence) { interruptSpeech(); return; }
       speechStream.sequence++; streamEnded = event.end === true;
-      const text = spoken(event.text);
-      if (native) {
-        post('speech-segment', {turnId:event.turnId, sequence:event.sequence, text, end:streamEnded});
-      } else {
-        if (text) speechQueue.push(text);
-        if (speechQueue.length > 48) { interruptSpeech(); return; }
-        nextSentence();
-      }
+      post('speech-segment', {turnId:event.turnId, sequence:event.sequence, text:spoken(event.text), end:streamEnded});
     }
     function authorize(value) {
-      if (!native || disposed) return;
+      if (disposed) return;
       binding = value;
       const allowed = client.setBinding(value);
       post('authorized', {value:allowed});
@@ -145,7 +103,7 @@
     function refreshAuthorization() {
       // A restored session can mount the chat before its class request finishes.
       // Recheck the same native binding after loading and after scope changes.
-      if (native && binding) authorize(binding);
+      if (binding) authorize(binding);
     }
     async function cancelCurrent(announce = true, supersede = true) {
       if (supersede) inputSequence++;
@@ -178,7 +136,7 @@
     }
     function resumeConversation() {
       if (dismissed) generation++;
-      dismissed = false; active = true; lastActivity = Date.now();
+      dismissed = false; active = true;
     }
     async function confirm() {
       const waiting = [...operations.values()].filter(o => o.status === 'awaiting_confirmation');
@@ -219,11 +177,11 @@
     async function question(text) {
       if (!enabled || !active || disposed) return;
       if (unrecognized(text)) {
-        input.placeholder = inputPlaceholder; speechPaused = false; lastActivity = Date.now();
+        input.placeholder = inputPlaceholder; speechPaused = false;
         say(prompt ? '没听清，请重新说。待确认操作还未执行。' : '没听清，请完整再说一遍。');
         return;
       }
-      const kind = intent(text); lastActivity = Date.now();
+      const kind = intent(text);
       if (kind === 'social' && (working || prompt)) return;
       // Acknowledging the assistant is neither a new instruction nor consent.
       // Do not invalidate a running request or discard its confirmation card.
@@ -248,86 +206,14 @@
       if (ticket !== inputSequence || disposed || !enabled || !active) return;
       const token = ++generation;
       voiceTurn = true; operations.clear(); prompted.clear(); prompt = null;
-      if (!native) client.open();
       if (!navigator.onLine) { say('网络已断开，请联网后重新告诉我要做什么。'); return; }
       working = true;
       try { await client.ask(text, () => ticket === inputSequence && !disposed && enabled && active); }
       catch (error) { if (token === generation && !disposed) say(error.message); }
       finally { if (token === generation && !disposed) { working = false; work(prompt ? 'confirming' : 'listening'); } }
     }
-    function heard(text) {
-      if (!enabled || disposed) return;
-      const value = normalize(text), now = Date.now();
-      if (now < ignoreUntil) return;
-      if (!value || value === lastText && now - lastHeard < 1200) return;
-      lastText = value; lastHeard = now;
-      const wake = wakeWords.find(word => value.startsWith(word));
-      if (wake) {
-        resumeConversation(); stopSpeech();
-        let count = 0, position = 0;
-        for (const char of text) { position += char.length; count += normalize(char).length; if (count >= wake.length) break; }
-        const rest = text.slice(position).replace(/^[\s\p{P}\p{S}]+/u, '');
-        if (rest) void question(rest);
-        else { const paused = speechPaused; speechPaused = false; say('我在，请说。'); speechPaused = paused; }
-        return;
-      }
-      if (!active || speaking && !value.startsWith('班班') && intent(text) !== 'leave') return;
-      void question(text);
-    }
-    function startBrowser() {
-      if (!Recognition || disposed || !enabled || document.hidden) return;
-      clearTimeout(restart);
-      if (recognition) return;
-      const engine = new Recognition(); recognition = engine;
-      engine.lang = 'zh-CN'; engine.continuous = true; engine.interimResults = true; engine.maxAlternatives = 1;
-      function fail(text, code) {
-        if (disposed || recognition !== engine) return;
-        enabled = active = false; clearTimeout(startTimeout); clearTimeout(restart);
-        stopSpeech(); mic.dataset.error = code;
-        paint('error', text); engine.abort();
-        if (voiceTurn || operations.size) void cancelCurrent(false).catch(() => {});
-      }
-      engine.onstart = () => {
-        clearTimeout(startTimeout);
-        if (disposed || !enabled || recognition !== engine) { engine.abort(); return; }
-        delete mic.dataset.error;
-        paint(active ? 'listening' : 'standby', active ? '您说，我在听' : '等候“你好班班”');
-      };
-      engine.onresult = e => {
-        if (disposed || !enabled || recognition !== engine) return;
-        failures = 0;
-        for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) heard(e.results[i][0].transcript);
-      };
-      engine.onerror = e => {
-        if (disposed || !enabled || recognition !== engine) return;
-        const errors = {
-          'not-allowed':'麦克风未获授权，请允许麦克风后重试',
-          'service-not-allowed':'此浏览器的语音服务不可用，请用本机“班班 · 语音助手”',
-          'audio-capture':'未找到麦克风，请检查 Windows 声音设置',
-          'language-not-supported':'此浏览器不支持中文语音，请用本机“班班 · 语音助手”',
-          'network':'本页未连上语音识别服务，请用本机“班班 · 语音助手”'
-        };
-        if (errors[e.error]) fail(errors[e.error], e.error);
-        else if (!['no-speech','aborted'].includes(e.error) && ++failures >= 3)
-          fail('本页语音未能启动，请用本机“班班 · 语音助手”', e.error);
-      };
-      engine.onend = () => {
-        if (recognition !== engine) return;
-        clearTimeout(startTimeout);
-        recognition = null;
-        if (enabled && !disposed && !document.hidden) restart = setTimeout(startBrowser, Math.min(5000, 500 * (failures + 1)));
-      };
-      paint('connecting', '正在连接语音…');
-      startTimeout = setTimeout(() => fail('本页语音连接超时，请用本机“班班 · 语音助手”', 'start-timeout'), 12000);
-      try { engine.start(); }
-      catch { fail('本页语音未能启动，请用本机“班班 · 语音助手”', 'start-failed'); }
-    }
     function toggle() {
-      if (native) { post('enabled', {value:!enabled}); return; }
-      if (!Recognition) { paint('error', '后台语音唤醒请使用 Windows 教室端'); return; }
-      enabled = !enabled; active = false; stopSpeech();
-      if (enabled) startBrowser();
-      else { clearTimeout(startTimeout); clearTimeout(restart); recognition?.abort(); recognition = null; void cancelCurrent(false).catch(() => {}); paint('off'); }
+      post('enabled', {value:!enabled});
     }
     function nativeEvent(e) {
       const data = e.data;
@@ -358,27 +244,14 @@
       else if (data.kind === 'audio-device-changed') { void cancelCurrent(false).catch(() => {}); active = false; prompt = null; paint('connecting', '音频设备已切换，正在重新连接…'); }
     }
     function updated(e) { if (operations.has(e.detail?.id)) observe(e.detail); }
-    function visibility() {
-      if (native || !document.hidden || !enabled) return;
-      enabled = active = false; stopSpeech(); clearTimeout(startTimeout); clearTimeout(restart); recognition?.abort(); recognition = null;
-      void cancelCurrent(false).catch(() => {}); paint('off', '页面已隐藏，语音已暂停');
-    }
     function offline() { if (enabled && active) { void cancelCurrent(false).catch(() => {}); paint('error', '网络已断开，联网后请重新下达指令'); } }
-    const timer = setInterval(() => {
-      if (!native && active && !working && !speaking && Date.now() - lastActivity > 180000) {
-        void cancelCurrent(false).catch(() => {}); active = false; paint('standby');
-      }
-    }, 1000);
     mic.addEventListener('click', toggle);
     window.addEventListener('banban-operation-updated', updated);
     window.addEventListener('offline', offline);
-    document.addEventListener('visibilitychange', visibility);
-    if (native) {
-      window.chrome.webview.addEventListener('message', nativeEvent);
-      window.addEventListener('iceclass-ready', refreshAuthorization);
-      window.addEventListener('iceclass-classes-changed', refreshAuthorization);
-      queueMicrotask(() => { if (!disposed) { client.open(); post('ready'); } });
-    }
+    window.chrome.webview.addEventListener('message', nativeEvent);
+    window.addEventListener('iceclass-ready', refreshAuthorization);
+    window.addEventListener('iceclass-classes-changed', refreshAuthorization);
+    queueMicrotask(() => { if (!disposed) { client.open(); post('ready'); } });
     paint('off');
     const controller = {
       context: () => ({mode:'voice', ...(binding ? {deviceId:binding.deviceId, classId:binding.classId} : {})}),
@@ -410,14 +283,10 @@
         if (working || operations.size) { void client.interrupt().catch(() => {}); void window.ICeClassBanbanOperations.cancelVoice([...operations.keys()]).catch(() => {}); }
         disposed = true; enabled = active = false; generation++; inputSequence++;
         input.placeholder = inputPlaceholder;
-        clearInterval(timer); clearTimeout(startTimeout); clearTimeout(restart); recognition?.abort(); recognition = null;
         window.removeEventListener('banban-operation-updated', updated); window.removeEventListener('offline', offline);
-        document.removeEventListener('visibilitychange', visibility);
-        if (native) {
-          window.chrome.webview.removeEventListener('message', nativeEvent);
-          window.removeEventListener('iceclass-ready', refreshAuthorization);
-          window.removeEventListener('iceclass-classes-changed', refreshAuthorization);
-        }
+        window.chrome.webview.removeEventListener('message', nativeEvent);
+        window.removeEventListener('iceclass-ready', refreshAuthorization);
+        window.removeEventListener('iceclass-classes-changed', refreshAuthorization);
         mic.removeEventListener('click', toggle); mic.remove(); operations.clear();
         if (current === controller) current = null;
       }

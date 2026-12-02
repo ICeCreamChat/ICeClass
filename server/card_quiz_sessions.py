@@ -323,7 +323,7 @@ class SessionHandlers:
             value['teacherId'] = row['teacher_id']
         return {'session': value, 'revision': row['revision'], 'report': session_report(value)}
 
-    @teacher_read('card-quiz.session', '查看纸卡课堂逐题与个人明细', fields='id')
+    @teacher_read('card-quiz.session', '查看纸卡课堂逐题与个人明细', fields='id', target='record')
     async def get_session(self, request):
         user = self.staff(request)
         row = self.session_row(self.resource_id(request))

@@ -77,6 +77,7 @@ internal sealed class BanbanClassroomWheel : Canvas
     private int _recordIndex;
     private readonly IBrush _ink, _sub, _mark, _accentInk, _otherBar, _track, _paper, _error;
     internal bool SetupVisible => _setup.IsVisible;
+    internal CardQuizWheelSelection? SetupSelection => _setup.CurrentSelection;
     internal bool DetailVisible => _detail.IsVisible || _cardRing.IsVisible;
     internal bool BrowserDetailVisible => _detail.IsVisible && _detail.Reading;
     internal Rect BrowserDetailBounds => _detail.BrowserBounds;

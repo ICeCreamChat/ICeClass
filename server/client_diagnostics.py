@@ -174,7 +174,7 @@ def install_client_diagnostics(app: web.Application, service) -> None:
         rows = db.all('SELECT * FROM client_diagnostics' + where + ' ORDER BY received_at DESC,rowid DESC LIMIT ? OFFSET ?', (*arguments, limit, offset))
         return service.json_response({'items': [item(row) for row in rows], 'total': total})
 
-    @teacher_read('diagnostic.detail', '查看客户端诊断详情', roles=('superadmin',))
+    @teacher_read('diagnostic.detail', '查看客户端诊断详情', target='record', roles=('superadmin',))
     async def detail(request):
         user = admin(request)
         if isinstance(user, web.Response):

@@ -29,7 +29,8 @@ internal static class CardQuizWheelChecks
     [DllImport("user32.dll")] private static extern IntPtr ChildWindowFromPointEx(IntPtr parent, NativePoint point, uint flags);
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref NativePoint point);
     [DllImport("user32.dll")] private static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
-    internal static void Run(string outputDirectory, string? twoCardVideo = null, bool smallClass = false, bool interactive = false, bool videoCadence = false, bool collectReview = false)
+    internal static void Run(string outputDirectory, string? twoCardVideo = null, bool smallClass = false, bool interactive = false,
+        bool videoCadence = false, bool collectReview = false, bool agentOnly = false)
     {
         Directory.CreateDirectory(outputDirectory);
         var petSettingsPath = Path.Combine(outputDirectory, $"pet-check-{Guid.NewGuid():N}.json");
@@ -74,6 +75,11 @@ internal static class CardQuizWheelChecks
                     }
                     void Check(bool condition, string name) { if (!condition) throw new InvalidOperationException(name); passed.Add(name); Console.WriteLine("PASS " + name); }
                     pet.SetInClass(true); pet.ShowPet(true); await Task.Delay(100); pet.UpdateLayout();
+                    if (agentOnly)
+                    {
+                        await CheckAgentClassroom(pet, CardQuizService.For(config).Store, Check);
+                        return;
+                    }
                     var talk = Field<Button>(pet,"_talk"); var mascot = Field<BanbanPetMascot>(pet,"_mascot"); mascot.Animate = false;
                     var wheel = Field<BanbanClassroomWheel>(pet,"_classroomWheel");
                     Button PrimaryButton() => wheel.ActivePrimary;
@@ -1771,5 +1777,50 @@ internal static class CardQuizWheelChecks
         thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join();
         File.Delete(petSettingsPath);
         if (failure is not null) Environment.ExitCode = 1;
+    }
+
+    private static async Task CheckAgentClassroom(BanbanPetWindow pet, CardQuizStore store, Action<bool, string> check)
+    {
+        pet.SetClassroomExpanded(true);
+        var host = pet.ClassroomHost ?? throw new InvalidOperationException("班班圆环未启动真实纸卡页面。");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        async Task<JsonObject> Run(string id, string action, JsonObject? state = null, object? parameters = null)
+        {
+            var args = JsonSerializer.SerializeToElement(new { action, paperStateKey = state?["stateKey"]?.GetValue<string>(),
+                paperParameters = parameters });
+            var result = await host.RunPaperActionAsync(id, args, () => pet.ClassroomSetupSelection, deadline.Token);
+            check(result["verified"]?.GetValue<bool>() == true, "真实 WebView2 回报 " + action);
+            return result[action == "paper_result" ? "paperResult" : "paper"]!.AsObject();
+        }
+
+        var initial = await Run(Guid.NewGuid().ToString(), "paper_status");
+        var startId = Guid.NewGuid().ToString();
+        var opened = await Run(startId, "paper_start", initial, new { subject = "math", template = "multiple:3", cardMode = "assigned" });
+        check(opened["subjectId"]?.GetValue<string>() == "math", "原生开课读取并应用对话选择的学科");
+        try
+        {
+            await Run(startId, "paper_start", initial, new { subject = "math", template = "multiple:3", cardMode = "assigned" });
+            throw new Exception("白板重复接受旧开课确认。");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("状态或轮次已变化"))
+        {
+            check(store.Load()["journals"]!.AsArray().Count == 1, "重放旧操作没有生成第二份本机课堂");
+        }
+        var added = await Run(Guid.NewGuid().ToString(), "paper_add_question", opened,
+            new { type = "single", text = "隔离测试题", options = new[] { "甲", "乙" }, answer = "B" });
+        var edited = await Run(Guid.NewGuid().ToString(), "paper_edit_question", added,
+            new { text = "本机已保存的修订题干", tags = new[] { "集合" } });
+        var finished = await Run(Guid.NewGuid().ToString(), "paper_finish", edited);
+        var journal = store.Load()["journals"]!.AsArray().Single()!;
+        check(journal["session"]!["questions"]![1]!["text"]?.GetValue<string>() == "本机已保存的修订题干" &&
+            journal["session"]!["endedAt"] is not null, "重读真实本机日志确认改题和结课落盘");
+        check(finished["sync"]?.GetValue<string>().Contains("待同步") == true && journal["syncedSeq"]?.GetValue<int>() == 0,
+            "学校离线时保留本机记录和待同步回执");
+        var setup = await Run(Guid.NewGuid().ToString(), "paper_return", finished);
+        check(setup["pendingClassrooms"]?.GetValue<int>() == 1, "返回开课设置仍发现已结束的待同步课堂");
+        var sessionId = setup["localClassrooms"]![0]!["sessionId"]!.GetValue<string>();
+        var result = await Run(Guid.NewGuid().ToString(), "paper_result", parameters: new { sessionId, questionNumber = 2 });
+        check(result["questionNumber"]?.GetValue<int>() == 2 && result["sync"]?.GetValue<string>().Contains("待同步") == true &&
+            result["kind"]?.GetValue<string>() == "single", "从待同步本机文件读取逐题统计并保留同步状态");
     }
 }

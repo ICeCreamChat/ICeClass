@@ -11,9 +11,10 @@ from pathlib import Path
 from aiohttp import hdrs, web
 from multidict import CIMultiDict
 
+from banban_web_asr import VOICE_SOCKET_PATH
 from reading import COOKIE as READING_COOKIE
 from student_report_demo import TOKEN_PREFIX as REPORT_TOKEN_PREFIX
-from teacher_capabilities import teacher_manual
+from teacher_capabilities import teacher_action, teacher_read
 
 
 DEFAULT_SCHOOL = 'mas22'
@@ -67,6 +68,7 @@ class SchoolPlatform:
         self.db = app[service.STORE_KEY]
         self.data_root = database_path.parent / (database_path.name + '.schools')
         self.runners: dict[str, web.AppRunner] = {}
+        self.banban_handoffs = {}
         self.lock = asyncio.Lock()
         self.db.run('''CREATE TABLE IF NOT EXISTS schools (
             code TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL)''')
@@ -81,15 +83,28 @@ class SchoolPlatform:
         self.db.run('DELETE FROM school_enrollment WHERE code_hash=?',
                     (self.service.sha256(DEFAULT_SCHOOL.upper()),))
         self.app.middlewares.insert(1, self.route_school)
-        self.app.router.add_get('/api/schools', self.list_schools)
-        self.app.router.add_post('/api/schools', self.create_school)
-        self.app.router.add_put('/api/schools/current', self.switch_school)
         self.app.on_startup.append(self.start)
         self.app.on_shutdown.append(self.shutdown)
         self.app.on_cleanup.insert(0, self.close)
 
+    def register_routes(self, app):
+        app.router.add_get('/api/schools', self.list_schools)
+        app.router.add_post('/api/schools', self.create_school)
+        app.router.add_put('/api/schools/current', self.switch_school)
+
     def school(self, code):
         return self.db.one('SELECT code,name FROM schools WHERE code=?', (code,))
+
+    def save_banban_handoff(self, operation_id, user, school_code, csrf, task):
+        scope = self.service.sha256(csrf)
+        self.banban_handoffs[scope] = (operation_id, user['id'], school_code, task)
+        asyncio.get_running_loop().call_later(120, self.banban_handoffs.pop, scope, None)
+
+    def take_banban_handoff(self, operation_id, user, school_code):
+        scope = self.service.sha256(user['csrfToken'])
+        item = self.banban_handoffs.get(scope)
+        if item and item[:3] == (operation_id, user['id'], school_code):
+            return self.banban_handoffs.pop(scope)[3]
 
     def login_school(self, body):
         code = normalize_school_code(body.get('schoolCode', DEFAULT_SCHOOL))
@@ -158,7 +173,7 @@ class SchoolPlatform:
     async def route_school(self, request, handler):
         path = request.path
         if (path == '/api/bootstrap' or path in PLATFORM_PATHS
-                or not (path.startswith('/api/') or path == '/ws/device' or path in STUDENT_PAGES)):
+                or not (path.startswith('/api/') or path in {'/ws/device', VOICE_SOCKET_PATH} or path in STUDENT_PAGES)):
             return await handler(request)
 
         # The outer application has already handled Expect before reaching middleware.
@@ -251,7 +266,7 @@ class SchoolPlatform:
             await runner.cleanup()
         self.runners.clear()
 
-    @teacher_manual('公开学校登录列表用于登录页选择学校。')
+    @teacher_read('schools', '查看学校名称和学校编码', roles=('superadmin',))
     async def list_schools(self, _request):
         return self.service.json_response({
             'schools': self.db.all('SELECT code,name FROM schools ORDER BY created_at,code'),
@@ -265,7 +280,8 @@ class SchoolPlatform:
             return self.service.json_response({'error': '只有超级管理员能管理学校。'}, 403)
         return user
 
-    @teacher_manual('创建学校由平台超级管理员在学校管理页完成。')
+    @teacher_action('school.create', '创建学校', fields='name schoolCode', roles=('superadmin',),
+                    impact='将建立独立的学校和班级空间。')
     async def create_school(self, request):
         user = self.administrator(request)
         if isinstance(user, web.Response):
@@ -302,7 +318,8 @@ class SchoolPlatform:
             self.runners[code] = runner
         return self.service.json_response({'school': {'code': code, 'name': name}}, 201)
 
-    @teacher_manual('切换学校会改变当前会话的操作范围，由平台超级管理员本人选择。')
+    @teacher_action('school.switch', '切换当前学校', fields='schoolCode continueTask', roles=('superadmin',),
+                    impact='将切换当前账号进入的学校。确认列出的后续任务后，班班会在目标学校继续处理。')
     async def switch_school(self, request):
         body = await self.service.read_json(request) or {}
         user = self.administrator(request)

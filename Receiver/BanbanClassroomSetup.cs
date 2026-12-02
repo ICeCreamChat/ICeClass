@@ -47,6 +47,9 @@ internal sealed class BanbanClassroomSetup : Border
     private int _page, _pageSize;
     private string _notice = "";
     internal bool Busy => _state?.Busy == true;
+    internal CardQuizWheelSelection? CurrentSelection => IsVisible && _state is { CanCreate: true } setup
+        ? new(_publication.Value, _subject.Value, _template.Value, _cards.Selected?.Value ?? setup.Selection.CardMode)
+        : null;
     internal event Action? BackRequested;
     internal event Action<CardQuizWheelCommand>? ActionRequested;
 
@@ -161,8 +164,7 @@ internal sealed class BanbanClassroomSetup : Border
     {
         if (_state is not { Busy: false } setup) return;
         if (setup.Recovery is { } recovery) ActionRequested?.Invoke(new("setup-restore", SessionId: recovery.Value));
-        else if (setup.CanCreate) ActionRequested?.Invoke(new("setup-start", new(_publication.Value, _subject.Value, _template.Value,
-            _cards.Selected?.Value ?? setup.Selection.CardMode)));
+        else if (CurrentSelection is { } selection) ActionRequested?.Invoke(new("setup-start", selection));
     }
 
     internal void Open(CardQuizWheelState state)

@@ -49,7 +49,7 @@ class Element extends Events {
       value = value.trim();
       if (value.startsWith('.')) return this.classList.contains(value.slice(1));
       if (value.startsWith('#')) return this.id === value.slice(1);
-      const match = value.match(/^([a-z]+)?(?:\[([\w-]+)(?:=["']?([^\]"']+)["']?)?\])?$/i);
+      const match = value.match(/^([a-z][a-z0-9]*)?(?:\[([\w-]+)(?:=["']?([^\]"']+)["']?)?\])?$/i);
       if (!match) return false;
       const [, tag, key, expected] = match;
       if (tag && tag.toUpperCase() !== this.tagName) return false;
@@ -118,17 +118,20 @@ function setup(options = {}) {
   vm.runInContext(source, context);
   const module = window.ICeClassBanbanOperations; module.mount(root);
   function render(operation, container = root) { server.set(operation.id, clone(operation)); return module.render(container, clone(operation)); }
-  function page(view, title, {hidden = false, disabled = false, guard = false} = {}) {
+  const navigation = new Map();
+  window.ICeClass.selectView = (control, options) => navigation.get(control)(options);
+  function page(view, title, {hidden = false, disabled = false, guard = false, beforeSelect} = {}) {
     const control = document.createElement('button'); control.type = 'button'; control.dataset.view = view; control.textContent = title; control.disabled = disabled;
     if (hidden) control.className = 'hidden';
     nav.append(control);
     const surface = document.createElement('section'); surface.id = `view-${view}`; surface.className = 'view hidden'; document.body.append(surface);
-    control.addEventListener('click', () => {
-      if (guard) return;
+    navigation.set(control, async ({valid = () => true} = {}) => {
+      await beforeSelect?.();
+      if (guard || !valid()) return false;
       nav.querySelectorAll('button').forEach(b => b.classList.remove('active'));
       document.querySelectorAll('.view').forEach(v => v.classList.add('hidden'));
       control.classList.add('active'); surface.classList.remove('hidden');
-      module.invalidate(); // Same integration as banban.js's mainNav listener.
+      return true;
     });
     return {control, surface};
   }
@@ -266,12 +269,18 @@ test('live replay protection is bounded and retained across remounts', async () 
   assert.match(card.textContent, /已达上限/); assert.equal(h.calls.length, 0);
 });
 
-test('page catalog contains actual visible enabled buttons and uses a document identity without a native host', async () => {
+test('page catalog keeps available routes with a closed sidebar and uses the navigation label', async () => {
   const h = setup({native:false});
+  h.window.getComputedStyle = () => ({visibility:'hidden'});
   h.page('ideas', '创意计划'); h.page('classroom-voice', '教室来音'); h.page('teachers', '用户管理', {hidden:true}); h.page('classes', '班级管理', {disabled:true});
+  const {control} = h.page('self-study', '');
+  const title = h.document.createElement('span'); title.dataset.label = ''; title.textContent = '自习管理';
+  const count = h.document.createElement('span'); count.textContent = '3';
+  control.append(title, count);
   const first = await h.module.clientCatalog(), second = await h.module.clientCatalog();
   assert.equal(first.clientId, documentId); assert.equal(second.clientId, documentId);
-  assert.deepEqual(Array.from(first.actions, a => a.id), ['teacher.page.ideas', 'teacher.page.classroom.voice']);
+  assert.deepEqual(Array.from(first.actions, a => a.id), ['teacher.page.ideas', 'teacher.page.classroom.voice', 'teacher.page.self.study']);
+  assert.equal(first.actions[2].title, '自习管理');
   assert.equal(first.actions[0].title, '创意计划'); assert.deepEqual(Array.from(first.actions[0].fields), []);
   assert.equal(first.actions[0].confirmation, false);
   const native = setup(); native.page('ideas', '创意计划');
@@ -279,14 +288,25 @@ test('page catalog contains actual visible enabled buttons and uses a document i
   assert.deepEqual(Array.from((await native.module.clientCatalog()).actions, a => a.id), [action.id, 'teacher.page.ideas']);
 });
 
-test('a browser page action uses the existing click handler and survives its legitimate navigation', async () => {
-  const h = setup({native:false}), page = h.page('ideas', '创意计划'); let clicks = 0;
-  page.control.addEventListener('click', () => {clicks++;});
+test('a browser page action awaits the original navigation before reporting success', async () => {
+  const ready = defer(), h = setup({native:false}); let selections = 0;
+  const page = h.page('ideas', '创意计划', {beforeSelect:() => { selections++; return ready.promise; }});
+  const heading = h.document.createElement('h1'); heading.textContent = '创意计划'; page.surface.append(heading);
   const operation = nativeOperation('open-ideas', {clientId:documentId, action:'teacher.page.ideas', title:'创意计划'}), card = h.render(operation);
-  await h.module.live(operation); await h.module.live(operation);
-  assert.equal(clicks, 1); assert.equal(h.executions.length, 0); assert.equal(page.control.classList.contains('active'), true);
+  const live = h.module.live(operation); await flush(); await h.module.live(operation);
+  assert.equal(card.dataset.state, 'running');
+  assert.equal(card.querySelector('.bb-operation-state').textContent, '正在打开');
+  assert.equal(heading.classList.contains('bb-page-highlight'), false);
+  assert.ok(!h.calls.some(c => c.url.endsWith('/client-result')));
+  ready.resolve(); await live;
+  assert.equal(selections, 1); assert.equal(h.executions.length, 0); assert.equal(page.control.classList.contains('active'), true);
   assert.equal(page.surface.classList.contains('hidden'), false); assert.equal(card.dataset.state, 'succeeded');
+  assert.equal(card.querySelector('.bb-operation-state').textContent, '已打开');
+  assert.equal(heading.classList.contains('bb-page-highlight'), true);
+  assert.equal(h.control(card, 'view-page').textContent, '查看页面');
   assert.equal(JSON.parse(h.calls.find(c => c.url.endsWith('/client-result')).body).detail, '已打开创意计划。');
+  const past = h.render({...operation, id:'past-ideas', status:'succeeded'});
+  assert.equal(h.control(past, 'view-page'), undefined);
 });
 
 test('page guards, revoked visibility and blocked or disposed navigation never claim an opened page', async () => {
@@ -295,14 +315,29 @@ test('page guards, revoked visibility and blocked or disposed navigation never c
       if (endpoint !== 'client-start') return;
       if (variant === 'hidden-after-claim') page.control.classList.add('hidden');
       return {claimed:true, operation:{...previous, status:'running'}};
-    }}), page = h.page('ideas', '创意计划', {guard:variant === 'guard'});
-    if (variant === 'logout') page.control.addEventListener('click', () => h.module.dispose());
+    }}), page = h.page('ideas', '创意计划', {guard:variant === 'guard', beforeSelect:() => {
+      if (variant === 'logout') h.module.dispose();
+    }});
     const operation = nativeOperation(variant, {clientId:documentId, action:'teacher.page.ideas'}); h.render(operation);
     await h.module.live(operation);
     const report = JSON.parse(h.calls.find(c => c.url.endsWith('/client-result')).body);
     assert.equal(report.success, false, 'a guarded, unavailable or disposed page is never reported opened');
     assert.equal(h.executions.length, 0);
   }
+});
+
+test('stopping a page operation during loading prevents the navigation from committing', async () => {
+  const ready = defer(), h = setup({native:false});
+  const page = h.page('ideas', '创意计划', {beforeSelect:() => ready.promise});
+  const operation = nativeOperation('stop-page', {clientId:documentId, action:'teacher.page.ideas'}), card = h.render(operation);
+  const live = h.module.live(operation);
+  await flush();
+  assert.equal(card.dataset.state, 'running');
+  await h.control(card, 'cancel').click();
+  ready.resolve();
+  await live;
+  assert.equal(page.surface.classList.contains('hidden'), true);
+  assert.notEqual(card.dataset.state, 'succeeded');
 });
 
 test('XLSX input and focus survive polling; upload keeps one id and requires explicit preview confirmation', async () => {
@@ -396,15 +431,17 @@ test('chat sends only the fresh client catalog and an aborted catalog continuati
   const start = chatSource.indexOf('  async function streamQuestion('), end = chatSource.indexOf('  function navigate(', start);
   const streamSource = chatSource.slice(start, end) + '\nwindow.streamQuestion = streamQuestion;';
   for (const legacy of [false, true]) for (const abort of [false, true]) {
-    const h = setup({native:false}), gate = defer(), requests = []; h.page('ideas', '创意计划');
+    const gate = defer(), requests = [];
+    const h = setup({native:false, intercept:({url, settings}) => {
+      if (url !== '/api/banban/chat/stream') return;
+      requests.push({url, settings}); let sent = false;
+      return {ok:true, headers:{get:() => 'application/x-ndjson'}, body:{getReader:() => ({
+        read:async () => sent ? {done:true} : (sent = true, {done:false, value:new TextEncoder().encode('{"type":"done"}\n')}), cancel:async () => {}, releaseLock() {}
+      })}};
+    }});
+    h.page('ideas', '创意计划');
     h.window.ICeClassBanbanOperations.clientCatalog = () => gate.promise;
-    Object.assign(h.context, {scope:{}, conversationId:'local-conversation', navigationRevision:0, disposed:false, voice:null, TextDecoder, DOMException,
-      fetch:async (url, settings) => {
-        requests.push({url, settings}); let sent = false;
-        return {ok:true, headers:{get:() => 'application/x-ndjson'}, body:{getReader:() => ({
-          read:async () => sent ? {done:true} : (sent = true, {done:false, value:new TextEncoder().encode('{"type":"done"}\n')}), cancel:async () => {}, releaseLock() {}
-        })}};
-      }});
+    Object.assign(h.context, {scope:{}, conversationId:'local-conversation', navigationRevision:0, disposed:false, voice:null, TextDecoder, DOMException});
     vm.runInContext(streamSource, h.context);
     const controller = new AbortController();
     if (legacy) Object.defineProperties(controller.signal, {throwIfAborted:{value:undefined}, reason:{value:undefined}});

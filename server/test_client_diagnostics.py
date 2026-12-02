@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from test_app import ServerTestCase
 import app as service
+from banban_agent import BanbanAgent
 
 
 class ClientDiagnosticTests(ServerTestCase):
@@ -36,6 +37,34 @@ class ClientDiagnosticTests(ServerTestCase):
         self.assertNotIn('private-', json.dumps(detail))
         _, empty = await self.json_request('GET', '/api/client-diagnostics?version=2.5.5')
         self.assertEqual(empty['total'], 0)
+
+    async def test_banban_looks_up_the_selected_diagnostic_record(self):
+        await self.bootstrap_and_login()
+        _, sent = await self.json_request('POST', '/api/client-diagnostics', self.report(), csrf=True)
+        await self.json_request('PUT', '/api/banban/settings',
+                                {'enabled': True, 'model': 'fixture', 'apiKey': 'fixture-only'}, csrf=True)
+        observed = []
+
+        async def provider(agent, config, messages, allow_tools=True):
+            if messages[-1]['role'] == 'user':
+                yield {'tool_calls': [{'index': 0, 'id': 'read-diagnostic', 'function': {
+                    'name': 'inspect_platform', 'arguments': json.dumps({
+                        'resource': 'diagnostic.detail', 'targetId': sent['id']})}}]}
+                return
+            observed.extend(json.loads(message['content']) for message in messages
+                            if message.get('tool_call_id') == 'read-diagnostic')
+            yield {'text': '已读到这条诊断记录。'}
+
+        with patch.object(BanbanAgent, 'provider', provider):
+            response = await self.client.post('/api/banban/chat/stream',
+                json={'message': '查看这条客户端诊断详情'}, headers=self.headers(csrf=True))
+            self.assertEqual(response.status, 200)
+            events = [json.loads(line) async for line in response.content if line.strip()]
+        self.assertEqual(events[-1]['type'], 'done', events)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0]['id'], sent['id'])
+        self.assertIn('Windows 动画：开启', observed[0]['report'])
+        self.assertNotIn('private-password', observed[0]['report'])
 
     async def test_device_upload_uses_binding_and_rejects_cookie_fallback(self):
         device = await self.enroll_test_device()

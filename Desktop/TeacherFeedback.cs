@@ -146,7 +146,7 @@ internal sealed class TeacherFeedbackClient : IDisposable
         if (images.Count > FeedbackImage.MaximumCount || images.Sum(image => (long)image.Bytes.Length) > FeedbackImage.MaximumTotalBytes)
             throw new InvalidDataException("最多附 3 张截图，合计不超过 3 MB。");
         var current = await AccountAsync(token);
-        if (current.Session != account.Session || current.Username != account.Username)
+        if (current.Session != account.Session || current.Username != account.Username || current.Csrf != account.Csrf)
             throw new InvalidOperationException("登录账号已变化，请关闭反馈窗口后重新打开。");
         using var request = new HttpRequestMessage(HttpMethod.Post, _endpoint + "/api/feedback");
         request.Headers.Add("Cookie", "iceclass_session=" + current.Session);

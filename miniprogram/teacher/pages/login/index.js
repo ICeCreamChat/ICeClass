@@ -1,6 +1,7 @@
 'use strict';
 const api = require('../../lib/api');
 const ui = require('../../lib/ui');
+const edition = require('../../lib/edition');
 
 // The PNG uses the same six aligned frames and pose order as the web login.
 const MASCOT_FRAMES = { open: 0, cover: 3, peek: 4 };
@@ -13,6 +14,7 @@ const MASCOT_SEQUENCES = {
 Page({
   data: {
     username: '', password: '', passwordHidden: true, passwordFocus: false,
+    selectSchool: Boolean(edition.selectSchool), schoolCode: 'mas22',
     accepted: false, busy: false, error: '', mascotPose: 'open', mascotFrame: 0,
   },
   onShow() { ui.applyAppearance(this); },
@@ -27,7 +29,7 @@ Page({
     this._attempt = null;
     clearTimeout(this._mascotTimer);
   },
-  input(event) { const key = event.currentTarget.dataset.field; if (['username', 'password'].includes(key)) this.setData({ [key]: event.detail.value }); },
+  input(event) { const key = event.currentTarget.dataset.field; if (['username', 'password', 'schoolCode'].includes(key)) this.setData({ [key]: event.detail.value }); },
   focusPassword() {
     if (this.data.busy || this.data.passwordFocus) return;
     this.setData({ passwordFocus: true });
@@ -72,11 +74,13 @@ Page({
     if (this.data.busy || this._leaving) return;
     if (!this.data.accepted) { this.setData({ error: '请先阅读协议并勾选同意。不同意可取消登录。' }); return; }
     if (!this.data.username.trim() || !this.data.password) { this.setData({ error: '请输入学校账号和密码。' }); return; }
+    const schoolCode = this.data.selectSchool ? this.data.schoolCode.trim().toLowerCase() : undefined;
+    if (this.data.selectSchool && !/^[a-z0-9]{1,24}$/.test(schoolCode)) { this.setData({ error: '请输入有效的学校编码。' }); return; }
     const attempt = this._attempt = {};
     const isCurrent = () => this._attempt === attempt;
     this.setData({ busy: true, error: '' });
     try {
-      await api.login(this.data.username, this.data.password, isCurrent);
+      await api.login(this.data.username, this.data.password, isCurrent, schoolCode);
       if (!isCurrent()) return;
       const warning = api.getPersistenceWarning();
       this.leave();

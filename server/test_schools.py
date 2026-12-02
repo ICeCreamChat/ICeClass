@@ -1,16 +1,28 @@
 import asyncio
+import json
 import sqlite3
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
+from banban_agent import BanbanAgent
 from test_app import ServerTestCase
 
 
 class SchoolPlatformTest(ServerTestCase):
+    async def prepare_operation(self, action, payload):
+        return await self.json_request('POST', '/api/banban/operations', {
+            'kind': 'platform', 'args': {'operation': action, 'payload': payload},
+        }, csrf=True)
+
+    async def confirm_operation(self, operation):
+        return await self.json_request('POST', f"/api/banban/operations/{operation['id']}/confirm",
+                                       {'confirmed': True}, csrf=True)
+
     async def switch(self, code):
         response, data = await self.json_request('PUT', '/api/schools/current', {'code': code}, csrf=True)
         self.assertEqual(response.status, 200, data)
@@ -32,6 +44,125 @@ class SchoolPlatformTest(ServerTestCase):
         response, data = await self.json_request('POST', '/api/classes', {'name': name, 'grade': grade}, csrf=True)
         self.assertEqual(response.status, 201, data)
         return data
+
+    async def test_banban_creates_school_from_a_secondary_school_and_creates_its_class(self):
+        await self.bootstrap_and_login()
+        await self.create_class('汽修一班')
+        await self.create_school()
+        await self.switch('maslg')
+        _, catalog = await self.json_request('GET', '/api/banban/operations/catalog')
+        self.assertIn('schools', {item['id'] for item in catalog['resources']})
+        self.assertTrue({'school.create', 'school.switch'} <= {item['id'] for item in catalog['business']})
+        response, operation = await self.prepare_operation('school.create', {'name': '含山县第三中学', 'schoolCode': 'MASHs3'})
+        self.assertEqual((response.status, operation['status']), (200, 'awaiting_confirmation'))
+        self.assertEqual(operation['parameters']['schoolCode'], 'mashs3')
+        self.assertIsNone(self.app[service.PLATFORM_KEY].school('mashs3'))
+        _, created = await self.confirm_operation(operation)
+        self.assertEqual((created['status'], created['result']['school']),
+                         ('succeeded', {'schoolCode': 'mashs3', 'name': '含山县第三中学'}))
+        self.assertNotIn('csrfToken', json.dumps(created))
+        _, pending = await self.prepare_operation('class.create', {'name': '旧确认卡'})
+        _, operation = await self.prepare_operation('school.switch', {'schoolCode': 'mashs3'})
+        _, switched = await self.confirm_operation(operation)
+        self.assertEqual(switched['status'], 'succeeded')
+        self.assertNotIn('csrfToken', json.dumps(switched))
+        stale = await self.client.post(f"/api/banban/operations/{pending['id']}/confirm", json={'confirmed': True},
+                                       headers={**self.headers(csrf=True), 'X-ICeClass-School': 'maslg'})
+        self.assertEqual(stale.status, 409)
+        _, session = await self.json_request('GET', '/api/session')
+        self.csrf = session['user']['csrfToken']
+        self.assertEqual(session['user']['school']['code'], 'mashs3')
+        _, operation = await self.prepare_operation('class.create', {'name': '汽修一班'})
+        self.assertEqual(operation['school']['schoolCode'], 'mashs3')
+        self.assertEqual((await self.confirm_operation(operation))[1]['status'], 'succeeded')
+        self.assertEqual([row['name'] for row in await self.class_list()], ['汽修一班'])
+        await self.switch('maslg')
+        self.assertEqual((await self.confirm_operation(pending))[0].status, 403)
+        self.assertEqual(await self.class_list(), [])
+        await self.switch('mas22')
+        self.assertEqual([row['name'] for row in await self.class_list()], ['汽修一班'])
+
+    async def test_banban_switch_returns_receipt_and_stops_the_old_turn(self):
+        await self.bootstrap_and_login()
+        await self.create_school()
+        await self.json_request('PUT', '/api/banban/settings', {
+            'enabled': True, 'model': 'fixture', 'apiKey': 'fixture-only'}, csrf=True)
+        calls = [('school.switch', {'schoolCode': 'maslg'}), ('class.create', {'name': '错误学校班级'})]
+
+        async def provider(_agent, _cfg, messages, allow_tools=True):
+            self.assertEqual(messages[-1]['role'], 'user')
+            yield {'tool_calls': [{'index': index, 'id': str(index), 'function': {
+                'name': 'operate_platform', 'arguments': json.dumps({'operation': name, 'payload': payload}),
+            }} for index, (name, payload) in enumerate(calls)]}
+
+        events = []
+        with patch.object(BanbanAgent, 'provider', provider):
+            async with asyncio.timeout(5):
+                response = await self.client.post('/api/banban/chat/stream', json={'message': '请切换到理工学校'},
+                                                  headers=self.headers(csrf=True))
+                async for line in response.content:
+                    event = json.loads(line)
+                    events.append(event)
+                    if event['type'] == 'operation' and event['operation']['status'] == 'awaiting_confirmation':
+                        confirmed, result = await self.confirm_operation(event['operation'])
+                        self.assertEqual((confirmed.status, result['status']), (200, 'succeeded'))
+        self.assertEqual([event['operation']['action'] for event in events if event['type'] == 'operation'],
+                         ['school.switch', 'school.switch'])
+        self.assertEqual(events[-1]['type'], 'done', events)
+        self.assertIn('maslg', events[-1]['message']['content'])
+        self.assertEqual(await self.class_list(), [])
+        _, session = await self.json_request('GET', '/api/session')
+        self.csrf = session['user']['csrfToken']
+        await self.switch('mas22')
+        self.assertEqual(await self.class_list(), [])
+
+    async def test_banban_continues_a_confirmed_task_once_in_the_target_school(self):
+        await self.bootstrap_and_login()
+        created, _ = await self.json_request('POST', '/api/schools', {
+            'code': 'mashs3', 'name': '含山县第三中学'}, csrf=True)
+        self.assertEqual(created.status, 201)
+        _, switch = await self.prepare_operation('school.switch', {
+            'schoolCode': 'mashs3', 'continueTask': '创建汽修一班'})
+        self.assertEqual(switch['parameters']['continueTask'], '创建汽修一班')
+        url = '/api/banban/operations/school-continuation'
+        body = {'operationId': switch['id']}
+        self.assertEqual((await self.json_request('POST', url, body, csrf=True))[0].status, 400)
+        _, receipt = await self.confirm_operation(switch)
+        self.assertIs(receipt['result']['continuationReady'], True)
+        self.assertEqual((await self.json_request('POST', url, body, csrf=True))[0].status, 403)
+        _, session = await self.json_request('GET', '/api/session')
+        self.csrf = session['user']['csrfToken']
+        consumed, task = await self.json_request('POST', url, body, csrf=True)
+        self.assertEqual(consumed.status, 200, task)
+        self.assertEqual(task, {'message': '创建汽修一班', 'canResume': False})
+        self.assertEqual((await self.json_request('POST', url, body, csrf=True))[0].status, 400)
+        self.assertEqual(await self.class_list(), [])
+        await self.json_request('PUT', '/api/banban/settings', {
+            'enabled': True, 'model': 'fixture', 'apiKey': 'fixture-only'}, csrf=True)
+
+        async def provider(_agent, _cfg, messages, allow_tools=True):
+            if messages[-1]['role'] == 'user':
+                yield {'tool_calls': [{'index': 0, 'id': 'create-target-class', 'function': {
+                    'name': 'operate_platform', 'arguments': json.dumps({
+                        'operation': 'class.create', 'payload': {'name': '汽修一班'}})
+                }}]}
+            else:
+                yield {'text': '已创建汽修一班。'}
+
+        async with asyncio.timeout(5):
+            with patch.object(BanbanAgent, 'provider', provider):
+                response = await self.client.post('/api/banban/chat/stream', json=task, headers=self.headers(csrf=True))
+                async for line in response.content:
+                    event = json.loads(line)
+                    operation = event.get('operation', {})
+                    if operation.get('status') == 'awaiting_confirmation':
+                        self.assertEqual(operation['school']['schoolCode'], 'mashs3')
+                        self.assertEqual(await self.class_list(), [])
+                        self.assertEqual((await self.confirm_operation(operation))[1]['status'], 'succeeded')
+                self.assertEqual(event['type'], 'done')
+        self.assertEqual([row['name'] for row in await self.class_list()], ['汽修一班'])
+        await self.switch('mas22')
+        self.assertEqual(await self.class_list(), [])
 
     async def test_new_school_and_presets_are_independent(self):
         await self.bootstrap_and_login(keep_presets=True)

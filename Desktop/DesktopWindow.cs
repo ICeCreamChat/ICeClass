@@ -33,6 +33,7 @@ internal sealed partial class DesktopWindow : Window
     private readonly UpdateProgressView _updateProgress = new();
     private readonly Border _updatePanel;
     private UpdateProgress? _lastUpdateProgress;
+    private string _updateStatus = "尚未检查桌面更新。";
     private readonly Border _toolbar;
     private readonly List<DesktopWindow> _children = [];
     private bool _initialized, _disposed, _checkingUpdate, _navigated, _needsRestart;
@@ -62,18 +63,33 @@ internal sealed partial class DesktopWindow : Window
         _teacherActions = new TeacherActions(endpoint, ReadTeacherActionContextAsync,
             new("teacher.settings.open", "打开桌面设置", false, "打开本机设置窗口，由老师自行保存。",
                 _ => OpenTeacherDialogAsync(ShowSettingsAsync, "已打开桌面设置，请在窗口中保存；此回执不代表已保存。")),
+            new("teacher.settings.read", "查看关闭窗口行为", false, "",
+                _ => Task.FromResult(new TeacherActionResult(true, true,
+                    _app.Settings.CloseToTray ? "关闭主窗口时最小化到托盘。" : "关闭主窗口时退出教师端。", "read"))),
+            new("teacher.settings.update", "设置关闭窗口行为", true, "保存到本机。关闭主窗口时采用新设置。",
+                SetCloseToTrayAsync, "closeToTray", "previousCloseToTray"),
             new("teacher.about", "查看教师端关于", false, "打开教师端版本与说明窗口。",
                 _ => OpenTeacherDialogAsync(ShowAbout, "已打开教师端关于窗口。")),
             new("teacher.feedback", "打开反馈表单", false, "打开反馈表单，由老师填写并确认发送。",
                 async context => await ShowFeedback(context) ? TeacherActionResult.Opened("已打开反馈表单，尚未发送反馈。")
                     : TeacherActionResult.Refused("feedback-unavailable", "反馈表单未打开，请检查教师端窗口。")),
+            new("teacher.feedback.send", "发送文字反馈", true, "确认后提交所列文字反馈。",
+                SendTeacherFeedbackAsync, "description"),
             new("teacher.refresh", "刷新教师工作台", false, "重新加载当前页面，请先保存尚未提交的内容。", RefreshTeacherActionAsync),
             new("teacher.updates.check", "检查教师端更新", false, "仅检查可用更新，不下载、安装或重启。",
                 _ => CheckUpdatesCoreAsync(checkOnly: true)),
+            new("teacher.updates.status", "查看教师端版本与更新进度", false, "读取当前运行版本以及下载和待安装状态。",
+                _ => Task.FromResult(ReadTeacherUpdateStatus())),
+            new("teacher.updates.download", "下载教师端更新", true, "确认后下载所列版本。下载受学校课表和本机使用状态约束。",
+                DownloadTeacherUpdateAsync, "version"),
+            new("teacher.updates.install", "安装已下载的教师端更新", true, "将请求重启教师端安装所列版本。请先保存尚未提交的内容。",
+                InstallTeacherUpdateAsync, "version"),
             new("teacher.voice.download", "下载语音资源", false, "准备教师端本机转文字资源，可暂停续传。",
-                _ => Task.FromResult(_app.RequestVoiceDownload() ? new TeacherActionResult(true, false,
-                    "已请求准备语音资源，请在桌面设置中查看下载进度；此回执不代表下载完成。", "started")
-                    : TeacherActionResult.Refused("voice-unavailable", "语音资源准备未启动，请重新打开教师工作台。"))));
+                _ => Task.FromResult(_app.RequestVoiceDownload()
+                    ? TeacherVoiceStatus(_app.VoicePreparation, requested: true)
+                    : TeacherActionResult.Refused("voice-unavailable", "语音资源准备未启动，请重新打开教师工作台。"))),
+            new("teacher.voice.status", "查看语音资源进度", false, "读取本机语音资源的当前准备状态。",
+                _ => Task.FromResult(TeacherVoiceStatus(_app.VoicePreparation))));
         Title = main ? "ICeClass 班伴 · 教师端" : "ICeClass 班伴 · 教师端 · 新窗口";
         Width = 1280; Height = 820; MinWidth = 800; MinHeight = 560;
         Background = Brushes.White; SystemDecorations = SystemDecorations.Full;
@@ -138,7 +154,7 @@ internal sealed partial class DesktopWindow : Window
     private void SetUpdateState(string text, bool busy = false, bool ready = false, UpdateProgress? progress = null)
     {
         if (_disposed) return;
-        _lastUpdateProgress = progress;
+        _updateStatus = text; _lastUpdateProgress = progress;
         _updateProgress.SetState(text, busy, ready, progress);
         _updatePanel.IsVisible = true;
     }
@@ -324,7 +340,7 @@ internal sealed partial class DesktopWindow : Window
         try { account = await client.AccountAsync(timeout.Token); }
         catch (InvalidOperationException) { return null; }
         if (document != await ReadTeacherDocumentAsync() || account.Session != await ReadSessionAsync()) return null;
-        return new(document, account.Session);
+        return new(document, account.Session, account.Csrf);
     }
 
     private async Task HandleTeacherActionMessageAsync(string message, string source)
@@ -346,6 +362,16 @@ internal sealed partial class DesktopWindow : Window
     {
         _app.Diagnostics.Record("action", "桌面设置", _browser.Core?.Source ?? _endpoint);
         return _app.ShowSettingsAsync();
+    }
+
+    private async Task<TeacherActionResult> SetCloseToTrayAsync(TeacherActionContext expected, JsonElement payload)
+    {
+        if (!payload.TryGetProperty("closeToTray", out var value) || value.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+            !payload.TryGetProperty("previousCloseToTray", out var previous) || previous.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return new(false, true, "请先查看关闭窗口行为，并给出当前及新的设置。", "invalid-settings");
+        if (expected != await ReadTeacherActionContextAsync())
+            return new(false, true, "登录或页面已变化，请在当前教师工作台重新操作。", "document-changed");
+        return _app.SetCloseToTray(value.GetBoolean(), previous.GetBoolean());
     }
 
     private static async Task<TeacherActionResult> OpenTeacherDialogAsync(Func<Task> open, string detail)
@@ -488,7 +514,8 @@ internal sealed partial class DesktopWindow : Window
             client = new(_endpoint, ReadSessionAsync, diagnostics: _app.Diagnostics);
             var account = await client.AccountAsync(_lifetime.Token);
             if (_disposed) return false;
-            if (expected is not null && (expected.Identity != account.Session || expected.ClientId != await ReadTeacherDocumentAsync())) return false;
+            if (expected is not null && (expected.Identity != account.Session || expected.Scope != account.Csrf ||
+                expected.ClientId != await ReadTeacherDocumentAsync())) return false;
             _feedbackWindow = new TeacherFeedbackWindow(client, account, CaptureFeedbackPage,
                 () => FeedbackDiagnostics.Page(_browser.Core?.Source),
                 CollectFeedbackDiagnostics, _app.Diagnostics);
@@ -510,6 +537,27 @@ internal sealed partial class DesktopWindow : Window
             if (!_disposed) { _feedbackAction.Content = "反馈"; _feedbackAction.IsEnabled = true; }
         }
         return false;
+    }
+
+    private async Task<TeacherActionResult> SendTeacherFeedbackAsync(TeacherActionContext expected, JsonElement payload)
+    {
+        var description = payload.TryGetProperty("description", out var supplied) && supplied.ValueKind == JsonValueKind.String
+            ? supplied.GetString()?.Trim() : null;
+        if (description is null || description.Length is < 1 or > 2000)
+            return new(false, true, "请填写 1 至 2000 字的问题描述。", "invalid-feedback");
+        if (_feedbackWindow is not null || _openingFeedback)
+            return new(false, true, "反馈表单正在编辑，请在原表单继续处理。", "feedback-busy");
+        using var client = new TeacherFeedbackClient(_endpoint, ReadSessionAsync, diagnostics: _app.Diagnostics);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(12));
+        var account = await client.AccountAsync(timeout.Token);
+        if (expected.Identity != account.Session || expected.Scope != account.Csrf || expected.ClientId != await ReadTeacherDocumentAsync())
+            return new(false, true, "登录或页面已变化，请重新确认反馈。", "document-changed");
+        var report = new FeedbackReport(description, "", DesktopUpdates.CurrentVersion,
+            System.Runtime.InteropServices.RuntimeInformation.OSDescription, $"{RenderScaling * 100:0}%",
+            DateTimeOffset.Now.ToString("O"), FeedbackDiagnostics.Page(_browser.Core?.Source));
+        var id = await client.SendAsync(account, report, null, [], timeout.Token);
+        return new(true, true, $"文字反馈已送达。反馈编号 {id}。", "sent");
     }
 
     private async Task<string> CollectFeedbackDiagnostics(CancellationToken token)
@@ -679,6 +727,109 @@ internal sealed partial class DesktopWindow : Window
     }
     internal async Task CheckUpdatesAsync() => await CheckUpdatesCoreAsync(checkOnly: false);
 
+    private static TeacherActionResult TeacherVoiceStatus(VoicePreparationState? state, bool requested = false)
+    {
+        if (state is null) return TeacherActionResult.Refused("voice-unavailable", "语音资源尚未初始化。");
+        if (requested && !state.Ready) return new(true, false, "已请求准备语音资源。当前状态：" + state.Message, "started");
+        var detail = state.Progress is { TotalBytes: > 0 } progress && !state.Ready ? " " + progress.Detail : "";
+        return new(true, true, state.Message + detail, state.Ready ? "ready" : "checked");
+    }
+
+    private TeacherActionResult ReadTeacherUpdateStatus()
+    {
+        var version = _readyUpdate?.Version ?? _offeredUpdate?.Version;
+        var detail = $"当前运行版本 {DesktopUpdates.CurrentVersion}。";
+        if (version is not null) detail += $"{(_readyUpdate is null ? "可用更新" : "待安装版本")} {version}。";
+        detail += _updateStatus;
+        if (_lastUpdateProgress is { TotalBytes: > 0 } progress && _readyUpdate is null) detail += " " + progress.Detail;
+        return new(true, true, detail, _readyUpdate is null ? "checked" : "prepared", UpdateAvailable: version is not null, Version: version);
+    }
+
+    private static string? ConfirmedUpdateVersion(JsonElement payload) =>
+        payload.TryGetProperty("version", out var version) && version.ValueKind == JsonValueKind.String
+            && Version.TryParse(version.GetString(), out _) ? version.GetString() : null;
+
+    private async Task<TeacherActionResult> DownloadTeacherUpdateAsync(TeacherActionContext expected, JsonElement payload)
+    {
+        var version = ConfirmedUpdateVersion(payload);
+        if (version is null) return TeacherActionResult.Refused("update-version", "请先检查可用更新，并核对所列版本。");
+        if (_checkingUpdate || _updateDownload is not null)
+            return TeacherActionResult.Refused("update-busy", "教师端正在检查或下载更新，可查看更新进度。");
+        _checkingUpdate = true;
+        var preparing = false;
+        try
+        {
+            _readyUpdate = await DesktopUpdates.PendingAsync(_lifetime.Token);
+            if (_readyUpdate is not null)
+                return _readyUpdate.Version == version
+                    ? new(true, true, "教师端更新 " + version + " 已下载并通过校验，等待安装。", "prepared", Version: version)
+                    : TeacherActionResult.Refused("update-version", "待安装版本已变化，请重新核对。");
+            var offer = _offeredUpdate = await DesktopUpdates.CheckPlanFirstAsync(_endpoint, _lifetime.Token);
+            if (offer is null || offer.Version != version)
+                return TeacherActionResult.Refused("update-version", "可用版本已变化，请重新检查后确认下载。");
+            if (expected != await ReadTeacherActionContextAsync())
+                return TeacherActionResult.Refused("document-changed", "登录或页面已变化，本次下载未开始。");
+            preparing = true;
+            _ = PrepareConfirmedUpdateAsync(offer);
+            return new(true, false, "已请求下载教师端更新 " + version + "。可让班班查看更新进度。", "started", Version: version);
+        }
+        catch (Exception error)
+        {
+            DesktopLog.Write(error);
+            return TeacherActionResult.Refused("update-failed", "无法核对待下载版本，请查看教师端更新状态。");
+        }
+        finally { if (!preparing) _checkingUpdate = false; }
+    }
+
+    private async Task PrepareConfirmedUpdateAsync(DesktopUpdate offer)
+    {
+        try { await PrepareUpdateAsync(offer, automatic: false); }
+        catch (OperationCanceledException error)
+        { SetUpdateState(error is DesktopUpdatePausedException ? error.Message : "桌面更新已暂停，课间空闲时可继续", progress: _lastUpdateProgress); }
+        catch (Exception error)
+        { DesktopLog.Write(error); SetUpdateState("桌面更新未完成，请检查网络后重试。", progress: _lastUpdateProgress); }
+        finally { _checkingUpdate = false; }
+    }
+
+    private async Task<TeacherActionResult> InstallTeacherUpdateAsync(TeacherActionContext expected, JsonElement payload)
+    {
+        var version = ConfirmedUpdateVersion(payload);
+        if (version is null) return TeacherActionResult.Refused("update-version", "请先检查已下载的更新版本。");
+        if (_checkingUpdate || _updateDownload is not null)
+            return TeacherActionResult.Refused("update-busy", "教师端正在检查或下载更新，可查看更新进度。");
+        _checkingUpdate = true;
+        try
+        {
+            var pending = _readyUpdate = await DesktopUpdates.PendingAsync(_lifetime.Token);
+            if (pending is null || pending.Version != version)
+                return TeacherActionResult.Refused("update-version", "没有可安装的所列版本，请重新查看更新状态。");
+            if (!await ConfirmUpdateRestartAsync(pending.Version))
+                return new(false, true, "已取消立即更新。", "cancelled");
+            if (expected != await ReadTeacherActionContextAsync())
+                return TeacherActionResult.Refused("document-changed", "登录或页面已变化，本次更新未重启。");
+            await DesktopUpdates.RunGuardedAsync(_ => Task.FromResult(true), () => UpdateBusy(false), ReadUpdateActivityAsync, _lifetime.Token);
+            return new(true, false, "已确认重启安装教师端更新 " + version + "，安装结果待重启后核实。", "started")
+            {
+                AfterReply = () => Dispatcher.UIThread.Post(async () =>
+                {
+                    try { if (expected == await ReadTeacherActionContextAsync() && !UpdateBusy(false)) _app.Restart(); }
+                    catch (Exception error) { DesktopLog.Write(error); SetUpdateState("教师端未能重启，请从托盘继续安装。", ready: true); }
+                }, DispatcherPriority.Background)
+            };
+        }
+        catch (DesktopUpdatePausedException error)
+        { return new(false, true, error.Message, "paused"); }
+        catch (Exception error)
+        {
+            DesktopLog.Write(error);
+            return TeacherActionResult.Refused("update-failed", "无法准备重启，请查看教师端更新状态。");
+        }
+        finally { _checkingUpdate = false; }
+    }
+
+    private Task<bool> ConfirmUpdateRestartAsync(string version) => Dialogs.Confirm(this, "桌面更新已就绪 " + version,
+        "下次启动会安装更新。现在更新会重新打开工作台，学校平台与登录资料会保留。请先保存尚未提交的内容。", "立即更新");
+
     private async Task<TeacherActionResult> CheckUpdatesCoreAsync(bool checkOnly)
     {
         if (_checkingUpdate) return TeacherActionResult.Refused("update-busy", "已有更新检查正在进行，请查看教师端状态。");
@@ -692,9 +843,8 @@ internal sealed partial class DesktopWindow : Window
             _app.SetUpdateReady(_readyUpdate is not null);
             if (_readyUpdate is not null)
             {
-                if (checkOnly) return new(true, true, "桌面更新已就绪，将由老师选择何时安装；本次仅检查。", "checked", UpdateAvailable: true, Version: _readyUpdate.Version);
-                if (!await Dialogs.Confirm(this, "桌面更新已就绪 " + _readyUpdate.Version,
-                    "下次启动会安装更新。现在更新会重新打开工作台，学校平台与登录资料会保留。请先保存尚未提交的内容。", "立即更新"))
+                if (checkOnly) return new(true, true, $"桌面更新 {_readyUpdate.Version} 已就绪，等待安装。", "checked", UpdateAvailable: true, Version: _readyUpdate.Version);
+                if (!await ConfirmUpdateRestartAsync(_readyUpdate.Version))
                     return new(false, true, "已取消立即更新。", "cancelled");
                 await DesktopUpdates.RunGuardedAsync(_ => Task.FromResult(true), () => UpdateBusy(false), ReadUpdateActivityAsync, _lifetime.Token);
                 _app.Restart(); return new(true, false, "已开始重新打开工作台。", "started");

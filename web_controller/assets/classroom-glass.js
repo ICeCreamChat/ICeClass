@@ -28,7 +28,7 @@
   const teacherSelectors = [
     '.topbar', '.teacher-header-menu', '.auth-card',
     '.island-preview-time-panel', '.action-menu-content', '.user-actions-popover',
-    '.toast', '.bb-options', '.bb-session-popover'
+    '.bb-options', '.bb-session-popover'
   ].map(selector => `.teacher-liquid ${selector}`).join(',');
   const selectors = teacher ? teacherSelectors : classroomSelectors;
   if (!teacher) document.body.classList.add('classroom-light-material');

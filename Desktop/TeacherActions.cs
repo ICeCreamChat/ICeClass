@@ -4,10 +4,15 @@ using System.Text.Json.Serialization;
 namespace ICeClass.Desktop;
 
 internal sealed record TeacherAction(string Id, string Title, bool Confirmation, string Impact,
-    Func<TeacherActionContext, Task<TeacherActionResult>> Execute);
+    Func<TeacherActionContext, JsonElement, Task<TeacherActionResult>> Execute, params string[] Fields)
+{
+    internal TeacherAction(string id, string title, bool confirmation, string impact,
+        Func<TeacherActionContext, Task<TeacherActionResult>> execute)
+        : this(id, title, confirmation, impact, (context, _) => execute(context)) { }
+}
 
 // Identity is an opaque, current login proof. It never leaves the native process.
-internal sealed record TeacherActionContext(string ClientId, string Identity);
+internal sealed record TeacherActionContext(string ClientId, string Identity, string Scope = "");
 
 internal sealed record TeacherActionResult(bool Success, bool Verified, string Detail, string State,
     string? Code = null, bool? UpdateAvailable = null, string? Version = null)
@@ -68,7 +73,7 @@ internal sealed class TeacherActions
     {
         if (message.Length > MaximumMessageLength) return null;
         string requestId, clientId, method, action, operationId;
-        bool validFields;
+        JsonElement payload = default;
         try
         {
             using var document = JsonDocument.Parse(message, new JsonDocumentOptions { MaxDepth = 12 });
@@ -77,8 +82,8 @@ internal sealed class TeacherActions
             requestId = Text(root, "requestId"); clientId = Text(root, "clientId");
             if (!Guid.TryParseExact(requestId, "D", out _) || !Guid.TryParseExact(clientId, "D", out _)) return null;
             method = Text(root, "method"); action = Text(root, "action"); operationId = Text(root, "operationId");
-            validFields = root.TryGetProperty("payload", out var payload) && payload.ValueKind == JsonValueKind.Object &&
-                !payload.EnumerateObject().Any();
+            if (root.TryGetProperty("payload", out var supplied) && supplied.ValueKind == JsonValueKind.Object)
+                payload = supplied.Clone();
             var allowed = method == "catalog"
                 ? new[] { "type", "requestId", "clientId", "method" }
                 : new[] { "type", "requestId", "clientId", "method", "action", "payload", "operationId" };
@@ -110,11 +115,13 @@ internal sealed class TeacherActions
             return Unavailable("document-changed", "页面已变化，本次本机操作未执行。");
         if (method == "catalog")
             return Reply(new { clientId, actions = _actions.Values.Select(item => new {
-                item.Id, item.Title, fields = Array.Empty<string>(), item.Confirmation, item.Impact }).ToArray() });
+                item.Id, item.Title, item.Fields, item.Confirmation, item.Impact }).ToArray() });
         if (method is not ("execute" or "receipt")) return Reply(TeacherActionResult.Refused("unknown-method", "不支持此本机操作请求。"));
         if (!_actions.TryGetValue(action, out var registered))
             return Reply(TeacherActionResult.Refused("unknown-action", "教师端未注册此操作。"));
-        if (!validFields) return Reply(TeacherActionResult.Refused("invalid-fields", "此本机操作仅接受空对象参数。"));
+        if (payload.ValueKind != JsonValueKind.Object || payload.EnumerateObject().Any(field => !registered.Fields.Contains(field.Name)) ||
+            payload.EnumerateObject().Select(field => field.Name).Distinct().Count() != payload.EnumerateObject().Count())
+            return Reply(TeacherActionResult.Refused("invalid-fields", "本机操作包含不支持的参数。"));
         if (!ValidOperationId(operationId)) return Reply(TeacherActionResult.Refused("invalid-operation-id", "本机操作编号无效。"));
 
         Execution execution;
@@ -124,7 +131,8 @@ internal sealed class TeacherActions
             if (_closed || documentVersion != _document) return Unavailable("document-changed", "页面已变化，本次本机操作未执行。");
             if (_executions.TryGetValue(operationId, out var previous))
             {
-                if (previous.Action != action || previous.ClientId != clientId || previous.Identity != context.Identity)
+                if (previous.Action != action || previous.Context != context ||
+                    method == "execute" && previous.Payload != payload.GetRawText())
                     return Reply(TeacherActionResult.Refused("operation-conflict", "此操作编号已在另一请求中使用，不能重新执行。"));
                 execution = previous;
             }
@@ -133,18 +141,18 @@ internal sealed class TeacherActions
                 if (method == "receipt") return Reply(TeacherActionResult.Refused("receipt-missing", "此窗口没有该操作的回执，未重新执行。"));
                 if (_executions.Count >= MaximumOperations)
                     return Reply(TeacherActionResult.Refused("operation-limit", "此窗口的本机操作记录已满，请保存内容后重新打开窗口。"));
-                execution = new(action, clientId, context.Identity);
+                execution = new(action, context, payload.GetRawText());
                 _executions.Add(operationId, execution); start = true;
             }
         }
-        if (start) _ = CompleteAsync(registered, execution, context);
+        if (start) _ = CompleteAsync(registered, execution, context, payload);
         return Reply(await execution.Completion.Task);
     }
 
-    private static async Task CompleteAsync(TeacherAction action, Execution execution, TeacherActionContext context)
+    private static async Task CompleteAsync(TeacherAction action, Execution execution, TeacherActionContext context, JsonElement payload)
     {
         TeacherActionResult result;
-        try { result = await action.Execute(context); }
+        try { result = await action.Execute(context, payload); }
         catch (Exception) { result = TeacherActionResult.Refused("action-failed", "本机操作未能确认完成，请检查教师端窗口。请勿自动重试。"); }
         execution.Completion.TrySetResult(result);
     }
@@ -159,7 +167,7 @@ internal sealed class TeacherActions
     private static string Text(JsonElement value, string name) => value.TryGetProperty(name, out var property) &&
         property.ValueKind == JsonValueKind.String ? property.GetString()! : "";
 
-    private sealed record Execution(string Action, string ClientId, string Identity)
+    private sealed record Execution(string Action, TeacherActionContext Context, string Payload)
     {
         internal TaskCompletionSource<TeacherActionResult> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }

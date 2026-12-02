@@ -16,6 +16,7 @@ internal sealed class ClassroomAgentService : IDisposable
     private readonly object _fileGate = new();
     private readonly ClassroomAgentWorker _windows = new();
     private readonly Func<ClassroomAgentPolicy> _policyLoader;
+    private readonly Func<ReceiverConfig, string, JsonElement, CancellationToken, Task<JsonObject>>? _paperOperation;
     private readonly object _stopGate = new();
     private bool _stopping;
     private long _stoppedThrough;
@@ -23,9 +24,11 @@ internal sealed class ClassroomAgentService : IDisposable
     internal event Action<string>? StatusChanged;
     internal string Status { get; private set; } = "暂无电脑操作";
     internal bool IsBusy => !_active.IsEmpty;
+    internal bool PaperClassroomAvailable => _paperOperation is not null;
 
-    internal ClassroomAgentService(Func<ClassroomAgentPolicy>? policyLoader = null)
-        => _policyLoader = policyLoader ?? ClassroomAgentPolicy.Load;
+    internal ClassroomAgentService(Func<ClassroomAgentPolicy>? policyLoader = null,
+        Func<ReceiverConfig, string, JsonElement, CancellationToken, Task<JsonObject>>? paperOperation = null)
+        => (_policyLoader, _paperOperation) = (policyLoader ?? ClassroomAgentPolicy.Load, paperOperation);
 
     internal void Stop()
     {
@@ -63,7 +66,7 @@ internal sealed class ClassroomAgentService : IDisposable
         // A read-only image is transient, never an entry in the persistent
         // write-receipt or completed-task cache.
         if (copy.TryGetProperty("parameters", out var readArgs) && readArgs.TryGetProperty("action", out var readAction) &&
-            readAction.GetString() == "capture_window") return RunAsync(copy, binding, connection);
+            readAction.GetString() is "capture_window" or "paper_status" or "paper_result") return RunAsync(copy, binding, connection);
         // Concurrent duplicate messages share the same task/result.
         return _jobs.GetOrAdd(id, _ => new Lazy<Task<JsonObject>>(() => RunAsync(copy, binding, connection))).Value;
     }
@@ -97,7 +100,7 @@ internal sealed class ClassroomAgentService : IDisposable
             }
             var policy = _policyLoader();
             if (!policy.Enabled) throw new InvalidOperationException("本机已关闭班班电脑控制，请在教室端设置中开启。");
-            if (!policy.AllowInteraction && action is not ("inspect" or "list_files" or "inspect_controls" or "wait_for_control" or "read_document" or "capture_window"))
+            if (!policy.AllowInteraction && action is not ("inspect" or "list_files" or "inspect_controls" or "wait_for_control" or "read_document" or "capture_window" or "paper_status" or "paper_result"))
                 throw new InvalidOperationException("本机当前仅允许查看，请在教室端设置中允许操作。");
             // Never queue commands behind a long or hung application.
             entered = await _serial.WaitAsync(0, connection);
@@ -113,11 +116,14 @@ internal sealed class ClassroomAgentService : IDisposable
             lifetime.Token.ThrowIfCancellationRequested();
             var bindingKey = config.Endpoint + "|" + config.DeviceId + "|" + config.ClassId;
             if (_binding != bindingKey) { _binding = bindingKey; lock (_fileGate) _files.Clear(); _windows.Reset(); }
-            if (action == "capture_window")
+            Task<JsonObject> RunAction() => action.StartsWith("paper_", StringComparison.Ordinal)
+                ? (_paperOperation ?? throw new InvalidOperationException("当前白板未开启纸卡对话操作。"))(config, id, args, lifetime.Token)
+                : RunActionAsync(action, args, policy, config, lifetime.Token);
+            if (action is "capture_window" or "paper_status" or "paper_result")
             {
-                var captured = await RunActionAsync(action, args, policy, config, lifetime.Token);
+                var captured = await RunAction();
                 lifetime.Token.ThrowIfCancellationRequested();
-                SetStatus("已读取当前窗口画面");
+                SetStatus(action == "capture_window" ? "已读取当前窗口画面" : "已读取纸卡课堂记录");
                 return Reply(true, captured);
             }
             var receipt = ReceiptPath(config, id);
@@ -128,7 +134,7 @@ internal sealed class ClassroomAgentService : IDisposable
             // client can never replay an uncertain write/input operation.
             await File.WriteAllTextAsync(receipt, Reply(true, new() { ["verified"] = false, ["detail"] = "上次操作被中断，结果未确认，未重复执行。" }).ToJsonString(), lifetime.Token);
             SetStatus("正在执行：" + action);
-            var result = await RunActionAsync(action, args, policy, config, lifetime.Token);
+            var result = await RunAction();
             lifetime.Token.ThrowIfCancellationRequested();
             var reply = Reply(true, result);
             var stored = reply.DeepClone().AsObject();

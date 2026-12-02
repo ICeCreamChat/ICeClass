@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png?v=5">
   <title>ICeClass 班伴</title>
   <link nonce="__CSP_NONCE__" rel="stylesheet" href="/assets/typography.css">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" href="/ui.css?v=25">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" href="/ui.css?v=26">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="island" data-href="/island-admin.css?v=32">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="island" data-href="/island-ribbon.css?v=8">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="workbench" data-href="/reading-calendar.css?v=2">
@@ -19,21 +19,21 @@
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="homework" data-href="/homework-admin.css?v=3">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="card-quiz" data-href="/card-quiz-admin.css?v=5">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="workbench" data-href="/self-study-admin.css?v=7">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="settings" data-href="/banban-quota.css?v=1">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban.css?v=12">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban-workspace.css?v=35">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban-voice.css?v=2">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban-operations.css?v=5">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban-quota.css?v=1">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban.css?v=13">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban-workspace.css?v=44">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban-voice.css?v=8">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban-operations.css?v=6">
   <link nonce="__CSP_NONCE__" rel="stylesheet" href="/assets/classroom-glass.css">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/classroom-banban-glass.css">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" href="/teacher-liquid-glass.css?v=20">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/classroom-banban-glass.css?v=5">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" href="/teacher-liquid-glass.css?v=27">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="workbench" data-href="/teacher-header.css?v=7">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="settings" data-href="/account-settings.css?v=9">
   <link nonce="__CSP_NONCE__" rel="stylesheet" href="/teacher-workbench.css?v=6">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="workbench" data-href="/teacher-notices.css?v=4">
   <link nonce="__CSP_NONCE__" rel="stylesheet" href="/auth.css?v=10">
   <link nonce="__CSP_NONCE__" rel="stylesheet" href="/assets/control-focus.css?v=2">
-  <script nonce="__CSP_NONCE__" defer src="/assets/classroom-glass.js?v=5"></script>
+  <script nonce="__CSP_NONCE__" defer src="/assets/classroom-glass.js?v=6"></script>
 </head>
 <body class="teacher-liquid teacher-clear-header">
   <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -73,6 +73,11 @@
     <symbol id="settings-i-wave" viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></symbol>
     <symbol id="settings-i-camera" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="2"/><circle cx="12" cy="13" r="3"/><path d="M8 6l2-3h4l2 3"/></symbol>
     <symbol id="settings-i-moon" viewBox="0 0 24 24"><path d="M20.8 14.1A9 9 0 0 1 9.9 3.2a9 9 0 1 0 10.9 10.9Z"/></symbol>
+    <symbol id="settings-i-back" viewBox="0 0 24 24"><path d="M19 12H5m7-7-7 7 7 7"/></symbol>
+    <symbol id="settings-i-school" viewBox="0 0 24 24"><path d="M3 10l9-6 9 6M5 9v11h14V9m-9 11v-5h4v5M12 10h.01"/></symbol>
+    <symbol id="settings-i-sliders" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M14 4v6M9 14v6"/></symbol>
+    <symbol id="settings-i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="settings-i-pause" viewBox="0 0 24 24"><path d="M9 6v12m6-12v12"/></symbol>
   </svg>
   <div id="loading" class="app-loading">
     <div id="loadingSpinner" class="spinner" aria-label="正在加载"></div>
@@ -111,7 +116,14 @@
             <span>学生</span>
           </label>
         </fieldset>
-        <div class="field"><label for="loginSchool">学校</label><select id="loginSchool" name="school" required disabled><option value="">正在读取学校…</option></select><button id="retryLoginSchools" class="btn" type="button" hidden>重试读取学校</button></div>
+        <div class="field">
+          <label for="loginSchool">学校</label>
+          <select id="loginSchool" class="school-select" name="school" required disabled>
+            <button type="button"><selectedcontent></selectedcontent></button>
+            <option value="">正在读取学校…</option>
+          </select>
+          <button id="retryLoginSchools" class="btn" type="button" hidden>重试读取学校</button>
+        </div>
         <div class="field"><label id="loginUsernameLabel" for="loginUsername">用户名</label><input id="loginUsername" name="username" autocomplete="username" spellcheck="false" autocapitalize="none" required maxlength="64" aria-describedby="loginError"></div>
         <div class="field"><label for="loginPassword">密码</label><div class="password-field"><input id="loginPassword" name="password" type="password" autocomplete="current-password" required maxlength="128" aria-describedby="loginError"><button id="loginPasswordToggle" class="password-toggle" type="button" aria-label="显示密码" aria-pressed="false" aria-controls="loginPassword">显示</button></div></div>
         <button id="loginSubmit" class="btn primary block" type="submit">进入工作台</button>
@@ -458,9 +470,14 @@
           <button id="addClassButton" class="btn primary" type="button"><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-plus"/></svg>创建班级</button>
         </div>
         <div id="classSchool" class="class-school" hidden>
-          <div class="class-school-name"><strong id="managedSchoolName"></strong><span class="muted">学校编码 <b id="managedSchoolCode"></b></span></div>
+          <div id="classSchoolIdentity" class="class-school-name"><strong id="managedSchoolName"></strong><span class="muted">学校编码 <b id="managedSchoolCode"></b></span></div>
+          <div id="schoolSwitchField" class="field" hidden>
+            <label class="sr-only" for="schoolSwitch">切换学校（选择后立即切换）</label>
+            <select id="schoolSwitch" class="school-select" aria-describedby="classSchoolError" disabled>
+              <button type="button"><selectedcontent></selectedcontent></button>
+            </select>
+          </div>
           <div class="class-tools">
-            <form id="schoolSwitchForm" class="class-tools" hidden><div class="field"><label class="sr-only" for="schoolSwitch">管理学校</label><select id="schoolSwitch" disabled><option>正在读取学校…</option></select></div><button id="applySchoolSwitch" class="btn" type="submit" disabled>切换学校</button></form>
             <button id="addSchoolButton" class="btn" type="button" hidden>新建学校</button>
             <button id="copySchoolLink" class="btn" type="button">复制登录链接</button>
           </div>
@@ -1047,8 +1064,9 @@
         if (!current() || retry.getAttribute("aria-disabled") === "true") return;
         retry.setAttribute("aria-disabled", "true");
         try {
-          const scripts = ["/banban-rig.js?v=2", "/banban-motion.js?v=4", "/banban-operations.js?v=10",
-            "/banban-voice.js?v=7", "/banban.js?v=55"];
+          const scripts = ["/banban-rig.js?v=2", "/banban-motion.js?v=4", "/banban-operations.js?v=13",
+            "/banban-voice.js?v=8", "/banban.js?v=70"];
+          if (window.ICeClassVoiceHost?.version !== 1 || !window.chrome?.webview) scripts.push("/banban-web-voice.js?v=4");
           await Promise.all([styles("banban"), ...scripts.map(script)]);
           if (!current()) return;
           window.ICeClassBanban.init();
@@ -1067,7 +1085,7 @@
         ideas: () => Promise.all([styles("ideas"), script("/ideas-admin.js?v=4")]),
         homework: () => Promise.all([styles("homework"), script("/homework-admin.js?v=4")]),
         "card-quiz": () => Promise.all([styles("card-quiz"), script("/card-quiz/model.js?v=2.5.24"),
-          script("/card-quiz/question-import.js?v=1")]).then(() => script("/card-quiz-admin.js?v=12")),
+          script("/card-quiz/question-import.js?v=1")]).then(() => script("/card-quiz-admin.js?v=13")),
         island: () => styles("island")
       };
 
@@ -1159,25 +1177,34 @@
         if (!needsBootstrap) void loadLoginSchools();
       }
 
+      function schoolOption({name, code}) {
+        return new Option(`${name}（${code}）`, code);
+      }
+
+      function setSchoolOptions(select, options) {
+        select.options.length = 0;
+        select.append(...options);
+      }
+
       async function loadSchools() {
         if (!schools.length) ({schools} = await api("/api/schools"));
-        return schools.map(({name, code}) => new Option(`${name}（${code}）`, code));
+        return schools.map(schoolOption);
       }
 
       async function loadLoginSchools(event) {
         const select = $("loginSchool"), retry = $("retryLoginSchools"), submit = $("loginSubmit");
         select.disabled = submit.disabled = true;
         retry.hidden = true;
-        select.replaceChildren(new Option("正在读取学校…", ""));
+        setSchoolOptions(select, [new Option("正在读取学校…", "")]);
         try {
           const options = await loadSchools();
           const query = new URLSearchParams(location.search).get("school")?.trim().toLowerCase();
-          select.replaceChildren(new Option("请选择学校", ""), ...options);
+          setSchoolOptions(select, [new Option("请选择学校", ""), ...options]);
           select.value = schools.some(school => school.code === query) ? query : options.length === 1 && !query ? options[0].value : "";
           select.disabled = submit.disabled = false;
           if (event) select.focus();
         } catch {
-          select.replaceChildren(new Option("学校名单未能载入", ""));
+          setSchoolOptions(select, [new Option("学校名单未能载入", "")]);
           retry.hidden = false;
           if (event) retry.focus();
         }
@@ -1191,16 +1218,31 @@
       async function loadSchoolManagement() {
         if (!canManageSchools()) return;
         const select = $("schoolSwitch");
-        if (!select.disabled || switchingSchool) return;
+        if (!select.disabled || switchingSchool || sessionEnding) return;
+        const current = state.user.school;
+        setSchoolOptions(select, [schoolOption(current)]);
         try {
-          select.replaceChildren(...await loadSchools());
-          select.value = state.user.school.code;
+          setSchoolOptions(select, await loadSchools());
+          select.value = current.code;
           select.disabled = false;
-          $("applySchoolSwitch").disabled = true;
           showSchoolError();
         } catch (error) {
           showSchoolError(error.message);
         }
+      }
+
+      function refreshSchoolChoices() {
+        schools = [];
+        $("schoolSwitch").disabled = true;
+        return loadSchoolManagement();
+      }
+
+      function openSwitchedSchool(code, operationId) {
+        if (typeof code !== "string" || !/^[a-z0-9]{1,24}$/.test(code)) return;
+        sessionEnding = true;
+        const params = new URLSearchParams({school:code, view:"classes"});
+        const continuation = typeof operationId === "string" && /^[0-9a-f-]{36}$/.test(operationId) ? "#banban-continue=" + operationId : "";
+        window.ICeClassUI.replaceConfirmed("/?" + params + continuation);
       }
 
       async function switchSchool(code) {
@@ -1209,9 +1251,7 @@
         try {
           if (!await window.ICeClassUI.confirmLeave("切换学校")) return false;
           await api("/api/schools/current", {method:"PUT", body:JSON.stringify({code})});
-          sessionEnding = true;
-          const params = new URLSearchParams({school:code, view:"classes"});
-          window.ICeClassUI.replaceConfirmed("/?" + params);
+          openSwitchedSchool(code);
           return true;
         } finally {
           switchingSchool = false;
@@ -1272,7 +1312,9 @@
           $("classSchool").hidden = false;
           $("managedSchoolName").textContent = user.school.name;
           $("managedSchoolCode").textContent = user.school.code;
-          $("schoolSwitchForm").hidden = $("addSchoolButton").hidden = !canManageSchools();
+          const canSwitch = canManageSchools();
+          $("classSchoolIdentity").hidden = canSwitch;
+          $("schoolSwitchField").hidden = $("addSchoolButton").hidden = !canSwitch;
           $("allClassesButton").hidden = user.school.code !== "mas22";
         }
         $("loading").classList.add("hidden");
@@ -2160,10 +2202,12 @@
         } catch (error) { toast(error.message); }
       }
 
-      async function selectView(button) {
+      async function selectView(button, {loadCardQuiz = true, valid = () => true} = {}) {
         const view = button.dataset.view;
-        if (button.classList.contains("hidden") || view === "ideas" && !canReviewIdeas()) return false;
+        if (!valid() || button.classList.contains("hidden") || view === "ideas" && !canReviewIdeas()) return false;
         const request = ++navigationRequest;
+        const canSelect = () => request === navigationRequest && valid() && !sessionEnding && !state.sessionExpired
+          && !button.classList.contains("hidden");
         const active = $("mainNav").querySelector('[aria-current="page"]') || $("mainNav").querySelector('.active');
         if (button === active) {
           if (view === 'settings') window.ICeClassSettings?.activate();
@@ -2176,12 +2220,12 @@
         if (viewAssets[view]) {
           try { await viewAssets[view](); }
           catch (error) { if (request === navigationRequest) toast(error.message); return false; }
-          if (request !== navigationRequest || sessionEnding || state.sessionExpired) return false;
+          if (!canSelect()) return false;
         }
         const editor = {reading:window.ICeClassReadingAdmin, homework:window.ICeClassHomeworkAdmin, island:window.ICeClassIslandAdmin,
           'card-quiz':window.ICeClassCardQuiz, 'self-study':window.ICeClassSelfStudy, ideas:window.ICeClassIdeasAdmin}[current];
         if (editor && !await editor.canLeave()) return false;
-        if (request !== navigationRequest) return false;
+        if (!canSelect()) return false;
         if (current === 'console') {
           cancelNoticePreparation();
           if ($("confirmDialog").open) $("confirmDialog").close();
@@ -2201,7 +2245,7 @@
         if (view === 'quiet') void loadQuietHours().catch(error => toast(error.message));
         if (view === 'ideas') window.ICeClassIdeasAdmin.load().catch(error => toast(error.message));
         if (view === 'homework') window.ICeClassHomeworkAdmin?.load().catch(error => toast(error.message));
-        if (view === 'card-quiz') window.ICeClassCardQuiz?.load().catch(error => toast(error.message));
+        if (view === 'card-quiz' && loadCardQuiz) window.ICeClassCardQuiz?.load().catch(error => toast(error.message));
         if (view === 'self-study') window.ICeClassSelfStudy?.load().catch(error => toast(error.message));
         if (view === 'settings') window.ICeClassSettings?.activate();
         if (view === 'island') void loadIslandEditor();
@@ -2289,26 +2333,24 @@
         $("classSearch").addEventListener("input", renderClasses);
         $("classGradeFilter").addEventListener("change", renderClasses);
         $("classStatusFilter").addEventListener("change", renderClasses);
-        $("schoolSwitch").addEventListener("change", event => {
-          $("applySchoolSwitch").disabled = event.currentTarget.value === state.user.school.code;
-          showSchoolError();
-        });
-        $("schoolSwitchForm").addEventListener("submit", async event => {
-          event.preventDefault();
-          const select = $("schoolSwitch"), button = $("applySchoolSwitch");
-          if (select.disabled || button.disabled) return;
-          select.disabled = button.disabled = true;
+        $("schoolSwitch").addEventListener("change", async event => {
+          const select = event.currentTarget;
+          if (select.disabled || sessionEnding || !canManageSchools()) return;
+          const currentCode = state.user.school.code, code = select.value;
+          if (!code || code === currentCode) return;
+          select.disabled = true;
+          select.setAttribute("aria-busy", "true");
           showSchoolError();
           try {
-            if (await switchSchool(select.value)) return;
-            select.value = state.user.school.code;
+            await switchSchool(code);
           } catch (error) {
             showSchoolError(error.message);
           } finally {
             if (!sessionEnding) {
+              select.value = currentCode;
               select.disabled = false;
-              button.disabled = select.value === state.user.school.code;
-              select.focus({preventScroll:true});
+              select.removeAttribute("aria-busy");
+              if (document.activeElement === document.body) select.focus({preventScroll:true});
             }
           }
         });
@@ -2335,7 +2377,6 @@
             $("schoolDialog").close();
             schools = [];
             $("schoolSwitch").disabled = true;
-            $("applySchoolSwitch").disabled = true;
             try { if (await switchSchool(result.school.code)) return; }
             catch (error) {
               await loadSchoolManagement();
@@ -2590,7 +2631,7 @@
         toastTimers.set(node, setTimeout(() => { toastTimers.delete(node); node.remove(); }, 3500));
       }
 
-      window.ICeClass = { state, api, download, withReadTimeout, toast, classGrade, readingGrade, loadDevices, selectView, refreshManagement: async () => {
+      window.ICeClass = { state, api, download, withReadTimeout, toast, classGrade, readingGrade, loadDevices, selectView, openSwitchedSchool, refreshSchoolChoices, refreshManagement: async () => {
         await refreshClasses();
         await Promise.all([loadTeachers(), loadDevices(), loadHistory(), loadRecent(), loadClassroomVoice()]);
       }};

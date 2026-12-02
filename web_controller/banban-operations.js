@@ -1,6 +1,8 @@
 (() => {
   'use strict';
   const labels = {prepared:'准备执行', awaiting_input:'请选择文件', awaiting_confirmation:'待您确认', awaiting_client:'等待本机执行', running:'正在执行', stopping:'正在停止', succeeded:'已完成', failed:'未完成', cancelled:'已取消', expired:'已过期', unconfirmed:'结果待确认'};
+  const pageLabels = {awaiting_client:'等待打开', running:'正在打开', succeeded:'已打开', failed:'打开失败'};
+  const isPageAction = operation => operation.kind === 'teacher' && operation.action?.startsWith('teacher.page.');
   const names = {name:'名称', username:'账号', displayName:'姓名', role:'角色', enabled:'启用', classIds:'授权班级', headClassNames:'带班班级', teachingClassNames:'任教班级', grade:'年级',
     text:'内容', alertLevel:'通知类型', ttsVolume:'播报音量', ttsSpeed:'播报语速', displayDurationSec:'显示秒数', threshold:'声量门槛',
     reminderEnabled:'晨读提醒', periods:'时段', weekdays:'星期', start:'开始', end:'结束', startTime:'开始时间', endTime:'结束时间',
@@ -13,10 +15,14 @@
     teacher:'教师', room:'地点', weekday:'星期', weekType:'单双周', cancelled:'取消', bindingNote:'绑定备注', verified:'已核实', changes:'班级更名',
     url:'网站', page:'页码', query:'课件名称', find:'查找文字', application:'应用', file:'课件', control:'控件', note:'绑定备注', classNames:'授权班级',
     targetClassName:'改绑到班级', slotId:'作息时段', week:'单双周', deviceLimit:'每台教室设备 / 月',
-    accountLimit:'每个教师账号 / 月', individualLimits:'单独上限', monthlyLimit:'每月次数'};
+    accountLimit:'每个教师账号 / 月', individualLimits:'单独上限', monthlyLimit:'每月次数', schoolCode:'学校编码', cycle:'清理周期',
+    publication:'出题方式', template:'首题题型', cardMode:'发卡方式', continueTask:'切换后继续',
+    option:'收答项', options:'选项', answer:'标准答案', tags:'知识点', cardNumber:'卡号', exempt:'免答',
+    previousCloseToTray:'当前最小化到托盘', closeToTray:'关闭窗口时最小化到托盘', description:'反馈内容'};
   const values = {teacher:'班主任', subject_teacher:'任课老师', grade_leader:'年级部', director:'主任', principal:'校长', info:'普通', warning:'重要', urgent:'紧急',
-    reading:'晨读', history:'通知', voice:'来音', all:'每周', odd:'单周', even:'双周', light:'浅色', dark:'深色', system:'跟随系统'};
-  let root = null, timer = 0, epoch = 0, navigatingPage = false, documentClientId;
+    reading:'晨读', history:'通知', voice:'来音', all:'每周', odd:'单周', even:'双周', light:'浅色', dark:'深色', system:'跟随系统',
+    single:'单选', boolean:'判断', multiple:'多选'};
+  let root = null, timer = 0, epoch = 0, documentClientId, highlightedTitle, highlightTimer;
   const cards = new Map(), operations = new Map(), refreshed = new Set();
   // Keep IDs for this page's lifetime. At capacity, refuse new dispatches rather than evicting replay protection.
   const liveIds = new Set(), liveLimit = 256;
@@ -27,9 +33,10 @@
   const button = (text, fn, cls = 'bb-tool', control = text) => { const e = node('button', text, cls); e.type = 'button'; e.dataset.control = control; e.addEventListener('click', fn); return e; };
   const path = id => `/api/banban/operations/${encodeURIComponent(id)}`;
   function refreshBusiness(operation) {
-    if (operation.kind !== 'platform' || operation.status !== 'succeeded' || refreshed.has(operation.id)) return;
+    if (operation.kind !== 'platform' || operation.status !== 'succeeded' || refreshed.has(operation.id) || operation.action === 'school.switch') return;
     refreshed.add(operation.id);
-    Promise.resolve().then(() => window.ICeClass.refreshManagement()).catch(() => {});
+    Promise.resolve().then(() => operation.action === 'school.create'
+      ? window.ICeClass.refreshSchoolChoices() : window.ICeClass.refreshManagement()).catch(() => {});
   }
   function field(title, control) {
     const label = node('label', undefined, 'bb-operation-field');
@@ -107,13 +114,16 @@
   async function submit(card, operation, endpoint, options, progress) {
     if (card.dataset.busy || !root || !card.isConnected || operations.get(operation.id)?.status !== operation.status) return;
     const generation = epoch;
+    const switching = endpoint === 'confirm' && operation.action === 'school.switch';
     card.dataset.restoreFocus = String(card.contains(document.activeElement));
     card.dataset.busy = 'true'; card.setAttribute('aria-busy', 'true');
     const controls = [...card.querySelectorAll('button, input')].map(control => [control, control.disabled]);
     controls.forEach(([control]) => { control.disabled = true; });
     feedback(card, progress);
     try {
-      const result = await api(`${path(operation.id)}/${endpoint}`, options);
+      const allowed = !switching || await window.ICeClassUI.confirmLeave('切换学校');
+      if (generation !== epoch) return;
+      const result = allowed ? await api(`${path(operation.id)}/${endpoint}`, options) : operation;
       if (generation !== epoch) return;
       if (result?.id !== operation.id) throw new Error('操作回执不匹配，请重新读取操作状态。');
       // Repaint even if an unchanged response follows a request, so the controls leave their busy state.
@@ -124,6 +134,8 @@
         if (input) input.value = '';
       }
       updateCards(result); refreshBusiness(result);
+      if (switching && result.status === 'succeeded') window.ICeClass.openSwitchedSchool(result.result?.school?.schoolCode,
+        result.result?.continuationReady ? result.id : undefined);
     } catch (error) {
       if (generation !== epoch) return;
       delete card.dataset.busy; delete card.dataset.restoreFocus; card.setAttribute('aria-busy', 'false');
@@ -156,6 +168,26 @@
     } catch (error) { if (generation === epoch) feedback(card, error.message || '私密结果未读取，请重试。', true, true); }
     finally { if (generation === epoch) control.disabled = false; }
   }
+  async function openIssuance(card, operation, url, control) {
+    const generation = epoch;
+    control.disabled = true; feedback(card, '正在打开发放表…');
+    try {
+      const entry = document.querySelector('#mainNav [data-view="card-quiz"]');
+      if (!entry) throw new Error('当前工作台没有纸卡答题入口。');
+      if (!await window.ICeClass.selectView(entry, {loadCardQuiz:false}) || generation !== epoch) return;
+      const opened = await window.ICeClassCardQuiz.openIssuance(operation.result.classId, () => api(url, {cache:'no-store'}));
+      if (opened && generation === epoch) {
+        root.querySelector('#bbClose')?.click();
+        document.querySelector('#cq-credentials-title')?.focus();
+      }
+    } catch (error) { if (generation === epoch) feedback(card, error.message || '发放表未能打开，请重试。', true, true); }
+    finally {
+      if (generation === epoch && card.isConnected) {
+        control.disabled = false;
+        if (!card.querySelector('.bb-operation-feedback')?.dataset.error || card.querySelector('.bb-operation-feedback')?.dataset.error === 'false') feedback(card, '');
+      }
+    }
+  }
   function paint(card, operation) {
     // Timestamp-only polls must not replace file inputs, passwords, revealed results or keyboard focus.
     const formStamp = JSON.stringify([operation.action, operation.parameters, operation.needsPassword, operation.input]);
@@ -175,8 +207,10 @@
     delete card.dataset.restoreFocus;
     card.dataset.signature = signature; card.dataset.state = operation.status; card.dataset.formStamp = formStamp;
     card.replaceChildren();
+    const pageAction = isPageAction(operation);
+    const label = (pageAction && pageLabels[operation.status]) || labels[operation.status] || operation.status;
     const heading = node('div', undefined, 'bb-operation-heading');
-    heading.append(node('strong', operation.title), node('span', operation.status === 'awaiting_client' && operation.action?.startsWith('teacher.page.') ? '等待打开页面' : labels[operation.status] || operation.status, 'bb-operation-state'));
+    heading.append(node('strong', operation.title), node('span', label, 'bb-operation-state'));
     const succeeded = operation.status === 'succeeded';
     let content = card;
     if (succeeded) {
@@ -186,10 +220,11 @@
       content = node('div', undefined, 'bb-operation-record-body');
       more.append(summary, content); card.append(more);
     } else card.append(heading);
-    if (operation.target) content.append(node('p', operation.target, 'bb-operation-target'));
+    const target = [operation.action?.startsWith('school.') ? '' : operation.school?.name, operation.target].filter(Boolean).join(' · ');
+    if (target) content.append(node('p', target, 'bb-operation-target'));
     const detail = operation.status === 'awaiting_confirmation' ? operation.impact : operation.result?.detail || operation.impact;
     if (detail) content.append(node('p', detail, 'bb-operation-detail'));
-    if (operation.kind === 'teacher' && !operation.action?.startsWith('teacher.page.') && operation.status === 'awaiting_client' && !window.ICeClassTeacherHost) {
+    if (operation.kind === 'teacher' && !pageAction && operation.status === 'awaiting_client' && !window.ICeClassTeacherHost) {
       content.append(node('p', '请在发起操作的教师端窗口中继续。', 'bb-operation-detail'));
     }
     if (operation.result?.coverage && operation.result.coverage !== detail) content.append(node('p', operation.result.coverage, 'bb-operation-detail'));
@@ -217,13 +252,26 @@
         password = previousInput || node('input'); password.type = 'password'; password.name = 'newPassword'; password.autocomplete = 'new-password'; password.maxLength = 128;
         card.append(field('新密码', password));
       }
-      actions.append(button('确认执行', () => submit(card, operation, 'confirm', {method:'POST', body:JSON.stringify({confirmed:true, ...(password ? {password:password.value} : {})})}, '正在提交…'), 'bb-send', 'confirm'));
+      const label = operation.action === 'school.switch' && operation.parameters?.continueTask ? '切换并继续' : '确认执行';
+      actions.append(button(label, () => submit(card, operation, 'confirm', {method:'POST', body:JSON.stringify({confirmed:true, ...(password ? {password:password.value} : {})})}, '正在提交…'), 'bb-send', 'confirm'));
     }
     if (['awaiting_input','awaiting_client','awaiting_confirmation','running','stopping'].includes(operation.status) || operation.kind === 'computer' && operation.status === 'unconfirmed') {
       const waiting = ['awaiting_input','awaiting_client','awaiting_confirmation'].includes(operation.status);
       actions.append(button(waiting ? '取消' : '停止操作', () => submit(card, operation, 'cancel', {method:'POST'}, '正在取消…'), 'bb-tool', 'cancel'));
     }
     if (succeeded) {
+      if (pageAction && liveIds.has(operation.id) && currentPage(pageEntries().find(page => page.id === operation.action))) {
+        actions.append(button('查看页面', () => {
+          const view = currentPage(pageEntries().find(page => page.id === operation.action));
+          if (!view) {
+            feedback(card, '工作台已切换到其他页面。', false, true);
+            return;
+          }
+          root?.querySelector('#bbClose')?.click();
+          document.getElementById('mainContent')?.focus({preventScroll:true});
+          highlightPage(view);
+        }, 'bb-tool', 'view-page'));
+      }
       const downloadUrl = operationUrl(operation.result?.downloadUrl, operation, 'download');
       if (downloadUrl) {
         const link = node('a', '保存文件', 'bb-tool bb-operation-download'); link.href = downloadUrl;
@@ -231,7 +279,9 @@
         actions.append(link);
       }
       const privateUrl = operationUrl(operation.result?.privateUrl, operation, 'private-result');
-      if (privateUrl) {
+      if (privateUrl && operation.result.privateKind === 'student-issuance') {
+        actions.append(button('打开发放表', e => openIssuance(card, operation, privateUrl, e.currentTarget), 'bb-tool', 'issuance'));
+      } else if (privateUrl) {
         const privateContent = node('div', undefined, 'bb-operation-private'); privateContent.hidden = true;
         privateContent.setAttribute('aria-live', 'polite'); card.append(privateContent);
         actions.append(button('显示私密结果', e => reveal(card, privateUrl, e.currentTarget), 'bb-tool', 'private'));
@@ -245,7 +295,7 @@
         : succeeded ? card.querySelector('summary') : null;
       if (nextFocus) { nextFocus.focus({preventScroll:true}); if (selection && nextFocus === focused) focused.setSelectionRange(...selection); }
       else {
-        state.textContent = labels[operation.status] || operation.status;
+        state.textContent = label;
         state.classList.add('sr-only'); state.focus({preventScroll:true});
       }
     }
@@ -274,9 +324,7 @@
     dispose(); root = element;
     root.querySelector('#bbLauncher')?.addEventListener('click', schedule);
   }
-  function invalidate(force = false) {
-    // The existing nav handler must run during an explicitly claimed page action without cancelling its receipt.
-    if (navigatingPage && !force) return false;
+  function invalidate() {
     epoch++; clearTimeout(timer);
     for (const set of cards.values()) for (const card of set) {
       card.querySelectorAll('input').forEach(input => { input.value = ''; });
@@ -289,14 +337,29 @@
       if (current) paint(card, current);
     }
     schedule();
-    return true;
   }
-  function dispose() { invalidate(true); clearTimeout(timer); cards.clear(); operations.clear(); refreshed.clear(); root?.querySelector('#bbLauncher')?.removeEventListener('click', schedule); root = null; }
+  function dispose() { invalidate(); clearTimeout(timer); cards.clear(); operations.clear(); refreshed.clear(); root?.querySelector('#bbLauncher')?.removeEventListener('click', schedule); root = null; }
   function pageEntries() {
-    return [...document.querySelectorAll('#mainNav button[data-view]')].filter(control => !control.disabled && !control.hidden
-      && !control.closest('[hidden], .hidden') && control.getClientRects().length && window.getComputedStyle(control).visibility === 'visible'
-      && /^[a-z][a-z0-9-]*$/.test(control.dataset.view) && control.textContent.trim()).map(control => ({control, view:control.dataset.view,
-      id:`teacher.page.${control.dataset.view.replace(/-/g, '.')}`, title:control.textContent.trim().replace(/\s+/g, ' ')}));
+    // The narrow-screen sidebar can be closed while its authorized routes remain available.
+    return [...document.querySelectorAll('#mainNav button[data-view]')].flatMap(control => {
+      const {view} = control.dataset;
+      if (control.disabled || control.closest('[hidden], .hidden') || !control.getClientRects().length || !/^[a-z][a-z0-9-]*$/.test(view)) return [];
+      const title = (control.querySelector('[data-label]') || control).textContent.trim().replace(/\s+/g, ' ');
+      return title ? [{control, view, id:`teacher.page.${view.replace(/-/g, '.')}`, title}] : [];
+    });
+  }
+  function currentPage(page) {
+    if (!page?.control.classList.contains('active')) return null;
+    const view = document.getElementById(`view-${page.view}`);
+    return view && !view.closest('[hidden], .hidden') && view.getClientRects().length ? view : null;
+  }
+  function highlightPage(view) {
+    clearTimeout(highlightTimer);
+    highlightedTitle?.classList.remove('bb-page-highlight');
+    highlightedTitle = view.querySelector('h1') || document.getElementById('breadcrumbView');
+    if (!highlightedTitle) return;
+    highlightedTitle.classList.add('bb-page-highlight');
+    highlightTimer = setTimeout(() => highlightedTitle.classList.remove('bb-page-highlight'), 3600);
   }
   async function nativeCatalog() {
     const host = window.ICeClassTeacherHost;
@@ -311,7 +374,7 @@
   async function clientCatalog() {
     const native = await nativeCatalog();
     const actions = [...(native?.actions.filter(a => !a.id.startsWith('teacher.page.')) || []),
-      ...pageEntries().map(({id, title}) => ({id, title, fields:[], confirmation:false, impact:'仅打开页面，不会保存或提交内容。'}))];
+      ...pageEntries().map(({id, title}) => ({id, title, fields:[], confirmation:false, impact:'切换到此页面。'}))];
     if (!actions.length || actions.length > 30) return null;
     return {clientId:native?.clientId || (documentClientId ||= window.crypto.randomUUID()), actions};
   }
@@ -347,16 +410,19 @@
         updateCards(current);
         let receipt;
         if (!active() || window.ICeClassTeacherHost !== host) receipt = unconfirmed('页面已切换，操作未执行，请重新检查状态。');
-        else if (current.action.startsWith('teacher.page.')) {
+        else if (isPageAction(current)) {
           const page = pageEntries().find(p => p.id === current.action);
-          if (!page || Object.keys(current.parameters || {}).length) receipt = {success:false, verified:true, detail:'页面当前不可用，请检查账号权限或未保存的内容。'};
+          if (!page || Object.keys(current.parameters || {}).length) receipt = {success:false, verified:true, detail:'当前工作台无法打开这个页面。'};
           else {
-            navigatingPage = true;
-            try { page.control.click(); } finally { navigatingPage = false; }
-            const view = document.getElementById(`view-${page.view}`);
-            const opened = page.control.classList.contains('active') && view && !view.hidden && !view.classList.contains('hidden') && view.getClientRects().length > 0;
+            const focus = document.activeElement;
+            const selected = await window.ICeClass.selectView(page.control, {valid:active});
+            const view = selected && currentPage(page);
             receipt = !active() ? unconfirmed('页面已离开，打开结果未确认，请重新检查。')
-              : {success:Boolean(opened), verified:true, detail:opened ? `已打开${page.title}。` : '页面未打开，请先处理当前页面未保存的内容。'};
+              : {success:Boolean(view), verified:true, detail:view ? `已打开${page.title}。` : '打开未完成，请检查工作台提示后重试。'};
+            if (receipt.success) {
+              if (document.activeElement === document.getElementById('mainContent') && root.contains(focus)) focus.focus({preventScroll:true});
+              highlightPage(view);
+            }
           }
         } else receipt = await host.execute(current.action, current.parameters || {}, current.id);
         result = typeof receipt?.success === 'boolean' && typeof receipt.verified === 'boolean' && typeof receipt.detail === 'string'

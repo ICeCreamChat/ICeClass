@@ -40,7 +40,7 @@
       <text class="section-heading" aria-role="heading" aria-level="2">班级工作</text>
       <view class="quick-actions">
         <button wx:for="{{quick}}" wx:key="page" class="quick-action" data-page="{{item.page}}" bindtap="open" aria-label="{{item.name}}">
-          <image class="quick-icon" src="/assets/icons/{{item.icon}}.png" aria-hidden="true" mode="aspectFit" />
+          <image class="quick-icon" src="{{item.image || '/assets/icons/' + item.icon + '.png'}}" aria-hidden="true" mode="aspectFit" />
           <view>
             <text class="quick-title">{{item.name}}</text>
             <text class="quick-detail">{{item.detail}}</text>

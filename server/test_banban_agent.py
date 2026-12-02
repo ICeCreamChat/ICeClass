@@ -47,11 +47,13 @@ class AgentTest(ServerTestCase):
         return {'tool_calls': [{'index': 0, 'id': 'call-one', 'function': {'name': name, 'arguments': json.dumps(args)}}]}
 
     async def test_auth_csrf_validation_and_safe_overview(self):
-        for method, path in [('GET', 'conversation'), ('DELETE', 'conversation'), ('POST', 'chat/stream'), ('POST', 'connection/test')]:
+        for method, path in [('GET', 'conversation'), ('DELETE', 'conversation'), ('POST', 'chat/stream'),
+                             ('POST', 'connection/test'), ('POST', 'draft/correct')]:
             response = await self.client.request(method, '/api/banban/' + path, json={})
             self.assertEqual(response.status, 401)
         await self.seed()
-        for method, path in [('DELETE', 'conversation'), ('POST', 'chat/stream'), ('POST', 'connection/test')]:
+        for method, path in [('DELETE', 'conversation'), ('POST', 'chat/stream'),
+                             ('POST', 'connection/test'), ('POST', 'draft/correct')]:
             response = await self.client.request(method, '/api/banban/' + path, json={}, headers=self.headers())
             self.assertEqual(response.status, 403)
         for body in [[], {'message': ''}, {'message': 'a' * 2001}, {'message': 'hi', 'page': []},
@@ -69,6 +71,68 @@ class AgentTest(ServerTestCase):
         _, saved = await self.json_request('GET', '/api/banban/conversation')
         self.assertEqual(len(saved['messages']), 2)
         self.assertNotIn('apiKey', json.dumps(saved))
+
+    async def test_draft_correction_is_metered_without_creating_chat_history(self):
+        await self.seed()
+        path = '/api/banban/draft/correct'
+        original = '打开教室来英\n查高一九班今天的早读'
+        response, _ = await self.json_request('POST', path, {'text': original}, csrf=True)
+        self.assertEqual(response.status, 409)
+        await self.configure()
+        for invalid in ['', '   ', ['文字'], '字' * 2001]:
+            response, _ = await self.json_request('POST', path, {'text': invalid}, csrf=True)
+            self.assertEqual(response.status, 400)
+
+        async def provider(_agent, cfg, messages, allow_tools=True):
+            self.assertEqual(cfg['model'], 'deepseek-flash')
+            self.assertFalse(allow_tools)
+            self.assertEqual(len(messages), 2)
+            self.assertIn('教室来音', messages[0]['content'])
+            self.assertEqual(messages[1], {'role': 'user', 'content': original})
+            yield {'text': '打开教室来音。\n'}
+            yield {'text': '查高一九班今天的早读。'}
+
+        with patch.object(BanbanAgent, 'provider', provider):
+            response, corrected = await self.json_request('POST', path, {'text': original}, csrf=True)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(corrected['text'], '打开教室来音。\n查高一九班今天的早读。')
+        self.assertEqual(corrected['quota']['used'], 1)
+        _, saved = await self.json_request('GET', '/api/banban/conversation')
+        self.assertIsNone(saved['id'])
+        self.assertEqual(saved['messages'], [])
+
+    async def test_busy_correction_and_model_failure_do_not_create_chat_or_overcharge(self):
+        await self.seed()
+        await self.configure()
+        self.db.run('UPDATE banban_quota_policy SET account_limit=1')
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def provider(*_args, **_kwargs):
+            entered.set()
+            await release.wait()
+            yield {'tool_calls': [self.tool()]}
+
+        path = '/api/banban/draft/correct'
+        body = {'text': '打开教室来英'}
+        with patch.object(BanbanAgent, 'provider', provider):
+            first = asyncio.create_task(self.json_request('POST', path, body, csrf=True))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                response, busy = await self.json_request('POST', path, body, csrf=True)
+                self.assertEqual(response.status, 429)
+                self.assertIn('正忙', busy['error'])
+            finally:
+                release.set()
+                response, failed = await first
+            self.assertEqual(response.status, 502)
+            self.assertNotIn('text', failed)
+            self.assertEqual(failed['quota']['used'], 1)
+            response, exhausted = await self.json_request('POST', path, body, csrf=True)
+        self.assertEqual(response.status, 429)
+        self.assertEqual(exhausted['code'], 'banban_quota_exhausted')
+        self.assertEqual(exhausted['quota']['used'], 1)
+        _, saved = await self.json_request('GET', '/api/banban/conversation')
+        self.assertEqual(saved['messages'], [])
 
     async def test_tool_queries_stream_and_followup_reuses_server_history(self):
         await self.seed()
@@ -96,6 +160,61 @@ class AgentTest(ServerTestCase):
         tool_data = json.loads(seen[1][-1]['content'])['current']
         self.assertNotIn('notifications', tool_data)
         self.assertNotIn('voice', tool_data)
+
+    async def test_exact_workbench_navigation_waits_for_browser_receipt_without_a_model(self):
+        await self.seed()
+        client_id = 'workbench-test'
+        titles = {'classes': '班级管理', 'card.quiz': '纸卡答题', 'self.study': '自习管理'}
+        client = {'clientId': client_id, 'actions': [
+            {'id': f'teacher.page.{key}', 'title': title, 'confirmation': False}
+            for key, title in titles.items()
+        ]}
+        cases = [('homework', '班班，帮我打开「班级管理」页面。', 'classes'),
+                 ('card-quiz', '请进入自习管理', 'self.study'),
+                 ('self-study', '直接切换到纸卡答题', 'card.quiz')]
+        for source, message, target in cases:
+            with self.subTest(source=source):
+                response = await self.client.post('/api/banban/chat/stream',
+                    json={'message': message, 'page': source, 'teacherClient': client}, headers=self.headers(csrf=True))
+                self.assertEqual(response.status, 200, await response.json() if response.status != 200 else '')
+                events = []
+                async with asyncio.timeout(5):
+                    async for line in response.content:
+                        event = json.loads(line)
+                        events.append(event)
+                        if event['type'] != 'operation' or event['operation']['status'] != 'awaiting_client':
+                            continue
+                        operation = event['operation']
+                        self.assertEqual(operation['action'], f'teacher.page.{target}')
+                        self.assertEqual(operation['target'], '当前工作台')
+                        self.assertFalse(any(e['type'] == 'delta' for e in events))
+                        path = '/api/banban/operations/' + operation['id']
+                        _, claim = await self.json_request('POST', path + '/client-start', {'clientId': client_id}, csrf=True)
+                        self.assertTrue(claim['claimed'])
+                        _, receipt = await self.json_request('POST', path + '/client-result',
+                            {'clientId': client_id, 'verified': True, 'success': True,
+                             'detail': f'已打开{titles[target]}。'}, csrf=True)
+                        self.assertEqual(receipt['status'], 'succeeded')
+                self.assertEqual([e['operation']['status'] for e in events if e['type'] == 'operation'],
+                                 ['awaiting_client', 'succeeded'])
+                self.assertEqual(events[-1]['message']['mode'], 'local')
+                self.assertEqual(events[-1]['message']['content'], f'已打开{titles[target]}。')
+                self.assertEqual(len(events[-1]['message']['operations']), 1)
+
+    async def test_local_navigation_does_not_guess_a_page_or_execute_compound_requests(self):
+        await self.seed()
+        client = {'clientId': 'workbench-test', 'actions': [
+            {'id': 'teacher.page.homework', 'title': '作业统计', 'confirmation': False}
+        ]}
+        cases = [('打开班级管理', client), ('打开作业统计并清理记录', client), ('打开作业统计', None),
+                 ('打开作业统计', {**client, 'actions': client['actions'] + [
+                     {'id': 'teacher.page.reading', 'title': '作业统计', 'confirmation': False}
+                 ]})]
+        for message, catalog in cases:
+            with self.subTest(message=message, catalog=catalog):
+                _, events = await self.events({'message': message, 'teacherClient': catalog})
+                self.assertFalse(any(e['type'] == 'operation' for e in events))
+                self.assertEqual(events[-1]['message']['mode'], 'overview')
 
     async def test_tool_round_prose_is_replaced_by_streamed_final_answer_and_not_saved(self):
         await self.seed()

@@ -1,9 +1,11 @@
 'use strict';
 const api = require('../../lib/api');
 const ui = require('../../lib/ui');
+const edition = require('../../lib/edition');
 const { manager: canManageDevices } = require('../../lib/settings-data');
 
 const quick = [
+  ...(edition.quick || []),
   { page: 'notices', name: '班级通知', detail: '发送文字或原声', icon: 'notice' },
   { page: 'paper', name: '纸卡答题', detail: '课堂与答题分析', icon: 'paper' }
 ];

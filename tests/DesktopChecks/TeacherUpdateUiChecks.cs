@@ -84,6 +84,11 @@ public sealed class TeacherUpdateCheckApp : Application
                     var content = "application/json";
                     if (path == "/api/desktop/update/plan") body = new { available = true, version = Volatile.Read(ref releaseVersion), files = new[] {
                         new { path = "ICeClass.Desktop.exe", size = bytes.Length, sha256 = hash, downloadUrl = "/api/desktop/update/payload?sha256=" + hash } } };
+                    else if (path == "/api/session") body = new
+                    {
+                        authenticated = context.Request.Cookies["iceclass_session"]?.Value == "local-ui-session",
+                        user = new { username = "test-teacher", displayName = "本地验收", csrfToken = "update-ui-fixture" }
+                    };
                     else if (path == "/api/desktop/update/activity")
                     {
                         Interlocked.Increment(ref activityReads);
@@ -127,26 +132,28 @@ public sealed class TeacherUpdateCheckApp : Application
             Assert(_product.UpdateBusy(true), "A visible main window prevents automatic downloads");
             window.Hide(); Assert(!_product.UpdateBusy(true), "A hidden idle window can become eligible for an automatic download"); window.Show();
 
-            async Task StartDownload()
+            async Task<JsonElement> TeacherAction(string actionId, object parameters)
             {
-                var check = window.CheckUpdatesAsync();
-                await Until(() => window.OwnedWindows.Any());
-                var dialog = window.OwnedWindows.Single();
-                Assert(dialog.GetVisualDescendants().OfType<Button>().Any(button => button.Content as string == "下载"), "A new update prompts Download");
-                Assert(_product.UpdateBusy(false), "An open native dialog blocks update preparation");
-                Click(dialog, "下载");
-                if (Volatile.Read(ref known) != 0)
+                var core = browser.Core!;
+                await core.ExecuteScriptAsync("window.updateReceipt = null; " +
+                    $"window.ICeClassTeacherHost.execute({JsonSerializer.Serialize(actionId)}, {JsonSerializer.Serialize(parameters)}, crypto.randomUUID())" +
+                    ".then(receipt => { window.updateReceipt = receipt; });");
+                for (var attempt = 0; attempt < 200; attempt++)
                 {
-                    var progress = Field<UpdateProgressView>(window, "_updateProgress");
-                    await Until(() => progress.GetVisualDescendants().OfType<ProgressBar>().Single().Value is > 0 and < 100);
-                    Assert(Field<Border>(window, "_updatePanel").IsVisible && UpdateStatus(window).Contains("正在下载更新"),
-                        "The actual teacher window shows byte progress before its payload completes");
-                    Assert(!check.IsCompleted, "Download progress is visible while the server is still holding the remaining bytes");
-                    releasePayload.TrySetResult();
+                    using var response = JsonDocument.Parse(await core.ExecuteScriptAsync("window.updateReceipt"));
+                    if (response.RootElement.ValueKind == JsonValueKind.Object) return response.RootElement.Clone();
+                    await Task.Delay(50);
                 }
-                await check.WaitAsync(TimeSpan.FromSeconds(10));
+                throw new TimeoutException("No WebView2 receipt for " + actionId);
             }
-            await StartDownload();
+
+            var manualCheck = window.CheckUpdatesAsync();
+            await Until(() => window.OwnedWindows.Any());
+            var downloadDialog = window.OwnedWindows.Single();
+            Assert(downloadDialog.GetVisualDescendants().OfType<Button>().Any(button => button.Content as string == "下载"), "A new update prompts Download");
+            Assert(_product.UpdateBusy(false), "An open native dialog blocks update preparation");
+            Click(downloadDialog, "下载");
+            await manualCheck.WaitAsync(TimeSpan.FromSeconds(10));
             Assert(UpdateStatus(window).Contains("课表状态不可用") && payloads == 0,
                 "An unknown schedule is explicitly shown and no payload starts");
             Volatile.Write(ref releaseVersion, "9.9.10");
@@ -173,19 +180,34 @@ public sealed class TeacherUpdateCheckApp : Application
             Volatile.Write(ref retired, 0); Volatile.Write(ref releaseVersion, "9.9.11");
             var installed = Path.Combine(AppContext.BaseDirectory, "ICeClass.Desktop.exe");
             var before = File.ReadAllBytes(installed);
-            await StartDownload();
+            var started = await TeacherAction("teacher.updates.download", new { version = "9.9.11" });
+            Assert(started.GetProperty("state").GetString() == "started" && !started.GetProperty("verified").GetBoolean(),
+                "A Banban download receipt distinguishes starting from verified completion");
+            var progress = Field<UpdateProgressView>(window, "_updateProgress");
+            await Until(() => progress.GetVisualDescendants().OfType<ProgressBar>().Single().Value is > 0 and < 100);
+            Assert(Field<Border>(window, "_updatePanel").IsVisible && UpdateStatus(window).Contains("正在下载更新"),
+                "The teacher window shows byte progress before the Banban payload completes");
+            Assert(!File.Exists(pending), "A partly downloaded update is not staged for installation");
+            releasePayload.TrySetResult();
+            await Until(() => UpdateStatus(window).Contains("桌面更新已下载"));
             Assert(UpdateInstaller.LoadPending(AppContext.BaseDirectory, "ICeClass.Desktop.exe")?.Version == "9.9.11", "Download persists a prepared pending update from the latest offer; status=" + UpdateStatus(window));
             Assert(Field<UpdateProgressView>(window, "_updateProgress").GetVisualDescendants().OfType<ProgressBar>().Single().Value == 100 &&
                    UpdateStatus(window).Contains("桌面更新已下载"), "Verified downloads leave a full progress bar and a ready message");
             Assert(File.ReadAllBytes(installed).SequenceEqual(before) && !File.Exists(Path.Combine(AppContext.BaseDirectory, ".updates", "apply-incremental-update.ps1")),
                 "Completing the download leaves the running program intact and does not start installation");
             Assert(action.Header as string == "立即更新", "The ready tray action becomes Update now");
-            var ready = window.CheckUpdatesAsync();
+            var staged = await TeacherAction("teacher.updates.status", new { });
+            var detail = staged.GetProperty("detail").GetString()!;
+            Assert(staged.GetProperty("state").GetString() == "prepared" && detail.Contains("当前运行版本 " + DesktopUpdates.CurrentVersion) &&
+                detail.Contains("待安装版本 9.9.11"), "The chat receipt names both running and staged versions");
+            var ready = TeacherAction("teacher.updates.install", new { version = "9.9.11" });
             await Until(() => window.OwnedWindows.Any());
             var readyDialog = window.OwnedWindows.Single();
             Assert(readyDialog.GetVisualDescendants().OfType<Button>().Any(button => button.Content as string == "立即更新"), "Already-ready checks prompt Update now");
-            Click(readyDialog, "取消"); await ready;
-            Assert(window.IsVisible && !_product.ExitRequested, "Cancelling Update now keeps the teacher window open");
+            Click(readyDialog, "取消");
+            var cancelled = await ready;
+            Assert(cancelled.GetProperty("state").GetString() == "cancelled" && window.IsVisible && !_product.ExitRequested,
+                "Cancelling native installation reports cancellation in chat and keeps the teacher window open");
             lifetime.Cancel(); listener.Close(); await serving;
         }
         catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }

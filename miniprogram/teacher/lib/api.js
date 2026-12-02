@@ -1,9 +1,10 @@
 'use strict';
 
-const BASE_URL = 'https://iceclass.icecreamchat.top';
+const edition = require('./edition');
+const BASE_URL = edition.origin;
 const LOGIN_PATH = '/api/auth/login';
 const STORAGE_KEY = 'iceclass.wechat.session.v1';
-const AGREEMENTS_VERSION = 1;
+const AGREEMENTS_VERSION = edition.agreementsVersion;
 
 class ApiError extends Error {
   constructor(message, status = 0, data = {}, ambiguous = false) {
@@ -120,16 +121,31 @@ function createClient(runtime) {
       try { validatePath(path); header = headers(auth, method); } catch (error) { reject(error); return; }
       if (!runtime || typeof runtime.request !== 'function') { reject(new ApiError('微信网络功能暂不可用。')); return; }
       const requestEpoch = epoch;
-      runtime.request({
+      const stream = typeof options.onEvent === 'function' && edition.stream?.(options.onEvent);
+      if (stream) header.Accept = 'application/x-ndjson';
+      if (options.contentType) header['Content-Type'] = options.contentType;
+      const requestTask = runtime.request({
         url: BASE_URL + path, method, data: options.data, header, timeout: options.timeout || 15000,
+        ...stream?.options,
         success(response) {
           try {
+            if (stream && response.statusCode >= 200 && response.statusCode < 300) {
+              if (requestEpoch !== epoch) throw new ApiError('账号或学校已切换。', 0, { code: 'session_changed' });
+              try { stream.finish(response.data); } catch (_) {
+                throw new ApiError('回复未完整收到。请先核对历史对话和操作结果。', 0, {}, true);
+              }
+              resolve();
+              return;
+            }
             const data = checked(response, auth, requestEpoch, method);
             resolve(options.response ? { data, response } : data);
           } catch (error) { reject(error); }
         },
         fail(failure) { reject(requestEpoch !== epoch ? new ApiError('账号已切换。', 0, { code: 'session_changed' }) : networkError(method, path, failure)); }
       });
+      if (stream && typeof requestTask?.onChunkReceived === 'function') {
+        requestTask.onChunkReceived(({ data }) => { if (requestEpoch === epoch) stream.chunk(data); });
+      }
     });
   }
 
@@ -154,10 +170,11 @@ function createClient(runtime) {
     return null;
   }
 
-  async function login(username, password, isCurrent = () => true) {
+  async function login(username, password, isCurrent = () => true, schoolCode) {
     clearSession();
     const loginEpoch = epoch;
-    const result = await request(LOGIN_PATH, { method: 'POST', data: { username: String(username).trim(), password }, auth: false, response: true });
+    const data = { username: String(username).trim(), password, ...(schoolCode ? { schoolCode } : {}) };
+    const result = await request(LOGIN_PATH, { method: 'POST', data, auth: false, response: true });
     if (loginEpoch !== epoch) throw new ApiError('账号已切换。', 0, { code: 'session_changed' });
     if (!isCurrent()) return null;
     const cookie = extractCookie(result.response);
@@ -175,6 +192,10 @@ function createClient(runtime) {
       const data = await request('/api/session');
       if (restoreEpoch !== epoch || !session || session.user.id !== user.id) throw new ApiError('账号已切换。', 0, { code: 'session_changed' });
       if (!data.authenticated || !validUser(data.user) || data.user.id !== user.id) { clearSession(); return null; }
+      if (data.user.csrfToken !== user.csrfToken || data.user.school?.code !== user.school?.code) {
+        epoch += 1;
+        session.classId = '';
+      }
       session.user = data.user;
       persist();
       return session.user;

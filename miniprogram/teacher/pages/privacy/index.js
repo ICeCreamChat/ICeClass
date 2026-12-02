@@ -1,7 +1,8 @@
 'use strict';
 const ui = require('../../lib/ui');
+const edition = require('../../lib/edition');
 Page({
-  data: { terms: false, error: '' },
+  data: { terms: false, error: '', dialogue: Boolean(edition.stream) },
   onLoad(options) { if (options.document === 'terms') this.setData({ terms: true }); },
   onShow() {
     ui.applyAppearance(this);

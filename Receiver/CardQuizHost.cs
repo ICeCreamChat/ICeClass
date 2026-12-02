@@ -18,6 +18,9 @@ internal sealed class CardQuizHost : IDisposable
         IsHitTestVisible = false, HandleEscapeKey = false, HandleFullscreenKey = false };
     private readonly CancellationTokenSource _lifetime = new();
     private TaskCompletionSource<bool>? _leave;
+    private readonly TaskCompletionSource<bool> _paperLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource<JsonObject>? _paperReceipt;
+    private string? _paperOperationId;
     private int _suspendId;
     private bool _closed, _ready, _visible;
     private bool _failed;
@@ -31,6 +34,10 @@ internal sealed class CardQuizHost : IDisposable
     internal event Action<string>? FailedToLoad;
     internal event Action? CollapseRequested;
     internal bool IsBusy { get; private set; }
+    internal bool IsVisible => _visible;
+
+    private static object? SetupMessage(CardQuizWheelSelection? selection) => selection is { } s
+        ? new { publication = s.Publication, subject = s.Subject, template = s.Template, cardMode = s.CardMode } : null;
 
     internal CardQuizHost(ReceiverConfig config)
     {
@@ -49,8 +56,27 @@ internal sealed class CardQuizHost : IDisposable
         {
             type = "companion-action", action, sessionId = command.SessionId, key = command.Key, cardNumber = command.CardNumber, pageKey = command.PageKey,
             questionIndex = command.QuestionIndex,
-            selection = command.Selection is { } value ? new { publication = value.Publication, subject = value.Subject, template = value.Template, cardMode = value.CardMode } : null,
+            selection = SetupMessage(command.Selection),
         });
+    }
+
+    internal async Task<JsonObject> RunPaperActionAsync(string operationId, JsonElement args, Func<CardQuizWheelSelection?> currentSelection, CancellationToken token)
+    {
+        if (!await _paperLoaded.Task.WaitAsync(token) || _closed || _failed || _service.IsRevoked)
+            throw new InvalidOperationException("纸卡课堂尚未就绪或绑定已失效，请在白板上重新打开课堂。");
+        if (_paperReceipt is not null) throw new InvalidOperationException("白板正在处理另一项纸卡操作。");
+        var action = args.GetProperty("action").GetString();
+        var stateKey = args.TryGetProperty("paperStateKey", out var key) ? key.GetString() : null;
+        JsonElement? parameters = args.TryGetProperty("paperParameters", out var value) ? value : null;
+        var pending = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        (_paperOperationId, _paperReceipt) = (operationId, pending);
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            Post(new { type = "paper-action", id = operationId, action, stateKey, parameters, selection = SetupMessage(currentSelection()) });
+            return await pending.Task.WaitAsync(token);
+        }
+        finally { (_paperOperationId, _paperReceipt) = (null, null); }
     }
     internal async Task InitializeAsync()
     {
@@ -120,6 +146,14 @@ internal sealed class CardQuizHost : IDisposable
                         if (_service.IsRevoked) OnAuthorizationRevoked("设备授权已失效，请联网核对绑定。");
                         break;
                     case "activity": IsBusy = message["busy"]?.GetValue<bool>() == true; break;
+                    case "paper-ready": _paperLoaded.TrySetResult(message["loaded"]?.GetValue<bool>() == true); break;
+                    case "paper-receipt":
+                        if (json.Length <= 8000 && AllowedPage(core.Source) && _paperReceipt is { } receipt && message["id"]?.GetValue<string>() == _paperOperationId)
+                        {
+                            if (message["result"] is JsonObject paperResult) receipt.TrySetResult(paperResult.DeepClone().AsObject());
+                            else receipt.TrySetException(new InvalidOperationException(message["error"]?.GetValue<string>() ?? "纸卡操作未完成。"));
+                        }
+                        break;
                     case "collapse": CollapseRequested?.Invoke(); break;
                     case "preview-frame":
                         if (_visible && !_service.IsRevoked && json.Length < 67000 &&
@@ -240,6 +274,8 @@ internal sealed class CardQuizHost : IDisposable
     {
         if (_closed || _failed) return;
         _failed = true; _ready = false; _leave?.TrySetResult(false);
+        _paperLoaded.TrySetResult(false);
+        _paperReceipt?.TrySetResult(new() { ["verified"] = false, ["detail"] = "白板纸卡页面中断，请先核对本机记录。" });
         SetPreviewKey(null); Browser.DisposeBrowser(); FailedToLoad?.Invoke(message);
     }
     internal async Task<bool> PrepareToCloseAsync()
@@ -265,6 +301,8 @@ internal sealed class CardQuizHost : IDisposable
     {
         if (_closed) return;
         _closed = true; IsBusy = false; _service.AuthorizationRevoked -= OnAuthorizationRevoked;
+        _paperLoaded.TrySetResult(false);
+        _paperReceipt?.TrySetResult(new() { ["verified"] = false, ["detail"] = "白板纸卡页面已关闭，请先核对本机记录。" });
         _leave?.TrySetResult(false); _lifetime.Cancel(); SetPreviewKey(null); Browser.DisposeBrowser(); _lifetime.Dispose();
     }
 }

@@ -137,7 +137,7 @@ test('quota validation, keyboard tabs, draft cancellation and narrow layout rema
   assert.equal(await page.locator('#editDefault').evaluate(e => e === document.activeElement),true);
 });
 
-test('composer shows live remaining quota and exhaustion offers refresh without a blind retry', async t => {
+test('the Banban options show remaining quota and offer a keyboard-accessible refresh after exhaustion', async t => {
   let refreshed = false;
   const quota = {kind:'account', used:30, limit:30, remaining:0, month:'2026-11', resetsAt:1796054400000};
   const {page} = await setup(t, {handle:({url}) => {
@@ -145,12 +145,22 @@ test('composer shows live remaining quota and exhaustion offers refresh without 
     if (url.pathname === '/api/banban/quota') { refreshed = true; return {json:{...quota, limit:40, remaining:10}}; }
   }});
   await page.locator('#bbLauncher').click();
-  await page.locator('#bbQuota').filter({hasText:'27 / 30'}).waitFor();
+  const more = page.getByRole('button', {name:'班班更多选项', exact:true});
+  const quotaLabel = page.locator('#bbOptions #bbQuota');
+  assert.equal(await page.locator('#bbComposer #bbQuota').count(), 0);
+  assert.equal(await quotaLabel.isVisible(), false);
+  await more.press('Enter');
+  await quotaLabel.filter({hasText:'27 / 30'}).waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await quotaLabel.isVisible(), false);
   await page.locator('#bbInput').fill('你好'); await page.locator('#bbSend').click();
-  await page.locator('#bbQuota').filter({hasText:'0 / 30'}).waitFor();
+  await page.locator('#bbHeaderStatus').filter({hasText:'本月班班次数已用完'}).waitFor();
   assert.equal(await page.getByRole('button', {name:'重试这个问题', exact:true}).count(), 0);
-  await page.locator('#bbQuotaRefresh').click();
-  await page.locator('#bbQuota').filter({hasText:'10 / 40'}).waitFor();
+  await more.press('Enter');
+  await quotaLabel.filter({hasText:'0 / 30'}).waitFor();
+  await page.locator('#bbQuotaRefresh').press('Enter');
+  await quotaLabel.filter({hasText:'10 / 40'}).waitFor();
+  assert.equal(await more.evaluate(button => button === document.activeElement), true);
   assert.equal(refreshed, true);
   assert.equal(await page.locator('#bbHistoryToggle').isEnabled(), true);
 });
@@ -165,7 +175,7 @@ for (const stop of ['user', 'timeout']) test(`chat can retry after ${stop} inter
     };
   }});
   await page.locator('#bbLauncher').click();
-  await page.locator('#bbQuota').filter({hasText:'27 / 30'}).waitFor();
+  await page.locator('#bbQuota').filter({hasText:'27 / 30'}).waitFor({state:'attached'});
   await page.evaluate(stop => {
     let first = true;
     window.ICeClassTeacherHost = {

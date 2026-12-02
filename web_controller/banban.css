@@ -9,7 +9,6 @@
 .bb-canvas { position: absolute; left: -10.303%; top: -8.889%; display: block; width: 120.606%; height: 117.778%; pointer-events: none; }
 .bb-rig-mounted > .bb-portrait { visibility: hidden; }
 .bb-panel { position: absolute; right: 0; bottom: 0; width: 432px; height: min(620px, calc(100dvh - 32px)); display: flex; flex-direction: column; border: 1px solid #d3e1ef; border-radius: 24px; background: #fff; box-shadow: 0 22px 80px #183d6726, 0 3px 14px #183d670d; overflow: hidden; }
-.bb-panel.bb-expanded { width: min(760px, calc(100vw - 42px)); height: min(850px, calc(100dvh - 40px)); }
 .bb-header { display: flex; align-items: center; gap: 5px; min-height: 56px; padding: 7px 16px; background: #f7fbff; border-bottom: 1px solid #e3edf6; flex: none; cursor: grab; touch-action: none; user-select: none; }
 .bb-panel.bb-dragging .bb-header { cursor: grabbing; }
 .bb-header .bb-tool { cursor: pointer; }
@@ -159,7 +158,7 @@ button.bb-finding:hover { background: #edf5ff; }
   .banban-root { right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); }
   .bb-launcher .bb-mascot { width: 68px; }
   .bb-launcher { min-width: 76px; }
-  .bb-panel, .bb-panel.bb-expanded { position: fixed; right: 8px; bottom: max(8px, env(safe-area-inset-bottom)); width: calc(100% - 16px); height: min(620px, calc(100dvh - 16px)); border-radius: 20px; }
+  .bb-panel { position: fixed; right: 8px; bottom: max(8px, env(safe-area-inset-bottom)); width: calc(100% - 16px); height: min(620px, calc(100dvh - 16px)); border-radius: 20px; }
   .bb-header { padding: 7px 14px; }
   .bb-header .bb-tool { min-height: 40px; }
   .bb-welcome { padding: 18px 18px 16px; }
@@ -169,7 +168,6 @@ button.bb-finding:hover { background: #edf5ff; }
   .bb-presence { gap: 13px; padding: 15px 12px; }
   .bb-presence .bb-mascot { width: 84px; }
   .bb-presence-copy strong { font-size: 18px; }
-  .bb-expand { display: none; }
   .bb-panel textarea, .bb-panel input:not([type=checkbox]), .bb-panel select { font-size: 16px; }
   .bb-prompt { min-height: 52px; padding: 10px 12px; }
 }

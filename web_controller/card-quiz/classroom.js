@@ -78,6 +78,17 @@
   }
   const wheel = new CardQuizWheel();
   const kindNames = {single:'单选',boolean:'判断',multiple:'多选'};
+  function companionRecord(s, item) {
+    const official = Model.officialRound(item);
+    const totals = official && Model.roundSummary(s, official);
+    return {kind:item.type, bars:totals ? Model.distributionBars(item.type, totals.distribution) : null,
+      received:totals?.received || 0, expected:totals?.expected || 0, participantCount:totals?.participantCount,
+      unanswered:totals?.unanswered || 0, incomplete:totals?.incomplete || 0, abstained:totals?.abstained || 0};
+  }
+  function journalSyncLabel(journal) {
+    if (journal.reviewError) return '待核对：' + journal.reviewError;
+    return journal.syncedSeq >= journal.session.seq ? '已同步学校服务' : '已存本机 · 待同步';
+  }
   function companionLesson(s,q,r,counts,setup) {
     const phase = !s ? 'home' : s.endedAt !== null ? 'done' : !r ? 'ready' :
       r.status === 'closed' ? 'result' : r.status === 'paused' ? 'paused' : 'collect';
@@ -148,12 +159,7 @@
       bars:phase==='result' ? Model.distributionBars(q.type,counts.distribution) : [],canChooseType,
       busy:operation,questionCount:s?.questions.length || 0,phone:s?.source==='phone',
       needsSync:phase==='done' && (controller.journal.syncedSeq < s.seq || Boolean(controller.journal.reviewError)),
-      records:phase!=='done' ? [] : s.questions.map(item => {
-        const official = Model.officialRound(item);
-        const totals = official && Model.roundSummary(s,official);
-        return {kind:item.type,bars:totals ? Model.distributionBars(item.type,totals.distribution) : null,received:totals?.received || 0,
-          expected:totals?.expected || 0,participantCount:totals?.participantCount,unanswered:totals?.unanswered || 0,incomplete:totals?.incomplete || 0,abstained:totals?.abstained || 0};
-      }),
+      records:phase !== 'done' ? [] : s.questions.map(item => companionRecord(s, item)),
       key:[s?.id,q?.id,s?.generation,phase,primary].join('/')};
   }
   function renderWheel() {
@@ -419,8 +425,8 @@
     }
   }
   const canPrepareRound = () => active() && Boolean(question()) && !operation && !disposed && !data?.context?.revoked && !frozen;
-  function command(action,payload = {},s = session()) {
-    return {id:crypto.randomUUID(),sessionId:s.id,questionId:s.currentQuestionId,roundId:s.currentRoundId,generation:s.generation,sourceId:s.sourceId,action,payload};
+  function command(action,payload = {},s = session(),id = crypto.randomUUID()) {
+    return {id,sessionId:s.id,questionId:s.currentQuestionId,roundId:s.currentRoundId,generation:s.generation,sourceId:s.sourceId,action,payload};
   }
   const scanner = new CardQuizScanner({video:$('camera'),readTrack:companion,onPreview:(canvas,markers) => {
     if (liveVideo.run && session()?.source === 'board')
@@ -461,6 +467,12 @@
   const savedJournals = () => (data?.journals || []).filter(j => j.session.id !== session()?.id &&
     (j.session.endedAt === null || j.syncedSeq < j.session.seq || j.reviewError)).sort((a,b) => b.session.startedAt-a.session.startedAt);
   const unfinishedJournal = () => savedJournals().find(j => j.session.endedAt === null);
+  const pendingSavedClassrooms = () => savedJournals().filter(j => j.session.endedAt !== null).length;
+  const canReadPaper = () => !disposed && !frozen && data?.context?.classId && !data.context.revoked;
+  const finishedPaperJournals = () => [
+    ...(session()?.endedAt != null ? [controller.journal] : []),
+    ...savedJournals().filter(journal => journal.session.endedAt !== null)
+  ];
   const journalLabel = ({session:s}) => `${subjects[s.subjectId] || s.subjectId} · ${new Date(s.startedAt).toLocaleString('zh-CN')}`;
   const setupSelection = () => ({publication:$('publication').value,subject:$('subject').value,template:$('first-template').value,cardMode:$('card-mode').value});
   function wheelSetup() {
@@ -690,8 +702,7 @@
     }
     if (!(showDistribution && pane === 'distribution' && document.body.classList.contains('in-disc')))
       $('distribution').innerHTML = showDistribution ? distributionRows(q, summary) : '';
-    $('sync-status').textContent = controller.journal.reviewError ? '待核对：' + controller.journal.reviewError :
-      controller.journal.syncedSeq >= s.seq ? '已同步学校服务' : '已存本机 · 待同步';
+    $('sync-status').textContent = journalSyncLabel(controller.journal);
     $('sync').disabled = operation;
     $('summary-questions').hidden = !ended || !companion;
     scanner.reset(`${s.id}/${s.currentRoundId}/${s.generation}`,q?.type==='multiple'?2:q?.options.length || 4,
@@ -721,7 +732,7 @@
     const questions = deck?.publication?.questions || [], used = session()?.questions.filter(q=>q.bankId).length || 0;
     return questions[used] || null;
   }
-  async function createSession({publication:id,subject,template,cardMode = $('card-mode').value} = setupSelection()) {
+  async function createSession({publication:id,subject,template,cardMode = $('card-mode').value} = setupSelection(), operationId) {
     if (active() || unfinishedJournal()) throw new Error('请先恢复并结束尚未结束的课堂。');
     const hasOption = (field,value) => [...$(field).options].some(option => option.value === value);
     if (!hasOption('publication',id) || (!id && (!hasOption('subject',subject) || !hasOption('first-template',template))))
@@ -733,7 +744,7 @@
     if (questions?.some(q=>q.subjectId!==subjectId)) throw new Error('题单包含多个学科，请在教师工作台按学科拆分。');
     const initial = Journal.create(Model.createSession(data.context,subjectId,Date.now(),cardMode)); initial.publicationId = id || null;
     const created = newController(initial);
-    await commit(created,command('add_question', questions?.[0] || slideQuestion(template), created.session));
+    await commit(created,command('add_question', questions?.[0] || slideQuestion(template), created.session, operationId));
     resetSessionControls();
     controller = created; deck = selectedDeck;
     $('publication').value = id;
@@ -992,11 +1003,11 @@
   function syncSourceInBackground() {
     void syncSource(session()).catch(() => { /* The native outbox retries the saved source. */ });
   }
-  async function switchBackToBoard() {
+  async function switchBackToBoard(operationId) {
     const at = visibilityRevision;
     if (round()?.status === 'collecting') await pauseRound();
     if (!active() || !canCapture() || at !== visibilityRevision) return;
-    await dispatch(command('set_source',{source:'board',sourceId:'board'}));
+    await dispatch(command('set_source',{source:'board',sourceId:'board'},session(),operationId));
     feedback('已换回本机，可以继续收答。');
     syncSourceInBackground();
   }
@@ -1046,9 +1057,9 @@
       $('confirm-ok').onclick = () => close(true); $('confirm-cancel').onclick = () => close(false); dialog.oncancel = event => { event.preventDefault(); close(false); };
     });
   }
-  async function startRound() {
+  async function startRound(operationId) {
     const visibleAt = visibilityRevision;
-    await dispatch(command(round()?.status === 'paused' ? 'resume_round' : 'start_round'));
+    await dispatch(command(round()?.status === 'paused' ? 'resume_round' : 'start_round', {}, session(), operationId));
     await openBoardCamera(visibleAt);
   }
   async function openBoardCamera(visibleAt) {
@@ -1069,9 +1080,9 @@
     await pauseRound();
     feedback('本机相机未开启。可恢复本轮重试，或使用手机继续。' + message,'error');
   }
-  async function pauseRound() {
+  async function pauseRound(operationId) {
     scanner.stop();
-    await dispatch(command('recover'));
+    await dispatch(command('recover', {}, session(), operationId));
     feedback('已暂停本轮。可恢复收答或切换设备。');
   }
   async function savePause(retryPause) {
@@ -1117,12 +1128,15 @@
     if (suspension) void suspension.then(scheduleRelay);
     else scheduleRelay();
   }
-  async function run(task, status = '') {
-    if (operation || suspension) return;
+  async function run(task, status = '', reportError = false) {
+    if (operation || suspension) {
+      if (reportError) throw new Error('课堂正在保存或切换，请稍后读取状态。');
+      return;
+    }
     operation = true; pendingStatus = status;
     if (active() && !frozen && !data?.context?.revoked && $('feedback').matches('.error,.warning')) feedback('');
     render();
-    try { await task(); } catch (error) { feedback(error.message,'error'); }
+    try { await task(); } catch (error) { feedback(error.message,'error'); if (reportError) throw error; }
     finally { operation = false; pendingStatus = ''; render(); }
   }
   function resetSessionControls() {
@@ -1158,23 +1172,30 @@
     });
   };
   $('start').onclick = () => run(startRound,'正在开始收答…');
-  $('stop').onclick = () => { scanner.stop(); run(async()=>{ await dispatch(command('end_round')); feedback('本轮已封存。'); if (pane === 'capture') showPane(''); }); };
+  async function sealRound(operationId) {
+    scanner.stop();
+    await dispatch(command('end_round', {}, session(), operationId));
+    feedback('本轮已封存。');
+    if (pane === 'capture') showPane('');
+  }
+  $('stop').onclick = () => run(sealRound);
   $('pause').onclick = () => run(async () => { await pauseRound(); if (pane === 'capture') showPane(''); });
   $('camera-toggle').onclick = () => run(async()=>{
     if (scanner.running) { scanner.stop(); $('camera-status').textContent = '相机已关闭，已收记录保留。'; }
     else await openBoardCamera(visibilityRevision);
   });
-  function switchMultiOption(option){
-    if(operation || !option || option===round()?.activeOption)return;
+  async function selectMultiOption(option, operationId) {
     const visibleAt = visibilityRevision, autoOpen = companion && session().source === 'board';
     const previousCards = autoOpen ? scanner.cardsInView() : null;
     scanner.stop();
-    return run(async()=>{
-      await dispatch(command('set_multi_option',{option}));
-      if (autoOpen) scanner.waitForNewPresentation(previousCards);
-      feedback(autoOpen || session().source==='phone' ? `收 ${option} 项，请放下再举卡。` : `收 ${option} 项，请调整卡面后在本机开启相机。`);
-      if (autoOpen) await openBoardCamera(visibleAt);
-    },'正在切换收答项…');
+    await dispatch(command('set_multi_option',{option},session(),operationId));
+    if (autoOpen) scanner.waitForNewPresentation(previousCards);
+    feedback(autoOpen || session().source==='phone' ? `收 ${option} 项，请放下再举卡。` : `收 ${option} 项，请调整卡面后在本机开启相机。`);
+    if (autoOpen) await openBoardCamera(visibleAt);
+  }
+  function switchMultiOption(option) {
+    if (!option || option === round()?.activeOption) return;
+    return run(() => selectMultiOption(option), '正在切换收答项…');
   }
   $('multi-option').onchange = event => switchMultiOption(event.target.value);
   $('multi-next').onclick = () => switchMultiOption(letters[letters.indexOf(round()?.activeOption)+1]);
@@ -1205,8 +1226,17 @@
       finally { controls.forEach(([node,disabled])=>node.disabled=disabled); }
     });
   };
-  $('next').onclick = () => run(async()=>{ await dispatch(command('add_question',nextFromDeck() || slideQuestion($('next-template').value))); feedback('新题已准备。'); if (pane) showPane(''); else $('question-heading').focus({preventScroll:true}); });
-  $('reveal').onclick = () => run(async()=>{ await dispatch(command('reveal',{external:!question().answer})); feedback('本题已标记讲解；后续重答记为练习。'); });
+  async function prepareNextQuestion(operationId) {
+    await dispatch(command('add_question', nextFromDeck() || slideQuestion($('next-template').value), session(), operationId));
+    feedback('新题已准备。');
+    if (pane) showPane(''); else $('question-heading').focus({preventScroll:true});
+  }
+  $('next').onclick = () => run(prepareNextQuestion);
+  async function revealAnswer(operationId) {
+    await dispatch(command('reveal',{external:!question().answer},session(),operationId));
+    feedback('本题已标记讲解；后续重答记为练习。');
+  }
+  $('reveal').onclick = () => run(revealAnswer);
   $('show-distribution').onclick = () => { const key = `${session().id}/${question()?.id}/${round()?.id}`; distributionRound = distributionRound === key ? '' : key; render(); };
   function showCardPage(index) {
     const cards = [...$('exempt-cards').children];
@@ -1316,8 +1346,8 @@
     if (!await confirm('结束本课堂？','当前轮次将封存。本机记录保留，联网后同步到学校服务。')) return;
     await finishSession(true);
   });
-  async function finishSession(showSummary) {
-    scanner.stop(); await dispatch(command('end_session')); clearTimeout(relayTimer);
+  async function finishSession(showSummary, operationId) {
+    scanner.stop(); await dispatch(command('end_session', {}, session(), operationId)); clearTimeout(relayTimer);
     if (companion && showSummary) showPane('summary');
     feedback('课堂已结束，记录已保存在本机。');
     const ended = controller;
@@ -1326,6 +1356,164 @@
     }).catch(error => {
       if (controller === ended) feedback('本机记录待同步。' + error.message,'warning');
     });
+  }
+  function paperStatus(selection = setupSelection()) {
+    const s = session(), q = question(), r = round(), recovering = unfinishedJournal();
+    const lesson = companionLesson(s, q, r, s && Model.roundSummary(s, r), !s && data ? wheelSetup() : null);
+    const roster = r ? Model.roundRoster(s,r) : [];
+    const options = q ? [...letters.slice(0,q.options.length)] : [];
+    const available = [];
+    const pendingClassrooms = pendingSavedClassrooms();
+    const localClassrooms = canReadPaper() ? finishedPaperJournals().slice(0, 8).map(journal => ({
+      sessionId:journal.session.id, subjectId:journal.session.subjectId, endedAt:journal.session.endedAt,
+      questionCount:journal.session.questions?.length, sync:journalSyncLabel(journal).slice(0, 120)
+    })) : [];
+    if (localClassrooms.length) available.push('paper_result');
+    if (canReadPaper() && !operation && !suspension && !document.querySelector('dialog[open]')) {
+      if (!s && recovering) available.push('paper_restore');
+      if (!s && !recovering && !$('create-session').disabled && !$('create-session').hidden) available.push('paper_start');
+      if (!s && pendingClassrooms) available.push('paper_retry_sync');
+      if (active()) {
+        if (!$('start').disabled) available.push('paper_collect');
+        if (!$('pause').disabled && r?.status === 'collecting') available.push('paper_pause');
+        if (!$('stop').disabled) available.push('paper_seal');
+        if (q?.type === 'multiple' && !$('multi-option').disabled) available.push('paper_select_option');
+        if (!$('edit').disabled) available.push('paper_edit_question', 'paper_set_answer');
+        if (!$('reveal').disabled) available.push(q.answer ? 'paper_reveal' : 'paper_mark_explained');
+        if (r?.status !== 'closed' && roster.length) available.push('paper_set_exempt');
+        if (canChangeSource()) available.push(s.source === 'phone' ? 'paper_source_board' : 'paper_phone_invite');
+        if (!$('camera-toggle').hidden && !$('camera-toggle').disabled)
+          available.push(scanner.running ? 'paper_camera_close' : 'paper_camera_open');
+        if (!$('next').disabled) available.push('paper_next');
+        if (!$('temporary').disabled) available.push('paper_add_question');
+        if (!$('end-session').disabled) available.push('paper_finish');
+      }
+      if (lesson.phase === 'done') {
+        available.push('paper_return');
+        if (lesson.needsSync) available.push('paper_retry_sync');
+      }
+    }
+    const stateKey = JSON.stringify([s?.id, q?.id, q?.revision, q?.revealed, r?.id, r?.activeOption, s?.generation, scanner.running, lesson.phase,
+      s ? $('next-template').value : [selection, data?.context?.rosterRevision, data?.context?.cardRevision, pendingClassrooms], recovering?.session.id]);
+    const optionLabel = (id, value) => [...$(id).options].find(option => option.value === value)?.text;
+    const setup = !s && !recovering ? {
+      publication:selection.publication ? optionLabel('publication', selection.publication) : '随课件出题',
+      ...(selection.publication ? {} : {
+        subject:optionLabel('subject', selection.subject), template:optionLabel('first-template', selection.template)
+      }),
+      cardMode:optionLabel('card-mode', selection.cardMode)
+    } : null;
+    const choices = field => Object.fromEntries([...$(field).options].map(option => [option.value, option.text]));
+    const setupChoices = setup ? {subject:choices('subject'), template:choices('first-template'),
+      cardMode:$('card-mode-field').hidden ? {scanned:optionLabel('card-mode', 'scanned')} : choices('card-mode')} : null;
+    return {stateKey, actions:available, phase:lesson.phase, heading:lesson.heading, questionNumber:lesson.number,
+      subjectId:s?.subjectId, questionKind:lesson.kind, bankQuestion:Boolean(q?.bankId), activeOption:lesson.option, options,
+      received:lesson.received, expected:lesson.expected, setup, setupChoices, selection:setup ? selection : null,
+      source:s?.source || '', cameraRunning:scanner.running, distribution:lesson.bars,
+      cardNumbers:roster.map(student => student.cardNumber), exemptCardNumbers:roster.filter(student => r.exempt.includes(student.id)).map(student => student.cardNumber),
+      sync:s ? $('sync-status').textContent : pendingClassrooms ? `${pendingClassrooms} 节已结束课堂待同步或核对` : '',
+      pendingClassrooms, localClassrooms};
+  }
+  async function paperResult({questionNumber, sessionId} = {}) {
+    if (!canReadPaper()) throw new Error('白板绑定或本机记录需要核对。');
+    if (!Number.isInteger(questionNumber) || questionNumber < 1 || questionNumber > 100)
+      throw new Error('请指定 1 至 100 的题号。');
+    const id = sessionId || finishedPaperJournals()[0]?.session.id;
+    if (!id) throw new Error('本机没有已结束的课堂记录。');
+    const latest = await request('load', {sessionId:id});
+    if (!canReadPaper() || latest.context?.revoked || latest.context?.classId !== data.context.classId)
+      throw new Error('白板绑定已变化，请重新核对本机记录。');
+    const journal = latest.journals.find(row => row?.session.id === id && row.session.endedAt !== null);
+    if (!journal) throw new Error('本机没有这节已结束的课堂，请核对课堂编号或查看学校记录。');
+    const s = journal.session;
+    const item = s.questions[questionNumber - 1];
+    if (!item) throw new Error('该节课堂没有第 ' + questionNumber + ' 题。');
+    const record = companionRecord(s, item);
+    const sync = journalSyncLabel(journal).slice(0, 120);
+    const counts = record.bars === null ? '没有收答记录。' :
+      `完整作答 ${record.received} 人，应答 ${record.expected} 人，弃权 ${record.abstained} 人。`;
+    return {verified:true, detail:`第 ${questionNumber} 题。${counts}${sync}`,
+      paperResult:{sessionId:s.id, questionNumber, questionCount:s.questions.length, sync, ...record}};
+  }
+  async function runPaperAction({id, action, stateKey, selection, parameters}) {
+    const reply = (result, error) => native.postMessage({type:'paper-receipt', id, result, error});
+    try {
+      if (action === 'paper_result') { reply(await paperResult(parameters)); return; }
+      const fields = setupSelection();
+      const currentSetup = selection ? Object.fromEntries(Object.keys(fields).map(key => [key, selection[key]])) : fields;
+      const previous = paperStatus(currentSetup);
+      if (action === 'paper_status') { reply({verified:true, detail:previous.heading, paper:previous}); return; }
+      if (!hostVisible || document.hidden || previous.stateKey !== stateKey || !previous.actions.includes(action))
+        throw new Error('课堂状态或轮次已变化，请重新查看后再操作。');
+      const tasks = {
+        paper_start: () => {
+          const selected = {...currentSetup, ...parameters};
+          if (!Object.hasOwn(previous.setupChoices?.cardMode || {}, selected.cardMode)) throw new Error('当前班级无法使用该发卡方式。');
+          return createSession(selected, id);
+        },
+        paper_restore: () => restore(unfinishedJournal().session.id),
+        paper_collect: () => startRound(id),
+        paper_pause: () => pauseRound(id),
+        paper_seal: () => sealRound(id),
+        paper_select_option: () => {
+          const option = parameters?.option;
+          if (!previous.options.includes(option) || option === round().activeOption) throw new Error('请重新选择可收答的选项。');
+          return selectMultiOption(option,id);
+        },
+        paper_add_question: () => savePaperQuestion(true, parameters, id),
+        paper_edit_question: () => savePaperQuestion(false, parameters, id),
+        paper_set_answer: async () => {
+          if (!parameters || !Object.hasOwn(parameters, 'answer')) throw new Error('请指定标准答案。');
+          await dispatch(command('edit_question',{answer:parameters.answer,revision:question().revision},session(),id));
+          feedback('标准答案已保存。');
+        },
+        paper_reveal: () => revealAnswer(id),
+        paper_mark_explained: () => revealAnswer(id),
+        paper_set_exempt: async () => {
+          const r = round(), student = Model.roundRoster(session(),r).find(item => item.cardNumber === parameters?.cardNumber);
+          if (!student || typeof parameters.exempt !== 'boolean' || r.exempt.includes(student.id) !== parameters.previousExempt ||
+              parameters.exempt === parameters.previousExempt) throw new Error('卡号或免答状态已变化，请重新查看。');
+          await dispatch(command('set_exempt',{studentId:student.id,exempt:parameters.exempt},session(),id));
+          feedback(`已保存 ${student.cardNumber} 号${parameters.exempt ? '免答' : '恢复作答'}。`);
+        },
+        paper_source_board: () => switchBackToBoard(id),
+        paper_phone_invite: async () => {
+          await requestPhoneInvite();
+          if (!pair?.pairId || !ownsPair(pair) || $('pair-qr').hidden) throw new Error($('pair-status').textContent || '手机扫码邀请未显示。');
+          feedback('已在白板显示扫码邀请，等待手机扫码和相机授权。');
+        },
+        paper_camera_open: () => openBoardCamera(visibilityRevision),
+        paper_camera_close: () => { stopBoardCamera(); feedback('相机已关闭，已收记录保留。'); },
+        paper_next: () => prepareNextQuestion(id),
+        paper_finish: () => finishSession(true, id),
+        paper_retry_sync: retryPaperSync,
+        paper_return: () => returnToSetup(),
+      };
+      await run(tasks[action], '正在处理纸卡课堂…', true);
+      const paper = paperStatus();
+      if (action === 'paper_collect' && (paper.phase !== 'collect' || session()?.source === 'board' && !scanner.running))
+        throw new Error($('feedback').textContent || '课堂当前未开始收答，请检查相机。');
+      if (action === 'paper_source_board' && paper.source !== 'board') throw new Error('未换回本机，请重新查看采集来源。');
+      if (action === 'paper_camera_open' && !scanner.running) throw new Error($('feedback').textContent || '相机未开启。');
+      const syncing = action === 'paper_retry_sync';
+      const detail = action === 'paper_finish' ? '课堂已结束。' + paper.sync : syncing
+        ? paper.sync || '已核对本机待同步课堂。' : $('feedback').textContent || paper.heading;
+      const syncVerified = session() ? controller.journal.syncedSeq >= session().seq && !controller.journal.reviewError
+        : !paper.pendingClassrooms && !data?.errors?.length;
+      reply({verified:!syncing || syncVerified, detail, paper});
+    } catch (error) {
+      if (frozen) reply({verified:false, detail:error.message});
+      else reply(null, error.message);
+    }
+  }
+  async function savePaperQuestion(adding, parameters, operationId) {
+    const fields = ['type', 'text', 'options', 'answer', 'tags'];
+    if (!parameters || !Object.keys(parameters).length || Object.keys(parameters).some(key => !fields.includes(key)))
+      throw new Error('请指定要保存的题目信息。');
+    const input = adding ? parameters : {...parameters, revision:question().revision};
+    await dispatch(command(adding ? 'add_question' : 'edit_question',input,session(),operationId));
+    feedback(adding ? '临时题已保存。' : '题目已更新。');
+    if (adding && pane) showPane('');
   }
   async function returnToSetup(collapse = false, destination = '') {
     data = await request('load');
@@ -1339,7 +1527,12 @@
     if (collapse) native?.postMessage({type:'collapse'});
   }
   $('return-setup').onclick = () => run(() => returnToSetup());
-  $('sync').onclick = () => run(async()=>{ mergeSync(await request('sync',{retry:true})); feedback(controller.journal.reviewError || '已核对本机同步状态。',controller.journal.reviewError?'warning':''); });
+  async function retryPaperSync() {
+    mergeSync(await request('sync',{retry:true}));
+    const review = controller?.journal.reviewError;
+    feedback(review || '已核对本机同步状态。', review ? 'warning' : '');
+  }
+  $('sync').onclick = () => run(retryPaperSync);
   $('pane-back').onclick = () => back();
   document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('close',() => {
     dialog.querySelector('p[role="alert"]:not(#editor-error)')?.remove();
@@ -1361,6 +1554,7 @@
     if (value.type === 'response') { const task = pending.get(value.id); if (!task) return; clearTimeout(task.timeout); pending.delete(value.id); value.error ? task.reject(new Error(value.error)) : task.resolve(value.value); }
     else if (value.type === 'preview-consumed' || value.type === 'preview-buffer-unavailable') liveVideo.acknowledge(value);
     else if (value.type === 'suspend') void confirmSuspend(value.suspendId);
+    else if (value.type === 'paper-action' && companion && typeof value.id === 'string') void runPaperAction(value);
     else if (value.type === 'visibility') {
       document.body.classList.toggle('in-disc', companion && value.nativeDisc === true);
       hostVisible = value.visible === true; updateVisibility();
@@ -1432,6 +1626,7 @@
     native?.postMessage({type:'ready'});
     try {
       data = await request('load'); render();
+      if (companion) native?.postMessage({type:'paper-ready', loaded:true});
       const error = data.errors?.join(' ') || data.error;
       feedback(error || '',error?'warning':'');
       try {
@@ -1439,6 +1634,9 @@
         const issue = data.errors?.join(' ') || data.error;
         if (!controller && !operation && !frozen) feedback(issue || '',issue?'warning':'');
       } catch(error) { if (!controller && !operation && !frozen) feedback(error.message,'warning'); }
-    } catch(error) { feedback(error.message,'error'); }
+    } catch(error) {
+      if (companion) native?.postMessage({type:'paper-ready', loaded:false});
+      feedback(error.message,'error');
+    }
   })();
 })();

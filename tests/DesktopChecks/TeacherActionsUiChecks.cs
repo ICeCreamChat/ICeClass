@@ -40,6 +40,8 @@ public sealed class TeacherActionsCheckApp : Application
         using var lifetime = new CancellationTokenSource();
         using var listener = new HttpListener();
         var signedIn = 1; var feedbackSent = 0; var pages = 0; var updateRequests = 0;
+        const string feedbackId = "1723e30b-e2de-4dd4-818c-2d36a63625db";
+        string? feedbackRequest = null;
         var updateAvailable = 0; var downloaded = 0;
         TaskCompletionSource? holdNextSession = null;
         var directory = Path.Combine(Path.GetTempPath(), "ICeClass-TeacherActions-" + Guid.NewGuid().ToString("N"));
@@ -58,7 +60,12 @@ public sealed class TeacherActionsCheckApp : Application
                 {
                     var route = context.Request.Url!.AbsolutePath;
                     var json = route.StartsWith("/api/");
-                    if (route == "/api/feedback") Interlocked.Increment(ref feedbackSent);
+                    if (route == "/api/feedback")
+                    {
+                        using var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8);
+                        feedbackRequest = await reader.ReadToEndAsync(lifetime.Token);
+                        Interlocked.Increment(ref feedbackSent);
+                    }
                     if (route.StartsWith("/api/desktop/update")) Interlocked.Increment(ref updateRequests);
                     if (route == "/api/desktop/update/payload") Interlocked.Increment(ref downloaded);
                     if (route is "/" or "/workbench") Interlocked.Increment(ref pages);
@@ -93,6 +100,7 @@ public sealed class TeacherActionsCheckApp : Application
                             "/api/teachers" => """{"teachers":[]}""", "/api/devices" or "/api/classroom-controls" => """{"devices":[]}""",
                             "/api/history" => """{"history":[]}""", "/api/classroom-voice" => """{"messages":[]}""",
                             "/api/quiet-hours" => """{"periods":[],"activePeriod":null}""",
+                            "/api/feedback" => JsonSerializer.Serialize(new { status = "sent", id = feedbackId }),
                             "/api/reading/settings" => """{"config":{"enabled":true,"threshold":30,"reminderEnabled":true,"periods":[]}}""",
                             "/api/reading/report" => """{"grades":[],"rows":[],"daily":[]}""",
                             "/api/refresh-check/expired" => """{"error":"登录已过期"}""",
@@ -143,7 +151,8 @@ public sealed class TeacherActionsCheckApp : Application
                 await Until(async () => await core.ExecuteScriptAsync("window.teacherActionTestResult !== undefined") == "true", "bridge receipt");
                 return JsonSerializer.Deserialize<JsonElement>(await core.ExecuteScriptAsync("window.teacherActionTestResult"));
             }
-            string Execute(string action, string id) => "window.ICeClassTeacherHost.execute(" + JsonSerializer.Serialize(action) + ", {}, " + JsonSerializer.Serialize(id) + ")";
+            string Execute(string action, string id, object? payload = null) => "window.ICeClassTeacherHost.execute(" +
+                JsonSerializer.Serialize(action) + ", " + JsonSerializer.Serialize(payload ?? new { }) + ", " + JsonSerializer.Serialize(id) + ")";
             var catalog = await Result("window.ICeClassTeacherHost.catalog()");
             Assert(catalog.GetProperty("actions").GetArrayLength() == 0, "A real window without a login cookie advertises no native capabilities");
             var noLogin = await Result(Execute("teacher.about", "before-login"));
@@ -153,8 +162,12 @@ public sealed class TeacherActionsCheckApp : Application
             catalog = await Result("window.ICeClassTeacherHost.catalog()");
             var clientId = catalog.GetProperty("clientId").GetString();
             var ids = catalog.GetProperty("actions").EnumerateArray().Select(item => item.GetProperty("id").GetString()).ToArray();
-            Assert(ids.SequenceEqual(new[] { "teacher.settings.open", "teacher.about", "teacher.feedback", "teacher.refresh", "teacher.updates.check", "teacher.voice.download" }), "The real embedded script receives exactly the six registered actions, including local voice preparation");
-            Assert(catalog.GetProperty("actions").EnumerateArray().All(item => item.GetProperty("fields").GetArrayLength() == 0), "The real catalog advertises only empty payload fields");
+            Assert(ids.SequenceEqual(new[] { "teacher.settings.open", "teacher.settings.read", "teacher.settings.update", "teacher.about", "teacher.feedback", "teacher.feedback.send", "teacher.refresh", "teacher.updates.check", "teacher.updates.status", "teacher.updates.download", "teacher.updates.install", "teacher.voice.download", "teacher.voice.status" }), "The real embedded script receives the registered window actions");
+            var writes = catalog.GetProperty("actions").EnumerateArray().Where(item => item.GetProperty("confirmation").GetBoolean()).ToArray();
+            Assert(writes.Select(item => item.GetProperty("id").GetString()).SequenceEqual(new[] { "teacher.settings.update", "teacher.feedback.send", "teacher.updates.download", "teacher.updates.install" }) &&
+                writes[0].GetProperty("fields").EnumerateArray().Select(item => item.GetString()).SequenceEqual(new[] { "closeToTray", "previousCloseToTray" }) &&
+                writes[1].GetProperty("fields")[0].GetString() == "description" &&
+                writes.Skip(2).All(item => item.GetProperty("fields")[0].GetString() == "version"), "The real catalog includes the confirmation and fields for settings, feedback, and the target update version");
             Assert(!catalog.GetProperty("actions").EnumerateArray().Single(item => item.GetProperty("id").GetString() == "teacher.refresh")
                 .GetProperty("confirmation").GetBoolean(), "Refresh catalog avoids a server confirmation card while retaining the native confirmation");
             Assert((await Result("window.ICeClassTeacherHost.execute('teacher.about', {password: 'never-logged'}, 'invalid-fields')")).GetProperty("code").GetString() == "invalid-fields", "Native field validation survives the WebView transport");
@@ -168,6 +181,14 @@ public sealed class TeacherActionsCheckApp : Application
                 "Settings reports opened while the real unsaved settings dialog is visible");
             window.OwnedWindows.OfType<SettingsWindow>().Single().Close(null);
             Assert(!File.Exists(Path.Combine(directory, "settings.json")), "Opening and cancelling settings never saves settings");
+            var initial = await Result(Execute("teacher.settings.read", "read-close-behavior"));
+            Assert(initial.GetProperty("detail").GetString()!.Contains("退出教师端"), "Reading close behavior reflects the current setting");
+            var saved = await Result(Execute("teacher.settings.update", "save-close-behavior", new { closeToTray = true, previousCloseToTray = false }));
+            Assert(saved.GetProperty("state").GetString() == "saved" && DesktopSettings.Load(directory).CloseToTray,
+                "The WebView command persists the shared settings file before reporting saved");
+            var stale = await Result(Execute("teacher.settings.update", "reject-old-close-behavior", new { closeToTray = false, previousCloseToTray = false }));
+            Assert(stale.GetProperty("state").GetString() == "conflict" && DesktopSettings.Load(directory).CloseToTray,
+                "A stale confirmation cannot overwrite the saved close behavior");
             var about = await Result(Execute("teacher.about", "about-once"));
             Assert(about.GetProperty("verified").GetBoolean() && about.GetProperty("state").GetString() == "opened" && window.OwnedWindows.Count() == 1,
                 "About receipts verify an actual opened window");
@@ -178,6 +199,14 @@ public sealed class TeacherActionsCheckApp : Application
             Assert(feedback.GetProperty("state").GetString() == "opened" && window.OwnedWindows.OfType<TeacherFeedbackWindow>().Count() == 1 && feedbackSent == 0,
                 "Feedback opens the original form without sending feedback");
             window.OwnedWindows.OfType<TeacherFeedbackWindow>().Single().Close();
+            var send = Execute("teacher.feedback.send", "feedback-text", new { description = "Isolated feedback fixture" });
+            var sent = await Result(send);
+            Assert(sent.GetProperty("state").GetString() == "sent" && sent.GetProperty("verified").GetBoolean() &&
+                sent.GetProperty("detail").GetString()!.Contains(feedbackId) && feedbackSent == 1 &&
+                feedbackRequest?.Contains("Isolated feedback fixture") == true && !feedbackRequest.Contains("filename="),
+                "The feedback bridge uses the original client and reports the simulated server receipt without attachments");
+            await Result(send);
+            Assert(feedbackSent == 1, "Replaying the same operation returns its receipt without sending a second report");
             var update = await Result(Execute("teacher.updates.check", "update"));
             Assert(update.GetProperty("state").GetString() == "checked" && !update.GetProperty("updateAvailable").GetBoolean() && updateRequests > 0 && !window.OwnedWindows.Any(),
                 "Update check reuses the native checker without prompting download or installation");
@@ -185,6 +214,16 @@ public sealed class TeacherActionsCheckApp : Application
             update = await Result(Execute("teacher.updates.check", "update-available"));
             Assert(update.GetProperty("updateAvailable").GetBoolean() && update.GetProperty("version").GetString() == "9.9.9" &&
                 downloaded == 0 && !window.OwnedWindows.Any(), "Finding an update never downloads, installs, restarts, or opens an install confirmation");
+            var updateStatus = await Result(Execute("teacher.updates.status", "update-status"));
+            Assert(updateStatus.GetProperty("state").GetString() == "checked" && updateStatus.GetProperty("detail").GetString()!.Contains("9.9.9"),
+                "The status action reports the native offer that was checked");
+            var changedUpdate = await Result(Execute("teacher.updates.download", "stale-update-download", new { version = "9.8.0" }));
+            var missingUpdate = await Result(Execute("teacher.updates.install", "not-prepared-update", new { version = "9.9.9" }));
+            Assert(changedUpdate.GetProperty("code").GetString() == "update-version" && missingUpdate.GetProperty("code").GetString() == "update-version" &&
+                downloaded == 0 && !window.OwnedWindows.Any(), "A stale download or an update without a staged package never starts");
+            var voiceStatus = await Result(Execute("teacher.voice.status", "voice-status"));
+            Assert(voiceStatus.GetProperty("verified").GetBoolean() && voiceStatus.GetProperty("detail").GetString()!.Contains("语音资源"),
+                "The voice progress action reads the original local preparation state");
 
             await core.ExecuteScriptAsync("const frame = document.createElement('iframe'); frame.id = 'bridge-child'; frame.src = '/child'; document.body.appendChild(frame);");
             await Until(async () => await core.ExecuteScriptAsync("document.querySelector('#bridge-child').contentDocument?.readyState === 'complete'") == "true", "same-origin iframe");
@@ -320,7 +359,7 @@ public sealed class TeacherActionsCheckApp : Application
             Task<string> ClickInView(string view) => JavaScript("document.querySelector('#mainNav [data-view=' + " + JsonSerializer.Serialize(view) + " + ']').click()");
             await _product.Diagnostics.FlushAsync(default);
             Assert(!DesktopDiagnostics.ActivityReport(directory).Contains("never-logged"), "Bridge payloads do not fall through to diagnostic logging");
-            Assert(feedbackSent == 0, "No bridge check sent feedback mail");
+            Assert(feedbackSent == 1, "Only the isolated feedback server received the explicit text report");
             lifetime.Cancel(); listener.Close(); await serving;
         }
         catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const voiceSource = fs.readFileSync(path.join(__dirname, '../web_controller/banban-voice.js'), 'utf8');
+const webVoiceSource = fs.readFileSync(path.join(__dirname, '../web_controller/banban-web-voice.js'), 'utf8');
 const operationsSource = fs.readFileSync(path.join(__dirname, '../web_controller/banban-operations.js'), 'utf8');
 const flush = async () => { for (let n = 0; n < 8; n++) await new Promise(resolve => setImmediate(resolve)); };
 const defer = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return {promise, resolve}; };
@@ -18,27 +19,22 @@ function hub() {
     count(name) { return handlers.get(name)?.size || 0; }
   };
 }
-function setup({native = true, ask, interrupt, confirm, cancel, browserStarts = true, setBinding = () => true} = {}) {
+function setup({ask, interrupt, confirm, cancel, setBinding = () => true} = {}) {
   let now = 100000, controller, conversation = 0;
-  const posts = [], asks = [], spoken = [], timers = new Map(); let nextTimer = 0;
+  const posts = [], asks = [];
   const element = () => ({...hub(), dataset:{}, attributes:{}, setAttribute(k,v) { this.attributes[k] = v; }, remove() { this.removed = true; }});
   const micParent = {}, caption = element(), input = {value:'',placeholder:'问问班班…',before(n) { micParent.mic = n; }};
   const root = {querySelector(selector) { return selector === '#bbInput' ? input : caption; }};
   const bridge = {...hub(), postMessage(data) { posts.push(data); }};
-  const window = {...hub(), ICeClassVoiceHost:native ? {version:1} : undefined, chrome:native ? {webview:bridge} : undefined};
+  const window = {...hub(), ICeClassVoiceHost:{version:1}, chrome:{webview:bridge}};
   const document = {...hub(), hidden:false, createElement:element, getElementById:() => null};
-  class Recognition { start() { Recognition.current = this; if (browserStarts) this.onstart?.(); } abort() { this.aborted = true; this.onend?.(); } }
-  const speechSynthesis = {getVoices:() => [], cancel() {}, speak(value) { spoken.push(value); }};
-  window.SpeechRecognition = Recognition; window.speechSynthesis = speechSynthesis;
   window.ICeClassBanbanOperations = {
     confirmVoice:confirm || (async operation => ({...operation, status:'running'})),
     cancelVoice:cancel || (async ids => ids.map(id => ({id,status:'cancelled'})))
   };
   class Clock extends Date { static now() { return now; } }
-  const context = vm.createContext({window, document, navigator:{onLine:true}, Date:Clock, speechSynthesis,
-    SpeechSynthesisUtterance:class {constructor(text) {this.text=text;}}, queueMicrotask,
-    setTimeout(fn,delay) { timers.set(++nextTimer, {fn,delay}); return nextTimer; }, clearTimeout:id => timers.delete(id),
-    setInterval(fn) { timers.set(++nextTimer, fn); return nextTimer; }, clearInterval:id => timers.delete(id),
+  const context = vm.createContext({window, document, navigator:{onLine:true}, Date:Clock,
+    queueMicrotask, setTimeout: () => 1, clearTimeout() {},
     CustomEvent:class {constructor(type,options) {this.type=type; this.detail=options.detail;}}
   });
   vm.runInContext(voiceSource, context);
@@ -49,16 +45,187 @@ function setup({native = true, ask, interrupt, confirm, cancel, browserStarts = 
     if (data.kind === 'wake') conversation++;
     bridge.dispatchEvent({type:'message',data:{type:'banban-voice',conversation,...data}});
   };
-  const hear = text => native ? emit({kind:'transcript',text}) : Recognition.current.onresult({resultIndex:0,results:[Object.assign([{transcript:text}], {isFinal:true})]});
-  return {controller,context,window,document,bridge,posts,asks,spoken,caption,input,
-    get mic() {return micParent.mic;}, enable() {native ? emit({kind:'state',state:'standby',enabled:true}) : micParent.mic.dispatchEvent({type:'click'});},
-    wake() {emit({kind:'wake'});}, emit,hear,advance(ms) {now += ms;}, Recognition,
-    tick() { for (const timer of timers.values()) if (typeof timer === 'function') timer(); },
-    expireTimeout(delay) { for (const [id,timer] of [...timers]) if (timer.delay === delay) { timers.delete(id); timer.fn(); } },
-    speech() {return posts.filter(p => p.kind === 'speak').map(p=>p.text).concat(spoken.map(v=>v.text));}
+  const hear = text => emit({kind:'transcript',text});
+  return {controller,context,window,document,bridge,posts,asks,caption,input,
+    get mic() {return micParent.mic;}, enable() {emit({kind:'state',state:'standby',enabled:true});},
+    wake() {emit({kind:'wake'});}, emit,hear,advance(ms) {now += ms;},
+    speech() {return posts.filter(p => p.kind === 'speak').map(p=>p.text);}
   };
 }
 const operation = (id='current', overrides={}) => ({id,status:'awaiting_confirmation',title:'输入验收文字',target:'本教室',impact:'将替换文字框内容。',parameters:{text:'课程已准备'},expiresAt:400000,...overrides});
+
+function setupWeb(getMedia, canRecord = () => true) {
+  const element = () => ({...hub(), dataset: {}, attributes: {}, textContent: '',
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+    remove() {}, focus() { document.activeElement = this; }
+  });
+  let mic, cancel;
+  const status = {};
+  const input = {...hub(), value: '现有草稿', placeholder: '问问班班…', readOnly: false, maxLength: 2000,
+    selectionStart: 1, selectionEnd: 3, selectionDirection: 'forward', scrollTop: 0, scrollHeight: 44,
+    before(node) { mic = node; },
+    setSelectionRange(start, end, direction) {
+      this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction;
+    }
+  };
+  const send = {after(node) { cancel = node; }};
+  const root = {querySelector: selector => ({'#bbInput': input, '#bbSend': send})[selector]};
+  const document = {...hub(), hidden: false, createElement: element};
+  const sockets = [], asks = [];
+  const track = {stop() { this.stopped = true; }};
+  const stream = {getTracks: () => [track], getAudioTracks: () => [track]};
+  let worklet;
+  class AudioContext {
+    sampleRate = 16000;
+    audioWorklet = {addModule: async () => {}};
+    async resume() {}
+    async close() {}
+    createMediaStreamSource() { return {connect: node => node, disconnect() {}}; }
+  }
+  class AudioWorkletNode {
+    constructor() {
+      this.port = {messages: [], postMessage(data) { this.messages.push(data); }, close() {}};
+      worklet = this;
+    }
+    connect() {}
+    disconnect() {}
+  }
+  class WebSocket {
+    static OPEN = 1;
+    static CLOSING = 2;
+    constructor(url) { this.url = url; this.sent = []; this.readyState = 0; this.bufferedAmount = 0; sockets.push(this); }
+    open() { this.readyState = 1; this.onopen(); }
+    send(value) { this.sent.push(value); }
+    close() { this.readyState = 3; this.onclose(); }
+    receive(type, text) { this.onmessage({data: JSON.stringify({type, text})}); }
+  }
+  const window = {...hub(), isSecureContext: true, AudioWorkletNode, ICeClass: {state: {csrf: 'page-proof'}}};
+  const context = vm.createContext({window, document, URL, location: {href: 'https://iceclass.example/'},
+    AudioContext, AudioWorkletNode, WebSocket, setTimeout, clearTimeout,
+    navigator: {onLine: true, mediaDevices: {getUserMedia: () => getMedia ? getMedia(stream) : Promise.resolve(stream)}}});
+  vm.runInContext(webVoiceSource, context);
+  vm.runInContext(voiceSource, context);
+  const controller = window.ICeClassBanbanVoice.mount({root, canRecord, composeState() {}, draftChanged() {},
+    setDraftStatus(text, error) { status.textContent = text; status.error = error; },
+    acceptTranscript(text) { input.value = text; },
+    ask: async (text, valid) => { if (valid()) asks.push(text); }});
+  const click = () => mic.dispatchEvent({type: 'click'});
+  return {mic, status, cancel, input, send, controller, asks, sockets, track, document, stream, click,
+    get worklet() { return worklet; },
+    async start() { click(); await flush(); const socket = sockets.at(-1); socket.open(); socket.receive('ready'); return socket; }
+  };
+}
+
+test('web microphone keeps the final transcript as an editable draft without submitting', async () => {
+  const e = setupWeb();
+  const socket = await e.start();
+  assert.equal(socket.url.href, 'wss://iceclass.example/ws/banban-voice');
+  assert.deepEqual(socket.sent, ['page-proof']);
+  assert.equal(e.mic.dataset.state, 'listening');
+  assert.equal(e.mic.attributes['aria-label'], '结束录音');
+  assert.equal(e.input.readOnly, true);
+  assert.equal(e.input.placeholder, '正在听…');
+  assert.equal(e.input.value, '');
+  assert.equal(e.send.hidden, true);
+  assert.equal(e.cancel.hidden, false);
+  socket.receive('partial', '打开教室');
+  assert.equal(e.input.value, '打开教室');
+  e.input.setSelectionRange(0, 0, 'none');
+  assert.deepEqual(e.asks, []);
+  socket.receive('final', '打开教室来音');
+  socket.receive('final', '重复提交');
+  assert.equal(e.track.stopped, true);
+  assert.deepEqual(e.asks, []);
+  assert.equal(e.input.value, '现有草稿\n打开教室来音');
+  assert.equal(e.input.placeholder, '问问班班…');
+  assert.equal(e.input.readOnly, false);
+  assert.deepEqual([e.input.selectionStart, e.input.selectionEnd], [e.input.value.length, e.input.value.length]);
+  assert.equal(e.send.hidden, false);
+  assert.equal(e.cancel.hidden, true);
+  e.controller.dispose();
+});
+
+test('web microphone flushes audio on click and leaves the result ready to edit', async () => {
+  const e = setupWeb();
+  const socket = await e.start();
+  socket.receive('partial', '想查早读');
+  e.click();
+  assert.equal(e.mic.dataset.state, 'finishing');
+  assert.equal(e.input.value, '想查早读');
+  assert.deepEqual(e.worklet.port.messages, ['finish']);
+  const pcm = new ArrayBuffer(256);
+  e.worklet.port.onmessage({data: {pcm}});
+  e.worklet.port.onmessage({data: {finished: true}});
+  assert.deepEqual(socket.sent, ['page-proof', pcm, 'finish']);
+  socket.receive('final', '想查早读');
+  assert.deepEqual(e.asks, []);
+  assert.equal(e.track.stopped, true);
+  assert.equal(e.input.value, '现有草稿\n想查早读');
+  assert.equal(e.input.readOnly, false);
+  e.controller.dispose();
+});
+
+test('web microphone discards a hidden session and restores the prior selection', async () => {
+  const e = setupWeb();
+  const socket = await e.start();
+  socket.receive('partial', '想查早读');
+  e.input.setSelectionRange(0, 0, 'none');
+  e.document.hidden = true;
+  e.document.dispatchEvent({type: 'visibilitychange'});
+  socket.receive('final', '迟到的指令');
+  assert.deepEqual(e.asks, []);
+  assert.equal(e.track.stopped, true);
+  assert.equal(e.input.value, '现有草稿');
+  assert.equal(e.input.readOnly, false);
+  assert.deepEqual([e.input.selectionStart, e.input.selectionEnd, e.input.selectionDirection], [1, 3, 'forward']);
+  e.controller.dispose();
+});
+
+test('web voice reports permission errors and releases a microphone granted after cancellation', async () => {
+  const blocked = setupWeb(() => Promise.reject({name: 'NotAllowedError'}));
+  blocked.click(); await flush();
+  assert.match(blocked.status.textContent, /未获授权/);
+  assert.equal(blocked.input.value, '现有草稿');
+  assert.equal(blocked.input.readOnly, false);
+  blocked.input.dispatchEvent({type: 'input'});
+  assert.equal(blocked.status.textContent, '');
+  assert.equal(blocked.sockets.length, 0);
+  blocked.controller.dispose();
+  const permission = defer();
+  const delayed = setupWeb(() => permission.promise);
+  delayed.click();
+  delayed.cancel.focus();
+  delayed.cancel.dispatchEvent({type: 'click'});
+  permission.resolve(delayed.stream); await flush();
+  assert.equal(delayed.document.activeElement, delayed.mic);
+  assert.equal(delayed.track.stopped, true);
+  assert.deepEqual(delayed.sockets, []);
+  delayed.controller.dispose();
+});
+
+test('web voice can retry a service error, but does not submit an unknown transcript', async () => {
+  const e = setupWeb();
+  const failed = await e.start();
+  failed.receive('error', '服务暂不可用');
+  assert.equal(e.status.textContent, '服务暂不可用');
+  assert.equal(e.track.stopped, true);
+  const retried = await e.start();
+  retried.receive('final', '打开<unk>');
+  assert.match(e.status.textContent, /没听清/);
+  assert.deepEqual(e.asks, []);
+  e.controller.dispose();
+});
+
+test('web voice keeps the draft editable while the conversation is loading', () => {
+  const e = setupWeb(null, () => false);
+  e.click();
+  assert.match(e.status.textContent, /对话尚未就绪/);
+  assert.equal(e.input.value, '现有草稿');
+  assert.equal(e.input.readOnly, false);
+  assert.deepEqual(e.sockets, []);
+  e.controller.dispose();
+});
 
 test('explicit departure immediately dismisses without asking the model or waiting for cancellation', async () => {
   for (const phrase of ['退下吧', '班班，你先离开吧', '斑斑，请先退下吧', '你先休息吧', '再见班班', '结束对话']) {
@@ -78,14 +245,6 @@ test('discussing or negating departure remains an ordinary question', async () =
     assert.deepEqual(e.asks, [phrase]); assert.equal(e.posts.some(p => p.kind === 'leave'), false);
     e.controller.dispose();
   }
-});
-
-test('departure during browser playback stops the voice session and still accepts a fresh wake', async () => {
-  const e = setup({native:false}); e.enable(); e.hear('你好班班');
-  e.hear('退下吧'); await flush();
-  assert.equal(e.mic.dataset.state, 'standby'); assert.equal(e.asks.length, 0);
-  e.advance(1500); e.hear('你好班班，继续讲'); await flush();
-  assert.deepEqual(e.asks, ['继续讲']); e.controller.dispose();
 });
 
 test('a wake during pending departure cancellation survives its late completion', async () => {
@@ -148,61 +307,12 @@ test('scope refresh revokes native authorization and disposal cannot restore it'
   assert.equal(e.window.count('iceclass-ready'), 0); assert.equal(e.window.count('iceclass-classes-changed'), 0);
 });
 
-test('browser waits for wake, then accepts a task and follow-up without repeating wake', async () => {
-  const e = setup({native:false}); e.enable();
-  e.hear('请翻到下一页'); await flush(); assert.equal(e.asks.length,0);
-  e.hear('你好，班班，打开课件'); await flush(); assert.deepEqual(e.asks,['打开课件']);
-  e.hear('再打开数学课件'); await flush(); assert.equal(e.asks.at(-1),'再打开数学课件');
-  e.controller.dispose();
-});
-
-test('browser keeps each follow-up open for three minutes and renews the idle wait after speech', async () => {
-  const e = setup({native:false}); e.enable();
-  e.hear('你好班班，打开课件'); await flush();
-  e.advance(100000); e.tick(); await flush();
-  assert.equal(e.mic.dataset.state, 'listening');
-  e.hear('再打开数学课件'); await flush();
-  assert.deepEqual(e.asks, ['打开课件', '再打开数学课件']);
-  e.advance(179999); e.tick(); await flush();
-  assert.equal(e.mic.dataset.state, 'listening');
-  e.advance(2); e.tick(); await flush();
-  assert.equal(e.mic.dataset.state, 'standby');
-  e.hear('打开英语课件'); await flush();
-  assert.equal(e.asks.length, 2);
-  e.controller.dispose();
-});
-
-test('browser does not claim to listen until recognition starts and stops after a startup timeout', async () => {
-  const e=setup({native:false,browserStarts:false});e.enable();
-  assert.equal(e.mic.dataset.state,'connecting');assert.doesNotMatch(e.caption.textContent,/等候/);
-  e.expireTimeout(12000);await flush();assert.equal(e.mic.dataset.state,'error');
-  assert.equal(e.mic.attributes['aria-pressed'],'false');assert.equal(e.Recognition.current.aborted,true);
-  assert.match(e.caption.textContent,/本机/);e.Recognition.current.onstart();
-  assert.equal(e.mic.dataset.state,'error');e.controller.dispose();
-});
-
-test('browser voice network failure stops capture and offers the native assistant without blind retries', async () => {
-  const e=setup({native:false});e.enable();const failed=e.Recognition.current;
-  failed.onerror({error:'network'});await flush();
-  assert.equal(e.mic.dataset.state,'error');assert.equal(e.mic.dataset.error,'network');assert.equal(failed.aborted,true);
-  assert.equal(e.mic.attributes['aria-pressed'],'false');assert.match(e.caption.textContent,/语音识别服务.*本机/);
-  e.hear('你好班班打开课件');await flush();assert.equal(e.asks.length,0);
-  e.enable();assert.notEqual(e.Recognition.current,failed);assert.equal(e.mic.dataset.state,'standby');
-  failed.onend();e.hear('你好班班打开课件');await flush();assert.deepEqual(e.asks,['打开课件']);e.controller.dispose();
-});
-
 test('native audio feedback reflects microphone input and clears when voice is disabled', () => {
   const e=setup();e.enable();e.emit({kind:'audio-level',level:55});assert.equal(e.mic.dataset.level,'3');
   e.emit({kind:'audio-level',level:0});assert.equal(e.mic.dataset.level,'0');
   e.emit({kind:'state',state:'off',enabled:false});assert.equal(e.mic.dataset.level,undefined);e.controller.dispose();
 });
 
-test('a browser recognition startup failure does not interrupt an existing typed task', async () => {
-  let stops=0;const e=setup({native:false,browserStarts:false,interrupt:async()=>{stops++;}});
-  e.controller.begin('text');e.enable();e.Recognition.current.onerror({error:'network'});await flush();
-  assert.equal(stops,0);assert.equal(e.mic.dataset.state,'error');
-  e.controller.settled();e.controller.dispose();
-});
 test('only completed answers are spoken; deltas and reset text stay silent', async () => {
   const e=setup(); e.enable(); e.wake(); e.hear('查看今天晨读'); await flush();
   e.controller.event({type:'delta',text:'我想先去查询'}); e.controller.event({type:'answer_reset'});
@@ -242,14 +352,6 @@ test('unknown partials stay out of the input and native repeat feedback is not s
   e.emit({kind:'partial',text:'打开<unk>'});assert.equal(e.input.placeholder,'问问班班…');
   e.emit({kind:'unrecognized'});await flush();assert.equal(e.speech().length,0);assert.equal(e.input.value,'保留我的草稿');
   e.emit({kind:'partial',text:'Open Excel'});assert.equal(e.input.placeholder,'Open Excel');e.controller.dispose();
-});
-
-test('browser recognition rejects an unknown wake remainder then accepts English and code switching', async () => {
-  const e=setup({native:false});e.enable();e.hear('你好班班，打开<unk>');await flush();
-  assert.equal(e.asks.length,0);assert.match(e.speech().at(-1),/没听清/);
-  e.spoken.at(-1).onend();e.advance(1000);e.hear('Please open PowerPoint');await flush();
-  assert.deepEqual(e.asks,['Please open PowerPoint']);
-  e.hear('打开 Word 文档');await flush();assert.equal(e.asks.at(-1),'打开 Word 文档');e.controller.dispose();
 });
 
 test('unknown recognition does not supersede a valid request already in progress', async () => {
@@ -332,20 +434,18 @@ test('interrupt only stops speech; cancel reaches the task and operation engine'
 });
 
 test('interrupt keeps late answers and failures silent until the next voice request', async () => {
-  for (const native of [true,false]) {
-    const gate=defer();let stops=0;
-    const e=setup({native,ask:()=>gate.promise,interrupt:async()=>{stops++;}});
-    e.enable();if(native)e.wake();
-    e.hear(native?'查看今天晨读':'你好班班查看今天晨读');await flush();
-    e.hear('班班停一下');await flush();
-    e.controller.event({type:'done',message:{content:'稍晚到达的晨读结果。'}});
-    e.controller.failed('稍晚到达的连接错误。');
-    assert.equal(e.speech().length,0,native?'native':'browser');assert.equal(stops,0);
-    gate.resolve();await flush();
-    e.hear('查看明天课表');await flush();
-    e.controller.event({type:'done',message:{content:'明天第一节是数学。'}});
-    assert.deepEqual(e.speech(),['明天第一节是数学。']);e.controller.dispose();
-  }
+  const gate=defer();let stops=0;
+  const e=setup({ask:()=>gate.promise,interrupt:async()=>{stops++;}});
+  e.enable();e.wake();
+  e.hear('查看今天晨读');await flush();
+  e.hear('班班停一下');await flush();
+  e.controller.event({type:'done',message:{content:'稍晚到达的晨读结果。'}});
+  e.controller.failed('稍晚到达的连接错误。');
+  assert.equal(e.speech().length,0);assert.equal(stops,0);
+  gate.resolve();await flush();
+  e.hear('查看明天课表');await flush();
+  e.controller.event({type:'done',message:{content:'明天第一节是数学。'}});
+  assert.deepEqual(e.speech(),['明天第一节是数学。']);e.controller.dispose();
 });
 
 test('native interrupt silences later prompts while preserving explicit confirmation', async () => {
@@ -393,18 +493,6 @@ test('committed native speech is queued in order and the final answer is not rea
   assert.equal(e.speech().length,0);e.controller.dispose();
 });
 
-test('browser speech waits for each sentence and interruption discards queued and late audio', async () => {
-  const e=setup({native:false});e.enable();e.hear('你好班班查看课表');await flush();
-  e.controller.event(voiceSentence(0,'第一句。'));e.controller.event(voiceSentence(1,'第二句。'));
-  assert.deepEqual(e.speech(),['第一句。']);
-  e.spoken[0].onend();assert.deepEqual(e.speech(),['第一句。','第二句。']);
-  e.controller.event(voiceSentence(2,'第三句。'));
-  e.hear('班班停一下');await flush();e.spoken[1].onend();
-  e.controller.event(voiceSentence(3,'晚到第四句。'));e.controller.event(voiceSentence(4,'',true));
-  e.controller.event({type:'done',message:{content:'全量内容。'}});
-  assert.deepEqual(e.speech(),['第一句。','第二句。']);e.controller.dispose();
-});
-
 test('a native barge-in stops audio but a task is replaced only after a completed new transcript', async () => {
   const gate=defer();let stops=0;const e=setup({ask:()=>gate.promise,interrupt:async()=>{stops++;}});
   e.enable();e.wake();e.hear('查看课表');await flush();e.controller.event(voiceSentence(0,'正在说的结果。'));
@@ -429,14 +517,6 @@ test('missing or out-of-order speech segments stop playback instead of leaving i
     assert.equal(e.posts.filter(p=>p.kind==='speech-segment').length,1);
     e.controller.dispose();
   }
-});
-
-test('old browser speech errors do not replace the status of a fresh utterance', async () => {
-  const e=setup({native:false});e.enable();e.hear('你好班班查看课表');await flush();
-  e.controller.event({type:'done',message:{content:'旧回复。'}});const old=e.spoken[0];
-  e.hear('班班停一下');await flush();e.advance(1500);e.hear('查看晨读');await flush();
-  e.controller.event({type:'done',message:{content:'新回复。'}});
-  old.onerror({error:'synthesis-failed'});assert.notEqual(e.mic.dataset.state,'error');e.controller.dispose();
 });
 
 test('audio device changes end the current voice session without replaying an old command', async () => {
@@ -464,11 +544,9 @@ test('cancel during consent invalidates the confirmation before a write can star
   e.enable();e.wake();e.hear('填写验收文字');await flush();e.controller.event({type:'operation',operation:operation()});
   e.hear('确认执行');await flush();e.hear('取消操作');await flush();gate.resolve();await flush();assert.equal(writes,0);e.controller.dispose();
 });
-test('browser hidden-page pauses listening; native hidden window keeps listening', async () => {
-  for(const native of [false,true]) {
-    const e=setup({native});e.enable();if(native)e.wake();e.document.hidden=true;e.document.dispatchEvent({type:'visibilitychange'});
-    e.hear(native?'查看晨读':'你好班班查看晨读');await flush();assert.equal(e.asks.length,native?1:0);e.controller.dispose();
-  }
+test('native hidden window keeps listening', async () => {
+  const e=setup();e.enable();e.wake();e.document.hidden=true;e.document.dispatchEvent({type:'visibilitychange'});
+  e.hear('查看晨读');await flush();assert.deepEqual(e.asks,['查看晨读']);e.controller.dispose();
 });
 test('logout/dispose removes listeners and invalidates delayed inputs', async () => {
   const gate=defer();const e=setup({interrupt:()=>gate.promise});e.enable();e.wake();e.hear('查询');await flush();e.controller.begin('voice');e.hear('打开课件');

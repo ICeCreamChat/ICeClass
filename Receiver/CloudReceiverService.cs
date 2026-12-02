@@ -212,7 +212,7 @@ public sealed class CloudReceiverService
         SetState(false, "已停止连接");
     }
 
-    private static async Task HeartbeatAsync(ClientWebSocket socket, SemaphoreSlim sendLock, CancellationToken token)
+    private async Task HeartbeatAsync(ClientWebSocket socket, SemaphoreSlim sendLock, CancellationToken token)
     {
         await SendDeviceStatusAsync(socket, sendLock, token);
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(20));
@@ -223,9 +223,11 @@ public sealed class CloudReceiverService
         }
     }
 
-    private static Task SendDeviceStatusAsync(ClientWebSocket socket, SemaphoreSlim sendLock, CancellationToken token) =>
+    private Task SendDeviceStatusAsync(ClientWebSocket socket, SemaphoreSlim sendLock, CancellationToken token) =>
         SendAsync(socket, sendLock, new { type = "device_status", outputVolume = ClassroomControlService.ReadVolume(),
-            version = ReceiverUpdateService.CurrentVersionText, capabilities = new[] { "reading", "volume", "agent_control_v1" }, computer = ComputerIdentity.Snapshot() }, token);
+            version = ReceiverUpdateService.CurrentVersionText, capabilities = ComputerAgent.PaperClassroomAvailable
+                ? new[] { "reading", "volume", "agent_control_v1", "paper_classroom_v1" }
+                : new[] { "reading", "volume", "agent_control_v1" }, computer = ComputerIdentity.Snapshot() }, token);
 
     private async Task HandleCommandAsync(JsonElement command, ClientWebSocket socket, SemaphoreSlim sendLock, ReceiverConfig config, CancellationToken token)
     {

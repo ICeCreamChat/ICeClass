@@ -91,6 +91,8 @@ public sealed class App : Application
         return true;
     }
 
+    internal VoicePreparationState? VoicePreparation => _window.VoiceStatus;
+
     private async Task ListenAsync()
     {
         while (!_lifetime.IsCancellationRequested)
@@ -130,11 +132,28 @@ public sealed class App : Application
         if (changedServer && !await Dialogs.Confirm(_window, "切换学校平台？", "工作台将重新打开。请先保存尚未提交的内容；原平台的登录资料会保留。", "保存并重新打开")) return;
         try
         {
-            updated.Save(DataDirectory); Settings = updated;
+            SaveSettings(updated);
             if (changedServer) Restart(preserveEndpoint: false);
             else _window.SetStatus("桌面设置已保存");
         }
         catch (Exception error) { DesktopLog.Write(error); await Dialogs.Message(_window, "设置未保存", "请确认当前 Windows 账号可以写入本机用户文件夹，再重试。"); }
+    }
+
+    private void SaveSettings(DesktopSettings updated)
+    {
+        updated.Save(DataDirectory);
+        Settings = updated;
+    }
+
+    internal TeacherActionResult SetCloseToTray(bool enabled, bool previous)
+    {
+        if (_settingsWindow is not null)
+            return new(false, true, "桌面设置正在编辑，请处理窗口中的更改后再试。", "conflict");
+        if (Settings.CloseToTray != previous)
+            return new(false, true, "关闭窗口行为已变化，请重新查看桌面设置。", "conflict");
+        SaveSettings(new DesktopSettings { Endpoint = Settings.Endpoint, CloseToTray = enabled });
+        _window.SetStatus("桌面设置已保存");
+        return new(true, true, enabled ? "已保存：关闭主窗口时最小化到托盘。" : "已保存：关闭主窗口时退出教师端。", "saved");
     }
 
     internal void Restart(bool preserveEndpoint = true)

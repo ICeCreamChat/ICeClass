@@ -3,11 +3,13 @@
   <block wx:if="{{terms}}">
     <view class="panel"><text class="section-heading" aria-role="heading" aria-level="2">服务与账号</text><text>班伴班班为学校教师提供纸卡答题、班级通知、作业和早读统计等课堂工具。使用学校发放的账号登录，具体功能和班级范围由学校授予的权限决定。</text></view>
     <view class="panel"><text class="section-heading" aria-role="heading" aria-level="2">课堂资料</text><text>请保管账号和密码，仅在教学和班级管理所需范围内使用你有权访问的名单、答题记录、音频及文件。未经许可，请勿对外分享这些资料。</text></view>
+    <view wx:if="{{dialogue}}" class="panel"><text class="section-heading" aria-role="heading" aria-level="2">使用班班</text><text>班班会根据你的提问查询或提出操作。提交前请核对学校、班级和操作内容。请勿在对话中输入密码、绑定码或模型密钥。</text></view>
     <view class="panel"><text class="section-heading" aria-role="heading" aria-level="2">退出与帮助</text><text>你可以取消登录，也可以在登录后到「账号设置」退出。需要调整账号或权限时，请联系发放账号的学校管理员。小程序如何处理个人信息，请阅读《隐私政策》。</text></view>
   </block>
   <block wx:else>
   <view class="panel"><text class="section-heading" aria-role="heading" aria-level="2">账号与班级数据</text><text>教师使用学校分配的账号登录。学校班伴服务验证账号和密码，按权限处理教学所需的班级名单、纸卡编号、作答、早读、作业及通知记录。</text></view>
   <view class="panel"><text class="section-heading" aria-role="heading" aria-level="2">本机保存</text><text>小程序在本机保存学校登录会话、所选班级和外观偏好，不保存密码。退出登录时会向学校服务注销会话，并清除本机登录状态。</text></view>
+  <view wx:if="{{dialogue}}" class="panel"><text class="section-heading" aria-role="heading" aria-level="2">班班对话</text><text>学校服务记录对话和操作回执。使用班班时，你的问题和作答所需的授权业务资料可能由学校或教师配置的模型服务处理。可以在历史对话中删除对话，业务操作记录仍按学校规则保留。</text></view>
   <view class="panel"><text class="section-heading" aria-role="heading" aria-level="2">纸卡扫码</text><text>你主动开启并授权后才会使用相机。画面在手机内识别，小程序将卡号和答案提交给已配对课堂，扫描画面不上传。你也可以手工录入。</text></view>
   <view class="panel"><text class="section-heading" aria-role="heading" aria-level="2">录音与文件</text><text>你主动录音并授权后才会使用麦克风。确认发送后，录音或选取的 WAV 原声才上传至学校服务并下发到教室。你选取的题图也会上传至学校服务，用于题目配图。文字通知只在教室大屏静音展示。</text></view>
   <view class="panel"><text class="section-heading" aria-role="heading" aria-level="2">教室来音与导出</text><text>有权限的教师可按需播放教室端发送的来音，录音从发送起最多可播放 30 分钟。打开创意附件或导出教学统计也需要相应权限。</text></view>

@@ -14,6 +14,10 @@
       </view>
     </view>
     <view>
+      <label wx:if="{{selectSchool}}" class="field">
+        <text class="label">学校编码</text>
+        <input class="input" value="{{schoolCode}}" data-field="schoolCode" bindinput="input" maxlength="24" disabled="{{busy}}" aria-label="学校编码" placeholder="例如 mas22" />
+      </label>
       <label class="field">
         <text class="label">学校账号</text>
         <input id="login-username" class="input" value="{{username}}" name="username" data-field="username" bindinput="input" maxlength="64" disabled="{{busy}}" aria-label="学校账号" confirm-type="next" bindconfirm="focusPassword" placeholder="请输入学校账号" />

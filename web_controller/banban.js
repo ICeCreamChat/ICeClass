@@ -2,6 +2,10 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const asset = name => `/assets/banban/${name}.webp`;
+  const welcomeText = '可以问我早读、通知和教室情况。';
+  const compactPanel = matchMedia('(max-width: 600px), (pointer: coarse) and (hover: none)');
+  const panelMargin = 16;
+  const panelMinHeight = 320;
   let initialized = false, scope = {}, snapshot = null, connection = null, pending = null;
   let history = [], revision = 0, contextRevision = 0, moved = false, lastQuestion = '';
   let analysisClasses = null, schoolAnalysis = false;
@@ -13,6 +17,7 @@
   let accountGeneration = 0, navigationRevision = 0;
   let quotaRevision = 0, quotaBusy = false;
   let voice = null;
+  let voiceDraft = false, draftRevision = 0, correction = null;
   let deletingThread = null, deleteBusy = false;
   const drafts = new Map();
   let character = null;
@@ -42,6 +47,9 @@
     const b = node('button', text, cls); b.type = 'button'; b.onclick = action; return b;
   }
   function icon(name) { return `/assets/banban/icons/${name}.svg`; }
+  function settingsIcon(name, className = 'bb-icon') {
+    return `<svg class="${className}" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#settings-i-${name}"/></svg>`;
+  }
   function applyQuota(value) {
     if (!value || disposed) return;
     quotaRevision++;
@@ -53,23 +61,92 @@
   async function refreshQuota() {
     if (disposed || quotaBusy) return;
     const current = ++quotaRevision, generation = accountGeneration;
-    quotaBusy = true; $('bbQuotaRefresh').disabled = true;
+    const refresh = $('bbQuotaRefresh');
+    const restoreFocus = refresh.closest('#bbOptions') && document.activeElement === refresh;
+    quotaBusy = true; refresh.disabled = true;
     try {
       const value = await api('/api/banban/quota', {cache:'no-store'});
       if (!disposed && generation === accountGeneration && current === quotaRevision) applyQuota(value);
     } catch (error) {
       if (!disposed && generation === accountGeneration) window.ICeClass.toast('次数未刷新：' + error.message);
     } finally {
-      if (!disposed && generation === accountGeneration) { quotaBusy = false; $('bbQuotaRefresh').disabled = false; }
+      if (!disposed && generation === accountGeneration) {
+        quotaBusy = false; refresh.disabled = false;
+        if (restoreFocus && !$('bbOptions').hidden && [document.body, refresh].includes(document.activeElement)) {
+          (refresh.hidden ? $('bbMore') : refresh).focus({preventScroll: true});
+        }
+      }
     }
   }
   function composeState() {
-    const input = $('bbInput'), count = input.value.length;
-    $('bbInputCount').textContent = `${count} / 2000`;
+    const input = $('bbInput'), count = input.value.length, limit = input.maxLength;
+    $('bbInputCount').textContent = `${count} / ${limit}`;
     $('bbInputCount').hidden = count < 1600;
     input.style.height = 'auto';
     input.style.height = Math.min(120, Math.max(44, input.scrollHeight)) + 'px';
-    $('bbSend').disabled = !conversationLoaded || changingConversation || (!pending && !input.value.trim());
+    const unavailable = !conversationLoaded || changingConversation;
+    const invalid = input.readOnly || count > limit || !input.value.trim();
+    $('bbSend').disabled = unavailable || (!pending && invalid);
+    const keyHint = $('bbKeyHint');
+    if (keyHint) keyHint.hidden = voiceDraft || input.readOnly;
+    const correct = $('bbCorrect');
+    if (correct) {
+      correct.disabled = unavailable || Boolean(pending) || invalid;
+      correct.setAttribute('aria-disabled', String(Boolean(correction)));
+    }
+  }
+  function setDraftStatus(text = '', error = false) {
+    const status = $('bbDraftStatus');
+    if (!status) return;
+    status.classList.toggle('sr-only', !error);
+    status.textContent = text;
+    status.dataset.error = String(error);
+  }
+  function draftChanged() {
+    draftRevision++;
+    setDraftStatus();
+  }
+  async function correctDraft() {
+    const input = $('bbInput'), control = $('bbCorrect');
+    if (control.disabled || correction) return;
+    const original = input.value, ticket = draftRevision, account = accountGeneration;
+    const currentAccount = () => !disposed && account === accountGeneration && !window.ICeClass.state.sessionExpired;
+    const currentDraft = () => currentAccount() && ticket === draftRevision && !changingConversation
+      && !input.readOnly && input.value === original;
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 25000);
+    correction = controller;
+    setDraftStatus('正在校正…');
+    composeState();
+    try {
+      const result = await api('/api/banban/draft/correct', {method: 'POST',
+        body: JSON.stringify({text: original}), signal: controller.signal});
+      if (currentAccount()) applyQuota(result.quota);
+      if (!currentDraft()) return;
+      if (typeof result.text !== 'string' || !result.text.trim() || result.text.length > input.maxLength) {
+        setDraftStatus('校正结果无效，请重试。', true);
+        return;
+      }
+      input.value = result.text;
+      draftRevision++;
+      setDraftStatus(result.text === original ? '' : '校正完成，待发送');
+      if (document.activeElement === control && matchMedia('(pointer: fine)').matches) {
+        input.focus({preventScroll: true});
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    } catch (error) {
+      if (currentAccount()) applyQuota(error.data?.quota);
+      if (currentDraft()) setDraftStatus(error.status ? error.message : '校正未完成，请稍后重试。', true);
+    } finally {
+      clearTimeout(timer);
+      if (correction === controller) { correction = null; composeState(); }
+    }
+  }
+  function sendDraft() {
+    const input = $('bbInput');
+    if (pending || $('bbSend').disabled) return;
+    const ticket = draftRevision;
+    void ask(input.value, {inputMode: voiceDraft ? 'voice' : 'text', fromComposer: true,
+      valid: () => ticket === draftRevision && !input.readOnly});
   }
   function setScopeEditor(show, focus = true) {
     $('bbScopeEditor').hidden = !show;
@@ -156,23 +233,54 @@
       }
     } finally { clearTimeout(timer); }
   }
-  function movePanel(left, top) {
-    const panel = $('bbPanel'), margin = innerWidth <= 600 ? 8 : 16;
-    panelPosition = {
-      left: Math.max(margin, Math.min(document.documentElement.clientWidth - panel.offsetWidth - margin, left)),
-      top: Math.max(margin, Math.min(innerHeight - panel.offsetHeight - margin, top))
-    };
-    Object.assign(panel.style, {position: 'fixed', right: 'auto', bottom: 'auto', left: panelPosition.left + 'px', top: panelPosition.top + 'px'});
+  function placePanel(left, top, width, height) {
+    const style = $('bbPanel').style;
+    left = Math.max(panelMargin, Math.min(document.documentElement.offsetWidth - width - panelMargin, left));
+    top = Math.max(panelMargin, Math.min(innerHeight - height - panelMargin, top));
+    style.setProperty('--bb-window-left', left + 'px');
+    style.setProperty('--bb-window-top', top + 'px');
+    return {left, top};
+  }
+  function syncPanelLayout() {
+    syncHistoryLayout();
+    if (!$('bbComposer').hidden) composeState();
   }
   function positionPanel() {
     const panel = $('bbPanel');
-    if (!panel || panel.hidden) return;
-    if (panelPosition) { movePanel(panelPosition.left, panelPosition.top); return; }
-    if (innerWidth <= 600) { ['position', 'left', 'right', 'bottom', 'top'].forEach(k => panel.style.removeProperty(k)); return; }
-    const anchor = $('banbanRoot').getBoundingClientRect();
-    panel.style.position = 'fixed'; panel.style.right = 'auto';
-    panel.style.left = Math.max(16, Math.min(document.documentElement.clientWidth - panel.offsetWidth - 16, anchor.right - panel.offsetWidth)) + 'px';
-    panel.style.bottom = Math.max(16, Math.min(innerHeight - panel.offsetHeight - 16, innerHeight - anchor.bottom)) + 'px';
+    if (panel.hidden) return;
+    if (!compactPanel.matches && !window.ICeClassVoiceHost) {
+      const {width, height} = panel.getBoundingClientRect();
+      const anchor = $('banbanRoot').getBoundingClientRect();
+      const {left, top} = panelPosition || {left: anchor.right - width, top: anchor.bottom - height};
+      placePanel(left, top, width, height);
+    }
+    syncPanelLayout();
+  }
+  function resizePanel(rect, width, height, fromTop = false) {
+    const style = $('bbPanel').style;
+    const viewportBottom = innerHeight - panelMargin;
+    const bottom = fromTop ? Math.min(rect.bottom, viewportBottom) : viewportBottom;
+    if (width !== undefined) {
+      width = Math.min(document.documentElement.offsetWidth - 2 * panelMargin, Math.max(360, width));
+      style.setProperty('--bb-window-width', width + 'px');
+    }
+    if (height !== undefined) {
+      height = Math.min(bottom - panelMargin, Math.max(panelMinHeight, height));
+      style.setProperty('--bb-window-height', height + 'px');
+    }
+    width ??= rect.width;
+    height ??= rect.height;
+    panelPosition = placePanel(rect.right - width, fromTop ? bottom - height : rect.top, width, height);
+    syncPanelLayout();
+  }
+  function resetPanelSize() {
+    const panel = $('bbPanel');
+    const {right, top} = panel.getBoundingClientRect();
+    panel.style.removeProperty('--bb-window-width');
+    panel.style.removeProperty('--bb-window-height');
+    const {width, height} = panel.getBoundingClientRect();
+    panelPosition = placePanel(right - width, top, width, height);
+    syncPanelLayout();
   }
   function wave() {
     character?.greet();
@@ -223,47 +331,46 @@
     renderPrompts();
     $('bbPanel').hidden = false; $('bbLauncher').hidden = true; $('bbLauncher').setAttribute('aria-expanded', 'true');
     if (!history.length && !$('bbMessages').children.length) fromPage();
-    wave(); positionPanel(); composeState(); if (history.length) scrollBottom(); loadContext();
+    wave(); positionPanel(); if (history.length) scrollBottom(); loadContext();
+    if (!$('bbSettings').hidden) $('bbSettingsBack').focus({preventScroll: true});
     // Keep the welcome content visible on touch devices without opening the soft keyboard.
-    if (matchMedia('(pointer: fine)').matches) $('bbInput').focus({preventScroll: true});
+    else if (matchMedia('(pointer: fine)').matches) $('bbInput').focus({preventScroll: true});
   }
   function close() {
-    if (window.ICeClassVoiceHost) { voice?.hide(); return; }
+    voice?.hide();
+    if (window.ICeClassVoiceHost) return;
     options(false);
     setScopeEditor(false, false);
     $('bbPanel').hidden = true; $('bbLauncher').hidden = false; $('bbLauncher').setAttribute('aria-expanded', 'false');
     positionLauncher(); $('bbLauncher').focus({preventScroll: true});
   }
   function options(show, focus = false) {
-    if (show) { setScopeEditor(false, false); showHistory(false, false); }
-    $('bbOptions').hidden = !show;
+    if (show) {
+      setScopeEditor(false, false);
+      if (!$('bbHistory').hidden) showHistory(false, false);
+    }
+    const menu = $('bbOptions');
+    menu.hidden = !show;
     $('bbMore').setAttribute('aria-expanded', String(show));
-    if (show && focus) $('bbOptions').querySelector('button:not([hidden]):not(:disabled)')?.focus();
+    if (show) menu.scrollTop = 0;
+    if (focus) (show ? menu.querySelector('button:not([hidden]):not(:disabled)') : $('bbMore'))?.focus({preventScroll: true});
   }
   function dismissOptions(e) {
     if (!e.target.closest('#bbOptions, #bbMore')) options(false);
     if (!e.target.closest('#bbScopeEditor, #bbScopeToggle') && !$('bbScopeEditor').hidden) setScopeEditor(false, false);
   }
   function headerMascot() {
-    $('bbHeaderMascot').hidden = !$('bbWelcome').hidden && !$('bbConversation').hidden;
+    $('bbHeaderMascot').hidden = !$('bbSettings').hidden || (!$('bbWelcome').hidden && !$('bbConversation').hidden);
   }
   function appendMessage(role, text, mode, detailRequested = false) {
     const block = node('article', undefined, 'bb-message bb-message-' + role);
-    const avatar = node('span', undefined, 'bb-message-avatar bb-message-avatar-' + role);
+    block.setAttribute('aria-label', role === 'assistant' ? '班班' : '您');
     if (role === 'assistant') {
+      const avatar = node('span', undefined, 'bb-message-avatar');
       const image = document.createElement('img');
       image.src = asset('portrait'); image.alt = ''; image.draggable = false; image.width = 36; image.height = 36;
       avatar.append(image); avatar.setAttribute('aria-hidden', 'true');
-    } else {
-      const user = window.ICeClass.state.user;
-      avatar.textContent = $('userAvatar')?.textContent.trim() || '我';
-      avatar.title = user.displayName || user.username;
-      avatar.setAttribute('role', 'img');
-      avatar.setAttribute('aria-label', `${avatar.title}的头像`);
-    }
-    block.append(avatar);
-    if (role === 'assistant') {
-      block.setAttribute('aria-label', '班班');
+      block.append(avatar);
     }
     const content = node('div', undefined, 'bb-message-content');
     // Render only text and emphasis. Model/user HTML and links never become executable markup.
@@ -371,7 +478,7 @@
     group.querySelector(':scope > summary').replaceChildren(chevron, node('strong', '查看依据'), node('span', `${count} 项记录`));
   }
   function followups(cards = []) {
-    const row = $('bbFollowups'); row.replaceChildren(); row.hidden = !cards.length;
+    const row = $('bbFollowups'); row.replaceChildren();
     const topic = cards.at(-1)?.topic;
     const admin = ['superadmin', 'principal'].includes(window.ICeClass.state.user.role);
     const choices = topic === 'platform' ? [['看看晨读同步', '核对刚才范围各班的晨读同步情况。'], [admin ? '检查设备与绑定' : '通知回执呢？', admin ? '核对当前设备连接、版本和班级绑定，有哪些需要人工检查？' : '核对刚才范围的通知回执。']]
@@ -381,6 +488,7 @@
       : topic === 'reading' ? [['上周同期呢？', '和刚才范围的上周同期晨读数据比较一下。'], ['同步情况呢？', '刚才这些班级的同步情况如何，哪些结论需要谨慎？']]
       : topic === 'notifications' ? [['关注哪些回执？', '刚才的通知中，哪些回执状态值得继续核对？'], ['与上期比较', '比较刚才范围与前一个同样长时段的通知回执统计。']]
       : topic === 'voice' ? [['与上期比较', '比较刚才范围与前一个同样长时段的来音数量和时长。']] : [];
+    row.hidden = !choices.length;
     choices.forEach(([label, question]) => row.append(button(label, 'bb-followup', () => ask(question))));
   }
   function renderSaved(messages) {
@@ -393,6 +501,7 @@
     return fragment;
   }
   function applyConversation(saved) {
+    voice?.cancelRecording?.();
     // Keep the shared waiting indicator when replacing the previous conversation.
     $('bbConversation').append($('bbPresence'));
     conversationLoaded = true; conversationId = saved.id;
@@ -406,7 +515,10 @@
     if (saved.scope?.start) {
       scope = saved.scope; grades.clear(); (scope.grades || '').split(',').filter(Boolean).forEach(g => grades.add(g)); syncScope();
     } else fromPage();
-    $('bbInput').value = drafts.get(conversationId || 'new') || '';
+    const draft = drafts.get(conversationId || 'new');
+    $('bbInput').value = draft?.text || '';
+    voiceDraft = Boolean(draft?.voice);
+    draftChanged();
     $('bbTitle').title = saved.title || '班班';
     followups(saved.messages.at(-1)?.cards); headerMascot(); composeState(); scrollBottom();
     paintHistoryPolicy(saved.policy); renderThreads();
@@ -554,36 +666,43 @@
   function showHistory(show, focus = true) {
     closeHistoryDelete();
     showHistoryPolicy(false, false);
-    $('bbHistory').hidden = !show; $('bbHistoryScrim').hidden = !show;
-    $('bbPanel').classList.toggle('bb-history-open', show);
+    $('bbHistory').hidden = !show;
     $('bbHistoryToggle').setAttribute('aria-expanded', String(show));
-    syncHistoryInert();
+    syncPanelLayout();
     if (show) {
-      setScopeEditor(false, false); $('bbOptions').hidden = true; $('bbMore').setAttribute('aria-expanded', 'false');
+      setScopeEditor(false, false); options(false);
       if (focus) $('bbHistoryClose').focus({preventScroll:true});
       loadThreads();
-    } else if (focus) $('bbHistoryToggle').focus({preventScroll:true});
+    } else if (focus) $('bbMore').focus({preventScroll:true});
   }
-  function syncHistoryInert() {
-    const sideBySide = $('bbPanel').classList.contains('bb-expanded') && innerWidth > 900;
-    $('bbChatPane').inert = !$('bbHistory').hidden && !sideBySide;
+  function syncHistoryLayout() {
+    const panel = $('bbPanel'), drawer = $('bbHistory'), chat = $('bbChatPane');
+    const docked = !drawer.hidden && !compactPanel.matches && !window.ICeClassVoiceHost && panel.clientWidth >= 740;
+    const overlay = !drawer.hidden && !docked;
+    const moveFocus = overlay && chat.contains(document.activeElement);
+    panel.classList.toggle('bb-history-docked', docked);
+    chat.inert = overlay;
+    $('bbHistoryScrim').hidden = !overlay;
+    if (moveFocus) (drawer.querySelector(':scope > :not([hidden]) button:not(:disabled)') || $('bbMore')).focus({preventScroll: true});
   }
   async function switchConversation(id = null) {
     if (changingConversation || pending || !conversationLoaded) return;
+    voice?.cancelRecording?.();
     const generation = accountGeneration;
-    const keepSidebar = !$('bbHistory').hidden && $('bbPanel').classList.contains('bb-expanded') && innerWidth > 900;
-    if (id && id === conversationId) { showHistory(keepSidebar, false); $('bbInput').focus({preventScroll:true}); return; }
-    drafts.set(conversationId || 'new', $('bbInput').value);
+    if (id && id === conversationId) { showHistory($('bbPanel').classList.contains('bb-history-docked'), false); $('bbInput').focus({preventScroll:true}); return; }
+    drafts.set(conversationId || 'new', {text: $('bbInput').value, voice: voiceDraft});
+    draftChanged();
     changingConversation = true; composeState(); renderThreads();
     $('bbHistoryStatus').textContent = id ? '正在打开对话…' : '正在新建对话…';
     try {
       const saved = await api(id ? `/api/banban/conversations/${encodeURIComponent(id)}/open` : '/api/banban/conversations', {method:'POST'});
       if (disposed || generation !== accountGeneration) return;
       if (!id) drafts.delete(saved.id);
-      revision++; character.reset(); applyConversation(saved); showHistory(keepSidebar, false); options(false);
+      revision++; character.reset(); applyConversation(saved); showHistory($('bbPanel').classList.contains('bb-history-docked'), false); options(false);
       if (!$('bbSettings').hidden) closeSettings();
-      if (!id) { $('bbWelcomeLine').textContent = '换个角度，一起看看。'; wave(); }
+      if (!id) { $('bbWelcomeLine').textContent = welcomeText; wave(); }
       $('bbInput').focus({preventScroll:true}); loadContext();
+      return true;
     } catch (error) {
       if (!disposed && generation === accountGeneration) { $('bbHistoryStatus').textContent = error.message; window.ICeClass.toast('对话未切换：' + error.message); }
     } finally {
@@ -591,6 +710,30 @@
         changingConversation = false;
         if (!disposed) { composeState(); renderThreads(); }
       }
+    }
+  }
+  async function resumeSchoolTask() {
+    const operationId = /^#banban-continue=([0-9a-f-]{36})$/.exec(location.hash)?.[1];
+    if (!operationId) return;
+    window.history.replaceState(window.history.state, '', location.pathname + location.search);
+    const generation = accountGeneration;
+    try {
+      const {message, canResume} = await api('/api/banban/operations/school-continuation', {
+        method:'POST', body:JSON.stringify({operationId})
+      });
+      if (disposed || generation !== accountGeneration || typeof message !== 'string') return;
+      open();
+      if (await switchConversation() && canResume !== false) void ask(message);
+      else if (!disposed && generation === accountGeneration) {
+        $('bbInput').value = message;
+        voiceDraft = false;
+        drafts.set(conversationId || 'new', {text: message, voice: false});
+        draftChanged();
+        composeState();
+        if (canResume === false) window.ICeClass.toast('当前学校的智能连接尚不可用，待办内容已留在班班输入框。');
+      }
+    } catch (error) {
+      if (!disposed && generation === accountGeneration) window.ICeClass.toast(error.message);
     }
   }
   async function loadOlder() {
@@ -700,7 +843,7 @@
     $('bbScopeToggle').disabled = value; $('bbSettingsOpen').disabled = value;
     $('bbOlder').disabled = value; renderThreads();
   }
-  async function ask(text, reuse = false, inputMode = 'text', valid = () => true) {
+  async function ask(text, {reuse = false, inputMode = 'text', valid = () => true, fromComposer = false} = {}) {
     await conversationReady;
     text = text.trim(); if (!valid() || disposed || !conversationLoaded || changingConversation || !text || text.length > 2000 || pending) return;
     options(false); showHistory(false, false);
@@ -711,7 +854,13 @@
     if (!reuse) appendMessage('user', text);
     if (reuse && lastIncomplete) { lastIncomplete.remove(); lastIncomplete = null; }
     $('bbFollowups').hidden = true;
-    $('bbInput').value = ''; composeState();
+    const input = $('bbInput');
+    if (fromComposer || (inputMode !== 'voice' && !voiceDraft && !input.readOnly)) {
+      input.value = '';
+      voiceDraft = false;
+      draftChanged();
+    }
+    composeState();
     let reply = appendMessage('assistant', '', 'deepseek'), answer = '', replyMode = 'deepseek', replyDetail = false, completed = false, confirming = false, cards = [];
     reply.querySelector('.bb-message-body').append(waiting); waiting.hidden = false;
     $('bbPresenceTitle').textContent = '正在思考…';
@@ -814,11 +963,11 @@
         return;
       }
       const error = node('div', controller.signal.aborted ? (request.reason === 'timeout' ? '等待时间较长，问题已保留，可以稍后重试。' : '已停止等待，问题已保留。') : e.message, 'bb-error');
-      if (inputMode === 'voice' && !controller.signal.aborted) voice?.failed(e.message);
+      if (inputMode === 'voice' && !controller.signal.aborted) voice?.failed?.(e.message);
       error.setAttribute('role', 'alert');
       if (e.data?.code !== 'banban_quota_exhausted') error.append(button('重试这个问题', 'bb-source', () => {
         if (pending) return;
-        lastIncomplete = reply; ask(text, true);
+        lastIncomplete = reply; ask(text, {reuse: true});
       })); reply.querySelector('.bb-message-body').append(error);
     } finally {
       clearTimeout(timer);
@@ -858,45 +1007,85 @@
       start = null; character?.release();
     }; launcher.addEventListener('pointerup', stop); launcher.addEventListener('pointercancel', stop); launcher.addEventListener('lostpointercapture', stop);
     launcher.addEventListener('click', e => { if (moved) { e.preventDefault(); moved = false; return; } open(); });
-    addEventListener('resize', () => {
-      if (!root.isConnected) return;
-      positionLauncher();
-      positionPanel();
-      if (!$('bbPanel').hidden && !$('bbComposer').hidden) composeState();
-      positionReminder();
-    });
   }
   function dragPanel() {
-    const handle = $('bbDragHandle'), panel = $('bbPanel'); let start = null;
-    handle.addEventListener('pointerdown', e => {
-      if (!e.isPrimary || e.button !== 0 || e.target.closest('button, a, input, textarea, select, [contenteditable]')) return;
-      const rect = panel.getBoundingClientRect();
-      start = {id: e.pointerId, x: e.clientX, y: e.clientY, left: rect.left, top: rect.top, moved: false};
-      handle.setPointerCapture(e.pointerId);
+    const header = $('bbDragHandle'), panel = $('bbPanel'), corner = $('bbResizeCorner');
+    const heightGrip = $('bbResizeHeight');
+    let start = null, draggedGrip = null;
+    panel.addEventListener('pointerdown', e => {
+      if (start || compactPanel.matches || !e.isPrimary || e.button !== 0) return;
+      const grip = e.target.closest('.bb-resize');
+      if (!grip && (!header.contains(e.target) || e.target.closest('button, a, #bbOptions'))) return;
+      const target = grip || header;
+      start = {id: e.pointerId, target, grip, rect: panel.getBoundingClientRect(), x: e.clientX, y: e.clientY, moved: false};
+      if (grip) draggedGrip = null;
+      target.setPointerCapture(e.pointerId);
     });
-    handle.addEventListener('pointermove', e => {
-      if (!start || e.pointerId !== start.id) return;
+    panel.addEventListener('pointermove', e => {
+      if (!start || e.pointerId !== start.id || compactPanel.matches) return;
       const dx = e.clientX - start.x, dy = e.clientY - start.y;
-      if (!start.moved && Math.hypot(dx, dy) < 6) return;
-      start.moved = true; panel.classList.add('bb-dragging');
-      character?.drag(dx);
-      movePanel(start.left + dx, start.top + dy); e.preventDefault();
+      const {rect, grip} = start;
+      let distance = Math.hypot(dx, dy);
+      if (grip && distance >= 5) draggedGrip = grip;
+      if (grip === heightGrip) distance = Math.abs(dy);
+      else if (grip && grip !== corner) distance = Math.abs(dx);
+      if (!start.moved && distance < 5) return;
+      start.moved = true;
+      if (grip) {
+        if (grip === heightGrip) resizePanel(rect, undefined, rect.height - dy, true);
+        else resizePanel(rect, rect.width - dx, grip === corner ? rect.height + dy : undefined);
+      } else {
+        panel.classList.add('bb-dragging');
+        character?.drag(dx);
+        panelPosition = placePanel(rect.left + dx, rect.top + dy, rect.width, rect.height);
+      }
     });
     const stop = e => {
       if (!start || e.pointerId !== start.id) return;
-      start = null; panel.classList.remove('bb-dragging');
-      character?.release();
-      if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId);
+      const {grip, target} = start;
+      start = null;
+      if (!grip) { panel.classList.remove('bb-dragging'); character?.release(); }
+      if (target.hasPointerCapture(e.pointerId)) target.releasePointerCapture(e.pointerId);
     };
-    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(type => handle.addEventListener(type, stop));
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(type => panel.addEventListener(type, stop));
+    heightGrip.onclick = e => {
+      if (e.detail && draggedGrip === heightGrip) return;
+      const rect = panel.getBoundingClientRect();
+      const height = rect.height > panelMinHeight ? panelMinHeight : innerHeight;
+      resizePanel(rect, undefined, height, true);
+    };
+    heightGrip.onkeydown = e => {
+      const delta = {ArrowUp: 24, ArrowDown: -24}[e.key];
+      if (!delta) return;
+      e.preventDefault();
+      const rect = panel.getBoundingClientRect();
+      resizePanel(rect, undefined, rect.height + delta, true);
+    };
+    corner.onclick = e => {
+      if (e.detail && draggedGrip === corner) return;
+      if (panel.style.getPropertyValue('--bb-window-width') || panel.style.getPropertyValue('--bb-window-height')) resetPanelSize();
+      else resizePanel(panel.getBoundingClientRect(), 800, 780);
+    };
+    corner.onkeydown = e => {
+      const delta = {ArrowLeft: [24, 0], ArrowRight: [-24, 0], ArrowUp: [0, -24], ArrowDown: [0, 24]}[e.key];
+      if (!delta) return;
+      e.preventDefault();
+      const [dx, dy] = delta, rect = panel.getBoundingClientRect();
+      resizePanel(rect, dx ? rect.width + dx : undefined, dy ? rect.height + dy : undefined);
+    };
   }
   function settingsStatus(message, state = 'info') {
     $('bbSettingsStatus').textContent = message;
     $('bbSettingsStatus').dataset.state = state;
   }
-  function settingsBadge(text, state = 'info') {
-    $('bbConnectionBadge').textContent = text;
-    $('bbConnectionBadge').dataset.state = state;
+  function settingsBadge(text, iconName, state = 'info') {
+    const badge = $('bbConnectionBadge');
+    const label = $('bbConnectionBadgeText');
+    badge.dataset.state = state;
+    badge.title = text;
+    badge.querySelector('use').setAttribute('href', '#settings-i-' + iconName);
+    label.textContent = text;
+    label.classList.toggle('sr-only', state === 'ready');
   }
   function settingsBaseIdentity(value) {
     const raw = value.trim();
@@ -928,39 +1117,47 @@
   }
   function settingsControls() {
     const unavailable = settingsBusy || !settingsConfig, editable = settingsEditable(), saved = settingsSavedConnection();
+    const dirty = settingsDirty();
     ['bbEnabled', 'bbKey', 'bbModel', 'bbBaseUrl', 'bbProvider'].forEach(id => { $(id).disabled = unavailable || !editable; });
     ['bbSourceSchool', 'bbSourcePersonal'].forEach(id => { $(id).disabled = unavailable; });
-    $('bbSettingsSave').disabled = unavailable || !settingsDirty();
-    $('bbTestConnection').disabled = unavailable || !saved?.configured || !saved.enabled || settingsDirty();
-    $('bbTestConnection').title = settingsDirty() ? '请先保存修改，再测试新配置' : !saved?.configured ? '请先保存连接配置' : !saved.enabled ? '请先开启智能分析并保存' : '测试已保存的连接，不发送班级数据';
+    $('bbEnabledNote').hidden = $('bbEnabled').checked;
+    $('bbSettingsSave').disabled = unavailable || !dirty;
+    $('bbTestConnection').disabled = unavailable || !saved?.configured || !saved.enabled || dirty;
+    $('bbTestConnection').title = dirty ? '请先保存修改，再测试新配置' : !saved?.configured ? '请先保存连接配置' : !saved.enabled ? '请先开启智能分析并保存' : '测试已保存的连接，不发送班级数据';
     const willTest = editable ? $('bbEnabled').checked : settingsConfig?.school?.enabled && settingsConfig.school.configured;
-    $('bbSettingsSave').textContent = settingsBusy ? '请稍候…' : willTest ? '保存并测试' : editable ? '保存设置' : '保存选择';
-    $('bbSettingsSave').title = !settingsDirty() ? '修改设置后可保存' : '';
+    $('bbSettingsSave').textContent = settingsBusy ? '请稍候…' : willTest ? '保存并测试' : '保存';
+    $('bbSettingsSave').title = dirty ? '' : '修改设置后可保存';
     $('bbSettingsReload').disabled = settingsBusy;
-    $('bbManageSchool').disabled = unavailable || settingsDirty();
-    $('bbManageSchool').title = settingsDirty() ? '请先保存当前修改' : '';
-    $('bbSourceChoices').hidden = settingsTarget === 'school';
-    $('bbProviderFields').hidden = !editable;
-    $('bbSchoolSummary').hidden = editable;
+    $('bbSettingsBack').setAttribute('aria-disabled', String(settingsBusy));
+    $('bbManageSchool').disabled = unavailable || dirty;
+    $('bbManageSchool').title = dirty ? '请先保存当前修改' : '管理学校服务';
+    $('bbConnectionSource').hidden = !settingsConfig || settingsTarget === 'school';
+    $('bbProviderFields').hidden = !settingsConfig || !editable;
+    $('bbSchoolSummary').hidden = !settingsConfig || editable;
+    const providerLink = $('bbProviderLink');
+    providerLink.hidden = !settingsConfig || !editable || !providerLink.hasAttribute('href');
     $('bbSettings').setAttribute('aria-busy', String(settingsBusy));
   }
   function settingsModelNote() {
     const provider = connectionProviders.find(item => item.id === $('bbProvider').value);
     $('bbModelSuggestions').replaceChildren(...(provider?.models || []).map(value => { const option = document.createElement('option'); option.value = value; return option; }));
     if (provider) $('bbModel').setAttribute('list', 'bbModelSuggestions'); else $('bbModel').removeAttribute('list');
-    $('bbBaseNote').textContent = provider?.addressNote || (provider ? '已填写常用地址，您可按平台的配置说明修改。' : '填写兼容 OpenAI 的 HTTPS 接口地址，不含 /chat/completions。');
-    $('bbModelNote').textContent = provider?.modelNote || '可改为您已开通的模型 ID，需支持流式对话和工具调用。';
-    $('bbProviderLink').hidden = !provider;
+    $('bbBaseNote').textContent = provider?.addressNote || (provider ? '' : '填写兼容 OpenAI 的 HTTPS 地址，省略末尾的 /chat/completions。');
+    $('bbModelNote').textContent = provider?.modelNote || (provider ? '' : '填写支持流式对话和工具调用的模型 ID。');
     if (provider) $('bbProviderLink').href = provider.docs;
+    else $('bbProviderLink').removeAttribute('href');
     const saved = settingsTarget === 'school' ? settingsConfig : settingsConfig?.personal;
     const addressChanged = saved?.configured && settingsAddressChanged(saved);
-    $('bbKeyState').textContent = $('bbKey').value.trim() ? '待保存' : addressChanged ? '需重新填写' : saved?.configured ? '已保存' : '未设置';
-    $('bbKey').placeholder = saved?.configured && !addressChanged ? '不更换密钥时留空' : '粘贴该服务的 API Key';
-    $('bbKeyNote').textContent = addressChanged ? '地址已更改，请填写该服务对应的密钥。' : saved?.configured ? '不更换密钥时，无需填写。' : '填写上方服务地址对应的 API Key。';
+    const keySaved = saved?.configured && !addressChanged;
+    $('bbKeyState').textContent = $('bbKey').value.trim() ? '待保存' : addressChanged ? '需重新填写' : keySaved ? '已保存' : '';
+    $('bbKey').placeholder = keySaved ? '留空沿用' : '粘贴 API 密钥';
+    $('bbKeyNote').textContent = addressChanged ? '服务地址已更改，请填写对应的密钥。' : '';
   }
   function settingsRestingBadge() {
     const saved = settingsSavedConnection();
-    settingsBadge(saved && !saved.enabled ? '已关闭' : !saved?.configured ? '未配置' : '已配置');
+    if (saved && !saved.enabled) settingsBadge('已关闭', 'pause');
+    else if (saved?.configured) settingsBadge('已配置', 'check', 'ready');
+    else settingsBadge('未配置', 'info');
   }
   function paintSettingsConfig(data) {
     settingsConfig = data;
@@ -970,39 +1167,42 @@
     $('bbProvider').value = settingsProviderForAddress(own.baseUrl)?.id || 'custom';
     $('bbSourceSchool').checked = data.source !== 'personal'; $('bbSourcePersonal').checked = data.source === 'personal';
     ['bbKey', 'bbBaseUrl', 'bbModel'].forEach(id => $(id).removeAttribute('aria-invalid'));
-    $('bbSettingsTitle').textContent = settingsTarget === 'school' ? '学校服务设置' : '连接设置';
-    $('bbSettingsIntro').textContent = settingsTarget === 'school' ? '修改后将影响选择“学校提供”的账号。' : '选择班班使用的 AI 服务。';
-    $('bbManageSchool').hidden = !['superadmin', 'principal'].includes(window.ICeClass.state.user.role);
-    $('bbManageSchool').textContent = settingsTarget === 'school' ? '返回个人设置' : '管理学校服务';
     const school = data.school;
+    const schoolReady = Boolean(school?.configured && school.enabled);
+    $('bbSchoolSummary').dataset.ready = String(schoolReady);
+    $('bbSchoolSummary').querySelector('use').setAttribute('href', '#settings-i-' + (schoolReady ? 'check' : school?.configured ? 'pause' : 'info'));
     $('bbSchoolTitle').textContent = !school?.configured ? '学校服务尚未配置' : !school.enabled ? '学校智能分析已关闭' : '学校服务已配置';
-    $('bbSchoolNote').textContent = school?.configured && school.enabled ? '无需填写密钥，班班按您的账号权限分析。' : '当前可查看数据速览。您也可以选择“自行配置”，或联系超级管理员。';
+    $('bbSchoolNote').hidden = schoolReady;
     settingsRestingBadge();
     settingsModelNote();
   }
   function settingsChanged() {
     ['bbKey', 'bbBaseUrl', 'bbModel'].forEach(id => $(id).removeAttribute('aria-invalid')); settingsModelNote();
-    if (settingsDirty()) {
-      settingsBadge('待保存');
-      settingsStatus('修改尚未保存。');
-    } else if (settingsConfig) {
-      settingsRestingBadge(); settingsStatus('');
-    }
+    if (settingsDirty()) settingsBadge('待保存', 'clock');
+    else settingsRestingBadge();
+    settingsStatus('');
     settingsControls();
   }
   async function readSettings() {
     if (settingsBusy) return;
     const generation = accountGeneration;
+    const school = settingsTarget === 'school';
+    $('bbSettingsTitle').textContent = school ? '学校服务设置' : '连接设置';
+    $('bbSettingsIntro').hidden = !school;
+    const backLabel = school ? '返回个人设置' : '返回对话';
+    $('bbSettingsBack').setAttribute('aria-label', backLabel);
+    $('bbSettingsBack').title = backLabel;
+    $('bbManageSchool').hidden = school || !['superadmin', 'principal'].includes(window.ICeClass.state.user.role);
     settingsConfig = null; settingsBusy = true; settingsControls();
-    $('bbSettingsReload').hidden = true; settingsBadge('读取中'); settingsStatus('正在读取现有设置…');
+    $('bbSettingsReload').hidden = true; settingsBadge('读取中…', 'clock'); settingsStatus('');
     try {
-      const data = await api(settingsTarget === 'school' ? '/api/banban/settings' : '/api/banban/connection');
+      const data = await api(school ? '/api/banban/settings' : '/api/banban/connection');
       if (disposed || generation !== accountGeneration) return;
       paintSettingsConfig(data);
       settingsStatus('');
     } catch (e) {
       if (disposed || generation !== accountGeneration) return;
-      settingsBadge('读取失败', 'error'); settingsStatus('未能读取设置：' + e.message, 'error'); $('bbSettingsReload').hidden = false;
+      settingsBadge('读取失败', 'alert', 'error'); settingsStatus('未能读取设置：' + e.message, 'error'); $('bbSettingsReload').hidden = false;
     } finally { if (generation === accountGeneration) { settingsBusy = false; if (!disposed) settingsControls(); } }
   }
   async function testSettings(savedNow = false) {
@@ -1011,45 +1211,105 @@
     try {
       const result = await api('/api/banban/connection/test' + (settingsTarget === 'school' ? '?target=school' : ''), {method: 'POST'});
       if (disposed || generation !== accountGeneration) return;
-      settingsBadge(result.ok ? '测试通过' : '测试未通过', result.ok ? 'success' : 'error');
       settingsStatus(result.ok ? (savedNow ? '设置已保存，连接测试通过。' : '连接测试通过，可返回对话使用。') : (savedNow ? '设置已保存，但连接测试未通过，请检查配置后重试。' : '连接测试未通过，请检查配置后重试。'), result.ok ? 'success' : 'error');
     } catch (e) {
       if (disposed || generation !== accountGeneration) return;
-      settingsBadge('测试未通过', 'error');
       settingsStatus((savedNow ? '设置已保存，但测试失败：' : '测试失败：') + e.message, 'error');
     }
   }
+  function showSettingsHeader(show) {
+    $('bbSettingsHeading').hidden = !show;
+    $('bbChatHeading').hidden = show;
+    $('bbMore').parentElement.hidden = show;
+    $('bbPanel').setAttribute('aria-labelledby', show ? 'bbSettingsTitle' : 'bbTitle');
+    headerMascot();
+    positionPanel();
+  }
   async function openSettings() {
+    voice?.cancelRecording?.();
     options(false); showHistory(false, false);
     if (!$('bbSettings').hidden) { $('bbSettingsBack').focus({preventScroll: true}); return; }
     settingsScroll = $('bbScroll').scrollTop;
     $('bbSettings').hidden = false; $('bbConversation').hidden = true; $('bbComposer').hidden = true;
     $('bbScopeBar').hidden = true; $('bbScopeEditor').hidden = true; $('bbScopeToggle').setAttribute('aria-expanded', 'false');
-    $('bbScroll').scrollTop = 0; headerMascot(); $('bbSettingsBack').focus({preventScroll: true});
+    $('bbScroll').scrollTop = 0; $('bbSettingsBody').scrollTop = 0;
+    showSettingsHeader(true); $('bbSettingsBack').focus({preventScroll: true});
     if (!settingsBusy) { settingsTarget = 'account'; await readSettings(); }
   }
   function closeSettings() {
     $('bbSettings').hidden = true; $('bbConversation').hidden = false; $('bbComposer').hidden = false;
-    $('bbScopeBar').hidden = false; $('bbKey').value = ''; modeNote(); headerMascot(); $('bbMore').focus();
+    $('bbScopeBar').hidden = false; $('bbKey').value = ''; modeNote(); showSettingsHeader(false); $('bbMore').focus();
     $('bbScroll').scrollTop = settingsScroll;
+  }
+  async function switchSettings(target) {
+    settingsTarget = target;
+    $('bbSettingsBody').scrollTop = 0;
+    const reading = readSettings(), title = $('bbSettingsTitle');
+    title.focus({preventScroll: true});
+    await reading;
+    const manage = $('bbManageSchool');
+    if (target === 'account' && !disposed && document.activeElement === title && !manage.disabled && !manage.hidden) manage.focus({preventScroll: true});
+  }
+  async function backFromSettings() {
+    if (settingsBusy) return;
+    const generation = accountGeneration;
+    if (settingsDirty() && !await window.ICeClassUI.ask({
+      title: '放弃修改？', message: '当前连接设置有未保存的修改。',
+      acceptLabel: '放弃修改', cancelLabel: '继续编辑', danger: true
+    })) return;
+    if (disposed || generation !== accountGeneration) return;
+    if (settingsTarget === 'school') await switchSettings('account');
+    else closeSettings();
   }
   function init() {
     if (initialized || !window.ICeClass?.state.user) return;
     initialized = true; disposed = false; accountGeneration++;
+    const webVoice = Boolean(window.ICeClassBanbanWebVoice);
+    const floating = !window.ICeClassVoiceHost;
+    const quotaControls = `<div id="bbQuota" class="${webVoice ? 'bb-menu-note' : 'bb-privacy'}" role="status" aria-live="polite"></div>
+      <button id="bbQuotaRefresh" class="bb-tool" type="button" hidden>刷新次数</button>`;
+    const inputCount = '<small id="bbInputCount" class="bb-input-note" hidden></small>';
     quotaRevision++; quotaBusy = false;
     deletingThread = null; deleteBusy = false;
     settingsTarget = 'account'; settingsConfig = null; settingsBusy = false;
     history = []; conversationId = null; threads = []; threadCursor = null; threadLoading = false;
     historyPolicy = null; historyPolicyBusy = false; olderCursor = null; olderLoading = false; conversationLoaded = false;
-    changingConversation = false; pending = null; lastIncomplete = null; drafts.clear();
+    changingConversation = false; pending = null; lastIncomplete = null; voiceDraft = false; drafts.clear();
     analysisClasses = null; schoolAnalysis = false; panelPosition = null; settingsConfig = null; settingsBusy = false; reminderShown = false;
     const root = node('div', undefined, 'banban-root'); root.id = 'banbanRoot';
     root.innerHTML = `
       <button id="bbLauncher" class="bb-launcher" type="button" aria-label="打开班班" aria-controls="bbPanel" aria-expanded="false"><span class="bb-launcher-name">班班</span></button>
       <aside id="bbNudge" class="bb-nudge" aria-label="班班轻提醒" hidden><p id="bbNudgeText" role="status" aria-live="polite"></p><div><button id="bbNudgeOpen" class="bb-source bb-nudge-open" type="button">一起看看</button><button id="bbNudgeDismiss" class="bb-tool bb-nudge-dismiss" type="button" aria-label="收起提醒">知道了</button></div></aside>
       <section id="bbPanel" class="bb-panel" role="dialog" aria-labelledby="bbTitle" hidden>
-        <header id="bbDragHandle" class="bb-header" title="按住这里拖动窗口"><span id="bbHeaderMascot" class="bb-avatar" aria-hidden="true" hidden></span><div class="bb-heading"><strong id="bbTitle">班班</strong><span id="bbModeNote" class="bb-mode-note" role="status"></span><span id="bbHeaderStatus" class="sr-only" role="status">您的校园数据助手</span></div><div class="bb-window-tools"><button id="bbHistoryToggle" class="bb-tool bb-icon-button bb-history-toggle" type="button" aria-expanded="false" aria-controls="bbHistory" aria-label="历史对话" title="历史对话">历史</button><button id="bbMore" class="bb-tool bb-icon-button" type="button" aria-expanded="false" aria-controls="bbOptions" aria-label="班班更多选项" title="更多选项"><img class="bb-icon" src="${icon('ellipsis')}" alt=""></button><button id="bbExpand" class="bb-tool bb-icon-button bb-expand" type="button" aria-pressed="false" aria-label="放大窗口" title="放大窗口"><img id="bbExpandIcon" class="bb-icon" src="${icon('maximize-2')}" alt=""></button><button id="bbClose" class="bb-tool bb-icon-button" type="button" aria-label="收起班班" title="收起班班"><img class="bb-icon" src="${icon('minus')}" alt=""></button></div></header>
-        <div id="bbOptions" class="bb-options" role="group" aria-label="班班更多操作" hidden><button id="bbNew" class="bb-tool bb-new" type="button" title="开始新的对话，保留历史"><img class="bb-icon" src="${icon('plus')}" alt="">新对话</button><button id="bbSettingsOpen" class="bb-tool" type="button"><img class="bb-icon" src="${icon('settings-2')}" alt="">连接设置</button></div>
+        ${floating ? '<button id="bbResizeHeight" class="bb-resize bb-resize-height" type="button" aria-label="调整窗口高度" aria-description="按向上键加高，按向下键缩短" title="上下拖动调整高度，点击切换高低"></button>' : ''}
+        <header id="bbDragHandle" class="bb-header">
+          <div id="bbSettingsHeading" class="bb-settings-heading" hidden>
+            <button id="bbSettingsBack" class="bb-tool bb-icon-button bb-settings-back" type="button" aria-label="返回对话" title="返回对话">${settingsIcon('back')}</button>
+            <div class="bb-settings-title">
+              <h2 id="bbSettingsTitle" tabindex="-1">连接设置</h2>
+              <span id="bbConnectionBadge" class="bb-connection-badge" role="status">${settingsIcon('clock')}<span id="bbConnectionBadgeText">读取中…</span></span>
+            </div>
+          </div>
+          <span id="bbHeaderMascot" class="bb-avatar" aria-hidden="true" hidden></span>
+          <div id="bbChatHeading" class="bb-heading"${floating ? ' title="拖动标题栏移动窗口"' : ''}>
+            <strong id="bbTitle">班班</strong>
+            <span id="bbModeNote" class="bb-mode-note" role="status"></span>
+            <span id="bbHeaderStatus" class="sr-only" role="status">您的校园数据助手</span>
+          </div>
+          <div class="bb-window-tools">
+            <div class="bb-options-anchor">
+              <button id="bbMore" class="bb-tool bb-icon-button" type="button" aria-expanded="false" aria-controls="bbOptions" aria-label="班班更多选项" title="更多选项"><img class="bb-icon" src="${icon('ellipsis')}" alt=""></button>
+              <div id="bbOptions" class="bb-options" role="group" aria-label="班班更多操作" hidden>
+                <button id="bbNew" class="bb-tool" type="button" title="开始新的对话，保留历史" disabled><img class="bb-icon" src="${icon('plus')}" alt="">新对话</button>
+                <button id="bbHistoryToggle" class="bb-tool" type="button" aria-expanded="false" aria-controls="bbHistory"><svg class="bb-icon" aria-hidden="true"><use href="#settings-i-clock"/></svg>历史对话</button>
+                ${floating ? '<button id="bbResetSize" class="bb-tool" type="button"><svg class="bb-icon" aria-hidden="true"><use href="#settings-i-refresh"/></svg>恢复默认大小</button>' : ''}
+                <button id="bbSettingsOpen" class="bb-tool" type="button"><img class="bb-icon" src="${icon('settings-2')}" alt="">连接设置</button>
+                ${webVoice ? quotaControls : ''}
+              </div>
+            </div>
+            <button id="bbClose" class="bb-tool bb-icon-button" type="button" aria-label="收起班班" title="收起班班"><svg class="bb-icon" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><use href="#settings-i-close"/></svg></button>
+          </div>
+        </header>
         <div class="bb-workspace">
         <button id="bbHistoryScrim" class="bb-history-scrim" type="button" aria-label="返回当前对话" tabindex="-1" hidden></button>
         <aside id="bbHistory" class="bb-history" aria-labelledby="bbHistoryTitle" hidden>
@@ -1086,43 +1346,127 @@
           <p id="bbScopeError" class="form-error" role="alert"></p>
           <div class="bb-scope-actions"><button id="bbFollowPage" class="bb-tool" type="button" title="使用当前页面已选择的日期和班级">使用页面范围</button><button class="bb-send" type="submit">应用范围</button></div>
         </form>
-        <div id="bbScroll" class="bb-scroll"><div id="bbConversation" class="bb-conversation"><button id="bbRestore" class="bb-tool bb-older" type="button" hidden>历史对话未读取，点击重试</button><button id="bbOlder" class="bb-tool bb-older" type="button" hidden>查看更早的消息</button><div id="bbWelcome" class="bb-welcome"><div id="bbWelcomeIntro" class="bb-welcome-intro"><button id="bbSayHello" class="bb-say-hello" type="button" aria-label="和班班打个招呼" title="点点班班，打个招呼"></button><div><h2>您好，我是班班</h2><p id="bbWelcomeLine" aria-live="polite">学校里的变化，陪您一起看清楚。</p></div></div><p class="bb-prompt-heading">想先了解什么？</p><div id="bbPrompts" class="bb-prompts"></div></div><div id="bbMessages" class="bb-messages" aria-label="与班班的对话" aria-busy="false"></div><div id="bbFollowups" class="bb-followups" aria-label="继续聊聊" hidden></div><p id="bbLiveStatus" class="bb-live-status" role="status" hidden></p><div id="bbPresence" class="bb-presence" hidden><span class="bb-thinking-mark" aria-hidden="true"><i></i><i></i><i></i></span><span id="bbPresenceTitle" role="status" aria-live="polite">正在思考…</span></div></div>
-          <form id="bbSettings" class="bb-settings" aria-label="班班连接设置" novalidate hidden>
-            <div class="bb-settings-body">
-            <button id="bbSettingsBack" class="bb-tool bb-settings-back" type="button">返回对话</button>
-            <div class="bb-settings-heading"><h2 id="bbSettingsTitle">连接设置</h2><span id="bbConnectionBadge" class="bb-connection-badge" role="status">读取中</span></div>
-            <p id="bbSettingsIntro" class="bb-settings-intro">选择班班使用的 AI 服务。</p>
-            <fieldset id="bbSourceChoices" class="bb-connection-choices"><legend class="sr-only">选择连接方式</legend><label class="bb-connection-choice"><input id="bbSourceSchool" name="bbSource" type="radio" value="school" checked><span><strong>学校提供</strong><small>无需填写密钥</small></span></label><label class="bb-connection-choice"><input id="bbSourcePersonal" name="bbSource" type="radio" value="personal"><span><strong>自行配置</strong><small>使用您的 API</small></span></label></fieldset>
-            <div id="bbSchoolSummary" class="bb-school-summary"><strong id="bbSchoolTitle">正在读取学校服务</strong><p id="bbSchoolNote">按您的账号权限分析。</p></div>
-            <div id="bbProviderFields" hidden>
-            <div class="bb-field"><div class="bb-field-heading bb-provider-heading"><label for="bbProvider">AI 服务商</label><a id="bbProviderLink" class="bb-settings-link" target="_blank" rel="noopener noreferrer" hidden>配置说明</a></div><select id="bbProvider" aria-describedby="bbProviderNote"><option value="custom">自定义</option>${connectionProviders.map(provider => `<option value="${provider.id}">${provider.name}</option>`).join('')}</select><p id="bbProviderNote">选择常用服务商可自动填写地址和模型。</p></div>
-            <div class="bb-field"><label for="bbBaseUrl">服务地址 <span class="bb-field-translation">Base URL</span></label><input id="bbBaseUrl" type="url" inputmode="url" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="1000" aria-describedby="bbBaseNote"><p id="bbBaseNote">填写兼容 OpenAI 的 HTTPS 接口地址，不含 /chat/completions。</p></div>
-            <div class="bb-field"><div class="bb-field-heading"><label for="bbKey">API 密钥 <span>API Key</span></label><span id="bbKeyState" class="bb-key-state">未设置</span></div><input id="bbKey" name="banban-api-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" maxlength="4096" aria-describedby="bbKeyNote"><p id="bbKeyNote"></p></div>
-            <div class="bb-field"><label for="bbModel">模型 <span class="bb-field-translation">Model ID</span></label><input id="bbModel" type="text" placeholder="填写平台提供的模型 ID" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="200" aria-describedby="bbModelNote"><datalist id="bbModelSuggestions"></datalist><p id="bbModelNote"></p></div>
-            <label class="bb-enable-row" for="bbEnabled"><span><strong>智能分析</strong><small>关闭后仅查看数据速览</small></span><input id="bbEnabled" class="bb-toggle" type="checkbox" role="switch" aria-label="启用智能分析" aria-describedby="bbDataUse" checked></label>
+        <div id="bbScroll" class="bb-scroll">
+          <div id="bbConversation" class="bb-conversation">
+            <button id="bbRestore" class="bb-tool bb-older" type="button" hidden>历史对话未读取，点击重试</button>
+            <button id="bbOlder" class="bb-tool bb-older" type="button" hidden>查看更早的消息</button>
+            <div id="bbWelcome" class="bb-welcome">
+              <div id="bbWelcomeIntro" class="bb-welcome-intro">
+                <button id="bbSayHello" class="bb-say-hello" type="button" aria-label="和班班打个招呼" title="点点班班，打个招呼"></button>
+                <div><h2>您好，我是班班</h2><p id="bbWelcomeLine" aria-live="polite">${welcomeText}</p></div>
+              </div>
+              <div id="bbPrompts" class="bb-prompts" role="group" aria-label="提问示例"></div>
             </div>
-            <details class="bb-settings-privacy"><summary>数据与密钥如何使用</summary><p id="bbDataUse">智能分析会将您的问题、当前对话的相关内容和所需的授权数据发送至所选服务，包括统计与通知文字样本。要求管理账号或操作电脑时，还可能包含目标账号、设备和应用名称、控件文字及所选文稿内容。教室来音不发送录音；密码仅在确认卡填写，不交给模型。</p><p>密钥保存在本平台服务器，调用时用于所选服务的身份验证，保存后不回显。测试连接不发送班级数据。</p><p>个人配置仅作用于当前账号。更换连接不改变数据权限，也不会删除历史对话。</p></details>
-            <button id="bbManageSchool" class="bb-tool bb-school-manage" type="button" hidden>管理学校服务</button>
+            <div id="bbMessages" class="bb-messages" aria-label="与班班的对话" aria-busy="false"></div>
+            <div id="bbFollowups" class="bb-followups" role="group" aria-label="追问建议" hidden></div>
+            <p id="bbLiveStatus" class="bb-live-status" role="status" hidden></p>
+            <div id="bbPresence" class="bb-presence" hidden><span class="bb-thinking-mark" aria-hidden="true"><i></i><i></i><i></i></span><span id="bbPresenceTitle" role="status" aria-live="polite">正在思考…</span></div>
+          </div>
+          <form id="bbSettings" class="bb-settings" aria-labelledby="bbSettingsTitle" novalidate hidden>
+            <div id="bbSettingsBody" class="bb-settings-body">
+              <p id="bbSettingsIntro" class="bb-settings-intro" hidden>${settingsIcon('info')}<span>适用于选择学校服务的账号</span></p>
+              <div id="bbConnectionSource" class="bb-connection-source" hidden>
+                <fieldset class="bb-connection-choices">
+                  <legend class="sr-only">连接方式</legend>
+                  <label class="bb-connection-choice"><input id="bbSourceSchool" class="sr-only" name="bbSource" type="radio" value="school" checked>${settingsIcon('school')}<span>学校提供</span>${settingsIcon('check', 'bb-icon bb-choice-check')}</label>
+                  <label class="bb-connection-choice"><input id="bbSourcePersonal" class="sr-only" name="bbSource" type="radio" value="personal">${settingsIcon('user')}<span>自行配置</span>${settingsIcon('check', 'bb-icon bb-choice-check')}</label>
+                </fieldset>
+                <button id="bbManageSchool" class="bb-tool bb-icon-button bb-school-manage" type="button" aria-label="管理学校服务" title="管理学校服务" hidden>${settingsIcon('sliders')}</button>
+              </div>
+              <div id="bbSchoolSummary" class="bb-school-summary" role="status" hidden>
+                ${settingsIcon('info')}<div><strong id="bbSchoolTitle"></strong><p id="bbSchoolNote">仅数据速览，可自行配置或联系管理员。</p></div>
+              </div>
+              <div id="bbProviderFields" class="bb-connection-fields" hidden>
+                <label class="bb-enable-row bb-connection-wide" for="bbEnabled">
+                  ${settingsIcon('spark')}<span>智能分析</span><small id="bbEnabledNote" aria-hidden="true" hidden>仅数据速览</small>
+                  <input id="bbEnabled" class="bb-toggle" type="checkbox" role="switch" aria-label="启用智能分析" aria-description="关闭后仅查看数据速览" checked>
+                </label>
+                <div class="bb-field">
+                  <label for="bbProvider">AI 服务商</label>
+                  <div class="bb-provider-row">
+                    <select id="bbProvider" name="provider"><option value="custom">自定义</option>${connectionProviders.map(provider => `<option value="${provider.id}">${provider.name}</option>`).join('')}</select>
+                    <a id="bbProviderLink" class="bb-icon-button bb-provider-guide" target="_blank" rel="noopener noreferrer" aria-label="服务商配置说明（在新标签页打开）" title="服务商配置说明" hidden>${settingsIcon('book')}</a>
+                  </div>
+                </div>
+                <div class="bb-field">
+                  <label for="bbModel">模型 ID</label>
+                  <input id="bbModel" name="model" type="text" placeholder="填写平台提供的模型 ID" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="200" aria-describedby="bbModelNote" aria-errormessage="bbSettingsStatus">
+                  <datalist id="bbModelSuggestions"></datalist><p id="bbModelNote"></p>
+                </div>
+                <div class="bb-field bb-connection-wide">
+                  <label for="bbBaseUrl">服务地址</label>
+                  <input id="bbBaseUrl" name="base-url" type="url" inputmode="url" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="1000" aria-describedby="bbBaseNote" aria-errormessage="bbSettingsStatus">
+                  <p id="bbBaseNote"></p>
+                </div>
+                <div class="bb-field bb-connection-wide">
+                  <div class="bb-field-heading"><label for="bbKey">API 密钥</label><span id="bbKeyState" class="bb-key-state"></span></div>
+                  <input id="bbKey" name="banban-api-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" maxlength="4096" aria-describedby="bbKeyState bbKeyNote" aria-errormessage="bbSettingsStatus">
+                  <p id="bbKeyNote"></p>
+                </div>
+              </div>
+              <details class="bb-settings-privacy">
+                <summary>${settingsIcon('shield')}<span>数据与隐私</span>${settingsIcon('down', 'bb-icon bb-privacy-chevron')}</summary>
+                <dl>
+                  <dt>${settingsIcon('send')}发送</dt>
+                  <dd>分析时向所选服务发送问题、相关对话及所需授权数据。<br>教室来音不传录音，密码只填确认卡。</dd>
+                  <dt>${settingsIcon('lock')}密钥</dt>
+                  <dd>平台保存密钥用于验证，界面只显示状态。测试只发示例。</dd>
+                  <dt>${settingsIcon('user')}范围</dt>
+                  <dd>个人设置仅对当前账号生效，保留数据权限和历史对话。</dd>
+                </dl>
+              </details>
             </div>
-            <div class="bb-settings-footer">
-            <div class="bb-settings-result"><p id="bbSettingsStatus" role="status" aria-live="polite"></p><button id="bbSettingsReload" class="bb-tool" type="button" hidden>重新读取</button></div>
-            <div class="bb-settings-actions"><button id="bbTestConnection" class="bb-tool" type="button">测试连接</button><button id="bbSettingsSave" class="bb-send" type="submit">保存并测试</button></div>
-            </div>
+            <footer class="bb-settings-footer">
+              <div class="bb-settings-result"><p id="bbSettingsStatus" role="status" aria-live="polite"></p><button id="bbSettingsReload" class="bb-tool" type="button" hidden>重新读取</button></div>
+              <div class="bb-settings-actions"><button id="bbTestConnection" class="bb-tool" type="button" aria-label="测试连接">${settingsIcon('activity')}<span>测试</span></button><button id="bbSettingsSave" class="bb-send" type="submit">保存并测试</button></div>
+            </footer>
           </form>
         </div>
-        <form id="bbComposer" class="bb-compose"><div class="bb-input-box"><label for="bbInput" class="sr-only">向班班提问</label><textarea id="bbInput" name="message" autocomplete="off" placeholder="问问班班…" maxlength="2000" rows="1"></textarea><button id="bbSend" class="bb-send" type="submit" aria-label="发送问题" disabled><span id="bbSendLabel">发送</span></button></div><div class="bb-compose-footer"><span id="bbQuota" class="bb-privacy" role="status" aria-live="polite">按您的权限分析和操作</span><button id="bbQuotaRefresh" class="bb-tool" type="button" hidden>刷新次数</button><small id="bbInputCount" hidden>0 / 2000</small><span class="bb-key-hint">Enter 发送</span></div></form>
+        <form id="bbComposer" class="bb-compose">
+          <div class="bb-input-box">
+            <label for="bbInput" class="sr-only">向班班提问</label>
+            <textarea id="bbInput" name="message" autocomplete="off" placeholder="问问班班…" maxlength="2000" rows="1"></textarea>
+            ${webVoice ? `<button id="bbCorrect" class="bb-correct" type="button" aria-label="AI 校正草稿" aria-description="计 1 次班班额度" title="AI 校正草稿 · 计 1 次班班额度" disabled>
+              <svg class="bb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m13.5 2-9 12h6.9L10.5 22l9-12h-6.9z"/></svg>
+            </button>` : ''}
+            <button id="bbSend" class="bb-send" type="submit" aria-label="发送问题" disabled><span id="bbSendLabel">发送</span></button>
+            ${webVoice ? `<p id="bbDraftStatus" class="bb-input-note sr-only" role="status"></p>${inputCount}` : ''}
+          </div>
+          ${webVoice ? '' : `<div class="bb-compose-footer">
+            ${quotaControls}
+            ${inputCount}<span id="bbKeyHint" class="bb-key-hint">Enter 发送</span>
+          </div>`}
+        </form>
         </div></div>
+        ${floating ? `<div class="bb-resize bb-resize-width" aria-hidden="true"></div>
+        <button id="bbResizeCorner" class="bb-resize bb-resize-corner" type="button" aria-label="切换窗口大小" aria-description="用方向键调整宽高" title="拖动调整宽高，点击切换大小"><img class="bb-icon" src="${icon('maximize-2')}" alt=""></button>` : ''}
       </section>`;
     document.body.append(root); $('bbLauncher').prepend(mascot()); $('bbSayHello').append(mascot()); $('bbHeaderMascot').append(mascot());
+    const scroller = $('bbScroll');
+    let viewportHeight = scroller.clientHeight;
+    const scrollResize = new ResizeObserver(() => {
+      const height = scroller.clientHeight;
+      // A taller draft or status line should not cover the latest reply when reading at the end.
+      if (height > 0 && height < viewportHeight && scroller.scrollHeight - scroller.scrollTop <= viewportHeight + 2) {
+        scrollBottom();
+      }
+      viewportHeight = height;
+    });
+    scrollResize.observe(scroller);
     $('bbQuotaRefresh').onclick = () => void refreshQuota();
     window.ICeClassBanbanOperations?.mount(root);
     const pageNavigation = event => {
       if (!event.target.closest('button[data-view]')) return;
-      if (window.ICeClassBanbanOperations?.invalidate() !== false) navigationRevision++;
+      voice?.cancelRecording?.();
+      window.ICeClassBanbanOperations?.invalidate();
+      navigationRevision++;
     };
     $('mainNav').addEventListener('click', pageNavigation);
     character = window.ICeClassBanbanMotion(root);
-    voice = window.ICeClassBanbanVoice?.mount({root, open, ask: (text, valid) => ask(text, false, 'voice', valid),
+    voice = window.ICeClassBanbanVoice?.mount({root, open, composeState, draftChanged, setDraftStatus,
+      acceptTranscript: text => { $('bbInput').value = text; voiceDraft = true; composeState(); },
+      ask: (text, valid) => ask(text, {inputMode: 'voice', valid}),
+      canRecord: () => conversationLoaded && !changingConversation && !pending,
       interrupt: async () => {
         const active = pending;
         if (!active) return;
@@ -1144,6 +1488,9 @@
     root.classList.add('bb-compact');
     $('bbClose').onclick = close;
     $('bbMore').onclick = () => options($('bbOptions').hidden, true);
+    $('bbMore').parentElement.addEventListener('focusout', e => {
+      if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) options(false);
+    });
     document.addEventListener('pointerdown', dismissOptions);
     $('bbSayHello').onclick = () => {
       if (Date.now() - helloAt < 1600) return;
@@ -1156,27 +1503,34 @@
     document.addEventListener('pointerdown', activity, {passive: true});
     document.addEventListener('keydown', activity, {passive: true});
     reminders();
-    $('bbExpand').onclick = () => {
-      const value = $('bbPanel').classList.toggle('bb-expanded'), label = value ? '缩小窗口' : '放大窗口';
-      $('bbExpandIcon').src = icon(value ? 'minimize-2' : 'maximize-2');
-      $('bbExpand').setAttribute('aria-pressed', String(value)); $('bbExpand').setAttribute('aria-label', label); $('bbExpand').title = label;
-      positionPanel(); composeState(); syncHistoryInert();
-    };
+    if (floating) $('bbResetSize').onclick = () => { resetPanelSize(); options(false, true); };
+    $('bbCorrect')?.addEventListener('click', correctDraft);
     $('bbComposer').onsubmit = async e => {
       e.preventDefault();
-      if (!pending) { ask($('bbInput').value); return; }
+      if (!pending) {
+        if (!voiceDraft || e.submitter === $('bbSend')) sendDraft();
+        return;
+      }
       changingConversation = true; $('bbSend').disabled = true; pending.abort('user');
       try { await api('/api/banban/chat/cancel', {method: 'POST'}); }
       catch (error) { window.ICeClass.toast('停止请求尚未确认：' + error.message); }
       finally { changingConversation = false; composeState(); }
     };
-    $('bbInput').oninput = () => { composeState(); character.type(); };
+    $('bbInput').oninput = () => {
+      if (!$('bbInput').value.trim()) voiceDraft = false;
+      draftChanged();
+      composeState(); character.type();
+    };
     $('bbInput').onfocus = () => character.listen(true);
     $('bbInput').onblur = () => character.listen(false);
-    $('bbInput').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!pending) ask($('bbInput').value); } };
-    $('bbNew').onclick = () => switchConversation();
+    $('bbInput').onkeydown = e => {
+      if (e.key !== 'Enter' || e.shiftKey || e.isComposing || voiceDraft) return;
+      e.preventDefault();
+      sendDraft();
+    };
+    $('bbNew').onclick = () => { options(false, true); void switchConversation(); };
     $('bbHistoryNew').onclick = () => switchConversation();
-    $('bbHistoryToggle').onclick = () => showHistory($('bbHistory').hidden);
+    $('bbHistoryToggle').onclick = () => showHistory(true);
     $('bbHistoryClose').onclick = () => showHistory(false);
     $('bbHistoryScrim').onclick = () => showHistory(false);
     $('bbHistoryMore').onclick = () => loadThreads(true);
@@ -1185,7 +1539,6 @@
     $('bbHistoryDeleteEditor').onsubmit = deleteConversation;
     $('bbOlder').onclick = loadOlder;
     $('bbRestore').onclick = () => { conversationReady = restoreConversation(); };
-    window.addEventListener('resize', syncHistoryInert);
     $('bbHistoryAdmin').onclick = () => showHistoryPolicy(true);
     $('bbHistoryPolicyBack').onclick = () => showHistoryPolicy(false);
     $('bbHistoryCycle').onchange = () => { $('bbHistoryPolicyStatus').textContent = ''; historyPolicyControls(); };
@@ -1220,7 +1573,7 @@
     };
     $('bbFollowPage').onclick = () => { fromPage(); setScopeEditor(false); loadContext(); };
     $('bbSettingsOpen').onclick = openSettings;
-    $('bbSettingsBack').onclick = closeSettings;
+    $('bbSettingsBack').onclick = backFromSettings;
     $('bbSettingsReload').onclick = readSettings;
     $('bbEnabled').onchange = settingsChanged;
     $('bbSourceSchool').onchange = settingsChanged;
@@ -1238,7 +1591,9 @@
       }
       settingsChanged();
     };
-    $('bbManageSchool').onclick = async () => { if (settingsBusy || settingsDirty()) return; const generation = accountGeneration; settingsTarget = settingsTarget === 'school' ? 'account' : 'school'; await readSettings(); if (!disposed && generation === accountGeneration) $('bbSettingsTitle')?.scrollIntoView({block:'nearest'}); };
+    $('bbManageSchool').onclick = () => {
+      if (!$('bbManageSchool').disabled) void switchSettings('school');
+    };
     $('bbKey').oninput = () => { settingsKeyAddress = settingsBaseIdentity($('bbBaseUrl').value); settingsChanged(); };
     $('bbSettings').onsubmit = async e => {
       e.preventDefault();
@@ -1273,11 +1628,28 @@
       try { await testSettings(); }
       finally { if (generation === accountGeneration) { settingsBusy = false; if (!disposed) settingsControls(); } }
     };
-    root.onkeydown = e => { if (e.key === 'Escape' && !$('bbPanel').hidden) { e.stopPropagation(); if (!$('bbHistory').hidden) { if (!$('bbHistoryDeleteEditor').hidden) { if (!deleteBusy) closeHistoryDelete(true); } else if (!$('bbHistoryPolicyEditor').hidden) showHistoryPolicy(false); else showHistory(false); } else if (!$('bbOptions').hidden) { options(false); $('bbMore').focus(); } else if (!$('bbScopeEditor').hidden) setScopeEditor(false); else close(); } };
-    function dispose() { if (disposed) return; voice?.dispose(); voice = null; window.ICeClassBanbanOperations?.dispose(); disposed = true; initialized = false; accountGeneration++; revision++; contextRevision++; threadRevision++; pending?.abort(); clearTimeout(reminder); hideReminder(); motionPreference.removeEventListener('change', motion); window.removeEventListener('pagehide', dispose); window.removeEventListener('resize', syncHistoryInert); $('mainNav').removeEventListener('click', pageNavigation); document.removeEventListener('pointerdown', activity); document.removeEventListener('keydown', activity); document.removeEventListener('pointerdown', dismissOptions); character.dispose(); history = []; drafts.clear(); analysisClasses = null; schoolAnalysis = false; }
+    root.onkeydown = e => {
+      if (e.key !== 'Escape' || $('bbPanel').hidden) return;
+      e.stopPropagation();
+      if (voice?.cancelRecording?.()) { e.preventDefault(); return; }
+      if (!$('bbHistory').hidden) {
+        if (!$('bbHistoryDeleteEditor').hidden) { if (!deleteBusy) closeHistoryDelete(true); }
+        else if (!$('bbHistoryPolicyEditor').hidden) showHistoryPolicy(false);
+        else showHistory(false);
+      } else if (!$('bbOptions').hidden) options(false, true);
+      else if (!$('bbScopeEditor').hidden) setScopeEditor(false);
+      else close();
+    };
+    function resizeViewport() {
+      positionLauncher(); positionPanel(); positionReminder();
+    }
+    window.addEventListener('resize', resizeViewport);
+    compactPanel.addEventListener('change', resizeViewport);
+    function dispose() { if (disposed) return; voice?.dispose(); voice = null; window.ICeClassBanbanOperations?.dispose(); disposed = true; initialized = false; accountGeneration++; revision++; contextRevision++; threadRevision++; pending?.abort(); correction?.abort(); correction = null; clearTimeout(reminder); hideReminder(); scrollResize.disconnect(); motionPreference.removeEventListener('change', motion); window.removeEventListener('pagehide', dispose); window.removeEventListener('resize', resizeViewport); compactPanel.removeEventListener('change', resizeViewport); $('mainNav').removeEventListener('click', pageNavigation); document.removeEventListener('pointerdown', activity); document.removeEventListener('keydown', activity); document.removeEventListener('pointerdown', dismissOptions); character.dispose(); history = []; drafts.clear(); analysisClasses = null; schoolAnalysis = false; }
     window.addEventListener('iceclass-logout', () => { dispose(); root.remove(); }, {once:true});
     window.addEventListener('pagehide', dispose, {once: true});
-    composeState(); dragLauncher(); dragPanel(); fromPage(); conversationReady = restoreConversation();
+    composeState(); dragLauncher(); if (floating) dragPanel(); fromPage(); conversationReady = restoreConversation();
+    void conversationReady.then(resumeSchoolTask);
   }
   window.ICeClassBanban = {init};
   window.addEventListener('iceclass-banban-quota-changed', () => { if (initialized && !$('bbPanel').hidden) void refreshQuota(); });

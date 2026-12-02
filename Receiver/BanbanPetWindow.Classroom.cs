@@ -19,6 +19,7 @@ internal sealed partial class BanbanPetWindow
     private double _wheelScale = 1, _companionScale = 1, _wheelPetTop;
     private readonly ReceiverConfig? _classroomBinding;
     internal CardQuizHost? ClassroomHost { get; private set; }
+    internal CardQuizWheelSelection? ClassroomSetupSelection => _classroomWheel.SetupSelection;
     internal bool ClassroomExpanded => _classroomWheel.IsVisible;
 
     private void InitializeClassroomWheel()

@@ -358,6 +358,7 @@ internal sealed class BanbanVoiceWindow : Window
         return _pet.IsVisible && _pet.ClassroomExpanded;
     }
     internal CardQuizHost? ClassroomHost => _pet.ClassroomHost;
+    internal CardQuizWheelSelection? ClassroomSetupSelection => _pet.ClassroomSetupSelection;
     internal void BringForward() { Show(); WindowState = WindowState.Normal; Activate(); _browser.FocusPage(); }
     internal void Shutdown() { if (_canClose) return; _canClose = true; _pet.Shutdown(); _stopComputer(); _voice.Dispose(); Close(); }
 }
