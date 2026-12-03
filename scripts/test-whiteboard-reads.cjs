@@ -307,6 +307,7 @@ test('standalone homework retains the selection on a timed-out save and makes on
 test('copying a published question retries its photo before creating the private question', async t => {
   const question = {subjectId:'math', type:'single', text:'配图题', options:['甲','乙'], answer:'A', tags:[], imageId:'original'};
   let copies = 0;
+  let uploadedDraftKey;
   const writes = [];
   const page = await openPage(t, (url, res, req) => {
     if (url.pathname.endsWith('/c1/publications')) return json(res, {publications:[{id:'deck', title:'测试题单', questions:[question]}]});
@@ -317,7 +318,15 @@ test('copying a published question retries its photo before creating the private
     }
     if (req.method === 'POST') {
       writes.push(url.pathname);
-      return json(res, {id:url.pathname.endsWith('/images') ? 'copy' : 'question'});
+      if (!url.pathname.endsWith('/images')) return json(res, {id:'question'});
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        ({draftKey:uploadedDraftKey} = JSON.parse(body));
+        json(res, {id:'copy', draftKey:uploadedDraftKey});
+      });
+      return res;
     }
   });
   await navigate(page, 'card-quiz');
@@ -334,7 +343,10 @@ test('copying a published question retries its photo before creating the private
     page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/questions')), save.press('Enter')
   ]);
   await page.getByText('题目已保存到我的私有题库。').waitFor();
-  assert.equal(created.postDataJSON().value.imageId, 'copy');
+  assert.ok(uploadedDraftKey);
+  const saved = created.postDataJSON();
+  assert.equal(saved.draftKey, uploadedDraftKey);
+  assert.equal(saved.value.imageId, null);
   assert.equal(copies, 2);
   assert.deepEqual(writes, ['/api/card-quiz/images','/api/card-quiz/questions']);
 });
