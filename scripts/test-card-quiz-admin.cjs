@@ -103,7 +103,13 @@ test('文字图片题保存、版本冲突保留草稿，题单按序发布和�
   await page.locator('[data-deck-question=q1]').check();await page.locator('[data-deck-question=q2]').check();await page.locator('[data-cq-action=deck-up][data-index="1"]').click();
   await page.locator('[data-cq-action=save-deck]').click();await page.locator('[data-cq-action=publish]').click();await page.locator('#workbenchConfirm[open] #workbenchConfirmAccept').click();
   await page.locator('.cq-panel details.cq-item summary').click();await page.locator('[data-cq-action=withdraw]').waitFor();assert.deepEqual(fixture.decks[0].questionIds,['q2','q1']);assert.equal(fixture.publications[0].questions[0].text,stem);
-  await page.locator('[data-cq-action=withdraw]').click();await page.locator('#workbenchConfirm[open] #workbenchConfirmAccept').click();await page.locator('[data-cq-action=withdraw]').waitFor({state:'hidden'});assert.equal(fixture.publications.length,0);
+  await page.locator('[data-cq-action=withdraw]').click();
+  const withdrawal = page.waitForResponse(response => response.request().method() === 'DELETE' &&
+    new URL(response.url()).pathname === '/api/card-quiz/publications/publication1');
+  await page.locator('#workbenchConfirm[open] #workbenchConfirmAccept').click();
+  assert.ok((await withdrawal).ok());
+  await page.getByRole('status').filter({hasText:'题单已撤回未来使用。'}).waitFor();
+  assert.equal(fixture.publications.length,0);
 });
 test('更换、移除和离开编辑时只清理实际上传的草稿',async t=>{
   const {page,fixture}=await setup(t,390);
