@@ -252,6 +252,12 @@ internal static class WorkshopLifecycleChecks
             throw new InvalidOperationException("Fixture launch did not enforce Windows job or environment checks");
         CheckAppContainerToken();
         File.WriteAllText(Path.Combine(data, "launch-check.txt"), "appcontainer-job");
+        using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+        {
+            var owner = identity.Owner;
+            var ownerIsAdministrator = owner?.IsWellKnown(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid);
+            File.WriteAllText(Path.Combine(data, "fixture-token.txt"), $"Same user and owner: {identity.User == owner}. Administrator owner: {ownerIsAdministrator}.");
+        }
         using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(50));
         var saidHello = false;

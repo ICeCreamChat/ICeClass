@@ -30,12 +30,15 @@ jobs:
       - name: Inspect synthetic fixture results
         if: ${{ always() }}
         run: |
+          $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+          $ownerIsAdministrator = $identity.Owner.IsWellKnown([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid)
+          Write-Output "Runner user and owner match: $($identity.User -eq $identity.Owner). Administrator owner: $ownerIsAdministrator."
           icacls "$env:ProgramFiles/dotnet/host/fxr"
           Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'ICeClass-workshop-lifecycle-*' | ForEach-Object {
             Write-Output $_.Name
             $fixtureData = Join-Path $_.FullName 'BoothData'
             Get-ChildItem -LiteralPath $fixtureData -Name
-            foreach ($log in 'fixture-crash.txt','fixture-before-hello.txt','isolation-check.txt') {
+            foreach ($log in 'fixture-token.txt','fixture-crash.txt','fixture-before-hello.txt','isolation-check.txt') {
               $path = Join-Path $fixtureData $log
               if (Test-Path -LiteralPath $path -PathType Leaf) { Get-Content -LiteralPath $path }
             }

@@ -103,8 +103,10 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
     {
         using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
         var user = identity.User ?? throw new InvalidOperationException("无法确认视频展台宿主的 Windows 用户。");
+        var owner = identity.Owner ?? throw new InvalidOperationException("无法确认视频展台宿主的 Windows 令牌所有者。");
+        // CurrentUserOnly checks the token's default owner, which can differ from the user SID.
         // The low-integrity client still has to pass both the user and the AppContainer SID checks.
-        var sddl = $"O:{user}D:P(A;;GA;;;{user})(A;;GRGW;;;{appSid})S:(ML;;NW;;;LW)";
+        var sddl = $"O:{owner}D:P(A;;GA;;;{user})(A;;GRGW;;;{appSid})S:(ML;;NW;;;LW)";
         if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out var descriptor, out _)) throw StartupError();
         try
         {
