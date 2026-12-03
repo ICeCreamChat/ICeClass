@@ -239,6 +239,8 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            if (!helloCompletion.Task.IsCompleted)
+                Console.Error.WriteLine($"Workshop handshake diagnostic: {(process.HasExited ? Convert.ToString(process.ExitCode, 16) : "running")} {error}");
             helloCompletion.TrySetException(new InvalidOperationException("视频展台连接中断，请关闭展台后重新打开。"));
             if (!ReferenceEquals(_pipe, pipe)) return;
             foreach (var pending in _pending.Values) pending.TrySetException(new IOException("视频展台连接已结束。"));

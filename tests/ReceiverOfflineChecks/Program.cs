@@ -2,7 +2,16 @@ using System.Diagnostics;
 using System.Text.Json.Nodes;
 using ICeClass.Receiver;
 
-if (args.Length == 4 && args[0] == "--iceclass-pipe" && args[2] == "--data") { await WorkshopLifecycleChecks.FakePluginAsync(args[1]); return; }
+if (args.Length == 4 && args[0] == "--iceclass-pipe" && args[2] == "--data")
+{
+    try { await WorkshopLifecycleChecks.FakePluginAsync(args[1]); }
+    catch (Exception error)
+    {
+        File.WriteAllText(Path.Combine(args[3], "fixture-crash.txt"), error.ToString());
+        throw;
+    }
+    return;
+}
 if (args is ["--workshop-checks"]) { WorkshopLifecycleChecks.Run(); return; }
 if (args is ["--workshop-package-checks", var workshopPackage]) { WorkshopLifecycleChecks.Run(workshopPackage); return; }
 if (args is ["--math-dialog-checks"]) { MathDialogChecks.Run(); return; }

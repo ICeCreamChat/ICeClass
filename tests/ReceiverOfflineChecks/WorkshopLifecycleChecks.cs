@@ -254,11 +254,13 @@ internal static class WorkshopLifecycleChecks
         File.WriteAllText(Path.Combine(data, "launch-check.txt"), "appcontainer-job");
         using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(50));
+        var saidHello = false;
         try
         {
             await pipe.ConnectAsync(lifetime.Token);
             Task Send(string type, string id, object payload) => ClassroomPluginProtocol.WriteAsync(pipe, type, id, payload, lifetime.Token);
             await Send("hello", Guid.NewGuid().ToString("N"), new { pluginId = ClassroomPluginPackage.PluginId, processId = Environment.ProcessId + (scenario == "wrong-hello" ? 1 : 0) });
+            saidHello = true;
             if (scenario == "slow-ready") await Task.Delay(16000, lifetime.Token);
             if (scenario == "normal")
             {
@@ -310,7 +312,10 @@ internal static class WorkshopLifecycleChecks
                 }
             }
         }
-        catch (Exception error) when (error is IOException or OperationCanceledException) { }
+        catch (Exception error) when (error is IOException or OperationCanceledException)
+        {
+            if (!saidHello) File.WriteAllText(Path.Combine(data, "fixture-before-hello.txt"), error.ToString());
+        }
     }
 
     private static void AssertDenied(Func<FileStream> open)

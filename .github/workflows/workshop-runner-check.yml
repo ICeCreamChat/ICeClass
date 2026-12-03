@@ -1,0 +1,42 @@
+name: Check workshop runner compatibility
+on:
+  push:
+    branches: [codex/workshop-runner-check-235]
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Run framework-dependent fixture
+        continue-on-error: true
+        run: dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release --no-launch-profile -p:EmbedVoiceResources=false -- --workshop-checks
+      - name: Run self-contained fixture
+        run: |
+          dotnet publish tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release -r win-x64 --self-contained true -p:EmbedVoiceResources=false -o output/fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./output/fixture/ICeClass.ReceiverOfflineChecks.exe --workshop-checks
+      - name: Inspect synthetic fixture results
+        if: ${{ always() }}
+        run: |
+          icacls "$env:ProgramFiles/dotnet/host/fxr"
+          Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'ICeClass-workshop-lifecycle-*' | ForEach-Object {
+            Write-Output $_.Name
+            $fixtureData = Join-Path $_.FullName 'BoothData'
+            Get-ChildItem -LiteralPath $fixtureData -Name
+            foreach ($log in 'fixture-crash.txt','fixture-before-hello.txt','isolation-check.txt') {
+              $path = Join-Path $fixtureData $log
+              if (Test-Path -LiteralPath $path -PathType Leaf) { Get-Content -LiteralPath $path }
+            }
+          }
