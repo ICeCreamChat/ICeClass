@@ -557,7 +557,7 @@ test('management transport matches the current backend forwarding routes and ori
   assert.match(app, /async def update_class\(request[^]*?require_manager\(request\)[^]*?can_access_class\(db, user, class_id, include_disabled=True\)/);
   assert.match(operations, /routes\.add_post\('\/api\/banban\/operations', self\.create_endpoint\)/);
   assert.match(operations, /fresh\['baseline'\] != args\.get\('baseline'\)/);
-  assert.match(operations, /self\.f\.quotas\.consume\(request, user\)/);
+  assert.match(operations, /with self\.f\.quotas\.admission\(request, user, charge=charge\):/);
   assert.match(reading, /add_post\("\/api\/classes\/\{class_id\}\/control", feature\.command\)/);
   assert.match(reading, /async def command\(self, request\):[^]*?self\.access\(self\.db, user, class_id\)/);
 });

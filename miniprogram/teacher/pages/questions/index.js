@@ -7,7 +7,7 @@ const requestId = require('../../lib/request-id');
 
 function userScope() {
   const user = api.getUser();
-  return user && JSON.stringify([user.school?.code, user.id]);
+  return user && JSON.stringify([user.school && user.school.code, user.id]);
 }
 
 Page({
@@ -150,7 +150,7 @@ Page({
         if (generation !== this._generation || owner !== userScope()) return;
         draft.attempted = true;
         const uploaded = await api.request('/api/card-quiz/images', { method: 'POST', data: { draftKey: draft.key, dataUrl: `data:image/${draft.mime};base64,${base64}` }, timeout: 30000 });
-        if (uploaded?.draftKey !== draft.key) throw new Error('未确认配图上传结果，请重新保存。');
+        if (!uploaded || uploaded.draftKey !== draft.key) throw new Error('未确认配图上传结果，请重新保存。');
         draft.uploaded = true;
       }
       if (generation !== this._generation || owner !== userScope()) return;
@@ -169,7 +169,8 @@ Page({
       if (this._unloaded || owner !== userScope() && error.status !== 401) return;
       if (savingQuestion) {
         this.failWrite(error);
-        if (error.status === 409 && !error.code?.startsWith('image_draft_')) this.setData({ conflict: true });
+        const imageDraftError = typeof error.code === 'string' && error.code.startsWith('image_draft_');
+        if (error.status === 409 && !imageDraftError) this.setData({ conflict: true });
       } else {
         ui.fail(this, error.ambiguous ? new Error('未确认配图上传结果，请重新保存。') : error);
       }

@@ -121,12 +121,14 @@ function createClient(runtime) {
       try { validatePath(path); header = headers(auth, method); } catch (error) { reject(error); return; }
       if (!runtime || typeof runtime.request !== 'function') { reject(new ApiError('微信网络功能暂不可用。')); return; }
       const requestEpoch = epoch;
-      const stream = typeof options.onEvent === 'function' && edition.stream?.(options.onEvent);
+      const stream = typeof options.onEvent === 'function' && typeof edition.stream === 'function'
+        ? edition.stream(options.onEvent)
+        : null;
       if (stream) header.Accept = 'application/x-ndjson';
       if (options.contentType) header['Content-Type'] = options.contentType;
       const requestTask = runtime.request({
         url: BASE_URL + path, method, data: options.data, header, timeout: options.timeout || 15000,
-        ...stream?.options,
+        ...(stream && stream.options),
         success(response) {
           try {
             if (stream && response.statusCode >= 200 && response.statusCode < 300) {
@@ -143,7 +145,7 @@ function createClient(runtime) {
         },
         fail(failure) { reject(requestEpoch !== epoch ? new ApiError('账号已切换。', 0, { code: 'session_changed' }) : networkError(method, path, failure)); }
       });
-      if (stream && typeof requestTask?.onChunkReceived === 'function') {
+      if (stream && requestTask && typeof requestTask.onChunkReceived === 'function') {
         requestTask.onChunkReceived(({ data }) => { if (requestEpoch === epoch) stream.chunk(data); });
       }
     });
@@ -192,7 +194,9 @@ function createClient(runtime) {
       const data = await request('/api/session');
       if (restoreEpoch !== epoch || !session || session.user.id !== user.id) throw new ApiError('账号已切换。', 0, { code: 'session_changed' });
       if (!data.authenticated || !validUser(data.user) || data.user.id !== user.id) { clearSession(); return null; }
-      if (data.user.csrfToken !== user.csrfToken || data.user.school?.code !== user.school?.code) {
+      const previousSchoolCode = user.school ? user.school.code : undefined;
+      const restoredSchoolCode = data.user.school ? data.user.school.code : undefined;
+      if (data.user.csrfToken !== user.csrfToken || restoredSchoolCode !== previousSchoolCode) {
         epoch += 1;
         session.classId = '';
       }
