@@ -5,6 +5,7 @@
   const pending = new Map(), sessions = new Map();
   let snapshot = {}, anchor = Date.now(), anchoredAt = performance.now(), current, lastSecond = -1;
   let seconds = 0, leaving = false, busy = false, diskError = '', status, clockLabel, classLabel;
+  let polling = false, statusUnavailable = false;
   window.chrome.webview.addEventListener('message', event => {
     const message = event.data;
     if (message?.type !== 'reading-local-reply') return;
@@ -29,6 +30,7 @@
     if (data.serverTime) { anchor = data.serverTime; anchoredAt = performance.now(); }
     const name = data.className || '本班早读';
     if (classLabel && classLabel.textContent !== name) classLabel.textContent = name;
+    statusUnavailable = false;
   }
   const state = () => { try { return window.ReadingMonitor?.getState() || { active: false }; } catch { return { active: false }; } };
   const inPeriod = at => {
@@ -69,6 +71,7 @@
     if (!status) return;
     const sample = state();
     const label = diskError || (snapshot.reviewCount ? `有 ${snapshot.reviewCount} 组记录待管理员核实` : snapshot.revoked ? '绑定已停用 · 记录留在本机'
+      : statusUnavailable ? '暂未确认同步状态 · 活动可继续使用'
       : !snapshot.hasRules ? '活动可离线使用 · 首次联网后确认统计规则'
       : !snapshot.online ? `离线可用 · ${snapshot.pendingCount || 0} 组记录待补传`
       : snapshot.pendingCount ? `已保存到本机 · ${snapshot.pendingCount} 组待同步`
@@ -77,7 +80,15 @@
     if (status.textContent !== label) status.textContent = label;
     const clock = `本次达标约 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
     if (clockLabel.textContent !== clock) clockLabel.textContent = clock;
-    document.getElementById('reading-session-status').dataset.warning = String(!!diskError || !!snapshot.reviewCount || !!snapshot.revoked);
+    const panel = status.parentElement, warning = String(!!diskError || !!snapshot.reviewCount || !!snapshot.revoked || statusUnavailable);
+    if (panel.dataset.warning !== warning) panel.dataset.warning = warning;
+  }
+  async function refreshStatus(action = 'status') {
+    if (leaving || polling) return;
+    polling = true;
+    try { update(await rpc(action)); }
+    catch { statusUnavailable = true; }
+    finally { polling = false; render(); }
   }
   function tick() {
     const sample = state();
@@ -115,17 +126,17 @@
   };
   async function init() {
     const panel = document.createElement('div'); panel.id = 'reading-session-status';
-    classLabel = document.createElement('strong'); status = document.createElement('span'); status.setAttribute('role', 'status');
+    classLabel = document.createElement('strong'); classLabel.textContent = '本班早读';
+    status = document.createElement('span'); status.setAttribute('role', 'status');
     clockLabel = document.createElement('span'); clockLabel.setAttribute('aria-live', 'off');
     panel.append(classLabel, status, clockLabel); document.body.append(panel);
-    try { update(await rpc('bootstrap')); }
-    catch (error) { diskError = error.message; }
+    await refreshStatus('bootstrap');
     document.body.classList.remove('reading-loading');
     window.ICeClassDesktop.send('reading-ready');
     render();
     setInterval(tick, 250);
     setInterval(() => { if (!leaving) void saveAll(); }, 1000);
-    setInterval(async () => { if (!leaving) { try { update(await rpc('status')); } catch { } render(); } }, 5000);
+    setInterval(() => void refreshStatus(), 5000);
     document.addEventListener('visibilitychange', () => { if (document.hidden) void saveAll(); });
     window.addEventListener('pagehide', () => { leaving = true; void saveAll(); });
   }

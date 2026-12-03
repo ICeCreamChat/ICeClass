@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import uuid
 from datetime import datetime
 from teacher_capabilities import actions, reads
@@ -19,7 +20,7 @@ from aiohttp.multipart import content_disposition_filename, parse_content_dispos
 from multidict import CIMultiDict, MultiDict
 from banban_vision import VISUAL_ACTIONS, VISUAL_KEYS, extract_frame
 from banban_history import HISTORY_KEY
-from banban_quota import QuotaExceeded
+from banban_quota import QUOTA_WORK_SAVED, QuotaExceeded
 from card_quiz_models import validate_question
 from reading import SHANGHAI, valid_volume
 from schools import normalize_school_code
@@ -30,7 +31,8 @@ CLIENT_KEY = web.AppKey('banban_teacher_client', dict)
 
 FINAL = {'succeeded', 'failed', 'cancelled', 'expired', 'unconfirmed'}
 REDACT = {'password', 'password_hash', 'apiKey', 'deviceToken', 'token', 'token_hash', 'csrfToken', 'csrf_token',
-          'code', 'code_hash', 'launchToken', 'audioUrl', 'audio_url', 'audio_path', 'audioPath', 'dataUrl', 'sessionScope'}
+          'code', 'code_hash', 'launchToken', 'audioUrl', 'audio_url', 'audio_path', 'audioPath', 'dataUrl', 'sessionScope',
+          'bindingFingerprint'}
 
 
 def public_value(value, *, max_items=200):
@@ -226,9 +228,10 @@ class Operations:
         self.events = {}
         self.frames = {}
         self.private_results = {}
-        self.db.db.executescript(SCHEMA)
-        self.db.run("UPDATE banban_operations SET status='unconfirmed',result=? WHERE status IN ('running','stopping')",
-                    (json.dumps({'detail': '服务已重新启动，上次执行结果未确认；不会自动重发。'}, ensure_ascii=False),))
+        # Recover pending work on public startup, after the isolated upgrade has checked it.
+        if not self.app[self.s.UPGRADE_PROBE_KEY]:
+            self.db.run("UPDATE banban_operations SET status='unconfirmed',result=? WHERE status IN ('running','stopping')",
+                        (json.dumps({'detail': '服务已重新启动，上次执行结果未确认；不会自动重发。'}, ensure_ascii=False),))
         self.rooms.operations = self
         self.app[KEY] = self
         routes = self.app.router
@@ -279,7 +282,7 @@ class Operations:
         did = args.get('deviceId')
         if did is not None and (not isinstance(did, str) or len(did) > 80):
             raise ValueError('设备编号不正确。')
-        rows = self.db.all('SELECT d.id,d.name,d.class_id,c.name class_name FROM devices d JOIN classes c ON c.id=d.class_id '
+        rows = self.db.all('SELECT d.id,d.name,d.class_id,d.token_hash,c.name class_name FROM devices d JOIN classes c ON c.id=d.class_id '
                            'WHERE d.enabled=1 AND d.deleted_at IS NULL AND c.enabled=1')
         rows = [r for r in rows if self.s.can_access_class(self.db, user, r['class_id']) and
                 (not cid or r['class_id'] == cid) and (not did or r['id'] == did)]
@@ -290,6 +293,7 @@ class Operations:
         row = rows[0]
         if require_online and not self.sockets(row['class_id'], row['id']):
             raise ValueError('这台教室电脑当前离线，操作不会排队或在重连后补执行。')
+        row['bindingFingerprint'] = self.s.sha256('banban-device-binding:' + row.pop('token_hash'))
         return row
 
     def sockets(self, cid, did):
@@ -736,11 +740,14 @@ class Operations:
                 not row['conversation_id'] or not self.f.app[self.s.BANBAN_HISTORY_KEY].get(user, row['conversation_id'])):
             raise PermissionError('操作不存在或不属于当前账号。')
         if row['class_id']:
-            deleted_here = row['status'] == 'succeeded' and json.loads(row['args']).get('operation') == 'class.delete' and user['role'] in self.s.MANAGER_ROLES and not self.db.one('SELECT id FROM classes WHERE id=?', (row['class_id'],))
+            deleted_here = (row['status'] in {'succeeded', 'unconfirmed'} and
+                            json.loads(row['args']).get('operation') == 'class.delete' and user['role'] in self.s.MANAGER_ROLES
+                            and not self.db.one('SELECT id FROM classes WHERE id=?', (row['class_id'],)))
             if not deleted_here:
                 self.authorized_class(user, row['class_id'], True)
-        if row['status'] in {'awaiting_confirmation', 'awaiting_input', 'awaiting_client'} and row['expires_at'] <= self.s.now_ms():
-            self.update(row['id'], 'expired', {'detail': '这次确认已过期，请重新提出操作。'})
+        if row['status'] in {'prepared', 'awaiting_confirmation', 'awaiting_input', 'awaiting_client'} and row['expires_at'] <= self.s.now_ms():
+            self.update(row['id'], 'expired', {'detail': '这次确认已过期，请重新提出操作。'},
+                        expected_status=row['status'])
             row = self.db.one('SELECT * FROM banban_operations WHERE id=?', (row['id'],))
         receipt_timeout = 90000 if row['kind'] == 'teacher' else 30000
         if row['kind'] in {'computer', 'teacher'} and row['status'] in {'running', 'stopping'} and row['updated_at'] < self.s.now_ms() - receipt_timeout:
@@ -819,11 +826,33 @@ class Operations:
                 'createdAt': row['created_at'], 'updatedAt': row['updated_at'], 'expiresAt': row['expires_at'],
                 'result': public_value(json.loads(row['result']))}
 
-    def update(self, operation_id, status, result):
-        self.db.run('UPDATE banban_operations SET status=?,result=?,updated_at=? WHERE id=?',
-                    (status, json.dumps(public_value(result), ensure_ascii=False), self.s.now_ms(), operation_id))
-        if status in FINAL and operation_id in self.events:
+    def update(self, operation_id, status, result, *, expected_status=None):
+        where = 'id=?'
+        params = (status, json.dumps(public_value(result), ensure_ascii=False), self.s.now_ms(), operation_id)
+        if expected_status is not None:
+            where += ' AND status=?'
+            params += (expected_status,)
+        changed = self.db.run('UPDATE banban_operations SET status=?,result=?,updated_at=? WHERE ' + where, params).rowcount
+        if changed and status in FINAL and operation_id in self.events:
             self.events[operation_id].set()
+
+    def claim_execution(self, row):
+        if row['status'] not in {'prepared', 'awaiting_confirmation', 'awaiting_client'}:
+            return False
+        try:
+            # Commit the claim and its audit together before calling any handler or device.
+            with self.db.transaction():
+                now = self.s.now_ms()
+                claimed = self.db.run("""UPDATE banban_operations SET status='running',updated_at=?
+                    WHERE id=? AND status=? AND expires_at>?""", (now, row['id'], row['status'], now)).rowcount == 1
+                if claimed:
+                    self.s.audit(self.db, row['actor_id'], 'banban.operation.execute', row['kind'], row['id'], None)
+        except sqlite3.Error:
+            self.app[self.s.LOGGER_KEY].exception('Could not record Banban execution claim %s', row['id'])
+            self.update(row['id'], 'failed', {'detail': '无法保存执行审计，操作未执行，请重新提出。'},
+                        expected_status=row['status'])
+            return False
+        return claimed
 
     async def wait_result(self, request, operation_id, *, on_client_ready=None, switching_actor=None):
         """Continue a live conversation only after the human/device responds."""
@@ -873,9 +902,11 @@ class Operations:
                 raise ValueError('同一个请求编号不能用于不同操作。')
             return self.view(self.row(old['id'], user))
         history = self.f.app[self.s.BANBAN_HISTORY_KEY]
+        new_conversation = False
         if user.get('classroom') and not conversation_id:
-            conversation_id = history.load(user)['id'] or history.create(user)['id']
-        if conversation_id:
+            conversation_id = history.load(user)['id']
+            new_conversation = conversation_id is None
+        elif conversation_id:
             history.context(user, conversation_id)
         if kind == 'platform':
             operation = args.get('operation')
@@ -898,6 +929,7 @@ class Operations:
         else:
             prepared, target, device = self.prepare_computer(user, args)
             cid, did = device['class_id'], device['id']
+            prepared['bindingFingerprint'] = device['bindingFingerprint']
             if self.computer_target:
                 self.computer_target(did, cid)
             title, confirm = COMPUTER[args['action']]
@@ -919,13 +951,16 @@ class Operations:
         status = 'awaiting_input' if needs_file else 'awaiting_confirmation' if confirm else 'prepared'
         if user['role'] == 'superadmin':
             prepared['sessionScope'] = self.s.sha256(user['csrfToken'])
-        if not (kind == 'computer' and prepared['action'] == 'stop'):
-            self.f.quotas.consume(request, user)
-        self.db.run('INSERT INTO banban_operations(id,actor_id,conversation_id,kind,title,args,target,device_id,class_id,status,created_at,updated_at,expires_at,request_key,fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (oid, user['id'], conversation_id, kind, title, json.dumps(prepared, ensure_ascii=False), target,
-                     did, cid, status, now, now, now + 300000, request_key, fingerprint))
-        self.s.audit(self.db, user['id'], 'banban.operation.prepare', kind, oid,
-                     json.dumps({'title': title, 'target': target, 'voiceRequested': voice_requested}, ensure_ascii=False))
+        charge = not (kind == 'computer' and prepared['action'] == 'stop')
+        with self.f.quotas.admission(request, user, charge=charge):
+            if new_conversation:
+                conversation_id = history.create_in_transaction(user)
+            self.db.run('INSERT INTO banban_operations(id,actor_id,conversation_id,kind,title,args,target,device_id,class_id,status,created_at,updated_at,expires_at,request_key,fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (oid, user['id'], conversation_id, kind, title, json.dumps(prepared, ensure_ascii=False), target,
+                         did, cid, status, now, now, now + 300000, request_key, fingerprint))
+            self.s.audit(self.db, user['id'], 'banban.operation.prepare', kind, oid,
+                         json.dumps({'title': title, 'target': target, 'voiceRequested': voice_requested}, ensure_ascii=False))
+        request[QUOTA_WORK_SAVED] = True
         if not confirm and not needs_file:
             await self.execute(request, self.row(oid, user), wait=wait)
         return self.view(self.row(oid, user))
@@ -936,12 +971,15 @@ class Operations:
         self.check_school_session(user, args)
         # Recheck authorization and current binding immediately before execution.
         if row['kind'] == 'platform':
-            fresh, target, _ = self.prepare_business(user, args['operation'], args['source'])
-            if target != row['target'] or fresh['baseline'] != args.get('baseline'):
-                self.update(row['id'], 'failed', {'detail': '目标或设置已被其他操作修改，请重新读取并提出操作。'})
+            fresh, target, cid = self.prepare_business(user, args['operation'], args['source'])
+            if (cid != row['class_id'] or fresh['match'] != args['match'] or target != row['target']
+                    or fresh['baseline'] != args.get('baseline')):
+                self.update(row['id'], 'failed', {'detail': '目标或设置已被其他操作修改，请重新读取并提出操作。'},
+                            expected_status=row['status'])
                 return
             if args['operation'] == 'notice.send' and fresh['payload'].get('_quietPeriod') and fresh['payload'].get('_quietPeriod') != args['payload'].get('_quietPeriod'):
-                self.update(row['id'], 'failed', {'detail': '当前禁言时段已变化，请重新核对通知。'})
+                self.update(row['id'], 'failed', {'detail': '当前禁言时段已变化，请重新核对通知。'},
+                            expected_status=row['status'])
                 return
         elif row['kind'] == 'teacher':
             self.db.run("UPDATE banban_operations SET status='awaiting_client',updated_at=? WHERE id=? AND status IN ('prepared','awaiting_confirmation') AND expires_at>?",
@@ -949,18 +987,17 @@ class Operations:
             return
         else:
             device = self.device(user, args)
-            if device['id'] != row['device_id'] or device['class_id'] != row['class_id']:
+            if (device['id'] != row['device_id'] or device['class_id'] != row['class_id']
+                    or device['bindingFingerprint'] != args.get('bindingFingerprint')):
                 raise PermissionError('教室绑定已变化，请重新提出操作。')
             publication = args.get('paperParameters', {}).get('publication') if args['action'] == 'paper_start' else None
             if publication and not self.db.one('SELECT id FROM card_quiz_publications WHERE id=? AND class_id=? AND withdrawn=0',
                                                (publication, row['class_id'])):
-                self.update(row['id'], 'failed', {'detail': '题单已撤回，请核对班级题单后重新开课。'})
+                self.update(row['id'], 'failed', {'detail': '题单已撤回，请核对班级题单后重新开课。'},
+                            expected_status=row['status'])
                 return
-        changed = self.db.run("UPDATE banban_operations SET status='running',updated_at=? WHERE id=? AND status IN ('prepared','awaiting_confirmation') AND expires_at>?",
-                              (self.s.now_ms(), row['id'], self.s.now_ms())).rowcount
-        if not changed:
+        if not self.claim_execution(row):
             return
-        self.s.audit(self.db, user['id'], 'banban.operation.execute', row['kind'], row['id'], None)
         try:
             if row['kind'] == 'platform':
                 spec, body = self.business[args['operation']], dict(args['payload'])
@@ -1039,6 +1076,10 @@ class Operations:
                 await asyncio.shield(self.send_stop(row))
             self.update(row['id'], 'unconfirmed', {'detail': '等待已停止；已发出的操作需以教室回执为准，不会自动重试。'})
             raise
+        except sqlite3.Error:
+            self.app[self.s.LOGGER_KEY].exception('Could not complete Banban operation %s', row['id'])
+            self.update(row['id'], 'unconfirmed', {'detail': '未能保存操作回执，请先核对实际结果。'},
+                        expected_status='running')
         except (ValueError, PermissionError, ConnectionError, RuntimeError) as error:
             self.update(row['id'], 'failed', {'detail': str(error)[:300]})
 
@@ -1055,9 +1096,10 @@ class Operations:
                 raise ValueError('这台教室电脑正在执行另一项操作，请等待结果或停止。')
         event = self.events.setdefault(oid, asyncio.Event()) if wait else None
         now = self.s.now_ms()
+        internal = {'deviceId', 'classId', 'display', 'sessionScope', 'bindingFingerprint'}
         payload = {'type': 'device_command', 'commandId': oid, 'action': 'agent_control',
                    'classId': row['class_id'], 'deviceId': row['device_id'], 'issuedAt': now, 'expiresAt': now + 25000,
-                   'parameters': {k: v for k, v in args.items() if k not in {'deviceId', 'classId', 'display', 'sessionScope'}}}
+                   'parameters': {k: v for k, v in args.items() if k not in internal}}
         try:
             await sockets[0].send_json(payload)
             if event is not None:
@@ -1299,8 +1341,7 @@ class Operations:
             if not isinstance(body, dict) or set(body) != {'clientId'}:
                 raise ValueError('教师端执行请求不正确。')
             row = self.client_operation(request, user, body)
-            claimed = self.db.run("UPDATE banban_operations SET status='running',updated_at=? WHERE id=? AND status='awaiting_client' AND expires_at>?",
-                                  (self.s.now_ms(), row['id'], self.s.now_ms())).rowcount == 1
+            claimed = row['status'] == 'awaiting_client' and self.claim_execution(row)
             return {'claimed': claimed, 'operation': self.view(self.row(row['id'], user))}
         return await self.endpoint(request, work)
 

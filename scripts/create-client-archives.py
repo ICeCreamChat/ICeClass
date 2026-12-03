@@ -8,6 +8,11 @@ from pathlib import Path
 import zipfile
 
 
+ARCHIVE_KINDS = ('classroom', 'classroom-offline', 'teacher', 'teacher-offline')
+SCHOOL_MANIFEST = 'ICeClass-school-downloads.json'
+SCHOOL_SIGNATURE = 'ICeClass-school-downloads.sig'
+
+
 def verified(path, metadata):
     if path.is_symlink() or not path.is_file() or path.stat().st_size != metadata['size']:
         raise ValueError(f'Missing or invalid client payload: {path.name}')
@@ -17,8 +22,26 @@ def verified(path, metadata):
     return path
 
 
-def create_archives(root: Path, output: Path):
+def describe_archives(output: Path, version: str):
+    archives = []
+    for kind in ARCHIVE_KINDS:
+        name = f'ICeClass-{kind}.zip'
+        files = []
+        with zipfile.ZipFile(output / name) as archive:
+            for entry in sorted(archive.infolist(), key=lambda entry: entry.filename):
+                with archive.open(entry) as stream:
+                    files.append({'name': entry.filename, 'size': entry.file_size,
+                                  'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()})
+        archives.append({'name': name, 'files': files})
+    return {'schema': 1, 'purpose': 'iceclass-school-downloads', 'version': version, 'archives': archives}
+
+
+def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
     receiver, teacher = root / 'receiver_release', root / 'desktop_release'
+    manifest_path, signature_path = (receiver / name for name in (SCHOOL_MANIFEST, SCHOOL_SIGNATURE))
+    signed = not write_manifest and any(path.exists() or path.is_symlink() for path in (manifest_path, signature_path))
+    if signed and not all(path.is_file() and not path.is_symlink() for path in (manifest_path, signature_path)):
+        raise ValueError('Incomplete school download signature files')
     plan = json.loads((receiver / 'update-plan.json').read_text('utf-8-sig'))
     entries = {entry['path']: entry for entry in plan['files']}
     core = entries['ICeClass.exe']
@@ -36,7 +59,19 @@ def create_archives(root: Path, output: Path):
     full = verified(receiver / 'ICeClass.exe', classroom_manifest)
     lightweight = verified(receiver / 'payloads' / core['sha256'], core)
     install_manifest = receiver / 'program-manifest.json'
-    runtime_metadata = json.loads(install_manifest.read_text('utf-8-sig')).get('webView2') if install_manifest.is_file() else None
+    install = json.loads(install_manifest.read_text('utf-8-sig')) if install_manifest.is_file() else {}
+    runtime_metadata = install.get('webView2')
+    booth_metadata = install.get('videoBooth')
+    booth_path = 'VoiceResources/VideoBooth.zip'
+    booth_item = entries.get(booth_path)
+    booth = None
+    if booth_item is not None or booth_metadata is not None:
+        digest = booth_item.get('sha256') if booth_item is not None else None
+        if (not isinstance(booth_metadata, dict) or not isinstance(digest, str) or
+                len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest) or
+                any(booth_item.get(key) != booth_metadata.get(key) for key in ('sha256', 'size'))):
+            raise ValueError('VideoBooth update payload does not match the installation manifest')
+        booth = verified(receiver / 'payloads' / digest, booth_metadata)
     runtime = None
     runtime_item = entries.get('VoiceResources/WebView2-x64.cab')
     if runtime_item is not None:
@@ -48,15 +83,16 @@ def create_archives(root: Path, output: Path):
     elif runtime_metadata:
         runtime = verified(receiver / 'WebView2-x64.cab', runtime_metadata)
     teacher_app = verified(teacher / 'ICeClass.Desktop.exe', teacher_manifest) if teacher_manifest is not None else None
+    if (write_manifest or signed) and teacher_app is None:
+        raise ValueError('The school download manifest requires all four client archives')
     models = []
-    kinds = ['classroom', 'classroom-offline']
+    kinds = ARCHIVE_KINDS if teacher_app is not None else ARCHIVE_KINDS[:2]
     if teacher_app is not None:
         for name in ('model.int8.onnx', 'tokens.txt'):
             item = entries['VoiceResources/Asr/' + name]
             if len(item['sha256']) != 64 or any(c not in '0123456789abcdef' for c in item['sha256']):
                 raise ValueError('Invalid model checksum')
             models.append((item, verified(receiver / 'payloads' / item['sha256'], item)))
-        kinds.extend(('teacher', 'teacher-offline'))
     output.mkdir(parents=True, exist_ok=True)
     for kind in kinds:
         offline = kind.endswith('-offline')
@@ -76,6 +112,9 @@ def create_archives(root: Path, output: Path):
                     if offline and runtime:
                         archive.write(runtime, prefix + 'WebView2-x64.cab', compress_type=zipfile.ZIP_STORED)
                         program['webView2'] = runtime_metadata
+                    if booth is not None:
+                        archive.write(booth, prefix + booth_path, compress_type=zipfile.ZIP_STORED)
+                        program['videoBooth'] = booth_metadata
                     archive.writestr(prefix + 'program-manifest.json', json.dumps(program, ensure_ascii=False))
                     sheets = receiver / '纸卡'
                     if sheets.is_dir():
@@ -111,11 +150,21 @@ def create_archives(root: Path, output: Path):
         finally:
             if temporary.exists():
                 temporary.unlink()
+    if write_manifest:
+        manifest = describe_archives(output, plan['version'])
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
+    elif signed:
+        manifest_bytes = manifest_path.read_bytes()
+        if json.loads(manifest_bytes) != describe_archives(output, plan['version']):
+            raise ValueError('Regenerated school downloads differ from the release manifest')
+        (output / SCHOOL_MANIFEST).write_bytes(manifest_bytes)
+        (output / SCHOOL_SIGNATURE).write_bytes(signature_path.read_bytes())
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--write-manifest', action='store_true', help='write the school download manifest into receiver_release for signing')
     arguments = parser.parse_args()
-    create_archives(arguments.root.resolve(), arguments.output.resolve())
+    create_archives(arguments.root.resolve(), arguments.output.resolve(), write_manifest=arguments.write_manifest)

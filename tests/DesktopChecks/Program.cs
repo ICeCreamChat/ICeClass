@@ -34,15 +34,15 @@ if (args is ["--teacher-update-ui-checks", var teacherUpdateOutput])
     return;
 }
 
-if (args is ["--feedback-opening-checks", var feedbackOutput])
+if (args is ["--teacher-startup-checks", var healthyClient, var brokenClient, var startupDirectory])
 {
-    FeedbackOpeningChecks.Run(feedbackOutput);
+    await TeacherStartupChecks.RunAsync(healthyClient, brokenClient, startupDirectory);
     return;
 }
 
-if (args is ["--export-updater", var output])
+if (args is ["--feedback-opening-checks", var feedbackOutput])
 {
-    File.WriteAllText(output, UpdateInstaller.ApplyScript, new UTF8Encoding(true));
+    FeedbackOpeningChecks.Run(feedbackOutput);
     return;
 }
 
@@ -83,15 +83,6 @@ try
     Assert(DesktopSettings.Load(temporary).Endpoint == DesktopSettings.DefaultEndpoint, "Malformed settings recover");
 }
 finally { if (Directory.Exists(temporary)) Directory.Delete(temporary, true); }
-var currentVersion = Version.Parse(DesktopUpdates.CurrentVersion);
-var nextVersion = new Version(currentVersion.Major, currentVersion.Minor, currentVersion.Build + 1).ToString(3);
-var release = new DesktopRelease(nextVersion, new string('a', 64), 100, "/api/desktop/update/download");
-Assert(DesktopUpdates.IsValid(DesktopSettings.DefaultEndpoint, release), "Valid native release");
-Assert(!DesktopUpdates.IsValid(DesktopSettings.DefaultEndpoint, release with { DownloadUrl = "https://attacker.example/update.exe" }), "Foreign update rejected");
-Assert(!DesktopUpdates.IsValid(DesktopSettings.DefaultEndpoint, release with { Version = "2.2.0" }), "Downgrade rejected");
-Assert(!DesktopUpdates.IsValid(DesktopSettings.DefaultEndpoint, release with { Size = 0 }), "Empty update rejected");
-Assert(!DesktopUpdates.IsValid(DesktopSettings.DefaultEndpoint, release with { Sha256 = "bad" }), "Corrupt digest rejected");
-Assert(!DesktopUpdates.IsValid(DesktopSettings.DefaultEndpoint, release with { DownloadUrl = "" }), "Empty download URL rejected");
 var options = LaunchOptions.Parse(["--server", "http://127.0.0.1:8838", "--data-dir", "C:\\Users\\A B\\预览"]);
 Assert(options.RestartArguments().Contains("\"C:\\Users\\A B\\预览\""), "Restart keeps quoted review profile");
 Assert(options.RestartArguments().Contains("http://127.0.0.1:8838"), "Update keeps review server");

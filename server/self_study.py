@@ -126,18 +126,21 @@ def validate_observation(body, now):
     return {key: body[key] for key in ('id', 'revision', 'startAt', 'endAt', 'speechMs', 'segments', 'longestMs', 'level')} | {'utterances': utterances}
 
 
+def migrate_schema_v2(db):
+    db.run_schema_script(SCHEMA)
+    columns = {row['name'] for row in db.all('PRAGMA table_info(self_study_events)')}
+    if 'confirmations' not in columns:
+        db.run('ALTER TABLE self_study_events ADD COLUMN confirmations INTEGER NOT NULL DEFAULT 0')
+    if 'last_confirmation_at' not in columns:
+        db.run('ALTER TABLE self_study_events ADD COLUMN last_confirmation_at INTEGER')
+    if 'expires_at' not in columns:
+        db.run('ALTER TABLE self_study_events ADD COLUMN expires_at INTEGER')
+
+
 class SelfStudyFeature:
     def __init__(self, app, service, connections):
         self.s, self.app, self.connections = service, app, connections
         self.db = app[service.STORE_KEY]
-        self.db.db.executescript(SCHEMA)
-        columns = {row['name'] for row in self.db.all('PRAGMA table_info(self_study_events)')}
-        if 'confirmations' not in columns:
-            self.db.run('ALTER TABLE self_study_events ADD COLUMN confirmations INTEGER NOT NULL DEFAULT 0')
-        if 'last_confirmation_at' not in columns:
-            self.db.run('ALTER TABLE self_study_events ADD COLUMN last_confirmation_at INTEGER')
-        if 'expires_at' not in columns:
-            self.db.run('ALTER TABLE self_study_events ADD COLUMN expires_at INTEGER')
         self.locks = {}
         self.client = None
         self.prune_at = 0
@@ -146,14 +149,22 @@ class SelfStudyFeature:
         app.on_startup.append(self.start)
         app.on_cleanup.append(self.close)
 
-    async def start(self, _):
-        self.prune()
+    async def start(self, app):
+        if app.get(self.s.UPGRADE_PROBE_KEY):
+            return
+        self.prune_safely()
         self.cleanup_task = asyncio.create_task(self.cleanup_loop())
 
     async def cleanup_loop(self):
         while True:
             await asyncio.sleep(60)
+            self.prune_safely()
+
+    def prune_safely(self):
+        try:
             self.prune()
+        except Exception:
+            self.app[self.s.LOGGER_KEY].exception('Self-study retention cleanup failed')
 
     async def close(self, _):
         if self.cleanup_task:
@@ -172,7 +183,6 @@ class SelfStudyFeature:
         now = self.s.now_ms()
         if now < self.prune_at:
             return
-        self.prune_at = now + 60000
         with self.db.transaction():
             self.db.run("""UPDATE self_study_events SET status='resolved',resolution='evidence_expired',ended_at=?
                 WHERE status='warning' AND ended_at IS NULL
@@ -182,6 +192,7 @@ class SelfStudyFeature:
             self.db.run('DELETE FROM self_study_events WHERE started_at<?', (now - EVENT_TTL,))
             self.db.run('DELETE FROM self_study_decisions WHERE created_at<?', (now - EVENT_TTL,))
             self.db.run('DELETE FROM self_study_usage WHERE day<?', (local_day(now - EVENT_TTL),))
+        self.prune_at = now + 60000
 
     def settings(self, cid):
         row = self.db.one('SELECT revision,config FROM self_study_settings WHERE class_id=?', (cid,))

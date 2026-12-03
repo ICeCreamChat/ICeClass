@@ -38,21 +38,23 @@ def cleanup_client_diagnostics(db, timestamp: int) -> None:
         db.run('UPDATE client_diagnostic_maintenance SET last_week=? WHERE id=1', (week,))
 
 
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS client_diagnostics (
+    id TEXT PRIMARY KEY, edition TEXT NOT NULL, kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, device_name TEXT NOT NULL,
+    device_id TEXT, class_id TEXT, actor_label TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL, summary TEXT NOT NULL, report TEXT NOT NULL,
+    received_at INTEGER NOT NULL, byte_size INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_client_diagnostic_time ON client_diagnostics(received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_diagnostic_owner ON client_diagnostics(owner_id, kind, received_at DESC);
+CREATE TABLE IF NOT EXISTS client_diagnostic_maintenance (id INTEGER PRIMARY KEY CHECK(id=1), last_week INTEGER NOT NULL);
+INSERT OR IGNORE INTO client_diagnostic_maintenance(id,last_week) VALUES(1,0);
+'''
+
+
 def install_client_diagnostics(app: web.Application, service) -> None:
     db = app[service.STORE_KEY]
-    db.db.executescript('''
-        CREATE TABLE IF NOT EXISTS client_diagnostics (
-            id TEXT PRIMARY KEY, edition TEXT NOT NULL, kind TEXT NOT NULL,
-            owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, device_name TEXT NOT NULL,
-            device_id TEXT, class_id TEXT, actor_label TEXT NOT NULL DEFAULT '',
-            version TEXT NOT NULL, summary TEXT NOT NULL, report TEXT NOT NULL,
-            received_at INTEGER NOT NULL, byte_size INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_client_diagnostic_time ON client_diagnostics(received_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_client_diagnostic_owner ON client_diagnostics(owner_id, kind, received_at DESC);
-        CREATE TABLE IF NOT EXISTS client_diagnostic_maintenance (id INTEGER PRIMARY KEY CHECK(id=1), last_week INTEGER NOT NULL);
-        INSERT OR IGNORE INTO client_diagnostic_maintenance VALUES(1,0);
-    ''')
 
     def admin(request):
         if service.is_classroom_request(request):

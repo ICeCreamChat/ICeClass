@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const requests = new Map();
-  const revisions = { 'classic.txt': '20261121-type', 'rocket.txt': '20261121-type' };
+  const revisions = { 'classic.txt': '20261203-csp', 'rocket.txt': '20261203-csp' };
   async function load(name, json) {
     const key = `${name}:${json}`;
     if (!requests.has(key)) {

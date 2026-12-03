@@ -41,7 +41,8 @@ internal sealed partial class ClassroomAgentWindows
             try
             {
                 var target = ReadTarget(handle, processes);
-                if (!allowed.TryGetValue(target.Path, out var app)) return true;
+                if (!allowed.TryGetValue(target.Path, out var app) ||
+                    target.Path != app.Path && target.Path != app.RuntimePath && !app.MatchesPath(target.Path)) return true;
                 Target? owner = null;
                 var ownerHandle = GetWindow(handle, 4); // GW_OWNER, not a child-window ancestor.
                 if (ownerHandle != 0)

@@ -71,7 +71,15 @@ public sealed class TeacherUpdateCheckApp : Application
             listener.Prefixes.Add(endpoint + "/"); listener.Start();
             var bytes = new byte[512 * 1024]; Random.Shared.NextBytes(bytes);
             var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            using var signer = new UpdateSigningFixture();
+            var trust = signer.Trust;
+            var signedPlans = new[] { "9.9.9", "9.9.10", "9.9.11" }.ToDictionary(version => version,
+                version => signer.Sign("teacher", new() { Available = true, Version = version, Files = [new UpdateFile
+                {
+                    Path = "ICeClass.Desktop.exe", Size = bytes.Length, Sha256 = hash, DownloadUrl = "/api/desktop/update/payload?sha256=" + hash,
+                }] }));
             var known = 0; var payloads = 0; var activityReads = 0; var retired = 0;
+            var schoolUnavailable = 0;
             var releasePayload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseVersion = "9.9.9";
             async Task Reply(HttpListenerContext context)
@@ -79,11 +87,12 @@ public sealed class TeacherUpdateCheckApp : Application
                 try
                 {
                     var path = context.Request.Url!.AbsolutePath;
+                    if (path == "/" && Volatile.Read(ref schoolUnavailable) != 0)
+                    { context.Response.StatusCode = 503; return; }
                     var serverTime = DateTimeOffset.UtcNow;
                     object body = new { available = false };
                     var content = "application/json";
-                    if (path == "/api/desktop/update/plan") body = new { available = true, version = Volatile.Read(ref releaseVersion), files = new[] {
-                        new { path = "ICeClass.Desktop.exe", size = bytes.Length, sha256 = hash, downloadUrl = "/api/desktop/update/payload?sha256=" + hash } } };
+                    if (path == "/api/desktop/update/plan") body = signedPlans[Volatile.Read(ref releaseVersion)];
                     else if (path == "/api/session") body = new
                     {
                         authenticated = context.Request.Cookies["iceclass_session"]?.Value == "local-ui-session",
@@ -121,7 +130,7 @@ public sealed class TeacherUpdateCheckApp : Application
             });
             typeof(App).Assembly.GetType("ICeClass.Desktop.Program")!.GetProperty("Options", BindingFlags.Static | BindingFlags.NonPublic)!
                 .SetValue(null, LaunchOptions.Parse(["--server", endpoint, "--data-dir", directory]));
-            window = new DesktopWindow(_product, endpoint, main: false); window.Show();
+            window = new DesktopWindow(_product, endpoint, main: false, updateTrust: trust); window.Show();
             var action = new NativeMenuItem { Header = "检查桌面更新" };
             Set(_product, "_desktop", ApplicationLifetime!); Set(_product, "_window", window); Set(_product, "_updateAction", action);
             var browser = Field<ReadingBrowser>(window, "_browser");
@@ -190,7 +199,8 @@ public sealed class TeacherUpdateCheckApp : Application
             Assert(!File.Exists(pending), "A partly downloaded update is not staged for installation");
             releasePayload.TrySetResult();
             await Until(() => UpdateStatus(window).Contains("桌面更新已下载"));
-            Assert(UpdateInstaller.LoadPending(AppContext.BaseDirectory, "ICeClass.Desktop.exe")?.Version == "9.9.11", "Download persists a prepared pending update from the latest offer; status=" + UpdateStatus(window));
+            Assert(UpdateInstaller.LoadPending(AppContext.BaseDirectory, "ICeClass.Desktop.exe", DesktopUpdates.CurrentVersion, trust)?.Version == "9.9.11",
+                "Download persists a signed pending update from the latest offer; status=" + UpdateStatus(window));
             Assert(Field<UpdateProgressView>(window, "_updateProgress").GetVisualDescendants().OfType<ProgressBar>().Single().Value == 100 &&
                    UpdateStatus(window).Contains("桌面更新已下载"), "Verified downloads leave a full progress bar and a ready message");
             Assert(File.ReadAllBytes(installed).SequenceEqual(before) && !File.Exists(Path.Combine(AppContext.BaseDirectory, ".updates", "apply-incremental-update.ps1")),
@@ -208,6 +218,16 @@ public sealed class TeacherUpdateCheckApp : Application
             var cancelled = await ready;
             Assert(cancelled.GetProperty("state").GetString() == "cancelled" && window.IsVisible && !_product.ExitRequested,
                 "Cancelling native installation reports cancellation in chat and keeps the teacher window open");
+
+            Volatile.Write(ref schoolUnavailable, 1);
+            browser.Core!.Reload();
+            await Until(() => Field<Button>(window, "_retry").IsVisible && !Field<bool>(window, "_navigated"));
+            Volatile.Write(ref schoolUnavailable, 0);
+            Click(window, "重新连接");
+            await Until(() => Field<bool>(window, "_navigated"));
+            var restoredCookies = await browser.Core.CookieManager.GetCookiesAsync(endpoint);
+            Assert(restoredCookies.Any(value => value.Name == "iceclass_session" && value.Value == "local-ui-session"),
+                "The reconnect button restores the same workbench and preserves its session after a school outage");
             lifetime.Cancel(); listener.Close(); await serving;
         }
         catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }

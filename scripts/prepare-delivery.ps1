@@ -3,7 +3,9 @@
     [switch]$Unconfigured,
     [string]$OutputDirectory = '',
     [string]$DistributionDirectory = '',
-    [string]$WebView2Cab = ''
+    [string]$WebView2Cab = '',
+    [string]$VideoBoothArchive = '',
+    [string]$VideoBoothManifest = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
@@ -43,6 +45,16 @@ $receiverVersion = ''
 $receiverVersionMatch = Select-String -LiteralPath (Join-Path (Get-Location) 'Receiver\Receiver.csproj') -Pattern '<Version>([^<]+)</Version>'
 if ($receiverVersionMatch) { $receiverVersion = $receiverVersionMatch.Matches[0].Groups[1].Value }
 $delivery = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path (Get-Location) 'dist\delivery' }
+if (Test-Path -LiteralPath $delivery) {
+    $destination = Get-Item -LiteralPath $delivery
+    if (-not $destination.PSIsContainer -or ($destination.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "交付路径必须为普通目录：$delivery"
+    }
+    if (Get-ChildItem -LiteralPath $delivery -Force | Select-Object -First 1) {
+        if ($OutputDirectory) { throw "交付目录已有文件，请指定新目录：$delivery" }
+        $delivery = Join-Path (Split-Path -Parent $delivery) ('delivery-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
+    }
+}
 $classroom = Join-Path $delivery '教室端'
 New-Item -ItemType Directory -Force -Path $classroom | Out-Null
 Copy-Item -LiteralPath $receiver -Destination (Join-Path $classroom 'ICeClass.exe') -Force
@@ -70,8 +82,20 @@ $classroomProgram = [ordered]@{
     size = (Get-Item -LiteralPath $receiver).Length
     sha256 = (Get-FileHash -LiteralPath $receiver -Algorithm SHA256).Hash.ToLowerInvariant()
     webView2 = [ordered]@{ version = $runtime.version; size = $runtime.size; sha256 = $runtime.sha256 }
-} | ConvertTo-Json -Depth 3
-[IO.File]::WriteAllText((Join-Path $classroom 'program-manifest.json'), $classroomProgram, (New-Object Text.UTF8Encoding($false)))
+}
+if ($VideoBoothArchive -or $VideoBoothManifest) {
+    . (Join-Path $PSScriptRoot 'video-booth-release.ps1')
+    $resources = Join-Path $classroom 'VoiceResources'
+    New-Item -ItemType Directory -Path $resources | Out-Null
+    $boothDestination = Join-Path $resources 'VideoBooth.zip'
+    $classroomProgram.videoBooth = Read-VideoBoothBuildManifest $VideoBoothArchive $VideoBoothManifest
+    Copy-Item -LiteralPath $VideoBoothArchive -Destination $boothDestination
+    if ((Get-Item -LiteralPath $boothDestination).Length -ne $classroomProgram.videoBooth.size -or
+        (Get-FileHash -LiteralPath $boothDestination -Algorithm SHA256).Hash -ine $classroomProgram.videoBooth.sha256) {
+        throw '复制视频展台后摘要校验失败。'
+    }
+}
+[IO.File]::WriteAllText((Join-Path $classroom 'program-manifest.json'), ($classroomProgram | ConvertTo-Json -Depth 3), (New-Object Text.UTF8Encoding($false)))
 $desktopExecutable = Join-Path $distributionRoot 'desktop\ICeClass.Desktop.exe'
 if (Test-Path -LiteralPath $desktopExecutable) {
     $desktopFolder = Join-Path $delivery 'Windows教师端'
@@ -97,10 +121,7 @@ if (Test-Path -LiteralPath $desktopExecutable) {
 }
 if ($Endpoint -and $Endpoint -ne 'https://iceclass.icecreamchat.top') {
     Set-Content -LiteralPath (Join-Path $classroom 'cloud-url.txt') -Value $Endpoint -Encoding utf8
-} else {
-    Remove-Item -LiteralPath (Join-Path $classroom 'cloud-url.txt') -Force -ErrorAction SilentlyContinue
 }
-Remove-Item -LiteralPath (Join-Path $delivery 'cloud-url.txt') -Force -ErrorAction SilentlyContinue
 if ($Endpoint) {
 
 $shortcut = @"
@@ -110,10 +131,6 @@ IconFile=$Endpoint/favicon.ico?v=5
 IconIndex=0
 "@
 Set-Content -LiteralPath (Join-Path $delivery '网页端.url') -Value $shortcut -Encoding ascii
-} else {
-    foreach ($relative in @('cloud-url.txt', '教室端\cloud-url.txt', '网页端.url')) {
-        Remove-Item -LiteralPath (Join-Path $delivery $relative) -Force -ErrorAction SilentlyContinue
-    }
 }
 
 $classroomReadme = @'
@@ -133,7 +150,7 @@ $classroomReadme = @'
 
 班班桌宠平时小尺寸贴在屏幕边缘，按已同步课表在上课时间隐藏，喊“你好班班”仍可跳出办事。单击桌宠开始对话，双击查看完整聊天；右键可停止、暂停语音或隐藏。拖动后自动贴边，闲置后收回，遵循 Windows 减少动态效果设置。
 
-文件访问默认覆盖当前 Windows 账号可访问的桌面、下载及各磁盘文件夹，位置均取自当前教室电脑。可在托盘“班班电脑控制设置”的“文件访问”中改为仅访问指定文件夹；已明确关闭全局访问的设置会在升级时保留。
+班班电脑控制默认关闭。在教室端托盘打开“班班电脑控制设置”，按实际需要授权电脑操作、指定课件文件夹或允许截屏。开启截屏能力后，每次截屏还须由教室端确认。
 
 早读陪伴
 
@@ -206,7 +223,6 @@ foreach ($document in $publicDocuments) {
 $deliverySpecsParent = Join-Path $deliveryDocumentation 'superpowers'
 New-Item -ItemType Directory -Path $deliverySpecsParent -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $documentationSource 'superpowers\specs') -Destination $deliverySpecsParent -Recurse -Force
-Remove-Item -LiteralPath (Join-Path $delivery 'docs\腾讯云API运维.md') -Force -ErrorAction SilentlyContinue
 # Application and dependency notices are embedded in the EXE and available from “关于 ICeClass 班伴”.
 
 Write-Host ''

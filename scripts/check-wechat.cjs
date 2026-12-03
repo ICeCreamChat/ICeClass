@@ -39,7 +39,14 @@ for (const page of config.pages) {
 }
 const project = JSON.parse(fs.readFileSync(path.join(app, 'project.config.json'), 'utf8'));
 if (project.setting.urlCheck !== true) throw new Error('Domain validation must remain enabled.');
-const compilerRoot = process.env.WECHAT_COMPILER_DIR || 'C:/Program Files (x86)/Tencent/微信web开发者工具/resources/app.asar.unpacked/node_modules/wcc-exec';
+const compilerDirectories = process.env.WECHAT_COMPILER_DIR ? [process.env.WECHAT_COMPILER_DIR] : [
+  ...(process.env.PATH || '').split(path.delimiter).filter(Boolean),
+  ...[process.env['ProgramFiles(x86)'], process.env.ProgramFiles].filter(Boolean).map(directory =>
+    path.join(directory, 'Tencent', '微信web开发者工具', 'resources', 'app.asar.unpacked', 'node_modules', 'wcc-exec'))
+];
+const compilerRoot = compilerDirectories.find(directory => ['wcc.exe', 'wcsc.exe'].every(binary =>
+  fs.existsSync(path.join(directory, binary))));
+if (!compilerRoot) throw new Error('请将 WECHAT_COMPILER_DIR 指向包含 wcc.exe 和 wcsc.exe 的微信开发者工具目录。');
 fs.mkdirSync(output, { recursive: true });
 for (const [compiler, extension, artifact] of [['wcc.exe', '.wxml', 'wxml-compiled.js'], ['wcsc.exe', '.wxss', 'wxss-compiled.js']]) {
   const binary = path.join(compilerRoot, compiler);

@@ -165,6 +165,24 @@ test('the Banban options show remaining quota and offer a keyboard-accessible re
   assert.equal(await page.locator('#bbHistoryToggle').isEnabled(), true);
 });
 
+test('the Banban options restore the remaining quota after the stream reports a refund', async t => {
+  const quota = {kind:'account', used:3, limit:30, remaining:27, month:'2026-11', resetsAt:1796054400000};
+  const error = '连接较慢或已中断，可以重试这次问题。';
+  const {page} = await setup(t, {handle:({url}) => {
+    if (url.pathname === '/api/banban/chat/stream') return {
+      contentType:'application/x-ndjson',
+      body:[{type:'meta', mode:'deepseek', quota:{...quota, used:4, remaining:26}},
+        {type:'error', error, quota}].map(event => JSON.stringify(event) + '\n').join('')
+    };
+  }});
+  await page.locator('#bbLauncher').click();
+  await page.locator('#bbInput').fill('分析早读记录');
+  await page.locator('#bbSend').click();
+  await page.locator('#bbMessages [role=alert]').filter({hasText:error}).waitFor();
+  await page.getByRole('button', {name:'班班更多选项', exact:true}).press('Enter');
+  await page.locator('#bbOptions #bbQuota').filter({hasText:'27 / 30'}).waitFor();
+});
+
 for (const stop of ['user', 'timeout']) test(`chat can retry after ${stop} interrupts a pending whiteboard catalog`, async t => {
   const reply = '已收到本次提问。';
   const {page, requests} = await setup(t, {handle:({url}) => {

@@ -80,7 +80,15 @@ async function open({width=1160,height=820,companion=false,journals=[],publicati
       if(message.type==='suspended')(window.__quizSuspendReplies??=[]).push(message);
       if(message.type==='paper-receipt')(window.__quizPaperReceipts??=[]).push(message);
       if(message.action==='cancel-pair')(window.__quizCancelledPairs??=[]).push(message.body.pairId);
-      window.__quizNative(message).then(value=>{if(message.id)window.__quizReceive({type:'response',id:message.id,value});}).catch(error=>{if(message.id)window.__quizReceive({type:'response',id:message.id,error:error.message});});
+      if(message.action==='relay') window.__quizRelayCount=(window.__quizRelayCount??0)+1;
+      window.__quizNative(message).then(value=>{
+        if(message.type==='preview-frame'){
+          const frames=(window.__quizPreviewFrames??=new Map());
+          frames.set(message.key,(frames.get(message.key)??0)+1);
+        }
+        if(message.id)window.__quizReceive({type:'response',id:message.id,value});
+        if(message.action==='relay')window.__quizRelayPairs=value.pairings;
+      }).catch(error=>{if(message.id)window.__quizReceive({type:'response',id:message.id,error:error.message});});
     }};
   });
   page.on('pageerror',error=>fixture.errors.push(error.message));
@@ -102,6 +110,9 @@ async function noOverflow(page){assert.ok(await page.evaluate(()=>document.docum
 
 async function sector(page,action,payload={}){await page.evaluate(value=>window.__quizReceive(value),{type:'companion-action',action,...payload});}
 async function wheel(page){return page.evaluate(()=>window.__quizWheelState);}
+async function waitForPreviewFrame(page,key,after=0){
+  await page.waitForFunction(({key,after})=>(window.__quizPreviewFrames?.get(key)??0)>after,{key,after},{timeout:12000});
+}
 async function paperAction(page, id, action, params = {}) {
   await page.evaluate(value=>window.__quizReceive(value), {type:'paper-action', id, action, ...params});
   const receipt = await page.waitForFunction(id=>window.__quizPaperReceipts?.find(item=>item.id===id), id);
@@ -469,7 +480,6 @@ test('课堂暂停后可切换设备，同一轮保留已确认的答案',async(
 
 test('启动轮次等待落盘时最小化不会开启摄像头，恢复窗口后重连手机通道',async()=>{
   const {page,context,fixture}=await open({scannerFixture:true});
-  const relays=()=>fixture.messages.filter(m=>m.action==='relay').length;
   const setVisibility=visible=>page.evaluate(visible=>{
     Object.defineProperty(document,'hidden',{configurable:true,value:!visible});
     document.dispatchEvent(new Event('visibilitychange'));
@@ -484,10 +494,9 @@ test('启动轮次等待落盘时最小化不会开启摄像头，恢复窗口�
     await setVisibility(false);release();
     await page.waitForFunction(()=>document.querySelector('#round-status').textContent.includes('已暂停'));
     assert.equal(await page.evaluate(()=>testScanner.starts),0);
-    const before=relays();
+    const before=await page.evaluate(()=>window.__quizRelayCount??0);
     await setVisibility(true);
-    for(let i=0;i<25&&before===relays();i++) await page.waitForTimeout(100);
-    assert.ok(relays()>before,'Returning to the window restarts phone polling');
+    await page.waitForFunction(previous=>window.__quizRelayCount>previous,before);
     assert.equal(await page.evaluate(()=>testScanner.starts),0);
     await page.locator('#start').click();
     await page.waitForFunction(()=>testScanner.running);
@@ -680,7 +689,7 @@ test('关掉或收起班班就撤回待扫的码，过期后手机不能接管',
       // A delayed claim from the discarded QR must not select that phone.
       fixture.pairings=[{pairId:pid,claimed:true}];
       if(action==='suspend' || action==='exit')await page.evaluate(()=>window.__quizReceive({type:'visibility',visible:true}));
-      await page.waitForTimeout(900);
+      await page.waitForFunction(id=>window.__quizRelayPairs?.some(pair=>pair.pairId===id&&pair.claimed),pid);
       assert.equal(fixture.journals[0].session.source,'board');
     }
     assert.deepEqual(fixture.errors,[]);
@@ -717,22 +726,21 @@ test('电脑取景独立于识卡节拍，收起停止绘制而摄像头继续�
     await useNativeDisc(page); await startInPet(page);
     await sector(page,'collect',{key:(await wheel(page)).lesson.key});
     await page.waitForFunction(()=>window.__quizWheelState.preview?.phone===false);
-    const count=()=>fixture.messages.filter(m=>m.type==='preview-frame').length;
-    await page.waitForTimeout(450);
-    const before=count();
-    await page.waitForTimeout(2000);
-    assert.ok(count()-before>=26,'20 fps 模拟摄像头在两秒内应交付至少 26 帧');
     const key=(await wheel(page)).preview.key;
+    const frames=()=>fixture.messages.filter(m=>m.type==='preview-frame');
+    await waitForPreviewFrame(page,key);
+    const before=frames().length;
+    await page.waitForTimeout(2000);
+    assert.ok(frames().length-before>=26,'20 fps 模拟摄像头在两秒内应交付至少 26 帧');
     await sector(page,'preview-fold',{key});
     await page.waitForFunction(()=>__quizWheelState.preview.folded);
     await page.waitForTimeout(100);
-    const folded=count();
+    const folded=frames();
     await page.waitForTimeout(350);
-    assert.equal(count(),folded);
+    assert.equal(frames().length,folded.length);
     assert.equal(await page.locator('#camera').evaluate(v=>v.srcObject.active),true);
     await sector(page,'preview-open',{key});
-    await page.waitForTimeout(400);
-    assert.ok(count()>folded);
+    await waitForPreviewFrame(page,key,folded.filter(m=>m.key===key).length);
   } finally {await context.close();}
 });
 
@@ -1234,17 +1242,11 @@ for(const video of [false,true]) test('手机扫一次免登录接入班班，�
     assert.equal((await wheel(page)).preview.folded,false);
     const key=(await wheel(page)).preview.key;
     const frames=()=>fixture.messages.filter(m=>m.type==='preview-frame' && m.key===key);
-    const waitForFrameAfter = async count => {
-      const deadline = Date.now() + 12000;
-      while (frames().length <= count && Date.now() < deadline)
-        await new Promise(resolve => setTimeout(resolve,50));
-      assert.ok(frames().length > count,'新取景帧到达白板');
-    };
-    await waitForFrameAfter(0);
+    await waitForPreviewFrame(page,key);
     const connectedOffer=offer.id;
     boardOffline=true;
     await page.waitForFunction(()=>document.getElementById('feedback').classList.contains('warning'));
-    await waitForFrameAfter(frames().length+1);
+    await waitForPreviewFrame(page,key,frames().length+1);
     assert.equal(await phone.evaluate(()=>previewConnection.connectionState),'connected','学校状态请求失败期间手机继续传送画面');
     boardOffline=false;
     await page.waitForFunction(()=>!document.getElementById('feedback').classList.contains('warning'));
@@ -1252,7 +1254,7 @@ for(const video of [false,true]) test('手机扫一次免登录接入班班，�
     if(video){
       assert.match(offer.offer,/^m=video /m);
       assert.match(answer,/^a=sendonly/m);
-      await page.waitForTimeout(500);
+      await waitForPreviewFrame(page,key,frames().length);
       const before=frames().length;
       await page.waitForTimeout(2000);
       assert.ok(frames().length-before>=35,'连续取景应当独立于识卡节拍');
@@ -1274,7 +1276,7 @@ for(const video of [false,true]) test('手机扫一次免登录接入班班，�
     assert.equal(frames().length,foldedCount);
     assert.ok(await phone.locator('video').evaluate(v=>v.srcObject.active));
     await sector(page,'preview-open',{key});
-    await waitForFrameAfter(foldedCount);
+    await waitForPreviewFrame(page,key,foldedCount);
     const oldOffer=offer.id;
     await phone.evaluate(()=>{window.lastCameraTrack=document.querySelector('video').srcObject.getVideoTracks()[0];});
     if(video) await holding;
@@ -1290,10 +1292,7 @@ for(const video of [false,true]) test('手机扫一次免登录接入班班，�
       const second=(await wheel(page)).preview.key;
       assert.notEqual(second,key);
       await phone.locator('#on-board:not([hidden])').waitFor();
-      const until=Date.now()+10000;
-      while(!fixture.messages.some(m=>m.type==='preview-frame' && m.key===second) && Date.now()<until)
-        await new Promise(resolve=>setTimeout(resolve,50));
-      assert.ok(fixture.messages.some(m=>m.type==='preview-frame' && m.key===second),'新题单独接收第一帧');
+      await waitForPreviewFrame(page,second);
       assert.equal(offer.id,oldOffer,'同一手机换题复用取景连接');
       assert.ok(fixture.messages.some(m=>m.action==='relay' && m.body.state.seq>delayedPoll.state.seq &&
         delayedPoll.receipts.every(r=>m.body.receipts.some(sent=>JSON.stringify(sent)===JSON.stringify(r)))),
@@ -1303,17 +1302,11 @@ for(const video of [false,true]) test('手机扫一次免登录接入班班，�
         window.secondTrack=document.querySelector('video').srcObject.getVideoTracks()[0];
         previewConnection.close();
       });
-      const untilReconnect=Date.now()+14000;
-      let restored;
-      while(Date.now()<untilReconnect) {
-        restored=(await wheel(page)).preview;
-        if (offer.id!==oldOffer && restored?.phone && restored.key!==second &&
-          fixture.messages.some(m=>m.type==='preview-frame' && m.key===restored.key)) break;
-        await new Promise(resolve=>setTimeout(resolve,50));
-      }
+      await page.waitForFunction(previous=>{
+        const preview=window.__quizWheelState.preview;
+        return preview?.phone && preview.key!==previous && (window.__quizPreviewFrames?.get(preview.key)??0)>0;
+      },second,{timeout:14000});
       assert.notEqual(offer.id,oldOffer,'连接中断后自动重新协商');
-      assert.ok(restored?.phone && restored.key!==second && fixture.messages.some(m=>m.type==='preview-frame' && m.key===restored.key),
-        '重新协商后收到当前手机取景的新帧');
       assert.equal(await phone.evaluate(()=>document.querySelector('video').srcObject.getVideoTracks()[0]===secondTrack),true);
     }
     assert.ok(!JSON.stringify(fixture.journals).includes('data:image/jpeg'));

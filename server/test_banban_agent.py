@@ -126,7 +126,15 @@ class AgentTest(ServerTestCase):
                 response, failed = await first
             self.assertEqual(response.status, 502)
             self.assertNotIn('text', failed)
-            self.assertEqual(failed['quota']['used'], 1)
+            self.assertEqual(failed['quota']['used'], 0)
+
+        async def correct(*_args, **_kwargs):
+            yield {'text': '打开教室来音'}
+
+        with patch.object(BanbanAgent, 'provider', correct):
+            response, retried = await self.json_request('POST', path, body, csrf=True)
+            self.assertEqual(response.status, 200, retried)
+            self.assertEqual(retried['quota']['used'], 1)
             response, exhausted = await self.json_request('POST', path, body, csrf=True)
         self.assertEqual(response.status, 429)
         self.assertEqual(exhausted['code'], 'banban_quota_exhausted')

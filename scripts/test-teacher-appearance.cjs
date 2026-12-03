@@ -138,7 +138,7 @@ test('White appearance is keyboard operable and persists with zero optical work 
   assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem('iceclass.teacher.appearance'))),{version:1,material:'white',reduceTransparency:false});
   await page.reload();await page.locator('#appShell:not(.hidden)').waitFor();
   assert.equal(await page.evaluate(()=>window.__appearanceAtBody),'white');
-  await page.waitForTimeout(100);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await page.evaluate(()=>window.__mapCount),0);
   assert.equal(await filters(page),0);
   assert.equal(await page.locator('body').evaluate(e=>getComputedStyle(e).backgroundImage),'none');

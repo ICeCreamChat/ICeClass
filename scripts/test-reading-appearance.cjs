@@ -147,7 +147,8 @@ test('lightweight reading material stays filter-free across hidden pages and reo
 for (const offline of [false, true]) {
   test(`${offline ? 'native offline' : 'web preview'}: unchanged statistics do not rewrite the DOM`, async t => {
     const { page } = await open(t, { offline });
-    await page.waitForTimeout(300);
+    const ready = offline ? '当前不在统计时段 · 已同步' : '预览 · 活动不计入成绩';
+    await page.locator('#reading-session-status').getByText(ready, { exact: true }).waitFor();
     const count = await page.evaluate(async () => {
       let count = 0;
       const observer = new MutationObserver(changes => { count += changes.length; });
@@ -262,6 +263,27 @@ for (const mode of ['classic', 'rocket']) {
     assert.ok(await page.evaluate(() => __testStreams.every(stream => stream.getTracks().every(track => track.readyState === 'ended'))), 'Leaving releases capture');
   });
 }
+
+test('carving: keyboard focus follows the same choice after settings update', async t => {
+  const { page } = await open(t, { width: 390 });
+  await page.locator('#open-carving').press('Enter');
+
+  const poems = page.locator('#poem-list .poem-option');
+  const poem = poems.nth(1);
+  const title = await poem.locator('strong').textContent();
+  await poem.press('Enter');
+  assert.equal(await poem.getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#selected-title').textContent(), title);
+  assert.ok(await poem.evaluate(el => el.matches(':focus-visible')));
+  await page.keyboard.press('Tab');
+  assert.ok(await poems.nth(2).evaluate(el => el === document.activeElement));
+
+  for (const list of ['#section-choices', '#selected-poems']) {
+    const choice = page.locator(`${list} button`).first();
+    await choice.press('Space');
+    assert.ok(await choice.evaluate(el => el.matches(':focus-visible')));
+  }
+});
 
 for (const mode of ['carving', 'particle']) {
   test(`${mode}: setup and running controls share the palette and preserve pause/resume`, async t => {

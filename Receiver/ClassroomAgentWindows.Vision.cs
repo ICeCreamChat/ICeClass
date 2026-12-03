@@ -15,13 +15,21 @@ internal sealed partial class ClassroomAgentWindows
     private VisualFocus? _visualFocus;
     private static readonly HashSet<string> VisualActions = new(StringComparer.Ordinal)
         { "click_window", "drag_window", "scroll_window", "type_window_text", "press_window_key" };
+    internal static bool IsVisualInput(string action) => VisualActions.Contains(action);
     private const int MaximumImageBytes = 512 * 1024;
+
+    internal JsonObject DescribeCaptureTarget(JsonElement args, IReadOnlyList<AgentApplication> apps)
+    {
+        var id = ClassroomAgentService.Text(args, "targetId", 100);
+        var target = id.StartsWith(MathTargetPrefix, StringComparison.Ordinal) ? ValidateMathTarget(id, apps) : ValidateTarget(id, apps);
+        VisualAllowed(target);
+        var app = apps.First(a => a.MatchesPath(target.Path));
+        return new() { ["label"] = string.IsNullOrWhiteSpace(target.Title) ? app.Name + " · 弹出窗口" : app.Name + " · " + target.Title };
+    }
 
     private static void VisualAllowed(Target target)
     {
-        var name = Path.GetFileNameWithoutExtension(target.Path).ToLowerInvariant();
-        if (name is "cmd" or "powershell" or "pwsh" or "windowsterminal" or "conhost" or "credentialuibroker"
-            or "logonui" or "lockapp" or "securityhealthsystray" or "msmpeng" or "bitwarden" or "1password" or "keepass")
+        if (ClassroomAgentPolicy.RestrictedApplication(Path.GetFileNameWithoutExtension(target.Path)))
             throw new InvalidOperationException("此窗口不支持班班视觉操作。");
         if (IsIconic(target.Handle) || !IsWindowVisible(target.Handle) || !IsWindowEnabled(target.Handle))
             throw new InvalidOperationException("窗口已最小化、不可见或被弹窗阻止，请重新查看并选择当前窗口。");
@@ -67,7 +75,7 @@ internal sealed partial class ClassroomAgentWindows
         if (encoded.Length > MaximumImageBytes) throw new InvalidOperationException("窗口画面过于复杂，请缩小目标窗口后再试。");
         var latest = ReadTarget(target.Handle);
         var finalBounds = WindowBounds(latest);
-        if (latest.Title != target.Title || finalBounds.right - finalBounds.left != nativeWidth || finalBounds.bottom - finalBounds.top != nativeHeight)
+        if (WindowIdentity(latest) != id || latest.Path != target.Path || finalBounds.right - finalBounds.left != nativeWidth || finalBounds.bottom - finalBounds.top != nativeHeight)
             throw new InvalidOperationException("截图时窗口已变化，请重新查看窗口。");
         var frameId = Guid.NewGuid().ToString("N");
         lock (_gate)
@@ -99,7 +107,7 @@ internal sealed partial class ClassroomAgentWindows
         return result;
     }
 
-    private static byte[] ReadWindowPixels(Target target, int width, int height, CancellationToken token)
+    private static byte[] ReadWindowPixels(Target target, int width, int height, CancellationToken token, Action? beforeRead = null)
     {
         nint dc = 0, bitmap = 0, previous = 0;
         try
@@ -110,6 +118,7 @@ internal sealed partial class ClassroomAgentWindows
             bitmap = CreateDIBSection(dc, ref info, 0, out var bits, 0, 0);
             if (bitmap == 0 || bits == 0) throw new InvalidOperationException("无法创建窗口截图缓冲区。");
             previous = SelectObject(dc, bitmap);
+            beforeRead?.Invoke();
             token.ThrowIfCancellationRequested();
             if (!PrintWindow(target.Handle, dc, 2)) throw new InvalidOperationException("应用未提供窗口截图，请重新查看窗口。");
             token.ThrowIfCancellationRequested();

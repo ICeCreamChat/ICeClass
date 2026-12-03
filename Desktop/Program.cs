@@ -1,5 +1,6 @@
 using Avalonia;
 using System.IO.Pipes;
+using ICeClass.Diagnostics;
 using ICeClass.Updates;
 
 namespace ICeClass.Desktop;
@@ -12,6 +13,7 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        ProcessFailures.Register(DesktopLog.WriteLocal);
         Options = LaunchOptions.Parse(args);
         _instance = new Mutex(true, @"Local\" + InstanceName, out var first);
         if (!first)
@@ -24,7 +26,7 @@ internal static class Program
         {
             try
             {
-                if (!UpdateInstaller.IsUpdateLaunch && UpdateInstaller.TryLaunchPending(AppContext.BaseDirectory,
+                if (!DesktopUpdates.IsConfirmationLaunch && UpdateInstaller.TryLaunchPending(AppContext.BaseDirectory,
                     "ICeClass.Desktop.exe", Options.RestartArguments(), DesktopUpdates.CurrentVersion)) return;
             }
             catch (Exception error) { DesktopLog.Write(error); }

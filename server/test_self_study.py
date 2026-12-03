@@ -4,14 +4,15 @@ import base64
 import copy
 import json
 import unittest
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
-from aiohttp import web
 
 import app as service
 from reading import SHANGHAI
 from test_app import ServerTestCase
-from self_study import DEFAULT, FEATURE_KEY, SelfStudyFeature, validate_config
+from self_study import DEFAULT, FEATURE_KEY, validate_config
 from self_study_ai import messages_for, parse_result, MAX_INPUT_BYTES, RESERVATION
 from island import defaults as island_defaults
 
@@ -112,14 +113,12 @@ class SelfStudyApiTests(ServerTestCase):
         usage = self.f.usage(self.cid)
         for key in ('confirmations', 'last_confirmation_at', 'expires_at'):
             self.f.db.run('ALTER TABLE self_study_events DROP COLUMN ' + key)
-        migration_app = web.Application()
-        migration_app[service.STORE_KEY] = self.f.db
-        for _ in range(2):
-            migrated = SelfStudyFeature(migration_app, service, self.f.connections)
-            self.assertEqual(migrated.settings(self.cid), (self.cfg, self.revision))
-            self.assertEqual(migrated.usage(self.cid), usage)
-            self.assertEqual(migrated.db.one('SELECT id,started_at,status,revision FROM self_study_events WHERE id=?', (warning['eventId'],)), before)
-            event = migrated.db.one('SELECT confirmations,last_confirmation_at,expires_at FROM self_study_events WHERE id=?', (warning['eventId'],))
+        self.f.db.run('PRAGMA user_version=1')
+        with closing(service.Store(Path(self.temp.name) / 'test.db')) as db:
+            self.assertEqual(self.f.settings(self.cid), (self.cfg, self.revision))
+            self.assertEqual(self.f.usage(self.cid), usage)
+            self.assertEqual(db.one('SELECT id,started_at,status,revision FROM self_study_events WHERE id=?', (warning['eventId'],)), before)
+            event = db.one('SELECT confirmations,last_confirmation_at,expires_at FROM self_study_events WHERE id=?', (warning['eventId'],))
             self.assertEqual(event, {'confirmations': 0, 'last_confirmation_at': None, 'expires_at': None})
 
     async def test_observation_span_respects_saved_rule_before_calling_ai(self):

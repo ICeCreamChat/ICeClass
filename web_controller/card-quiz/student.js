@@ -527,7 +527,7 @@
       script('vendor/cv.js').then(() => script('vendor/aruco.js')).then(() => script('cards.js?v=2')),
       script('vendor/qrcodegen.js').then(() => script('qr-code.js'))
     ]);
-    await script('print-card.js?v=7');
+    await script('print-card.js?v=10');
   }
   $('student-card-form').onsubmit = async event => {
     event.preventDefault();

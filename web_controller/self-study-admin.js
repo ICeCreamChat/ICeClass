@@ -3,7 +3,7 @@
   const root = document.getElementById('selfStudyRoot');
   if (!root) return;
   const app = () => window.ICeClass;
-  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const esc = window.ICeClassEscapeHtml;
   const clone = v => JSON.parse(JSON.stringify(v));
   const format = (at, options = {}) => at ? new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai',hourCycle:'h23',
     month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',...options}).format(new Date(at)) : '尚无记录';

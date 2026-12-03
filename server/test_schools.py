@@ -302,6 +302,7 @@ class SchoolPlatformTest(ServerTestCase):
             connection.execute('UPDATE classes SET name=? WHERE id=?', ('高一(1)班', old_class))
             connection.execute('INSERT INTO school_enrollment VALUES(1,?,?,?)',
                                (service.sha256('MAS22'), service.now_ms()+60000, service.now_ms()))
+            connection.execute('PRAGMA user_version=0')
             connection.commit()
         finally:
             connection.close()

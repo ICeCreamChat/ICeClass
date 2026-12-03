@@ -27,8 +27,6 @@ async function editReading(page) {
   await page.locator('#readingThreshold').fill('42');
 }
 async function logout(page) {
-  await page.locator('#headerAccount').focus();
-  await page.waitForTimeout(100);
   await page.locator('#headerAccount').press('ArrowDown');
   await page.locator('#logoutButton').click();
 }
@@ -84,11 +82,11 @@ test('A stalled auxiliary startup request cannot hold account information or bac
   const {page} = await setup(t,{handle:async ({url}) => {
     if(url.pathname === '/api/devices') { await gate; return {json:{devices:[]}}; }
   }});
-  await page.waitForTimeout(150);
-  const state = await page.evaluate(() => ({account:document.getElementById('settingsAccount').textContent,
-    timers:[ICeClass.state.presenceTimer,ICeClass.state.quietTimer,ICeClass.state.classroomVoiceTimer].map(Boolean)}));
-  assert.match(state.account,/测试教师/);
-  assert.deepEqual(state.timers,[true,true,true]);
+  await page.waitForFunction(() => {
+    const {presenceTimer,quietTimer,classroomVoiceTimer} = ICeClass.state;
+    return document.getElementById('settingsAccount').textContent.includes('测试教师') &&
+      Boolean(presenceTimer && quietTimer && classroomVoiceTimer);
+  }, null, {timeout:4000});
 });
 
 test('A stalled read times out with feedback and a later explicit retry can succeed',async t => {
@@ -102,12 +100,13 @@ test('A stalled read times out with feedback and a later explicit retry can succ
     }
   }});
   await page.clock.install();
-  await page.evaluate(() => { window.readResult=null; void ICeClass.api('/api/audit-stalled-read').then(
-    data => {window.readResult=data;},error => {window.readResult={error:error.message};}); });
-  await page.waitForTimeout(50);
+  const requested = page.waitForRequest(request => new URL(request.url()).pathname === '/api/audit-stalled-read');
+  await page.evaluate(() => {
+    window.readResult = ICeClass.api('/api/audit-stalled-read').catch(error => ({error:error.message}));
+  });
+  await requested;
   await page.clock.fastForward(16000);
-  await page.waitForTimeout(50);
-  assert.match((await page.evaluate(() => window.readResult))?.error || '',/超时/);
+  assert.match((await page.evaluate(() => window.readResult)).error || '',/超时/);
   release();
   assert.deepEqual(await page.evaluate(() => ICeClass.api('/api/audit-stalled-read')),{ok:true});
 });
@@ -126,6 +125,137 @@ test('A caller can still cancel a read without it becoming a timeout error',asyn
     try {await request;return 'unexpected-success';}catch(error){return error.name;}
   });
   assert.equal(result,'AbortError');
+});
+
+test('A stalled notice write releases the confirmation and preserves the draft', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const {page,requests} = await setup(t, {handle: async ({url,request}) => {
+    if (url.pathname === '/api/shouts' && request.method() === 'POST') {
+      await gate;
+      return {json:{id:'fixture-notice',status:'sent'}};
+    }
+  }});
+  await page.clock.install();
+  await navigate(page, 'console');
+  await page.locator('#targetClass').selectOption('c2');
+  const draft = '请带练习册。';
+  await page.locator('#shoutText').fill(draft);
+  await page.locator('#sendButton').press('Enter');
+  await page.locator('#confirmDialog[open]').waitFor();
+  const send = page.locator('#confirmSend');
+  const posted = page.waitForRequest(request => new URL(request.url()).pathname === '/api/shouts');
+  await send.press('Enter');
+  await posted;
+  assert.equal(await send.isDisabled(), true);
+  await page.clock.fastForward(31000);
+  await page.locator('#confirmSendError').filter({hasText:'未能确认发送结果，请先查看通知记录。'}).waitFor();
+  assert.equal(await send.isEnabled(), true);
+  assert.equal(await page.locator('#shoutText').inputValue(), draft);
+  assert.equal(requests.filter(request => request.path === '/api/shouts').length, 1);
+  await page.locator('#cancelNoticeSend').press('Enter');
+  await page.locator('#confirmDialog').waitFor({state:'hidden'});
+});
+
+test('Uploads and operation receipts remain available after the ordinary write deadline', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const {page} = await setup(t, {handle: async ({url}) => {
+    if (url.pathname === '/api/audit-upload') { await gate; return {json:{id:'fixture-upload'}}; }
+    if (url.pathname === '/api/banban/operations/fixture-operation/confirm') {
+      await gate;
+      return {json:{id:'fixture-operation',status:'running'}};
+    }
+    if (url.pathname === '/api/audit-cancel-write') { await gate; return {json:{ok:true}}; }
+  }});
+  await page.clock.install();
+  const paths = ['/api/audit-upload', '/api/banban/operations/fixture-operation/confirm', '/api/audit-cancel-write'];
+  const started = paths.map(path => page.waitForRequest(request => new URL(request.url()).pathname === path));
+  await page.evaluate(([upload, operation, cancelled]) => {
+    const form = new FormData();
+    form.append('file', new Blob(['test file']), 'fixture.txt');
+    window.writeResults = [];
+    window.pendingWrites = Promise.all([
+      ICeClass.api(upload, {method:'POST',body:form}),
+      ICeClass.api(operation, {method:'POST',body:JSON.stringify({confirmed:true})})
+    ].map(request => request.then(data => { writeResults.push(data); return data; }, error => {
+      writeResults.push(error.name);
+      return error.name;
+    })));
+    const controller = new AbortController(), reason = new DOMException('fixture cancellation', 'AbortError');
+    window.cancelWrite = () => controller.abort(reason);
+    window.cancelledWrite = ICeClass.api(cancelled, {method:'POST',signal:controller.signal})
+      .then(() => false, error => error === reason);
+  }, paths);
+  await Promise.all(started);
+  assert.equal(await page.evaluate(() => { cancelWrite(); return cancelledWrite; }), true);
+  await page.clock.fastForward(31000);
+  assert.deepEqual(await page.evaluate(() => writeResults), []);
+  release();
+  assert.deepEqual(await page.evaluate(() => pendingWrites), [
+    {id:'fixture-upload'}, {id:'fixture-operation',status:'running'}
+  ]);
+});
+
+test('Reading and device polls preserve focused rows and scroll across heartbeats and visible updates', async t => {
+  let seconds = 60, volume = 30, heartbeat = 0;
+  const {page} = await setup(t, {width:390,prepareContext:context => context.clock.install(),handle:({url}) => {
+    if (url.pathname === '/api/reading/report') {
+      const rows = Array.from({length:12}, (_, i) => ({
+        classId:'room-' + i, className:`高一测试${i + 1}班`, grade:'高一', rank:i + 1,
+        sessions:1, days:1, activeSeconds:120, effectiveSeconds:i ? 30 : seconds, ratio:i ? 25 : seconds / 1.2,
+        modes:['classic'], completed:{carrots:1}, sync:{state:'current',lastSyncedAt:++heartbeat}
+      }));
+      return {json:{start:url.searchParams.get('start'),end:url.searchParams.get('end'),grades:['高一'],rows,daily:[]}};
+    }
+    if (url.pathname === '/api/classroom-controls') return {json:{devices:[{
+      id:'fixture-device',class_id:'c1',class_name:'高一（1）班',name:'测试设备',computer_name:'测试电脑',
+      device_code:'FIXTURE',enabled:1,online:true,capabilities:['volume'],desired_volume:30,actual_volume:volume,
+      command_id:'volume',desired_command:'volume',last_seen_at:++heartbeat
+    }]}};
+  }});
+  const poll = async (path, period) => {
+    const requested = page.waitForResponse(response => new URL(response.url()).pathname === path);
+    await page.clock.fastForward(period);
+    await (await requested).finished();
+  };
+  const remember = async (container, row) => page.evaluate(([container, row]) => {
+    const region = document.querySelector(container), button = region.querySelector(row);
+    button.focus({preventScroll:true});
+    region.scrollLeft = 100;
+    return region.scrollLeft;
+  }, [container, row]);
+  const state = (container, row) => page.evaluate(([container, row]) => {
+    const region = document.querySelector(container);
+    return {scroll:region.scrollLeft,focused:region.querySelector(row) === document.activeElement};
+  }, [container, row]);
+  const ranking = '#rankingScroll', classButton = 'button[data-class-id="room-0"]', rankingPath = '/api/reading/report';
+  const chartScroll = await remember(ranking, classButton);
+  assert.ok(chartScroll > 0);
+  const originalRank = await page.locator(ranking + ' ' + classButton).elementHandle();
+  await poll(rankingPath, 15000);
+  await page.locator('#readingRanking[aria-busy=false]').waitFor();
+  assert.equal(await originalRank.evaluate(node => node.isConnected), true);
+  seconds = 72;
+  await poll(rankingPath, 15000);
+  await page.locator(ranking + ' ' + classButton).filter({hasText:'1分12秒'}).waitFor();
+  assert.deepEqual(await state(ranking, classButton), {scroll:chartScroll,focused:true});
+
+  await navigate(page, 'controls');
+  const controls = '#controlDeviceScroll', deviceButton = 'button[data-device-id="fixture-device"]';
+  await page.locator(controls + ' ' + deviceButton).waitFor();
+  const controlsScroll = await remember(controls, deviceButton);
+  assert.ok(controlsScroll > 0);
+  const originalDevice = await page.locator(controls + ' ' + deviceButton).elementHandle();
+  const controlsPath = '/api/classroom-controls';
+  await poll(controlsPath, 5000);
+  assert.equal(await originalDevice.evaluate(node => node.isConnected), true);
+  volume = 41;
+  await poll(controlsPath, 5000);
+  await page.locator(controls).getByText('41%', {exact:true}).waitFor();
+  assert.deepEqual(await state(controls, deviceButton), {scroll:controlsScroll,focused:true});
 });
 
 for(const width of [1280,390]) test(`Unsaved reading rules protect keyboard navigation and restore the saved draft at ${width}px`,async t => {
@@ -363,21 +493,18 @@ test('The default mascot settles at rest and wakes for an interaction without a 
     reviewRig.update({state:'idle',mood:'neutral',gesture:'',reduced:false,paused:false});
   });
   await page.waitForFunction(() => reviewRig.status().ready);
-  await page.waitForTimeout(1200);
+  await page.waitForFunction(() => !reviewRig.status().animating);
   const before=await page.evaluate(() => reviewRig.status());
-  await page.waitForTimeout(400);
+  await page.clock.install();
+  await page.clock.runFor(400);
   const idle=await page.evaluate(() => reviewRig.status());
   assert.equal(idle.animating,false);
   assert.equal(idle.frames,before.frames,'Idle must retain the painted pose without continuous redraws');
   await page.evaluate(() => reviewRig.update({state:'thinking',pose:'think',mood:'thinking'}));
-  await page.waitForTimeout(450);
-  const active=await page.evaluate(() => reviewRig.status());
-  assert.ok(active.frames > idle.frames + 5,'A real interaction continues to animate');
+  await page.waitForFunction(frames => reviewRig.status().frames > frames + 5, idle.frames, {timeout:2500});
   await page.evaluate(() => reviewRig.update({state:'idle',pose:'',mood:'neutral'}));
-  await page.waitForTimeout(1200);
-  assert.equal(await page.evaluate(() => reviewRig.status().animating),false);
+  await page.waitForFunction(() => !reviewRig.status().animating);
   await page.evaluate(() => reviewRig.look(.6,-.2));
-  await page.waitForTimeout(150);
-  assert.ok(await page.evaluate(() => reviewRig.status().pose.gazeX > .1));
+  await page.waitForFunction(() => reviewRig.status().pose.gazeX > .1);
   await page.evaluate(() => reviewRig.dispose());
 });

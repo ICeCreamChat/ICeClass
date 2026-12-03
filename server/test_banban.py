@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
 import app as service
-from banban import Banban
+from banban import Banban, migrate_schema_v2
 from reading import SHANGHAI
 from test_app import ServerTestCase
 
@@ -214,8 +215,8 @@ class BanbanTest(ServerTestCase):
     async def test_voice_totals_survive_expiry_restart_and_clear_with_admin_records(self):
         await self.seed()
         self.db.run('DELETE FROM classroom_voice_messages')  # Same metadata removal as audio expiry.
-        Banban(self.app, service)
-        totals = self.db.one('SELECT * FROM classroom_voice_totals WHERE class_id=?', (self.cid,))
+        with closing(service.Store(Path(self.temp.name) / 'test.db')) as restarted:
+            totals = restarted.one('SELECT * FROM classroom_voice_totals WHERE class_id=?', (self.cid,))
         self.assertEqual((totals['messages'], totals['duration_ms']), (1, 3000))
         near_midnight = int(datetime(2026, 10, 17, 0, 1, tzinfo=SHANGHAI).timestamp() * 1000)
         self.voice('next-day', self.cid, near_midnight, 6000)
@@ -235,10 +236,27 @@ class BanbanTest(ServerTestCase):
         await self.seed()
         self.db.run('DROP TRIGGER banban_voice_count')
         self.db.run('DROP TABLE classroom_voice_totals')
-        Banban(self.app, service)
-        first = self.db.one('SELECT * FROM classroom_voice_totals WHERE class_id=?', (self.cid,))
+        self.db.run('DROP TABLE banban_meta')
+        self.db.run('PRAGMA user_version=1')
+        database = Path(self.temp.name) / 'test.db'
+
+        def fail_after_tracking_starts(db, now):
+            migrate_schema_v2(db, now)
+            raise RuntimeError('fixture voice totals migration failure')
+
+        with patch('banban.migrate_schema_v2', side_effect=fail_after_tracking_starts):
+            with self.assertRaisesRegex(RuntimeError, 'fixture voice totals migration failure'), closing(service.Store(database)):
+                pass
+        self.assertEqual(self.db.db.execute('PRAGMA user_version').fetchone()[0], 1)
+        self.assertEqual(self.db.all("""SELECT name FROM sqlite_master
+            WHERE name IN ('classroom_voice_totals', 'banban_voice_count', 'banban_meta')"""), [])
+
+        with closing(service.Store(database)) as db:
+            first = db.one('SELECT * FROM classroom_voice_totals WHERE class_id=?', (self.cid,))
         self.assertEqual((first['messages'], first['duration_ms']), (1, 3000))
-        Banban(self.app, service)
+        tracking = self.db.one('SELECT tracking_started_at FROM banban_meta WHERE id=1')
+        with patch.object(service, 'now_ms', return_value=tracking['tracking_started_at'] + 1), closing(service.Store(database)) as restarted:
+            self.assertEqual(restarted.one('SELECT tracking_started_at FROM banban_meta WHERE id=1'), tracking)
         self.voice('second', self.cid, self.timestamp + 1000, 4000)
         second = self.db.one('SELECT * FROM classroom_voice_totals WHERE class_id=?', (self.cid,))
         self.assertEqual((second['messages'], second['duration_ms']), (2, 7000))
@@ -270,11 +288,13 @@ class BanbanTest(ServerTestCase):
             response, _ = await first
             self.assertEqual(response.status, 200)
         with patch.object(Banban, 'complete', new_callable=AsyncMock, side_effect=asyncio.TimeoutError):
-            response, _ = await self.json_request('POST', '/api/banban/chat', {'message': '超时'}, csrf=True)
+            response, failed = await self.json_request('POST', '/api/banban/chat', {'message': '超时'}, csrf=True)
             self.assertEqual(response.status, 504)
+            self.assertEqual(failed['quota']['used'], 1)
         with patch.object(Banban, 'complete', new_callable=AsyncMock, return_value='重新成功'):
-            response, _ = await self.json_request('POST', '/api/banban/chat', {'message': '重试'}, csrf=True)
+            response, retry = await self.json_request('POST', '/api/banban/chat', {'message': '重试'}, csrf=True)
             self.assertEqual(response.status, 200)
+            self.assertEqual(retry['quota']['used'], 2)
 
     async def test_provider_adapter_handles_split_network_chunks_and_sanitizes_failures(self):
         response = SimpleNamespace(status=200, content_length=None)

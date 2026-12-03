@@ -25,7 +25,6 @@ internal static class Program
                 client.Send("state", new { message = "正在打开展台…" }).GetAwaiter().GetResult();
             }
             lease = DataDirectoryLease.Acquire(data);
-            Directory.CreateDirectory(data);
             server = Task.Run(() => BoothServer.Start(data)).GetAwaiter().GetResult();
             if (client?.Disconnected.IsCancellationRequested == true) return;
             Application.Run(new WorkbenchForm(server, client));

@@ -12,7 +12,8 @@ from aiohttp import web
 
 from card_quiz_models import QuizError, array, fail, identifier, integer, new_id, revision, unique
 from homework import SHANGHAI, school_year_start, today
-from schools import DEFAULT_SCHOOL, normalize_school_code, token_school
+from login_security import DUMMY_PASSWORD_HASH, LoginThrottle, PasswordWorkersBusy
+from schools import DEFAULT_SCHOOL, PLATFORM_KEY, normalize_school_code, token_school
 from student_report_demo import PAGE as DEMO_PAGE, TOKEN_PREFIX as DEMO_TOKEN_PREFIX, StudentReportDemo
 from student_lesson_analysis import StudentLessonAnalysis
 from student_reports import StudentReports
@@ -53,17 +54,19 @@ def password_value(value):
     return value
 
 
+def migrate_schema_v2(db):
+    db.run_schema_script(SCHEMA)
+    if 'holder_card_number' not in {col['name'] for col in db.all('PRAGMA table_info(student_accounts)')}:
+        db.run('ALTER TABLE student_accounts ADD COLUMN holder_card_number INTEGER CHECK(holder_card_number BETWEEN 1 AND 157)')
+    db.run('''CREATE UNIQUE INDEX IF NOT EXISTS idx_student_holder_cards
+        ON student_accounts(class_id,holder_card_number) WHERE holder_card_number IS NOT NULL''')
+
+
 class StudentAccounts(StudentReports):
     def __init__(self, app, service, quiz):
         self.service, self.quiz, self.db = service, quiz, app[service.STORE_KEY]
-        self.db.db.executescript(SCHEMA)
         self.demo = StudentReportDemo(self, COOKIE)
         with self.db.transaction():
-            if 'holder_card_number' not in {col['name'] for col in self.db.all('PRAGMA table_info(student_accounts)')}:
-                self.db.run('ALTER TABLE student_accounts ADD COLUMN holder_card_number INTEGER CHECK(holder_card_number BETWEEN 1 AND 157)')
-            self.db.run('''CREATE UNIQUE INDEX IF NOT EXISTS idx_student_holder_cards
-                ON student_accounts(class_id,holder_card_number) WHERE holder_card_number IS NOT NULL''')
-            self.db.run('DROP TABLE IF EXISTS student_card_login_aliases')
             for row in self.db.all(f'''SELECT DISTINCT class_id FROM student_accounts
                     WHERE {PENDING_NUMBER_CARDS} ORDER BY class_id'''):
                 cid = row['class_id']
@@ -420,40 +423,31 @@ class StudentAccounts(StudentReports):
                 'numberCard': bool(number),
                 'cardNumber': self.quiz.cards(cid)[1]['bindings'].get(sid) if active else number}
 
-    def failure_context(self, request, username):
-        source = request.headers.get('X-Real-IP') or request.remote or 'unknown'
-        key = self.service.sha256(f'student:{source.lower()}\n{username}')
-        timestamp = self.service.now_ms()
-        failure = self.db.one('SELECT * FROM login_failures WHERE key=?', (key,))
-        if failure and failure['blocked_until'] and failure['blocked_until'] > timestamp:
-            fail('密码输入错误次数过多，请稍后重试。', 429)
-        return key, timestamp, failure
-
-    def wrong_password(self, key, timestamp, failure):
-        # Password verification yields to a worker; parallel attempts may have updated this row.
-        timestamp = self.service.now_ms()
-        failure = self.db.one('SELECT * FROM login_failures WHERE key=?', (key,))
-        same_window = failure and timestamp - failure['window_started_at'] < self.service.LOGIN_FAILURE_WINDOW_MS
-        failures = failure['failures'] + 1 if same_window else 1
-        started = failure['window_started_at'] if same_window else timestamp
-        blocked = timestamp + self.service.LOGIN_BLOCK_MS if failures >= self.service.LOGIN_FAILURE_LIMIT else None
-        self.db.run('''INSERT INTO login_failures(key,failures,window_started_at,blocked_until) VALUES(?,?,?,?)
-            ON CONFLICT(key) DO UPDATE SET failures=excluded.failures,window_started_at=excluded.window_started_at,
-            blocked_until=excluded.blocked_until''', (key, failures, started, blocked))
-        fail('密码输入错误次数过多，请稍后重试。' if blocked else '学生编号或密码错误。',
-             429 if blocked else 401, 'rate_limited' if blocked else 'invalid_credentials')
-
     async def check_password(self, request, account, password, username, *, demo_hash=None):
-        context = self.failure_context(request, username)
-        if not account or not isinstance(password, str) or not re.fullmatch(r'[0-9]{6}', password):
-            self.wrong_password(*context)
-        demo = False
-        if not await asyncio.to_thread(self.service.verify_password, password, account['password_hash']):
-            if not demo_hash or not await asyncio.to_thread(self.service.verify_password, password, demo_hash):
-                self.wrong_password(*context)
-            demo = True
-        self.failure_context(request, username)
-        self.db.run('DELETE FROM login_failures WHERE key=?', (context[0],))
+        throttle = LoginThrottle(self.db, request, username, self.service.sha256, student=True)
+        if throttle.blocked_until(self.service.now_ms()):
+            fail('密码输入错误次数过多，请稍后重试。', 429)
+        valid, demo = False, False
+        if isinstance(password, str) and re.fullmatch(r'[0-9]{6}', password):
+            def verify():
+                primary = self.service.verify_password(password, account['password_hash'] if account else DUMMY_PASSWORD_HASH)
+                secondary = not primary and self.service.verify_password(password, demo_hash or DUMMY_PASSWORD_HASH)
+                return bool(account and primary), bool(demo_hash and secondary)
+
+            try:
+                valid, demo = await request.app[PLATFORM_KEY].password_workers.run(verify)
+            except PasswordWorkersBusy:
+                fail('当前登录请求较多，请稍后重试。', 429)
+        timestamp = self.service.now_ms()
+        if not (valid or demo):
+            _, blocked = throttle.reject(timestamp)
+            if blocked:
+                fail('密码输入错误次数过多，请稍后重试。', 429)
+            fail('学生编号或密码错误。', 401, 'invalid_credentials')
+        with self.db.transaction():
+            if throttle.blocked_until(timestamp):
+                fail('密码输入错误次数过多，请稍后重试。', 429)
+            throttle.clear()
         return demo
 
     @teacher_manual(STUDENT_REASON)

@@ -13,7 +13,7 @@
     window.addEventListener('pagehide', () => $('cards').replaceChildren());
     return;
   }
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const esc = window.ICeClassEscapeHtml;
   let roster, selected = [], csrf = '', busy = false, prepared = false, lifecycle = 0;
   const classId = params.get('classId');
   let school = params.get('school')?.trim().toLowerCase() || '';

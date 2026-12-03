@@ -2,7 +2,7 @@
   'use strict';
   const ui = window.ICeClassUI, draftLabel = '班班次数';
   const $ = id => document.getElementById(id);
-  const escape = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+  const escape = value => window.ICeClassEscapeHtml(String(value));
   const icon = name => `<svg class="icon" aria-hidden="true"><use href="#settings-i-${name}"/></svg>`;
   const clone = value => ({defaults:{...value.defaults}, overrides:{...value.overrides}});
   const feedback = (id, message, type = '') => {

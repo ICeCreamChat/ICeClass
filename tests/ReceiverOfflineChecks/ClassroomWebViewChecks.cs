@@ -23,13 +23,13 @@ internal static class ClassroomWebViewChecks
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var origin = new Uri(endpoint);
         var planUrl = $"api/receiver/update/plan?deviceId={Uri.EscapeDataString(binding.DeviceId)}&currentVersion={previousVersion}";
-        var plan = await IncrementalUpdates.FetchPlanAsync(origin, planUrl, previousVersion, client, binding.DeviceToken, timeout.Token)
+        var plan = await IncrementalUpdates.FetchPlanAsync(origin, planUrl, "ICeClass.exe", previousVersion, client, binding.DeviceToken, timeout.Token)
             ?? throw new InvalidOperationException("The packaged server did not offer the update.");
         var target = plan.Files.Single(file => file.Path == "ICeClass.exe");
         var runtime = plan.Files.Single(file => file.Path == ClassroomWebViewPackage.UpdatePath);
         var before = await IncrementalUpdates.HashAsync(program, timeout.Token);
         var prepared = await IncrementalUpdates.PrepareAsync(origin, plan, installation, "ICeClass.exe",
-            client, binding.DeviceToken, null, null, timeout.Token);
+            previousVersion, client, binding.DeviceToken, null, null, timeout.Token);
         if (target.Sha256 == before || await IncrementalUpdates.HashAsync(program, timeout.Token) != before ||
             !prepared.Files.Any(file => file.Path == runtime.Path))
             throw new InvalidOperationException("Downloading the update changed the old installation or omitted WebView2.");

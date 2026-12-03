@@ -21,7 +21,7 @@ from banban_connections import completion_url, provider_options, required_tool_c
 from banban_operations import Operations, operation_tools, COMPUTER_READS, CLIENT_KEY, teacher_client
 from banban_speech import SpokenAnswer, VOICE_RULES, social_reply, quick_computer_action, quick_computer_reply
 from banban_vision import image_message
-from banban_quota import CHARGED_KEY, QuotaExceeded
+from banban_quota import CHARGED_KEY, QUOTA_WORK_SAVED, QuotaExceeded
 
 TOPICS = {'reading': '晨读记录', 'notifications': '通知回执', 'voice': '教室来音', **TITLES}
 # RequestKey was added after aiohttp 3.13; retain the project's supported floor.
@@ -936,6 +936,7 @@ class BanbanAgent:
         if usage['calls']:
             assistant['usage'] = usage
         timestamp = self.history.append(user, memory['id'], access, scope, [{'role': 'user', 'content': message}, assistant])
+        request[QUOTA_WORK_SAVED] = True
         if speech is not None:
             for sentence in speech.feed('' if mode == 'deepseek' else answer, final=True):
                 await emit(sentence)
@@ -985,9 +986,10 @@ class BanbanAgent:
         try:
             memory = self.history.context(user, cid)
             snapshot = self.f.snapshot(self.f.question_scope(scope or memory['scope'], message, user), user)
-            self.f.quotas.consume(request, user)
-            if memory['id'] is None:
-                memory = self.history.create(user)
+            with self.f.quotas.admission(request, user):
+                new_conversation = self.history.create_in_transaction(user) if memory['id'] is None else None
+            if new_conversation:
+                memory = self.history.load(user, new_conversation)
         except QuotaExceeded as error:
             return error.response(self.s)
         except ValueError as error:
@@ -998,10 +1000,12 @@ class BanbanAgent:
         response = web.StreamResponse(headers={**self.s.SECURITY_HEADERS, 'Content-Type': 'application/x-ndjson; charset=utf-8',
                                               'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
         job = None
+
+        async def emit(event):
+            await response.write((json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8'))
+
         try:
             await response.prepare(request)
-            async def emit(event):
-                await response.write((json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8'))
             job = asyncio.create_task(self.run(request, user, message.strip(), snapshot, memory, self.f.config(user), emit, page))
             self.jobs[self.f.runtime_key(user)] = job
             self.job_devices[job] = {(voice['deviceId'], voice['classId'])} if voice and voice.get('deviceId') else set()
@@ -1025,12 +1029,16 @@ class BanbanAgent:
                 await emit({'type': 'done', 'conversationId': memory['id'], 'message': {
                     'role': 'assistant', 'content': '本轮任务已停止；已完成的操作不会撤销。',
                     'mode': 'local', 'cards': [], 'operations': []}})
+        except (ValueError, PermissionError, ClientError, asyncio.TimeoutError) as error:
+            if job and not job.done():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+            message = str(error) if isinstance(error, (ValueError, PermissionError)) else '连接较慢或已中断，可以重试这次问题。'
+            quota = self.f.quotas.refund_request(request, user)
+            with suppress(ConnectionError, RuntimeError):
+                await emit({'type': 'error', 'error': message, 'quota': quota})
         except (ConnectionError, RuntimeError):
             pass
-        except (ValueError, PermissionError, ClientError, asyncio.TimeoutError) as error:
-            message = str(error) if isinstance(error, (ValueError, PermissionError)) else '连接较慢或已中断，可以重试这次问题。'
-            with suppress(ConnectionError, RuntimeError):
-                await response.write((json.dumps({'type': 'error', 'error': message}, ensure_ascii=False) + '\n').encode('utf-8'))
         finally:
             if job and not job.done():
                 job.cancel()
@@ -1088,8 +1096,10 @@ class BanbanAgent:
                 raise ValueError('校正结果为空或过长，请分段重试。')
             result, status = {'text': corrected}, 200
         except (ClientError, asyncio.TimeoutError):
+            self.f.quotas.refund_request(request, user)
             result, status = {'error': '校正连接较慢或已中断，请稍后重试。'}, 504
         except ValueError as error:
+            self.f.quotas.refund_request(request, user)
             result, status = {'error': str(error)}, 502
         finally:
             self.correcting_drafts.discard(key)

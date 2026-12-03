@@ -34,6 +34,7 @@
   <link nonce="__CSP_NONCE__" rel="stylesheet" href="/auth.css?v=10">
   <link nonce="__CSP_NONCE__" rel="stylesheet" href="/assets/control-focus.css?v=2">
   <script nonce="__CSP_NONCE__" defer src="/assets/classroom-glass.js?v=6"></script>
+  <script nonce="__CSP_NONCE__" defer src="/assets/html-escape.js?v=1"></script>
 </head>
 <body class="teacher-liquid teacher-clear-header">
   <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -964,22 +965,17 @@
         if (resetDuration || !state.durationManuallySet) $("displayDuration").value = String(meta.duration);
       }
 
-      async function withReadTimeout(parent, read) {
+      async function withRequestTimeout(parent, request, delay, message) {
         const controller = new AbortController();
         const cancel = () => controller.abort(parent.reason);
         if (parent?.aborted) cancel();
         else parent?.addEventListener("abort", cancel, { once: true });
-        let timedOut = false;
-        const timer = setTimeout(() => {
-          if (!controller.signal.aborted) {
-            timedOut = true;
-            controller.abort();
-          }
-        }, 15000);
+        const timer = setTimeout(() => controller.abort(new DOMException(message, "TimeoutError")), delay);
         try {
-          return await read(controller.signal);
+          controller.signal.throwIfAborted();
+          return await request(controller.signal);
         } catch (error) {
-          if (timedOut) throw new DOMException("读取超时，请检查连接后重试。", "TimeoutError");
+          controller.signal.throwIfAborted();
           throw error;
         } finally {
           clearTimeout(timer);
@@ -987,12 +983,17 @@
         }
       }
 
+      function withReadTimeout(parent, read) {
+        return withRequestTimeout(parent, read, 15000, "读取超时，请检查连接后重试。");
+      }
+
       const readApiData = response => (response.headers.get("Content-Type") || "").includes("application/json") ? response.json() : response.text();
 
       async function api(path, {read = readApiData, ...options} = {}) {
+        const reading = ["GET", "HEAD"].includes((options.method || "GET").toUpperCase());
         const headers = new Headers(options.headers || {});
         if (options.body && !headers.has("Content-Type") && !(options.body instanceof FormData)) headers.set("Content-Type", "application/json");
-        if (state.csrf && (nativeClassroom && path !== "/api/session" || !["GET", "HEAD"].includes(options.method || "GET"))) headers.set("X-CSRF-Token", state.csrf);
+        if (state.csrf && (nativeClassroom && path !== "/api/session" || !reading)) headers.set("X-CSRF-Token", state.csrf);
         if (state.user?.school && path !== "/api/session") headers.set("X-ICeClass-School", state.user.school.code);
         const request = async signal => {
           const response = await fetch(path, { credentials: "same-origin", ...options, headers, signal });
@@ -1022,8 +1023,14 @@
           error.status = response.status;
           throw error;
         };
-        return ["GET", "HEAD"].includes(options.method || "GET")
-          ? withReadTimeout(options.signal, request) : request(options.signal);
+        if (reading) return withReadTimeout(options.signal, request);
+        const endpoint = path.split("?", 1)[0];
+        // The stream reader owns its deadline and must keep its signal after the headers arrive.
+        if (endpoint === "/api/banban/chat/stream") return request(options.signal);
+        const uploading = options.body instanceof FormData || options.body instanceof Blob || endpoint === "/api/card-quiz/images";
+        const longOperation = endpoint === "/api/banban/chat" || /^\/api\/banban\/operations\/[^/]+\/confirm$/.test(endpoint);
+        const delay = uploading ? 180000 : longOperation ? 90000 : 30000;
+        return withRequestTimeout(options.signal, request, delay, "请求超时，结果尚未确认。请先核对当前状态。");
       }
 
       function download(blob, filename) {
@@ -1051,8 +1058,8 @@
         ({script, styles} = window.ICeClassAssets);
         // These modules also handle background notifications, the initial reading view and settings links.
         const scripts = [
-          "/teacher-header.js?v=5", "/self-study-admin.js?v=10",
-          "/reading-calendar.js?v=4", "/reading-ranking.js?v=5", "/reading-admin.js?v=16",
+          "/teacher-header.js?v=5", "/self-study-admin.js?v=12",
+          "/reading-calendar.js?v=4", "/reading-ranking.js?v=6", "/reading-admin.js?v=17",
           "/management.js?v=6", "/account-settings.js?v=5"
         ];
         return Promise.all([styles("workbench"), ...scripts.map(script)]);
@@ -1065,7 +1072,7 @@
         retry.setAttribute("aria-disabled", "true");
         try {
           const scripts = ["/banban-rig.js?v=2", "/banban-motion.js?v=4", "/banban-operations.js?v=13",
-            "/banban-voice.js?v=8", "/banban.js?v=70"];
+            "/banban-voice.js?v=8", "/banban.js?v=71"];
           if (window.ICeClassVoiceHost?.version !== 1 || !window.chrome?.webview) scripts.push("/banban-web-voice.js?v=4");
           await Promise.all([styles("banban"), ...scripts.map(script)]);
           if (!current()) return;
@@ -1081,11 +1088,11 @@
       const viewAssets = {
         teachers: () => script("/users.js?v=20261201.1"),
         settings: () => Promise.all([styles("settings"), script("/client-diagnostics.js?v=3"),
-          script("/acknowledgements.js?v=5"), script("/banban-quota.js?v=5")]),
+          script("/acknowledgements.js?v=5"), script("/banban-quota.js?v=7")]),
         ideas: () => Promise.all([styles("ideas"), script("/ideas-admin.js?v=4")]),
-        homework: () => Promise.all([styles("homework"), script("/homework-admin.js?v=4")]),
+        homework: () => Promise.all([styles("homework"), script("/homework-admin.js?v=6")]),
         "card-quiz": () => Promise.all([styles("card-quiz"), script("/card-quiz/model.js?v=2.5.24"),
-          script("/card-quiz/question-import.js?v=1")]).then(() => script("/card-quiz-admin.js?v=13")),
+          script("/card-quiz/question-import.js?v=2")]).then(() => script("/card-quiz-admin.js?v=15")),
         island: () => styles("island")
       };
 
@@ -2006,7 +2013,7 @@
             $("cancelNoticeSend").focus();
           } else {
             const inDialog = confirming(), feedback = $(inDialog ? "confirmSendError" : "noticeComposeError");
-            feedback.textContent = error instanceof TypeError
+            feedback.textContent = error instanceof TypeError || error.name === "TimeoutError"
               ? "未能确认发送结果，请先查看通知记录。"
               : error.message;
             if (inDialog) feedback.focus();
@@ -2642,7 +2649,7 @@
       document.addEventListener("DOMContentLoaded", start, {once:true});
     })();
   </script>
-  <script nonce="__CSP_NONCE__" src="/ui.js?v=18" defer></script>
+  <script nonce="__CSP_NONCE__" src="/ui.js?v=20" defer></script>
   <script nonce="__CSP_NONCE__" src="/auth-mascot.js?v=6" defer></script>
 </body>
 </html>

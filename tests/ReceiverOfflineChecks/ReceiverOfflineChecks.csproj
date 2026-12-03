@@ -6,6 +6,7 @@
     <ApplicationManifest>../../Receiver/app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../../Receiver/Receiver.csproj" /></ItemGroup>
+  <ItemGroup><Compile Include="../UpdateChecks/UpdateSigningFixture.cs" Link="UpdateSigningFixture.cs" /></ItemGroup>
   <Target Name="UseWebViewCoreOnly" BeforeTargets="ResolveAssemblyReferences">
     <ItemGroup><Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf' Or '%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" /></ItemGroup>
   </Target>

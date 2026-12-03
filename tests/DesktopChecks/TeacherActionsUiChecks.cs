@@ -43,6 +43,11 @@ public sealed class TeacherActionsCheckApp : Application
         const string feedbackId = "1723e30b-e2de-4dd4-818c-2d36a63625db";
         string? feedbackRequest = null;
         var updateAvailable = 0; var downloaded = 0;
+        using var signer = new UpdateSigningFixture();
+        var updatePlan = signer.Sign("teacher", new UpdatePlan { Available = true, Version = "9.9.9", Files = [new UpdateFile
+        {
+            Path = "ICeClass.Desktop.exe", Size = 100, Sha256 = new string('a', 64), DownloadUrl = "/api/desktop/update/payload",
+        }] });
         TaskCompletionSource? holdNextSession = null;
         var directory = Path.Combine(Path.GetTempPath(), "ICeClass-TeacherActions-" + Guid.NewGuid().ToString("N"));
         DesktopWindow? window = null;
@@ -92,8 +97,7 @@ public sealed class TeacherActionsCheckApp : Application
                         ? """{"authenticated":true,"user":{"id":"test-teacher","username":"bridge-check","displayName":"本机桥检查","csrfToken":"test-csrf","role":"superadmin","permissions":{"receiveClassroomVoice":true,"assignableRoles":[]}}}"""
                         : """{"authenticated":false}""")
                         : route == "/api/desktop/update/plan" && Volatile.Read(ref updateAvailable) == 1
-                        ? JsonSerializer.Serialize(new UpdatePlan { Available = true, Version = "9.9.9", Files = [new UpdateFile {
-                            Path = "ICeClass.Desktop.exe", Size = 100, Sha256 = new string('a', 64), DownloadUrl = "/api/desktop/update/payload" }] }, TeacherActions.Json)
+                        ? JsonSerializer.Serialize(updatePlan, TeacherActions.Json)
                         : route switch
                         {
                             "/api/classes" => """{"classes":[{"id":"c1","name":"隔离验收班级","enabled":1}]}""",
@@ -125,7 +129,7 @@ public sealed class TeacherActionsCheckApp : Application
             typeof(App).GetProperty("Settings", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .SetValue(_product, new DesktopSettings { Endpoint = endpoint, CloseToTray = false });
             typeof(App).GetField("_desktop", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_product, ApplicationLifetime);
-            window = new DesktopWindow(_product, endpoint, false);
+            window = new DesktopWindow(_product, endpoint, false, updateTrust: signer.Trust);
             typeof(App).GetField("_window", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_product, window);
             window.Show();
             var browser = (ReadingBrowser)typeof(DesktopWindow).GetField("_browser", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;

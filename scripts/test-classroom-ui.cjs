@@ -373,7 +373,7 @@ async function assertLightweightGlass(page) {
 
 test('Home: lightweight glass keeps dynamic dialogs free of backdrop filters',async t=>{
   const {page}=await open(t,'/homework/classroom/index.html',{native:true});await presentHome(page);
-  await page.waitForTimeout(100);
+  await page.locator('body.classroom-light-material').waitFor({state:'attached'});
   assert.equal(await page.locator('.classroom-filter-definitions filter').count(),0,'Classroom glass allocates no displacement maps');
   const activeFilters=()=>page.locator('.glass-lens,.lg-lens').evaluateAll(nodes=>nodes.filter(e=>{
     const style=getComputedStyle(e);return style.backdropFilter!=='none'||style.filter!=='none';

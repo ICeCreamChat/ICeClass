@@ -4,6 +4,8 @@ import csv
 import io
 import json
 import subprocess
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 import app as service
@@ -671,14 +673,14 @@ class CardQuizReviewTests(CardQuizHttpCase):
         self.assertEqual(await self.sync(body), {'syncedSeq': 1, 'receiptIds': ['empty-class-seal']})
 
     async def test_f4_legacy_rejection_migration_preserves_unknown_device_failure(self):
-        from card_quiz import CardQuiz
         _, state, _, journal, receipt = await self.execution()
         with patch.object(service, 'now_ms', return_value=service.now_ms() + 1000):
             await self.api('POST', '/device/relay', {'sessionId': 'session-1', 'state': state,
                 'receipts': [{'id': 'command-1', 'error': '迁移前的拒绝'}]}, headers=self.dh)
         self.db.run('ALTER TABLE card_quiz_commands DROP COLUMN rejection_origin')
-        CardQuiz(self.app, service)
-        row = self.db.one('SELECT status,error,rejection_origin FROM card_quiz_commands WHERE id=?', ('command-1',))
+        self.db.run('PRAGMA user_version=1')
+        with closing(service.Store(Path(self.temp.name) / 'test.db')) as migrated:
+            row = migrated.one('SELECT status,error,rejection_origin FROM card_quiz_commands WHERE id=?', ('command-1',))
         self.assertEqual((row['status'], row['error'], row['rejection_origin']), ('rejected', '迁移前的拒绝', None))
         await self.sync(self.batch(journal, 7, [receipt]), 409)
 

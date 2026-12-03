@@ -8,8 +8,8 @@ const root = path.resolve(__dirname, '..', 'web_controller', 'reading');
 
 for (const mode of ['classic', 'rocket']) {
   test(`${mode}: statistics polling leaves unsaved target and threshold drafts intact`, () => {
-    const html = fs.readFileSync(path.join(root, 'assets', 'v2.2.4', mode + '.txt'), 'utf8');
-    const monitor = html.match(/window\.ReadingMonitor = \{ getState\(\) \{[\s\S]*?\n  \} \};/);
+    const script = fs.readFileSync(path.join(root, 'assets', 'v2.2.4', mode + '.js'), 'utf8');
+    const monitor = script.match(/window\.ReadingMonitor = \{ getState\(\) \{[\s\S]*?\n  \} \};/);
     assert.ok(monitor, 'the activity exposes its real statistics adapter');
     const elements = Object.fromEntries(['target-num-display', 'vol-line', 'set-threshold-val', 'set-target-val']
       .map(id => [id, { textContent: '', style: {} }]));
@@ -39,10 +39,7 @@ for (const mode of ['classic', 'rocket']) {
   });
 }
 
-const index = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-const pinScript = [...index.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)]
-  .map(match => match[1]).find(script => script.includes('window.createReadingPanelPins ='));
-assert.ok(pinScript);
+const pinScript = fs.readFileSync(path.join(root, 'panel-pins.js'), 'utf8');
 
 function pinHarness(values = {}, storageUnavailable = false) {
   const storage = new Map(Object.entries(values));

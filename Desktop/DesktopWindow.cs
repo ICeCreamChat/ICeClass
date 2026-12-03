@@ -20,6 +20,7 @@ internal sealed partial class DesktopWindow : Window
     private readonly string _endpoint;
     private readonly string _initialAddress;
     private readonly bool _main;
+    private readonly UpdateTrust _updateTrust;
     private readonly ReadingBrowser _browser = new() { HandleEscapeKey = false, HandleFullscreenKey = false, IsVisible = false };
     private readonly CancellationTokenSource _lifetime = new();
     private readonly TextBlock _status = DesktopStyle.Text("正在打开学校平台…", 12, muted: true);
@@ -56,9 +57,10 @@ internal sealed partial class DesktopWindow : Window
     private readonly TeacherActions _teacherActions;
     private bool _teacherDocumentActive, _unifiedHeader, _refreshing;
 
-    internal DesktopWindow(App app, string endpoint, bool main, string? address = null)
+    internal DesktopWindow(App app, string endpoint, bool main, string? address = null, UpdateTrust? updateTrust = null)
     {
         _app = app; _endpoint = endpoint; _main = main; _initialAddress = address ?? endpoint + "/";
+        _updateTrust = updateTrust ?? UpdateTrust.Pinned;
         InitializeClientDiagnostics();
         _teacherActions = new TeacherActions(endpoint, ReadTeacherActionContextAsync,
             new("teacher.settings.open", "打开桌面设置", false, "打开本机设置窗口，由老师自行保存。",
@@ -169,6 +171,7 @@ internal sealed partial class DesktopWindow : Window
     private async Task InitializePage()
     {
         if (_initialized || _disposed) return;
+        var confirmingUpdate = _main && DesktopUpdates.IsConfirmationLaunch;
         ShowLoading();
         try
         {
@@ -179,6 +182,10 @@ internal sealed partial class DesktopWindow : Window
             core.Settings.AreDevToolsEnabled = Program.Options.Review;
             core.Settings.IsPasswordAutosaveEnabled = false; core.Settings.IsGeneralAutofillEnabled = false;
             core.Settings.IsBuiltInErrorPageEnabled = false;
+            var actionsScript = await ReadEmbeddedScriptAsync("ICeClass.Desktop.teacher-actions.js");
+            var diagnosticsScript = await ReadEmbeddedScriptAsync("ICeClass.Desktop.diagnostics.js");
+            if (confirmingUpdate) await VerifyUpdateBridgeAsync(core, actionsScript, _lifetime.Token);
+            if (_disposed) return;
             core.WebMessageReceived += (_, args) =>
             {
                 if (TeacherActions.IsMessage(args.WebMessageAsJson))
@@ -195,18 +202,14 @@ internal sealed partial class DesktopWindow : Window
                 }
             };
             await core.AddScriptToExecuteOnDocumentCreatedAsync(UpdateWorkScript);
-            using (var source = typeof(DesktopWindow).Assembly.GetManifestResourceStream("ICeClass.Desktop.teacher-actions.js")!)
-            using (var script = new StreamReader(source))
-                await core.AddScriptToExecuteOnDocumentCreatedAsync((await script.ReadToEndAsync()).Replace("__SCHOOL_ORIGIN__",
-                    JsonSerializer.Serialize(new Uri(_endpoint).GetLeftPart(UriPartial.Authority))));
+            var origin = new Uri(_endpoint).GetLeftPart(UriPartial.Authority);
+            await RegisterSchoolScriptAsync(core, actionsScript, origin);
             core.IsDocumentPlayingAudioChanged += (_, _) => { if (core.IsDocumentPlayingAudio) _updateDownload?.Cancel(); };
             core.ScriptDialogOpening += (_, _) => _updateDownload?.Cancel();
-            using (var source = typeof(DesktopWindow).Assembly.GetManifestResourceStream("ICeClass.Desktop.diagnostics.js")!)
-            using (var script = new StreamReader(source))
-                await core.AddScriptToExecuteOnDocumentCreatedAsync((await script.ReadToEndAsync()).Replace("__SCHOOL_ORIGIN__",
-                    System.Text.Json.JsonSerializer.Serialize(new Uri(_endpoint).GetLeftPart(UriPartial.Authority))));
+            await RegisterSchoolScriptAsync(core, diagnosticsScript, origin);
             _app.Diagnostics.Record("runtime", "WebView2 就绪", _endpoint, core.Environment.BrowserVersionString);
             await RefreshClientDiagnosticSessionAsync();
+            if (_disposed) return;
             core.NavigationStarting += (_, args) =>
             {
                 if (!DesktopSettings.SameOrigin(_endpoint, args.Uri))
@@ -281,12 +284,29 @@ internal sealed partial class DesktopWindow : Window
                 _selfStudyInbox.Changed += UpdateSelfStudyNotice;
                 _ = WatchClassroomVoiceAsync(_lifetime.Token);
                 _ = WatchDesktopUpdatesAsync(_lifetime.Token);
+                if (confirmingUpdate && !_needsRestart)
+                {
+                    try { await DesktopUpdates.ConfirmLaunchAsync(() => Task.FromResult(!_disposed && !_needsRestart), _lifetime.Token); }
+                    catch (OperationCanceledException) when (_disposed) { }
+                    catch (Exception error) { DesktopLog.Write(error); }
+                }
             }
         }
         catch (OperationCanceledException) { }
-        catch (WebView2RuntimeNotFoundException)
-        { ShowError("还差一个运行组件", "这台电脑需要 Microsoft Edge WebView2。安装完成后，点击“重新连接”即可。"); _runtime.IsVisible = true; }
-        catch (Exception error) { DesktopLog.Write(error); ShowError("工作台暂时无法启动", "请关闭并重新打开客户端；如仍无法启动，可先使用学校网页端。"); }
+        catch (WebView2RuntimeNotFoundException error)
+        {
+            if (confirmingUpdate) DesktopLog.Write(error);
+            if (_disposed) return;
+            ShowError("还差一个运行组件", "这台电脑需要 Microsoft Edge WebView2。安装完成后，点击“重新连接”即可。");
+            _runtime.IsVisible = true;
+        }
+        catch (Exception error)
+        {
+            if (_disposed) return;
+            if (confirmingUpdate && _browser.Core is not null) _needsRestart = true;
+            DesktopLog.Write(error);
+            ShowError("工作台暂时无法启动", "请关闭并重新打开客户端；如仍无法启动，可先使用学校网页端。");
+        }
     }
     private async Task ExitFullscreen()
     {
@@ -304,18 +324,26 @@ internal sealed partial class DesktopWindow : Window
 
     private bool ReadWorkbenchHeader(string message)
     {
+        if (!TryReadWorkbenchHeader(message, out var ready)) return false;
+        if (_teacherDocumentActive && ready is { } unified)
+        {
+            _unifiedHeader = unified;
+            _toolbar.IsVisible = !_unifiedHeader && WindowState != WindowState.FullScreen;
+        }
+        return true;
+    }
+
+    private static bool TryReadWorkbenchHeader(string message, out bool? ready)
+    {
+        ready = null;
         try
         {
             using var document = JsonDocument.Parse(message);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String ||
                 type.GetString() != "iceclass-teacher-shell") return false;
-            if (_teacherDocumentActive && root.TryGetProperty("ready", out var ready) &&
-                ready.ValueKind is JsonValueKind.True or JsonValueKind.False)
-            {
-                _unifiedHeader = ready.GetBoolean();
-                _toolbar.IsVisible = !_unifiedHeader && WindowState != WindowState.FullScreen;
-            }
+            if (root.TryGetProperty("ready", out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                ready = value.GetBoolean();
             return true;
         }
         catch (JsonException) { return false; }
@@ -759,12 +787,12 @@ internal sealed partial class DesktopWindow : Window
         var preparing = false;
         try
         {
-            _readyUpdate = await DesktopUpdates.PendingAsync(_lifetime.Token);
+            _readyUpdate = await DesktopUpdates.PendingAsync(_lifetime.Token, trust: _updateTrust);
             if (_readyUpdate is not null)
                 return _readyUpdate.Version == version
                     ? new(true, true, "教师端更新 " + version + " 已下载并通过校验，等待安装。", "prepared", Version: version)
                     : TeacherActionResult.Refused("update-version", "待安装版本已变化，请重新核对。");
-            var offer = _offeredUpdate = await DesktopUpdates.CheckPlanFirstAsync(_endpoint, _lifetime.Token);
+            var offer = _offeredUpdate = await DesktopUpdates.CheckPlanFirstAsync(_endpoint, _lifetime.Token, trust: _updateTrust);
             if (offer is null || offer.Version != version)
                 return TeacherActionResult.Refused("update-version", "可用版本已变化，请重新检查后确认下载。");
             if (expected != await ReadTeacherActionContextAsync())
@@ -772,6 +800,11 @@ internal sealed partial class DesktopWindow : Window
             preparing = true;
             _ = PrepareConfirmedUpdateAsync(offer);
             return new(true, false, "已请求下载教师端更新 " + version + "。可让班班查看更新进度。", "started", Version: version);
+        }
+        catch (UpdateTrustException error)
+        {
+            SetUpdateState(error.Message);
+            return TeacherActionResult.Refused("update-failed", error.Message);
         }
         catch (Exception error)
         {
@@ -786,6 +819,7 @@ internal sealed partial class DesktopWindow : Window
         try { await PrepareUpdateAsync(offer, automatic: false); }
         catch (OperationCanceledException error)
         { SetUpdateState(error is DesktopUpdatePausedException ? error.Message : "桌面更新已暂停，课间空闲时可继续", progress: _lastUpdateProgress); }
+        catch (UpdateTrustException error) { SetUpdateState(error.Message); }
         catch (Exception error)
         { DesktopLog.Write(error); SetUpdateState("桌面更新未完成，请检查网络后重试。", progress: _lastUpdateProgress); }
         finally { _checkingUpdate = false; }
@@ -800,7 +834,7 @@ internal sealed partial class DesktopWindow : Window
         _checkingUpdate = true;
         try
         {
-            var pending = _readyUpdate = await DesktopUpdates.PendingAsync(_lifetime.Token);
+            var pending = _readyUpdate = await DesktopUpdates.PendingAsync(_lifetime.Token, trust: _updateTrust);
             if (pending is null || pending.Version != version)
                 return TeacherActionResult.Refused("update-version", "没有可安装的所列版本，请重新查看更新状态。");
             if (!await ConfirmUpdateRestartAsync(pending.Version))
@@ -819,6 +853,11 @@ internal sealed partial class DesktopWindow : Window
         }
         catch (DesktopUpdatePausedException error)
         { return new(false, true, error.Message, "paused"); }
+        catch (UpdateTrustException error)
+        {
+            SetUpdateState(error.Message);
+            return TeacherActionResult.Refused("update-failed", error.Message);
+        }
         catch (Exception error)
         {
             DesktopLog.Write(error);
@@ -839,7 +878,7 @@ internal sealed partial class DesktopWindow : Window
             CancelBackgroundUpdate();
             if (_backgroundUpdateTask is { } background)
             { try { await background; } catch (OperationCanceledException) { } }
-            _readyUpdate = await DesktopUpdates.PendingAsync(_lifetime.Token);
+            _readyUpdate = await DesktopUpdates.PendingAsync(_lifetime.Token, trust: _updateTrust);
             _app.SetUpdateReady(_readyUpdate is not null);
             if (_readyUpdate is not null)
             {
@@ -850,7 +889,7 @@ internal sealed partial class DesktopWindow : Window
                 _app.Restart(); return new(true, false, "已开始重新打开工作台。", "started");
             }
             SetUpdateState("正在检查桌面更新…", busy: true);
-            var update = _offeredUpdate = await DesktopUpdates.CheckPlanFirstAsync(_endpoint, _lifetime.Token);
+            var update = _offeredUpdate = await DesktopUpdates.CheckPlanFirstAsync(_endpoint, _lifetime.Token, trust: _updateTrust);
             if (update is null) { SetUpdateState("暂未发现可用的桌面更新"); return new(true, true, "暂未发现可用的桌面更新。", "checked", UpdateAvailable: false); }
             if (checkOnly) { SetUpdateState("发现桌面更新 " + update.Version); return new(true, true, "发现桌面更新，本次仅检查，尚未下载或安装。", "checked", UpdateAvailable: true, Version: update.Version); }
             if (!await Dialogs.Confirm(this, "发现桌面更新 " + update.Version,
@@ -863,6 +902,12 @@ internal sealed partial class DesktopWindow : Window
         {
             SetUpdateState(error is DesktopUpdatePausedException ? error.Message : "桌面更新已暂停，课间空闲时可继续", progress: _lastUpdateProgress);
             return TeacherActionResult.Refused("update-paused", "更新检查已暂停，未确认可用更新。");
+        }
+        catch (UpdateTrustException error)
+        {
+            _offeredUpdate = null;
+            SetUpdateState(error.Message);
+            return TeacherActionResult.Refused("update-failed", error.Message);
         }
         catch (Exception error)
         {
@@ -892,7 +937,7 @@ internal sealed partial class DesktopWindow : Window
         {
             SetUpdateState("正在准备桌面更新…", busy: true);
             _readyUpdate = await DesktopUpdates.RunGuardedAsync(token => DesktopUpdates.PrepareAsync(_endpoint, update,
-                new Progress<UpdateProgress>(p => SetUpdateState(p.Message, busy: true, progress: p)), token),
+                new Progress<UpdateProgress>(p => SetUpdateState(p.Message, busy: true, progress: p)), token, trust: _updateTrust),
                 () => UpdateBusy(automatic), ReadUpdateActivityAsync, download.Token);
             _app.SetUpdateReady(true);
             SetUpdateState("桌面更新已下载，下次启动时安装；也可从托盘选择“立即更新”", ready: true, progress: _lastUpdateProgress);
@@ -913,9 +958,10 @@ internal sealed partial class DesktopWindow : Window
         {
             try
             {
-                _readyUpdate = await DesktopUpdates.PendingAsync(token); _app.SetUpdateReady(_readyUpdate is not null);
+                _readyUpdate = await DesktopUpdates.PendingAsync(token, trust: _updateTrust); _app.SetUpdateReady(_readyUpdate is not null);
                 if (_readyUpdate is not null) SetUpdateState("桌面更新已下载，下次启动时安装；也可从托盘选择“立即更新”", ready: true);
             }
+            catch (UpdateTrustException error) { SetUpdateState(error.Message); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             { DesktopLog.Write(error); }
             var lastCheck = DateTimeOffset.MinValue;
@@ -929,7 +975,7 @@ internal sealed partial class DesktopWindow : Window
                     if (DateTimeOffset.UtcNow - lastCheck >= TimeSpan.FromMinutes(30))
                     {
                         lastCheck = DateTimeOffset.UtcNow;
-                        _offeredUpdate = await DesktopUpdates.CheckPlanFirstAsync(_endpoint, token);
+                        _offeredUpdate = await DesktopUpdates.CheckPlanFirstAsync(_endpoint, token, trust: _updateTrust);
                     }
                     if (_offeredUpdate is null || _checkingUpdate || UpdateBusy(true)) continue;
                     _backgroundUpdateTask = PrepareUpdateAsync(_offeredUpdate, automatic: true);
@@ -937,6 +983,7 @@ internal sealed partial class DesktopWindow : Window
                 }
                 catch (OperationCanceledException error)
                 { SetUpdateState(error is DesktopUpdatePausedException ? error.Message : "桌面更新已暂停，课间空闲时可继续", progress: _lastUpdateProgress); }
+                catch (UpdateTrustException error) { _offeredUpdate = null; SetUpdateState(error.Message); }
                 catch (Exception error)
                 {
                     lastCheck = DateTimeOffset.MinValue;

@@ -58,11 +58,6 @@ public sealed class App : Application
             _lifetime.Cancel(); _tray?.Dispose(); _window.DisposePage();
             _diagnostics?.Record("application", "退出"); _diagnostics?.Dispose();
         };
-        Dispatcher.UIThread.Post(() =>
-        {
-            try { DesktopUpdates.ConfirmLaunch(); UpdateInstaller.ConfirmLaunch(AppContext.BaseDirectory); }
-            catch (Exception error) { DesktopLog.Write(error); }
-        });
         base.OnFrameworkInitializationCompleted();
     }
 
@@ -179,8 +174,21 @@ internal static class DesktopLog
     internal static void Write(Exception error)
     {
         var safe = ICeClass.Diagnostics.SupportDiagnostics.Redact(error.ToString());
-        try { Directory.CreateDirectory(App.DataDirectory); File.AppendAllText(Path.Combine(App.DataDirectory, "desktop.log"), $"{DateTimeOffset.Now:O} {safe}\n"); }
-        catch (IOException) { } catch (UnauthorizedAccessException) { }
+        Append(safe);
         ErrorRecorded?.Invoke(safe);
+    }
+
+    internal static void WriteLocal(string detail) => Append(ICeClass.Diagnostics.SupportDiagnostics.Redact(detail));
+
+    private static void Append(string safe)
+    {
+        var directory = Program.Options?.DataDirectory ?? LaunchOptions.DefaultDataDirectory;
+        try
+        {
+            Directory.CreateDirectory(directory);
+            File.AppendAllText(Path.Combine(directory, "desktop.log"), $"{DateTimeOffset.Now:O} {safe}\n");
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 }

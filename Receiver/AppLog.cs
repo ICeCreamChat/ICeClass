@@ -18,6 +18,8 @@ internal static class AppLog
 
     public static void Info(string message) => Write("INFO", message);
 
+    internal static void ProcessFailure(string message) => Write("ERROR", message);
+
     public static void Error(string message, Exception? exception = null)
     {
         var detail = exception is null ? message : $"{message}: {exception}";

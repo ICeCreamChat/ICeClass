@@ -22,11 +22,33 @@ from schools import PLATFORM_KEY
 from teacher_capabilities import teacher_action, teacher_manual, teacher_read
 
 
+# identifier() rejects data: IDs at the question and classroom image boundaries.
+IMAGE_DRAFT_PREFIX = 'data:card-quiz-draft:'
+
+
 def creation_id(user, kind, body):
     if 'requestKey' not in body:
         return new_id()
     key = identifier(body['requestKey'])
     return str(uuid.uuid5(uuid.NAMESPACE_URL, dumps(['card-quiz', kind, user['id'], key])))
+
+
+def draft_image_id(user, key):
+    return creation_id(user, 'image-draft', {'requestKey': key})
+
+
+def migrate_schema_v2(db):
+    db.run_schema_script(SCHEMA)
+    db.run('''CREATE INDEX IF NOT EXISTS idx_card_quiz_history
+        ON card_quiz_sessions(class_id,started_at,id)''')
+    db.run('''CREATE INDEX IF NOT EXISTS idx_card_quiz_subject_history
+        ON card_quiz_sessions(class_id,subject_id,started_at,id)''')
+    if 'publication_id' not in {row['name'] for row in db.all('PRAGMA table_info(card_quiz_sessions)')}:
+        db.run('ALTER TABLE card_quiz_sessions ADD COLUMN publication_id TEXT REFERENCES card_quiz_publications(id)')
+    if 'scan_key_hash' not in {row['name'] for row in db.all('PRAGMA table_info(card_quiz_pairs)')}:
+        db.run('ALTER TABLE card_quiz_pairs ADD COLUMN scan_key_hash TEXT')
+    if 'rejection_origin' not in {row['name'] for row in db.all('PRAGMA table_info(card_quiz_commands)')}:
+        db.run('ALTER TABLE card_quiz_commands ADD COLUMN rejection_origin TEXT')
 
 
 class CardQuiz(SessionHandlers, RelayHandlers):
@@ -36,17 +58,6 @@ class CardQuiz(SessionHandlers, RelayHandlers):
         self.db = app[service.STORE_KEY]
         self.preview_offers = {}
         self.preview_turn = PreviewTurn(os.environ.get('ICECLASS_VIDEOBOOTH_CONNECT_URL', ''))
-        self.db.db.executescript(SCHEMA)
-        self.db.run('''CREATE INDEX IF NOT EXISTS idx_card_quiz_history
-            ON card_quiz_sessions(class_id,started_at,id)''')
-        self.db.run('''CREATE INDEX IF NOT EXISTS idx_card_quiz_subject_history
-            ON card_quiz_sessions(class_id,subject_id,started_at,id)''')
-        if 'publication_id' not in {row['name'] for row in self.db.all('PRAGMA table_info(card_quiz_sessions)')}:
-            self.db.run('ALTER TABLE card_quiz_sessions ADD COLUMN publication_id TEXT REFERENCES card_quiz_publications(id)')
-        if 'scan_key_hash' not in {row['name'] for row in self.db.all('PRAGMA table_info(card_quiz_pairs)')}:
-            self.db.run('ALTER TABLE card_quiz_pairs ADD COLUMN scan_key_hash TEXT')
-        if 'rejection_origin' not in {row['name'] for row in self.db.all('PRAGMA table_info(card_quiz_commands)')}:
-            self.db.run('ALTER TABLE card_quiz_commands ADD COLUMN rejection_origin TEXT')
 
     def reply(self, value, status=200):
         return self.service.json_response(value, status)
@@ -205,7 +216,7 @@ class CardQuiz(SessionHandlers, RelayHandlers):
 
     def image_refs(self, kind, rid, cid, questions):
         for image in {q['imageId'] for q in questions if q['imageId'] is not None}:
-            if not self.db.one('SELECT 1 FROM card_quiz_images WHERE id=?', (image,)):
+            if not self.db.one('SELECT 1 FROM card_quiz_images WHERE id=?', (identifier(image),)):
                 fail('题目图片不存在。')
             self.db.run('INSERT OR IGNORE INTO card_quiz_image_refs(image_id,kind,ref_id,class_id) VALUES(?,?,?,?)',
                         (image, kind, rid, cid))
@@ -216,9 +227,25 @@ class CardQuiz(SessionHandlers, RelayHandlers):
         rows = self.limited('SELECT value FROM card_quiz_questions WHERE owner_id=? AND deleted=0 ORDER BY rowid', (user['id'],))
         return self.reply({'questions': [json.loads(r['value']) for r in rows]})
 
-    def write_question(self, user, value, qid, version):
-        clean = validate_question(value)
-        self.image_owned(clean['imageId'], user['id'])
+    def question_input(self, user, body):
+        clean = validate_question(body.get('value'))
+        if 'draftKey' in body:
+            if clean['imageId'] is not None:
+                fail('请选择草稿配图或已有配图。')
+            clean['imageId'] = draft_image_id(user, body['draftKey'])
+        return clean
+
+    def write_question(self, user, body, qid, version):
+        clean = self.question_input(user, body)
+        if 'draftKey' in body:
+            iid, uid = clean['imageId'], user['id']
+            # The public ID is assigned in the same transaction as the question version.
+            promoted = self.db.run('''UPDATE card_quiz_images SET id=?
+                WHERE id=? AND owner_id=? AND length(data)>0''', (iid, IMAGE_DRAFT_PREFIX + iid, uid)).rowcount
+            if not promoted and not self.db.one('SELECT 1 FROM card_quiz_images WHERE id=? AND owner_id=?', (iid, uid)):
+                fail('请先上传草稿配图，已放弃的配图需重新选择。', 409, 'image_draft_unavailable')
+        else:
+            self.image_owned(clean['imageId'], user['id'])
         clean.update(id=qid, revision=version, ownerId=user['id'])
         self.db.run('''INSERT INTO card_quiz_questions(id,owner_id,revision,value) VALUES(?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,value=excluded.value''',
@@ -237,12 +264,13 @@ class CardQuiz(SessionHandlers, RelayHandlers):
                 row = self.db.one('SELECT owner_id,deleted,value FROM card_quiz_questions WHERE id=?', (qid,))
                 if row:
                     saved = json.loads(row['value'])
-                    if row['owner_id'] != user['id'] or row['deleted'] or validate_question(saved) != validate_question(body.get('value')):
+                    if (row['owner_id'] != user['id'] or row['deleted']
+                            or validate_question(saved) != self.question_input(user, body)):
                         fail('这道草稿已保存，内容已变化。请在我的题库中核对已保存的题目。', 409)
                     return self.reply(saved)
             if self.db.one('SELECT COUNT(*) n FROM card_quiz_questions WHERE owner_id=? AND deleted=0', (user['id'],))['n'] >= MAX_LIST:
                 fail(f'私有题库最多 {MAX_LIST} 题。')
-            result = self.write_question(user, body.get('value'), qid, 1)
+            result = self.write_question(user, body, qid, 1)
             self.audit(user, 'card-quiz.question.create', 'card-quiz-question', result['id'], '新建题目')
         return self.reply(result)
 
@@ -255,7 +283,7 @@ class CardQuiz(SessionHandlers, RelayHandlers):
             row = self.own('card_quiz_questions', self.resource_id(request, body), user)
             if row['revision'] != expected:
                 fail('题目已被修改，请刷新后核对。', 409)
-            result = self.write_question(user, body.get('value'), row['id'], expected + 1)
+            result = self.write_question(user, body, row['id'], expected + 1)
             self.audit(user, 'card-quiz.question.save', 'card-quiz-question', row['id'], '更新题目')
         return self.reply(result)
 
@@ -277,6 +305,13 @@ class CardQuiz(SessionHandlers, RelayHandlers):
     async def post_image(self, request):
         user = self.staff(request)
         body = await self.body(request, 3 * 1024 * 1024)
+        draft_key = identifier(body['draftKey']) if 'draftKey' in body else None
+        if 'abandon' in body:
+            if set(body) != {'draftKey', 'abandon'} or body['abandon'] is not True:
+                fail('放弃配图需要明确提供草稿编号。')
+            return self.abandon_image_draft(user, draft_key)
+        if draft_key is not None and 'requestKey' in body:
+            fail('暂存配图只需提供草稿编号。')
         value = body.get('dataUrl')
         match = re.fullmatch(r'data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/]*={0,2})', value) if isinstance(value, str) else None
         if not match:
@@ -295,14 +330,37 @@ class CardQuiz(SessionHandlers, RelayHandlers):
                  and int.from_bytes(data[4:8], 'little') + 8 == len(data))
         if not valid:
             fail('图片真实文件签名与类型不符。')
-        iid = creation_id(user, 'image', body)
-        inserted = self.db.run('''INSERT INTO card_quiz_images(id,owner_id,mime,data,created_at) VALUES(?,?,?,?,?)
-                                  ON CONFLICT(id) DO NOTHING''', (iid, user['id'], 'image/' + kind, data, self.service.now_ms()))
-        if not inserted.rowcount and not self.db.one(
-                'SELECT 1 FROM card_quiz_images WHERE id=? AND owner_id=? AND mime=? AND data=?',
-                (iid, user['id'], 'image/' + kind, data)):
-            fail('本次草稿的配图已变化，请核对截图后重新录题。', 409)
-        return self.reply({'id': iid})
+        iid = draft_image_id(user, draft_key) if draft_key is not None else creation_id(user, 'image', body)
+        storage_id = IMAGE_DRAFT_PREFIX + iid if draft_key is not None else iid
+        mime, uid = 'image/' + kind, user['id']
+        with self.db.transaction():
+            stored = self.db.one('''SELECT owner_id,length(data) AS size,(mime=? AND data=?) AS matches
+                FROM card_quiz_images WHERE id IN (?,?)''', (mime, data, storage_id, iid))
+            if not stored:
+                self.db.run('INSERT INTO card_quiz_images(id,owner_id,mime,data,created_at) VALUES(?,?,?,?,?)',
+                            (storage_id, uid, mime, data, self.service.now_ms()))
+            elif stored['owner_id'] != uid or not stored['matches']:
+                if draft_key is not None and stored['owner_id'] == uid and stored['size'] == 0:
+                    fail('本次草稿配图已放弃，请使用新的草稿编号。', 409, 'image_draft_abandoned')
+                fail('本次草稿的配图已变化，请核对截图后重新录题。', 409)
+        return self.reply({'draftKey': draft_key} if draft_key is not None else {'id': iid})
+
+    def abandon_image_draft(self, user, draft_key):
+        iid, uid = draft_image_id(user, draft_key), user['id']
+        storage_id = IMAGE_DRAFT_PREFIX + iid
+        with self.db.transaction():
+            if (self.db.one('SELECT 1 FROM card_quiz_images WHERE id=? AND owner_id=?', (iid, uid))
+                    or self.db.one('SELECT 1 FROM card_quiz_image_refs WHERE image_id=?', (storage_id,))):
+                fail('草稿配图已有保存记录，无法放弃。', 409, 'image_draft_in_use')
+            draft = self.db.one('SELECT length(data) AS size FROM card_quiz_images WHERE id=? AND owner_id=?',
+                                (storage_id, uid))
+            if not draft:
+                fail('找不到本次上传的草稿配图。', 404)
+            if draft['size']:
+                # An empty row keeps the original upload key closed against late retries.
+                self.db.run("UPDATE card_quiz_images SET data=X'' WHERE id=?", (storage_id,))
+                self.audit(user, 'card-quiz.image.abandon', 'card-quiz-image', iid, '放弃未引用的草稿配图')
+        return self.reply({'draftKey': draft_key, 'abandoned': True})
 
     def image_allowed(self, iid, *, user=None, device=None):
         row = self.db.one('SELECT owner_id FROM card_quiz_images WHERE id=?', (iid,))

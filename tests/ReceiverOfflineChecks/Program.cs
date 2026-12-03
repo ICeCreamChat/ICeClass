@@ -68,9 +68,9 @@ if (args is ["--acknowledgements-checks", var acknowledgementsOutput])
     return;
 }
 
-if (args is ["--manual-update-probe", var updateMode, var updateEndpoint, "--incremental-update-started"])
+if (args is ["--manual-update-probe", var updateMode, var updateEndpoint, var updatePublicKey, "--incremental-update-started"])
 {
-    ManualUpdateChecks.Probe(updateMode, updateEndpoint); return;
+    ManualUpdateChecks.Probe(updateMode, updateEndpoint, updatePublicKey); return;
 }
 if (args is ["--manual-update-checks"]) { try { await ManualUpdateChecks.Run(); } catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; } return; }
 if (args is ["--update-activity-checks"]) { UpdateActivityChecks.Run(); return; }

@@ -87,6 +87,8 @@
   }
 
   class QuestionImport {
+    static requestKey = requestKey;
+
     kind = 'import';
     drafts = [];
     index = 0;

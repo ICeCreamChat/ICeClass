@@ -1,6 +1,7 @@
 """HTTP contract and integrity checks for content-addressed application updates."""
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -108,6 +109,33 @@ class UpdatePayloadTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.get(item['downloadUrl'], headers=self.headers)
             self.assertEqual(response.status, 200)
             self.assertEqual(hashlib.sha256(await response.read()).hexdigest(), item['sha256'])
+
+    async def test_signed_plans_transport_the_original_bytes_and_keep_legacy_fields(self):
+        for kind, product in (('receiver', 'classroom'), ('desktop', 'teacher')):
+            with self.subTest(kind=kind):
+                root = self.roots[kind]
+                data = {'schema': 1, 'product': product, **self.publish(kind)}
+                manifest = (json.dumps(data, indent=2) + '\n').encode('utf-8')
+                signature = base64.b64encode(b'\x7f' * 384)
+                (root / 'update-plan.json').write_bytes(manifest)
+                (root / 'update-plan.sig').write_bytes(signature + b'\n')
+                response = await self.plan(kind)
+                plan = await response.json()
+                self.assertTrue(plan['available'])
+                self.assertEqual(plan['version'], data['version'])
+                self.assertEqual(base64.b64decode(plan['signedManifest']), manifest)
+                self.assertEqual(plan['signature'], signature.decode('ascii'))
+                for item in (plan['files'][0], plan['files'][0]['deltas'][0]):
+                    response = await self.client.get(item['downloadUrl'], headers=self.headers)
+                    self.assertEqual(hashlib.sha256(await response.read()).hexdigest(), item['sha256'])
+
+    async def test_malformed_signature_sidecar_does_not_serve_an_unsigned_update(self):
+        data = self.publish('receiver')
+        self.write_plan('receiver', {'schema': 1, 'product': 'classroom', **data})
+        for signature in (b'', b'bad!', b'A' * 2049):
+            with self.subTest(size=len(signature)):
+                (self.roots['receiver'] / 'update-plan.sig').write_bytes(signature)
+                await self.assert_unavailable('receiver', data['files'][0]['sha256'])
 
     async def test_desktop_plan_and_payloads_are_public(self):
         self.publish('desktop')

@@ -55,6 +55,8 @@ public sealed partial class App : Application
         _desktop = desktop;
         desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
         desktop.Exit += async (_, _) => await ShutdownAsync();
+        var args = desktop.Args ?? [];
+        var confirmingUpdate = args.Any(Program.IsUpdateArgument);
         void OpenPaperClassroom() => Dispatcher.UIThread.Post(() => ShowCardQuiz());
         if (Program.PaperBinding is { } paperBinding)
         {
@@ -65,12 +67,14 @@ public sealed partial class App : Application
             InstallTray(menu, paperBinding.ClassName + " · 纸卡课堂", OpenPaperClassroom);
             InstanceActivation.Listen(OpenPaperClassroom, openPaperClassroom: OpenPaperClassroom);
             OpenPaperClassroom();
+            if (confirmingUpdate) QueueUpdateConfirmation(WaitForPaperStartupAsync);
             base.OnFrameworkInitializationCompleted();
             return;
         }
         InitializeClientDiagnostics();
         _speech = new SpeechService();
-        _receiver = new CloudReceiverService(_speech, new ClassroomAgentService(paperOperation: OperatePaperAsync));
+        _receiver = new CloudReceiverService(_speech, new ClassroomAgentService(paperOperation: OperatePaperAsync,
+            captureApproval: ClassroomAgentCapturePrompt.ConfirmAsync));
         ReceiverConfig.TryLoad(out var workshopBinding);
         var workshopPreview = workshopBinding is not null && ReceiverConfig.IsPreview(workshopBinding);
         _workshop = new ClassroomWorkshopService(workshopPreview ? Path.Combine(AppContext.BaseDirectory, "Plugins") : null,
@@ -113,8 +117,8 @@ public sealed partial class App : Application
         DesktopShortcut.EnsureCreated();
         InstanceActivation.Listen(() => Dispatcher.UIThread.Post(ShowStudentVoice),
             () => Dispatcher.UIThread.Post(() => _island?.PlayDemo()), () => Dispatcher.UIThread.Post(PreviewShout), OpenPaperClassroom);
-        ReceiverUpdateService.ConfirmUpdatedLaunch();
 
+        Func<CancellationToken, Task<bool>>? waitForSurface = null;
         if (ReceiverConfig.TryLoad(out var config))
         {
             _workshop.SetBinding(config);
@@ -128,19 +132,57 @@ public sealed partial class App : Application
             Dispatcher.UIThread.Post(() => StartBanbanVoice(config, true));
             StartAutomaticUpdates(config);
             // Keep the student entry point visible on classroom screens so nobody has to find the tray menu.
-            if (desktop.Args?.Contains(Program.PaperClassroom) == true) OpenPaperClassroom();
-            else if (desktop.Args?.Contains("--island-shout-preview") == true) Dispatcher.UIThread.Post(PreviewShout);
-            else if (desktop.Args?.Contains("--island-demo") == true) Dispatcher.UIThread.Post(() => _island.PlayDemo());
-            else if (!(desktop.Args?.Contains("--background") ?? false)) Dispatcher.UIThread.Post(ShowStudentVoice);
+            if (args.Contains(Program.PaperClassroom))
+            {
+                OpenPaperClassroom();
+                waitForSurface = WaitForPaperStartupAsync;
+            }
+            else if (args.Contains("--island-shout-preview")) Dispatcher.UIThread.Post(PreviewShout);
+            else if (args.Contains("--island-demo")) Dispatcher.UIThread.Post(() => _island.PlayDemo());
+            else if (!args.Contains("--background"))
+            {
+                Dispatcher.UIThread.Post(ShowStudentVoice);
+                waitForSurface = token => _studentVoiceWindow?.WaitForLocalStartupAsync(token) ?? Task.FromResult(false);
+            }
         }
         else
         {
             ShowEnrollment();
+            waitForSurface = _ => Task.FromResult(_enrollmentWindow is { IsVisible: true } && !ReceiverConfig.HasBindingFile());
         }
 
-        Dispatcher.UIThread.Post(() => UpdateInstaller.ConfirmLaunch(AppContext.BaseDirectory), DispatcherPriority.Background);
+        if (confirmingUpdate) QueueUpdateConfirmation(waitForSurface);
         base.OnFrameworkInitializationCompleted();
     }
+
+    private Task<bool> WaitForPaperStartupAsync(CancellationToken token) =>
+        _banbanVoiceWindow?.ClassroomHost?.WaitForLocalReadyAsync(token) ?? Task.FromResult(false);
+
+    private void QueueUpdateConfirmation(Func<CancellationToken, Task<bool>>? waitForSurface) => Dispatcher.UIThread.Post(async () =>
+    {
+        // Startup and the selected native window run before this callback. The local page handshakes do not wait for school requests.
+        // The old online replacement helper checks its marker for approximately 30 seconds.
+        using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(28));
+        try
+        {
+            if (_exitRequested) return;
+            async Task<bool> CheckReadyAsync() =>
+                !_exitRequested && _tray is { IsVisible: true } &&
+                (waitForSurface is null || await waitForSurface(startup.Token)) && !_exitRequested;
+
+            if (!await CheckReadyAsync())
+            {
+                AppLog.Error("Classroom update did not reach local readiness.");
+                return;
+            }
+            if (UpdateInstaller.IsUpdateLaunch) await UpdateInstaller.ConfirmLaunchAsync(AppContext.BaseDirectory, CheckReadyAsync, startup.Token);
+            else ReceiverUpdateService.ConfirmUpdatedLaunch();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            AppLog.Error("Could not confirm classroom update startup", error);
+        }
+    }, DispatcherPriority.Background);
 
     private void CreateTray()
     {

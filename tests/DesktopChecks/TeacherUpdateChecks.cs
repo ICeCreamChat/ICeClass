@@ -12,12 +12,14 @@ internal static class TeacherUpdateChecks
         var checks = 0;
         void Assert(bool value, string message) { if (!value) throw new Exception(message); checks++; }
         const string endpoint = "https://school.example";
+        const string executable = "ICeClass.Desktop.exe";
         var bytes = Encoding.UTF8.GetBytes("new teacher application");
         var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        var release = new DesktopRelease("9.9.9", hash, bytes.Length, "/api/desktop/update/download");
-        var plan = new UpdatePlan { Available = true, Version = "9.9.9", Files = [new UpdateFile {
-            Path = "ICeClass.Desktop.exe", Size = bytes.Length, Sha256 = hash,
-            DownloadUrl = "/api/desktop/update/payload?sha256=" + hash }] };
+        using var signer = new UpdateSigningFixture();
+        var trust = signer.Trust;
+        var file = new UpdateFile { Path = executable, Size = bytes.Length, Sha256 = hash,
+            DownloadUrl = "/api/desktop/update/payload?sha256=" + hash };
+        var plan = signer.Sign("teacher", new() { Available = true, Version = "9.9.9", Files = [file] });
         var directory = Path.Combine(Path.GetTempPath(), "ICeClass-TeacherUpdateChecks-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -30,22 +32,22 @@ internal static class TeacherUpdateChecks
                 return request.RequestUri!.AbsolutePath switch {
                     "/api/desktop/update/plan" => Json(plan),
                     "/api/desktop/update/payload" => new(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) },
-                    _ => Legacy(),
+                    _ => NoLegacy(),
                 };
-                HttpResponseMessage Legacy() { legacyChecks++; return Json(new { available = true, release.Version, release.Size, release.Sha256, release.DownloadUrl }); }
+                HttpResponseMessage NoLegacy() { legacyChecks++; return new(HttpStatusCode.NotFound); }
             }));
-            var update = await DesktopUpdates.CheckPlanFirstAsync(endpoint, default, http);
+            var update = await DesktopUpdates.CheckPlanFirstAsync(endpoint, default, http, trust);
             Assert(update?.Plan is not null && legacyChecks == 0, "A valid plan takes priority over the old executable manifest");
             Directory.CreateDirectory(directory);
-            var installed = Path.Combine(directory, "ICeClass.Desktop.exe");
+            var installed = Path.Combine(directory, executable);
             File.WriteAllText(installed, "installed original");
             SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
-            var preparation = DesktopUpdates.PrepareAsync(endpoint, update!, null, default, directory, http);
+            var preparation = DesktopUpdates.PrepareAsync(endpoint, update!, null, default, directory, http, trust);
             SynchronizationContext.SetSynchronizationContext(null);
             var prepared = await preparation;
             var planPrepared = prepared;
-            Assert(prepared.ExecutableName == "ICeClass.Desktop.exe" && prepared.Files.Count == 1, "Plan becomes a prepared teacher update");
-            Assert(UpdateInstaller.LoadPending(directory, "ICeClass.Desktop.exe")?.Version == "9.9.9", "Preparation persists pending metadata");
+            Assert(prepared.ExecutableName == executable && prepared.Files.Count == 1, "Plan becomes a prepared teacher update");
+            Assert((await DesktopUpdates.PendingAsync(default, directory, trust))?.Version == plan.Version, "Preparation persists verified pending metadata");
             Assert(File.ReadAllText(installed) == "installed original", "Downloading leaves the installed program in place");
             Assert(!File.Exists(Path.Combine(directory, ".updates", "apply-incremental-update.ps1")), "Preparing never launches an installer");
 
@@ -53,34 +55,41 @@ internal static class TeacherUpdateChecks
             {
                 using var legacy = new HttpClient(new Handler(request => request.RequestUri!.AbsolutePath switch {
                     "/api/desktop/update/plan" => missing == HttpStatusCode.NotFound ? new(missing) : Json(new { available = false }),
-                    "/api/desktop/update" => Json(new { available = true, release.Version, release.Size, release.Sha256, release.DownloadUrl }),
-                    "/api/desktop/update/download" => new(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) },
-                    _ => throw new Exception("Unexpected teacher update endpoint"),
+                    "/api/desktop/update" => Json(new { available = true, plan.Version, file.Size, file.Sha256, file.DownloadUrl }),
+                    _ => throw new Exception("Unsigned teacher update requested a download"),
                 }));
-                update = await DesktopUpdates.CheckPlanFirstAsync(endpoint, default, legacy);
-                Assert(update?.Legacy == release, "Missing plans retain the legacy bootstrap manifest");
-                var legacyDirectory = Path.Combine(directory, missing.ToString());
-                prepared = await DesktopUpdates.PrepareAsync(endpoint, update!, null, default, legacyDirectory, legacy);
-                Assert(File.ReadAllBytes(prepared.Files.Single().StagedPath).SequenceEqual(bytes), "Legacy bytes become a verified prepared file");
-                Assert(UpdateInstaller.LoadPending(legacyDirectory, "ICeClass.Desktop.exe")?.Version == release.Version, "Legacy downloads also persist pending updates");
+                try { await DesktopUpdates.CheckPlanFirstAsync(endpoint, default, legacy, trust); throw new Exception("Unsigned legacy update was offered"); }
+                catch (UpdateTrustException error) { Assert(error.Message == UpdateTrust.Unsigned, "The legacy release yields actionable signature feedback"); }
             }
-            using var unsafePlan = new HttpClient(new Handler(_ => Json(plan with {
-                Files = [plan.Files[0] with { DownloadUrl = "https://attacker.example/payload" }] })));
-            try { await DesktopUpdates.CheckPlanFirstAsync(endpoint, default, unsafePlan); throw new Exception("Unsafe plan fell back to the legacy download"); }
-            catch (InvalidDataException) { checks++; }
-
-            foreach (var staleVersion in new[] { DesktopUpdates.CurrentVersion, "0.1.0" })
+            foreach (var invalid in new[]
             {
-                UpdateInstaller.SavePending(directory, new(staleVersion, "ICeClass.Desktop.exe", prepared.Files));
-                Assert(!UpdateInstaller.TryLaunchPending(directory, "ICeClass.Desktop.exe", "", DesktopUpdates.CurrentVersion),
-                    "Startup passes the current version to ignore equal or older pending updates");
-                Assert(!File.Exists(Path.Combine(directory, ".updates", "pending.json")), "Stale pending metadata is discarded");
-                UpdateInstaller.SavePending(directory, new(staleVersion, "ICeClass.Desktop.exe", prepared.Files));
-                Assert(await DesktopUpdates.PendingAsync(default, directory) is null, "The tray cannot offer an old version as ready");
-                Assert(!File.Exists(Path.Combine(directory, ".updates", "pending.json")), "The ready check discards stale metadata before hashing staged files");
+                plan with { Signature = null },
+                plan with { Files = [file with { DownloadUrl = "https://foreign.example/payload" }] },
+                plan with { Files = [file with { DownloadUrl = "" }] },
+                signer.Sign("teacher", plan with { Files = [file with { Size = 0 }] }),
+                signer.Sign("teacher", plan with { Files = [file with { Sha256 = "bad" }] }),
+            })
+            {
+                using var unsafePlan = new HttpClient(new Handler(request =>
+                    request.RequestUri!.AbsolutePath == "/api/desktop/update/plan" ? Json(invalid) : throw new Exception("Unsafe offer fell back to a legacy download")));
+                try { await DesktopUpdates.CheckPlanFirstAsync(endpoint, default, unsafePlan, trust); throw new Exception("Invalid plan was offered"); }
+                catch (Exception error) when (error is UpdateTrustException or InvalidDataException) { checks++; }
             }
-            UpdateInstaller.SavePending(directory, planPrepared);
-            Assert((await DesktopUpdates.PendingAsync(default, directory))?.Version == "9.9.9", "A newer verified update remains ready for the tray");
+
+            foreach (var staleVersion in new[] { DesktopUpdates.CurrentVersion + ".0", "0.1.0" })
+            {
+                var stale = signer.Pending("teacher", staleVersion, executable, prepared.Files);
+                var path = Path.Combine(directory, ".updates", "pending.json");
+                File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(stale, IncrementalUpdates.Json));
+                Assert(!UpdateInstaller.TryLaunchPending(directory, executable, "", DesktopUpdates.CurrentVersion, trust),
+                    "Startup passes the current version to ignore equal or older pending updates");
+                Assert(!File.Exists(path), "Stale pending metadata is discarded");
+                File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(stale, IncrementalUpdates.Json));
+                Assert(await DesktopUpdates.PendingAsync(default, directory, trust) is null, "The tray cannot offer an old version as ready");
+                Assert(!File.Exists(path), "The ready check discards stale metadata before hashing staged files");
+            }
+            UpdateInstaller.SavePending(directory, planPrepared, DesktopUpdates.CurrentVersion, trust);
+            Assert((await DesktopUpdates.PendingAsync(default, directory, trust))?.Version == plan.Version, "A newer verified update remains ready for the tray");
 
             var serverTime = new DateTimeOffset(2026, 11, 2, 1, 0, 0, TimeSpan.Zero);
             using var activity = new HttpClient(new Handler(request =>

@@ -2,7 +2,12 @@
   'use strict';
   const root = document.getElementById('cardQuizRoot');
   if (!root) return;
-  const app = () => window.ICeClass, esc = v => String(v ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const app = () => window.ICeClass;
+  function userScope() {
+    const user = app()?.state.user;
+    return user ? JSON.stringify([user.school?.code, user.id]) : '';
+  }
+  const esc = window.ICeClassEscapeHtml;
   const api = (path, method = 'GET', data, signal) => app().api('/api/card-quiz' + path, {
     method, signal, ...(data === undefined ? {} : {body:JSON.stringify(data)})
   });
@@ -47,7 +52,8 @@
     try { await task(); return epoch === workEpoch; }
     catch(error) {
       if(epoch!==workEpoch)return false;
-      if(accountWrite && error.status===409)accountsConflict=true;else if(editor?.kind!=='import')conflict ||= error.status===409;
+      if(accountWrite && error.status===409)accountsConflict=true;
+      else if(editor?.kind!=='import')conflict ||= error.status===409 && !error.data?.code?.startsWith('image_draft_');
       notify(error.message+(accountWrite&&error.status===409?' 请重新载入，核对名单、卡号和账号版本后再操作。':''),true);
       return false;
     }
@@ -102,7 +108,7 @@
   }
   async function readAccounts() {
     const classAt=cid, userAt=owner, request=generation;
-    const current=()=>request===generation&&classAt===cid&&userAt===owner&&userAt===app()?.state.user?.id;
+    const current=()=>request===generation&&classAt===cid&&userAt===owner&&userAt===userScope();
     try {
       const result=await api('/classes/'+encodeURIComponent(classAt)+'/students');
       if(!current())return;
@@ -116,7 +122,7 @@
   const accountVersions = () => ({revision:accounts.revision,rosterRevision:accounts.rosterRevision,cardRevision:accounts.cardRevision});
   function printIssued() {
     const panel=root.querySelector('.cq-credentials');
-    if(!panel || !accounts?.canEdit || !credentials.length || app().state.sessionExpired || owner!==app().state.user?.id)return;
+    if(!panel || !accounts?.canEdit || !credentials.length || app().state.sessionExpired || owner!==userScope())return;
     const batch=credentials.filter(card=>card.cardNumber!=null).sort((a,b)=>a.cardNumber-b.cardNumber);
     if(!batch.length)return;
     const current=accounts.students;
@@ -129,7 +135,7 @@
     frame.className='cq-issued-frame';frame.title='本次纸卡打印';frame.tabIndex=-1;
     frame.setAttribute('aria-hidden','true');
     frame.onload=async()=>{
-      if(!frame.isConnected || app().state.sessionExpired || owner!==app().state.user?.id)return;
+      if(!frame.isConnected || app().state.sessionExpired || owner!==userScope())return;
       try{
         if(!frame.contentWindow.printIssuedCards)throw new Error('打印页未能载入，请重新点击打印。');
         await frame.contentWindow.printIssuedCards(batch);
@@ -165,7 +171,7 @@
       if(action==='reset-accounts'&&!await confirm('重置所选学生密码？',`将重置 ${body.studentIds.length} 人的六位密码，旧密码和旧学生会话立即失效。新密码仅本次返回，请下载发放。`, '重置密码', true))return;
       if(action==='link-account'&&!await confirm('关联已有学生账号？',`将 ${accounts.students.find(s=>s.studentId===body.studentId)?.name||'所选学生'} 关联到原账号 ${body.username}。原班与本班权限由服务端核验，历史保留，密码不变。`, '关联账号'))return;
       const data=await api('/classes/'+encodeURIComponent(classAt)+'/students'+(numberCards?(action==='reset-number-cards'?'/number-cards/reset':'/number-cards'):action==='reset-accounts'?'/reset':action==='link-account'?'/link':''),'POST',body);
-      if(generationAt!==generation||classAt!==cid||userAt!==owner||userAt!==app()?.state.user?.id||app()?.state.sessionExpired)return;
+      if(generationAt!==generation||classAt!==cid||userAt!==owner||userAt!==userScope()||app()?.state.sessionExpired)return;
       const issued=data.credentials||[];
       accounts={...data};delete accounts.credentials;
       credentials=issued;accountSelection=new Set();accountsConflict=false;accountsError='';
@@ -220,12 +226,13 @@
     const q=editor.value, review=editor.kind==='review', boolean=q.type==='boolean', count=q.options.length;
     const image=q.imageId||editor.sourceImageId;
     const importing = editor.kind === 'import';
+    const file = !review && !importing && editor.file;
     const form = `<form class="cq-form" id="cq-question-form"><div class="cq-fields">
       <label>学科<select name="subjectId"${review||busy?' disabled':''}>${option(subjects,q.subjectId)}</select></label>
       <label>题型<select name="type"${review||busy?' disabled':''}>${option([['single','单选'],['boolean','判断（A 正确，B 错误）'],['multiple','多选']],q.type)}</select></label></div>
       <label>题干<textarea name="text" rows="4" maxlength="40000">${esc(q.text)}</textarea></label>
-      ${image&&!importing?`<img class="cq-image" src="${imageUrl(image)}" alt="题目配图">`:''}
-      ${!review&&!importing?`<label>题目图片（PNG、JPEG、WebP，最多 2 MiB）<input type="file" name="image" accept="image/png,image/jpeg,image/webp"></label>${image?button('remove-image','移除配图'):''}`:''}
+      ${image&&!importing&&!file?`<img class="cq-image" src="${imageUrl(image)}" alt="题目配图">`:''}
+      ${!review&&!importing?`<label>题目图片（PNG、JPEG、WebP，最多 2 MiB）<input type="file" name="image" accept="image/png,image/jpeg,image/webp"></label>${file?`<p class="cq-note" role="status">待保存的配图 ${esc(file.name)}</p>`:''}${image||file?button('remove-image','移除配图'):''}`:''}
       ${!review?`<label>选项数量<select name="count"${boolean||busy?' disabled':''}>${option([['2','2'],['3','3'],['4','4']],String(count))}</select></label>`:''}
       <div class="cq-fields">${q.options.map((text,i)=>`<label>选项 ${'ABCD'[i]}${!review&&!boolean&&(importing||/[\r\n]/.test(text))
         ? `<textarea name="option-${i}" rows="2" maxlength="4000">${esc(text)}</textarea>`
@@ -385,8 +392,8 @@
     conflict=false;
   }
   async function load() {
-    const uid=app()?.state.user?.id;if(!uid)return;
-    if(owner!==uid){destroy();owner=uid;}
+    const scope=userScope();if(!scope)return;
+    if(owner!==scope){destroy();owner=scope;}
     if(editor?.kind==='import')return;
     if(changed || draftFields() || busy || credentials.length){render();return;}
     const classes=app().state.classes||[];
@@ -394,14 +401,14 @@
     await work(()=>fetchTab({classId}));
   }
   async function openIssuance(classId, readIssuance) {
-    const state = app().state, uid = state.user?.id;
-    if (!uid || state.sessionExpired || !state.classes.some(item => item.id === classId))
+    const state = app().state, scope = userScope();
+    if (!scope || state.sessionExpired || !state.classes.some(item => item.id === classId))
       throw new Error('此班级已不在当前账号的管理范围内。');
-    if (owner !== uid) { destroy(); owner = uid; }
+    if (owner !== scope) { destroy(); owner = scope; }
     if (!await canLeave('打开发放表')) return false;
     return work(async () => {
       await fetchTab({classId, nextTab:'cards', replace:true});
-      const current = () => owner === uid && state.user?.id === uid && !state.sessionExpired && cid === classId &&
+      const current = () => owner === scope && userScope() === scope && !state.sessionExpired && cid === classId &&
         !document.getElementById('view-card-quiz').classList.contains('hidden');
       if (!current() || !accounts?.canEdit) throw new Error('请先确认此班级的学生账号管理权限。');
       const data = await readIssuance();
@@ -430,7 +437,7 @@
   }
   const fileData = file => new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('图片未能读取，请重新选择。'));reader.readAsDataURL(file);});
   function currentBankEditor(target) {
-    return editor === target && tab === 'bank' && owner === app().state.user?.id && !app().state.sessionExpired &&
+    return editor === target && tab === 'bank' && owner === userScope() && !app().state.sessionExpired &&
       !document.getElementById('view-card-quiz').classList.contains('hidden');
   }
 
@@ -475,32 +482,49 @@
     return '/api/card-quiz/images/' + encodeURIComponent(id) + (school ? '?school=' + encodeURIComponent(school) : '');
   }
 
+  async function abandonImageDraft(holder) {
+    if (!holder?.imageDraft) return;
+    try {
+      await api('/images', 'POST', {draftKey:holder.imageDraft.key, abandon:true});
+    } catch (error) {
+      // A timed-out save may have promoted the draft before its response was lost.
+      if (error.status !== 404 && error.data?.code !== 'image_draft_in_use') throw error;
+    }
+    holder.imageDraft = null;
+  }
+
+  function abandonConfirmedImage() {
+    const state = app().state, holder = editor?.kind === 'import' ? editor.current : editor;
+    if (!holder?.imageDraft || state.sessionExpired || owner !== userScope()) return true;
+    return work(() => abandonImageDraft(holder));
+  }
+
   async function saveQuestion() {
     const target = editor, q = target.value, draft = target.kind === 'import' ? target.current : null;
     if (!currentBankEditor(target)) return;
-    const creation = draft ? {requestKey:draft.saveKey} : {};
-    let dataUrl;
-    if (draft?.attach && !q.imageId) {
-      dataUrl = await target.imageData();
-    } else if (target.file) {
-      if (!['image/png','image/jpeg','image/webp'].includes(target.file.type) || target.file.size > 2*1024*1024)
-        throw new Error('图片仅支持 PNG、JPEG、WebP，最多 2 MiB。');
-      dataUrl = await fileData(target.file);
-    } else if (target.sourceImageId) {
-      const blob = await app().api('/api/card-quiz/images/'+encodeURIComponent(target.sourceImageId), {read:response => response.blob()});
-      dataUrl = await fileData(blob);
-    }
-    if (!currentBankEditor(target)) return;
-    if (dataUrl) {
-      const image = await api('/images', 'POST', {dataUrl,...creation});
+    const newKey = window.ICeClassQuestionImport.requestKey;
+    const holder = draft || target;
+    const useDraft = draft ? draft.attach : target.file || target.sourceImageId;
+    if (useDraft && !holder.imageDraft?.uploaded) {
+      let dataUrl;
+      if (draft) dataUrl = await target.imageData();
+      else if (target.file) dataUrl = await fileData(target.file);
+      else {
+        const blob = await app().api('/api/card-quiz/images/'+encodeURIComponent(target.sourceImageId), {read:response => response.blob()});
+        dataUrl = await fileData(blob);
+      }
       if (!currentBankEditor(target)) return;
-      if (!image?.id) throw new Error('未获得配图编号，请重新保存。');
-      q.imageId = image.id;
-      target.file = target.sourceImageId = null;
-      if (draft) draft.cropData = null;
+      const imageDraft = holder.imageDraft ??= {key:newKey(), uploaded:false};
+      const image = await api('/images', 'POST', {dataUrl, draftKey:imageDraft.key});
+      if (!currentBankEditor(target)) return;
+      if (image?.draftKey !== imageDraft.key) throw new Error('未确认配图上传结果，请重新保存。');
+      imageDraft.uploaded = true;
     }
-    const value={subjectId:q.subjectId,type:q.type,text:q.text,imageId:draft&&!draft.attach?null:q.imageId||null,options:q.options,answer:q.answer,tags:q.tags};
-    const saved = await api('/questions'+(q.id?'/'+encodeURIComponent(q.id):''),q.id?'PUT':'POST',{...(q.id?{revision:q.revision}:creation),value});
+    const value={subjectId:q.subjectId,type:q.type,text:q.text,imageId:useDraft?null:q.imageId||null,options:q.options,answer:q.answer,tags:q.tags};
+    const version = q.id ? {revision:q.revision} : {requestKey:draft?.saveKey || (target.requestKey ??= newKey())};
+    const saved = await api('/questions'+(q.id?'/'+encodeURIComponent(q.id):''),q.id?'PUT':'POST',{
+      ...version, ...(useDraft ? {draftKey:holder.imageDraft.key} : {}), value
+    });
     if (!currentBankEditor(target)) return;
     if (draft) {
       bank.push(saved);
@@ -508,6 +532,23 @@
       return;
     }
     editor=undefined;changed=false;await fetchTab();notify('题目已保存到我的私有题库。');
+  }
+
+  function selectQuestionImage(input) {
+    const target = editor, file = input.files?.[0];
+    input.value = '';
+    if (!file || busy || !currentBankEditor(target)) return;
+    if (!['image/png','image/jpeg','image/webp'].includes(file.type) || file.size > 2*1024*1024) {
+      notify('图片仅支持 PNG、JPEG、WebP，最多 2 MiB。', true);
+      return;
+    }
+    void work(async () => {
+      await abandonImageDraft(target);
+      if (!currentBankEditor(target)) return;
+      target.file = file;
+      markChanged();
+      notify();
+    });
   }
   function openPrint(number) {
     if(changed)throw new Error('请先保存卡号后再打印。');
@@ -532,7 +573,14 @@
     if (input.id === 'cq-import-subject') {
       editor.cancelRequest(); editor.requestKey = null; editor.subjectId = input.value; notify(); render(); return;
     }
-    if (input.id === 'cq-import-attach') { editor.current.attach = input.checked; markChanged(); return; }
+    if (input.id === 'cq-import-attach') {
+      const target = editor, draft = target.current, attach = input.checked;
+      void work(async () => {
+        if (!attach) await abandonImageDraft(draft);
+        if (currentBankEditor(target)) { draft.attach = attach; markChanged(); }
+      });
+      return;
+    }
     if(input.dataset.accountField){accountDraft[input.dataset.accountField]=input.value;return;}
     if(input.dataset.accountStudent){if(input.checked)accountSelection.add(input.dataset.accountStudent);else accountSelection.delete(input.dataset.accountStudent);syncAccountSelection();return;}
     if(input.id==='cq-accounts-all'){accountSelection=new Set(input.checked?accounts.students.filter(s=>s.accountId&&s.activeHere).map(s=>s.studentId):[]);root.querySelectorAll('[data-account-student]').forEach(n=>n.checked=accountSelection.has(n.dataset.accountStudent));syncAccountSelection();return;}
@@ -544,7 +592,7 @@
           await work(()=>fetchTab({classId:classChange?next:cid,nextSubject:classChange?subject:next,replace:true}));
       })();return;
     }
-    if(input.name==='image'){editor.file=input.files?.[0]||null;markChanged();return;}
+    if(input.name==='image'){selectQuestionImage(input);return;}
     if(input.dataset.deckQuestion){syncEditor();const ids=editor.value.questionIds;editor.value.questionIds=input.checked?[...ids,input.dataset.deckQuestion]:ids.filter(id=>id!==input.dataset.deckQuestion);changed=true;render();root.querySelector(`[data-deck-question="${CSS.escape(input.dataset.deckQuestion)}"]`)?.focus();return;}
     if(input.closest('.cq-form')){
       syncEditor();
@@ -592,7 +640,11 @@
         batch.manual(); notify(); render(); focusImport('#cq-question-form textarea'); return;
       }
       if (action === 'skip-import') {
-        finishImportQuestion(batch, false); render(); focusImport('#cq-import-heading,[data-cq-action="open-import"]'); return;
+        if (await work(async () => {
+          await abandonImageDraft(batch.current);
+          if (currentBankEditor(batch)) finishImportQuestion(batch, false);
+        })) focusImport('#cq-import-heading,[data-cq-action="open-import"]');
+        return;
       }
       if (action === 'save-question') {
         syncEditor();
@@ -624,7 +676,15 @@
     if(action==='edit-question'){editQuestion(bank.find(q=>q.id===id));return;}
     if(action==='new-deck'||action==='edit-deck'){editor={kind:'deck',value:action==='new-deck'?{title:'',questionIds:[]}:clone(decks.find(d=>d.id===id))};changed=conflict=false;render();return;}
     if(action==='deck-up'||action==='deck-down'){syncEditor();const ids=editor.value.questionIds,i=Number(control.dataset.index),j=i+(action==='deck-up'?-1:1);[ids[i],ids[j]]=[ids[j],ids[i]];changed=true;render();const same=root.querySelector(`[data-cq-action="${action}"][data-index="${j}"]`);(same&&!same.disabled?same:root.querySelector(`[data-cq-action="${action==='deck-up'?'deck-down':'deck-up'}"][data-index="${j}"]`))?.focus();return;}
-    if(action==='remove-image'){editor.value.imageId=null;editor.sourceImageId=null;editor.file=null;changed=true;render();return;}
+    if(action==='remove-image'){
+      const target = editor;
+      await work(async () => {
+        await abandonImageDraft(target);
+        if (!currentBankEditor(target)) return;
+        target.value.imageId=target.sourceImageId=target.file=null; markChanged(); notify();
+      });
+      return;
+    }
     if(action==='copy-publication'){copyQuestion(publications.find(p=>p.id===id).questions[Number(control.dataset.question)]);return;}
     if(action==='copy-session'){copyQuestion(detail.session.questions.find(q=>q.id===id));return;}
     if(action==='review-question'){editQuestion(detail.session.questions.find(q=>q.id===id),'review');return;}
@@ -651,7 +711,7 @@
     if (editor?.kind === 'import') editor.dispose();
     generation++;owner=cid='';tab='cards';subject='';cards=cardsDraft=report=detail=editor=accounts=undefined;credentials=[];accountSelection=new Set();accountsError='';accountsConflict=false;accountClassCode='';accountDraft=newAccountDraft();bank=[];decks=[];publications=[];changed=conflict=busy=failed=false;message='';root.replaceChildren();
   }
-  ui.registerDraft(draftLabel, () => ({dirty:changed || draftFields() || !!(editor?.kind==='import' && (editor.source || editor.pending)), busy}));
+  ui.registerDraft(draftLabel, () => ({dirty:changed || draftFields() || !!(editor?.kind==='import' && (editor.source || editor.pending)), busy, onDiscard:abandonConfirmedImage}));
   ui.registerDraft(credentialsLabel, () => ({dirty:credentials.length > 0}));
   window.addEventListener('iceclass-logout', destroy);
   window.addEventListener('iceclass-session-expired',()=>{

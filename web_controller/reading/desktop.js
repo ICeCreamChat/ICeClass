@@ -103,9 +103,6 @@
     });
     documents.set(doc, { abort, observer });
     doc.documentElement.dataset.readingTouchFullscreen = String(isFullscreen());
-    const style = doc.createElement('style');
-    style.textContent = 'html[data-reading-touch-fullscreen="true"] body{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}input,textarea,[contenteditable="true"]{user-select:text;-webkit-user-select:text}html[data-reading-touch-fullscreen="false"] #fullscreen-btn{display:none}html[data-reading-touch-fullscreen="false"] #settings-btn{grid-column:1/-1}';
-    doc.head.append(style);
     const fullscreenButton = doc.getElementById('fullscreen-btn');
     if (fullscreenButton) fullscreenButton.textContent = isFullscreen() ? '退出全屏' : '全屏';
     doc.addEventListener('pointerdown', event => startHold(event, doc), options);

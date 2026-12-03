@@ -73,16 +73,20 @@ def read_analysis(text, evidence):
                                                    for k, v in explanations.items() if k in allowed}}
 
 
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS student_lesson_analyses (
+    account_id TEXT NOT NULL REFERENCES student_accounts(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES card_quiz_sessions(id) ON DELETE CASCADE,
+    evidence_hash TEXT NOT NULL, requested_at INTEGER NOT NULL, result TEXT,
+    PRIMARY KEY(account_id,session_id));
+'''
+
+
 class StudentLessonAnalysis:
     def __init__(self, reports, banban):
         self.reports, self.banban, self.db = reports, banban, reports.db
         self.running = {}
         self.slots = asyncio.Semaphore(8)
-        self.db.run('''CREATE TABLE IF NOT EXISTS student_lesson_analyses (
-            account_id TEXT NOT NULL REFERENCES student_accounts(id) ON DELETE CASCADE,
-            session_id TEXT NOT NULL REFERENCES card_quiz_sessions(id) ON DELETE CASCADE,
-            evidence_hash TEXT NOT NULL, requested_at INTEGER NOT NULL, result TEXT,
-            PRIMARY KEY(account_id,session_id))''')
 
     def context(self, request, sid, expected):
         account = self.reports.require_student(request)

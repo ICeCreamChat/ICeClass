@@ -4,7 +4,7 @@ import csv
 import io
 import json
 import unittest
-from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import app as service
 from test_app import ServerTestCase
@@ -25,11 +25,14 @@ def profile():
 
 class HomeworkTests(ServerTestCase):
     async def asyncSetUp(self):
+        self.day = '2026-11-26'
+        clock = patch('homework.today', return_value=self.day)
+        clock.start()
+        self.addCleanup(clock.stop)
         await super().asyncSetUp()
         self.device = await self.enroll_test_device()
         self.cid = self.device['classId']
         self.db = self.app[service.STORE_KEY]
-        self.day = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
         self.device_headers = {'Authorization': 'Bearer ' + self.device['deviceToken'],
                                'X-ICeClass-Device-Id': self.device['deviceId'],
                                'X-ICeClass-Class-Id': self.cid}

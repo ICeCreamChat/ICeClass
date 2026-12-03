@@ -14,6 +14,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="TeacherActionsUiChecks.cs" />
+    <Compile Include="../UpdateChecks/UpdateSigningFixture.cs" Link="UpdateSigningFixture.cs" />
     <ProjectReference Include="../../Desktop/ICeClass.Desktop.csproj" />
   </ItemGroup>
   <Target Name="UseWebViewCoreOnly" BeforeTargets="ResolveAssemblyReferences">

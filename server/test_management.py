@@ -1,3 +1,5 @@
+import asyncio
+import threading
 import uuid
 from unittest.mock import patch
 
@@ -103,6 +105,49 @@ class ManagementTest(ServerTestCase):
         self.assertEqual(response.status, 404)
         await self.teacher(device['classId'])
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
+
+    async def test_delete_user_revalidates_name_role_and_session_after_hashing(self):
+        device = await self.enroll_test_device()
+        await self.teacher(device['classId'])
+        db = self.app[service.STORE_KEY]
+        uid = db.one("SELECT id FROM users WHERE username='staff1'")['id']
+        actor = db.one("SELECT id FROM users WHERE username='ICe'")['id']
+        original_hash = service.hash_password
+        loop = asyncio.get_running_loop()
+        event_loop_thread = threading.get_ident()
+
+        for sql, params, status in (
+            ("UPDATE users SET username='renamed' WHERE id=?", (uid,), 409),
+            ("UPDATE users SET role='superadmin' WHERE id=?", (uid,), 403),
+            ('DELETE FROM sessions WHERE user_id=?', (actor,), 401),
+        ):
+            with self.subTest(status=status):
+                started, finish = asyncio.Event(), threading.Event()
+                calls = []
+
+                def wait_for_change(value):
+                    calls.append(threading.get_ident())
+                    loop.call_soon_threadsafe(started.set)
+                    if not finish.wait(5):
+                        raise RuntimeError('test did not release the hash worker')
+                    return original_hash(value)
+
+                with patch.object(service, 'hash_password', wait_for_change):
+                    deleting = asyncio.create_task(self.json_request('DELETE', '/api/teachers/' + uid,
+                                                                     {'confirmName': 'staff1'}, csrf=True))
+                    try:
+                        await asyncio.wait_for(started.wait(), 5)
+                        self.assertFalse(db.db.in_transaction)
+                        db.run(sql, params)
+                    finally:
+                        finish.set()
+                        response, result = await deleting
+                self.assertEqual(response.status, status, result)
+                self.assertEqual(len(calls), 1)
+                self.assertNotEqual(calls[0], event_loop_thread)
+                self.assertEqual(db.one('SELECT enabled,deleted_at FROM users WHERE id=?', (uid,)),
+                                 {'enabled': 1, 'deleted_at': None})
+                db.run("UPDATE users SET username='staff1',role='teacher' WHERE id=?", (uid,))
 
     async def test_deleted_device_revokes_socket_reading_cookie_and_keeps_statistics(self):
         device = await self.enroll_test_device()

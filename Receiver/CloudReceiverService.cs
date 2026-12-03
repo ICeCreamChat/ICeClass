@@ -236,8 +236,6 @@ public sealed class CloudReceiverService
         var action = actionNode.GetString();
         if (action == "agent_control")
         {
-            if (command.TryGetProperty("parameters", out var parameters) && parameters.ValueKind == JsonValueKind.Object &&
-                parameters.TryGetProperty("action", out var requested) && requested.GetString() == "stop") ComputerStopRequested?.Invoke();
             // Do not await: the receive loop must remain able to receive stop,
             // binding changes, emergency notices and heartbeat acknowledgements.
             _ = HandleAgentCommandAsync(command.Clone(), socket, sendLock, config, token);
@@ -265,13 +263,13 @@ public sealed class CloudReceiverService
     {
         try
         {
-            var result = await ComputerAgent.ExecuteAsync(command, config, token);
-            try
+            await ComputerAgent.ExecuteAndReplyAsync(command, config, token, async (result, operationToken) =>
             {
-                if (!token.IsCancellationRequested && socket.State == WebSocketState.Open)
-                    await SendAsync(socket, sendLock, result, token);
-            }
-            finally { ClassroomAgentService.ReleaseFrame(result); }
+                if (result["success"]?.GetValue<bool>() == true && command.GetProperty("parameters").GetProperty("action").GetString() == "stop")
+                    ComputerStopRequested?.Invoke();
+                if (socket.State == WebSocketState.Open)
+                    await SendAsync(socket, sendLock, result, operationToken);
+            });
         }
         catch (Exception error) when (error is OperationCanceledException or WebSocketException or ObjectDisposedException) { }
         catch (Exception error) { AppLog.Error("Send computer operation result", error); }
@@ -501,7 +499,11 @@ public sealed class CloudReceiverService
     private static async Task SendAsync(ClientWebSocket socket, SemaphoreSlim sendLock, object value, CancellationToken token)
     {
         await sendLock.WaitAsync(token);
-        try { await socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions), WebSocketMessageType.Text, true, token); }
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            await socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions), WebSocketMessageType.Text, true, token);
+        }
         finally { sendLock.Release(); }
     }
 

@@ -104,7 +104,8 @@ internal sealed class ClassroomAgentWorker
                 var action = ClassroomAgentService.Text(root, "action", 80);
                 var apps = root.GetProperty("applications").Deserialize<List<AgentApplication>>() ?? [];
                 using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(19));
-                var result = action == "math_windows" ? adapter.MathWindowsAsync(apps, limit.Token).GetAwaiter().GetResult() :
+                var result = action == "describe_capture_target" ? adapter.DescribeCaptureTarget(root.GetProperty("args"), apps) :
+                    action == "math_windows" ? adapter.MathWindowsAsync(apps, limit.Token).GetAwaiter().GetResult() :
                     action == "math_capture" ? adapter.MathCaptureAsync(root.GetProperty("args").GetProperty("targetId").GetString()!, apps, limit.Token).GetAwaiter().GetResult() :
                     action == "recycle_file" ? ClassroomAgentFiles.Recycle(root.GetProperty("args"), apps, limit.Token) :
                     action == "inspect" ? adapter.InspectAsync(apps, limit.Token).GetAwaiter().GetResult() :

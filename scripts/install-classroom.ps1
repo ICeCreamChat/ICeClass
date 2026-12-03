@@ -11,6 +11,17 @@ $classroomHash = (Get-FileHash -LiteralPath $classroomSource -Algorithm SHA256).
 if ($classroomPackage.Length -ne $classroomManifest.size -or $classroomHash -ine $classroomManifest.sha256) {
     throw '安装文件校验失败，请重新解压或下载完整安装包。'
 }
+$classroomBooth = $classroomManifest.videoBooth
+$boothRelative = 'VoiceResources\VideoBooth.zip'
+$boothSource = Join-Path $PSScriptRoot $boothRelative
+function Assert-ClassroomBoothArchive([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path -PathType Leaf) -or
+        (Get-Item -LiteralPath $Path).Length -ne $classroomBooth.size -or
+        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $classroomBooth.sha256) {
+        throw '视频展台安装文件校验失败，请重新解压或下载完整安装包。'
+    }
+}
+if ($null -ne $classroomBooth) { Assert-ClassroomBoothArchive $boothSource }
 # Prefer the existing installation so legacy bindings beside the EXE stay in place.
 if (-not $InstallDirectory) {
     $classroomLink = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'ICeClass 班伴 教室端.lnk'
@@ -63,7 +74,30 @@ $classroomProcess = $null
 $classroomDefaultSource = Join-Path $PSScriptRoot 'cloud-url.txt'
 $classroomDefaultTarget = Join-Path $classroomInstall 'cloud-url.txt'
 $classroomDefaultInstalled = $false
+$boothTarget = Join-Path $classroomInstall $boothRelative
+$boothTemp = $boothTarget + '.' + [Guid]::NewGuid().ToString('N')
+$boothStaged = $boothTemp + '.tmp'
+$boothBackup = $boothTemp + '.previous'
+$boothInstalled = $false
+$boothHadPrevious = $false
 try {
+    if ($null -ne $classroomBooth -and [IO.Path]::GetFullPath($boothSource) -ine $boothTarget) {
+        $boothDirectory = Split-Path -Parent $boothTarget
+        if ((Test-Path -LiteralPath $boothDirectory) -and
+            ((Get-Item -LiteralPath $boothDirectory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw '视频展台安装目录不能是链接或目录联接。'
+        }
+        New-Item -ItemType Directory -Path $boothDirectory -Force | Out-Null
+        $boothHadPrevious = Test-Path -LiteralPath $boothTarget
+        if ($boothHadPrevious) {
+            $originalBooth = Get-Item -LiteralPath $boothTarget -Force
+            if ($originalBooth.PSIsContainer -or ($originalBooth.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw '视频展台安装目标必须是普通文件。'
+            }
+        }
+        Copy-Item -LiteralPath $boothSource -Destination $boothStaged
+        Assert-ClassroomBoothArchive $boothStaged
+    }
     if ([IO.Path]::GetFullPath($classroomSource) -ine $classroomTarget) {
         Copy-Item -LiteralPath $classroomSource -Destination $classroomStaged
         if ((Get-FileHash -LiteralPath $classroomStaged -Algorithm SHA256).Hash -ine $classroomHash) { throw '复制安装文件后校验失败。' }
@@ -73,6 +107,11 @@ try {
         }
         Move-Item -LiteralPath $classroomStaged -Destination $classroomTarget
         $classroomInstalled = $true
+    }
+    if (Test-Path -LiteralPath $boothStaged -PathType Leaf) {
+        if ($boothHadPrevious) { [IO.File]::Replace($boothStaged, $boothTarget, $boothBackup) }
+        else { [IO.File]::Move($boothStaged, $boothTarget) }
+        $boothInstalled = $true
     }
     # Seed the package endpoint without overwriting an existing installation's defaults.
     if ((Test-Path -LiteralPath $classroomDefaultSource -PathType Leaf) -and -not (Test-Path -LiteralPath $classroomDefaultTarget)) {
@@ -91,6 +130,7 @@ try {
         }
         if (-not $classroomStarted) { throw '新版未能确认启动，已尝试恢复原程序。请查看本机日志后重试。' }
         if ($classroomMoved) { Remove-Item -LiteralPath $classroomBackup -Force }
+        if ($boothHadPrevious) { Remove-Item -LiteralPath $boothBackup -ErrorAction SilentlyContinue }
     }
     Write-Host ('教室端 ' + $classroomManifest.version + ' 已安装到：' + $classroomInstall)
     Write-Host '原有班级绑定、课表、登录与语音设置已保留。'
@@ -105,8 +145,13 @@ try {
     if ($classroomMoved -and (Test-Path -LiteralPath $classroomBackup)) {
         Move-Item -LiteralPath $classroomBackup -Destination $classroomTarget -Force
     }
+    if ($boothInstalled) {
+        if ($boothHadPrevious) { [IO.File]::Replace($boothBackup, $boothTarget, [NullString]::Value) }
+        else { Remove-Item -LiteralPath $boothTarget }
+    }
     throw
 } finally {
     Remove-Item -LiteralPath $classroomStaged -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $classroomMarker -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $boothStaged -PathType Leaf) { Remove-Item -LiteralPath $boothStaged }
 }

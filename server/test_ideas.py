@@ -7,6 +7,7 @@ import json
 import os
 import smtplib
 import sqlite3
+import stat
 import struct
 import threading
 import uuid
@@ -14,6 +15,7 @@ import wave
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from aiohttp import FormData
@@ -105,6 +107,180 @@ class IdeasTests(ServerTestCase):
         await self.client.start_server()
         self.db = self.app[service.STORE_KEY]
         self.engine = self.app[ideas.IDEAS_KEY]
+
+    async def delete_class(self):
+        return await self.json_request('DELETE', '/api/classes/' + self.device['classId'],
+                                       {'confirmName': '高一（1）班'}, csrf=True)
+
+    async def test_class_delete_retracts_publication_and_digest_and_preserves_other_class(self):
+        other = await self.another_device()
+        _, victim = await self.submit(text='删除班级的创意', images=(PNG,), audio=wav_bytes())
+        _, survivor = await self.submit(text='保留班级的创意', images=(PNG,), device=other)
+        for submission in (victim, survivor):
+            response, result = await self.review(submission['item'], status='adopted', published=True,
+                                                 publishedTitle=submission['item']['title'], publishedText='公开摘要')
+            self.assertEqual(response.status, 200, result)
+        victim_id, survivor_id = victim['item']['id'], survivor['item']['id']
+        self.engine.enabled = True
+        await self.engine.deliver_due(EVENING)
+        sent = self.db.one('SELECT * FROM ideas_digest_batches WHERE sent_at IS NOT NULL')
+        withdrawn_id = str(uuid.uuid4())
+        self.db.run('INSERT INTO ideas_deleted_requests VALUES(?,?,?,?,?)',
+                    (withdrawn_id, self.device['classId'], self.device['deviceId'], str(uuid.uuid4()), NOON))
+        self.db.run('UPDATE ideas_digest_batches SET body=body||? WHERE id=?',
+                    (f'\n   创意编号：{withdrawn_id}\n', sent['id']))
+        _, pending = await self.submit(text='等待投递的删除班级', images=(PNG,))
+        _, other_pending = await self.submit(text='等待投递的保留班级', device=other)
+        next_evening = EVENING + 86_400_000
+        unsent = self.engine.digest_batch(next_evening)
+        self.assertIn(pending['item']['id'], unsent['body'])
+        self.assertIn(other_pending['item']['id'], unsent['body'])
+        owner = self.db.one("SELECT id FROM users WHERE username='ICe'")['id']
+        image_id = str(uuid.uuid4())
+        self.db.run('INSERT INTO card_quiz_images VALUES(?,?,?,?,?)', (image_id, owner, 'image/png', PNG, NOON))
+        for class_id in (self.device['classId'], other['classId']):
+            publication = str(uuid.uuid4())
+            self.db.run('INSERT INTO card_quiz_publications(id,owner_id,class_id,value,created_at) VALUES(?,?,?,?,?)',
+                        (publication, owner, class_id, '{}', NOON))
+            self.db.run("INSERT INTO card_quiz_image_refs VALUES(?,'publication',?,?)", (image_id, publication, class_id))
+
+        # A formerly bound device may belong to another class by the time either class is deleted.
+        self.db.run('UPDATE devices SET class_id=? WHERE id=?', (self.device['classId'], other['deviceId']))
+        root = self.engine.media_root
+        victim_files = [root / row['file_name'] for row in self.db.all(
+            'SELECT file_name FROM ideas_media WHERE idea_id IN (?,?)', (victim_id, pending['item']['id']))]
+        protected_file = root.parent / 'protected.wav'
+        protected_file.write_bytes(b'not part of ideas storage')
+        self.db.run('INSERT INTO ideas_media VALUES(?,?,?,?,?,?,?,?)',
+                    (str(uuid.uuid4()), victim_id, 'audio', 'audio/wav', 0, None, '../protected.wav', 3))
+
+        self.db.run('CREATE TABLE class_delete_guard(id TEXT REFERENCES classes(id) DEFERRABLE INITIALLY DEFERRED)')
+        self.db.run('INSERT INTO class_delete_guard VALUES(?)', (self.device['classId'],))
+        with self.assertLogs('iceclass', level='ERROR'):
+            response, _ = await self.delete_class()
+        self.assertEqual(response.status, 500)
+        self.assertFalse(self.db.db.in_transaction)
+        self.assertTrue(all(path.is_file() for path in victim_files))
+        self.assertEqual(self.db.one('SELECT body FROM ideas_digest_batches WHERE id=?', (unsent['id'],))['body'], unsent['body'])
+        self.db.run('DELETE FROM class_delete_guard')
+
+        locked_file = victim_files[0]
+        unlink = Path.unlink
+
+        def fail_one_unlink(path, *args, **kwargs):
+            if path == locked_file:
+                self.assertFalse(self.db.db.in_transaction)
+                raise PermissionError('temporary test lock')
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', fail_one_unlink), self.assertLogs('iceclass', level='WARNING'):
+            response, result = await self.delete_class()
+        self.assertEqual(response.status, 200, result)
+        self.assertTrue(locked_file.is_file())
+        self.assertFalse(any(path.exists() for path in victim_files if path != locked_file))
+        await service.cleanup(self.app)
+        self.assertFalse(any(path.exists() for path in victim_files))
+        self.assertEqual(protected_file.read_bytes(), b'not part of ideas storage')
+        self.assertEqual(self.db.all('SELECT id FROM ideas WHERE class_id=?', (self.device['classId'],)), [])
+        self.assertIsNone(self.db.one('SELECT idea_id FROM ideas_deleted_requests WHERE idea_id=?', (withdrawn_id,)))
+        self.assertIsNone(self.db.one('SELECT id FROM ideas_digest_batches WHERE id=?', (unsent['id'],)))
+        remaining_sent = self.db.one('SELECT body,sent_at FROM ideas_digest_batches WHERE id=?', (sent['id'],))
+        self.assertEqual(remaining_sent['sent_at'], sent['sent_at'])
+        self.assertIn(survivor_id, remaining_sent['body'])
+        self.assertNotIn(victim_id, remaining_sent['body'])
+        self.assertNotIn(withdrawn_id, remaining_sent['body'])
+        _, showcase = await self.json_request('GET', '/api/ideas/showcase')
+        self.assertEqual([item['id'] for item in showcase['items']], [survivor_id])
+        self.assertEqual(self.db.all('SELECT class_id FROM card_quiz_image_refs WHERE image_id=?', (image_id,)),
+                         [{'class_id': other['classId']}])
+        self.assertEqual(self.db.one('SELECT data FROM card_quiz_images WHERE id=?', (image_id,))['data'], PNG)
+        self.assertEqual((await self.client.get(survivor['item']['media'][0]['url'], headers=self.headers())).status, 200)
+        self.assertEqual((await self.client.get(victim['item']['media'][0]['url'], headers=self.headers())).status, 404)
+        await self.engine.deliver_due(next_evening)
+        self.assertEqual(self.mail.call_count, 2)
+        rebuilt = self.mail.call_args.args[1].get_content()
+        self.assertIn(other_pending['item']['id'], rebuilt)
+        self.assertNotIn(pending['item']['id'], rebuilt)
+        self.assertEqual(self.db.all('PRAGMA foreign_key_check'), [])
+
+    async def test_startup_cleans_legacy_orphans_and_only_regular_managed_files(self):
+        other = await self.another_device()
+        _, old = await self.submit(images=(PNG,))
+        _, kept = await self.submit(images=(PNG,), device=other)
+        await self.review(old['item'], status='adopted', published=True, publishedTitle='旧公开条目', publishedText='旧摘要')
+        root = self.engine.media_root
+        old_file = root / (old['item']['media'][0]['id'] + '.png')
+        kept_file = root / (kept['item']['media'][0]['id'] + '.png')
+        loose = root / (str(uuid.uuid4()) + '.wav')
+        marked = root / (str(uuid.uuid4()) + '.png')
+        plugin = root / 'plugin.zip'
+        missing_parent, media_id = str(uuid.uuid4()), str(uuid.uuid4())
+        orphan_media = root / (media_id + '.png')
+        for path in (loose, marked, plugin, orphan_media):
+            path.write_bytes(b'synthetic data')
+        self.db.run('PRAGMA foreign_keys=OFF')
+        self.db.run('INSERT INTO ideas_media VALUES(?,?,?,?,?,?,?,?)',
+                    (media_id, missing_parent, 'image', 'image/png', 0, None, orphan_media.name, 0))
+        self.db.run('PRAGMA foreign_keys=ON')
+        self.db.run('DELETE FROM devices WHERE id=?', (self.device['deviceId'],))
+        self.db.run('DELETE FROM classes WHERE id=?', (self.device['classId'],))
+        self.db.run('UPDATE classes SET enabled=0 WHERE id=?', (other['classId'],))
+        _, showcase = await self.json_request('GET', '/api/ideas/showcase')
+        self.assertEqual(showcase['items'], [])
+
+        lstat = Path.lstat
+
+        def marked_as_reparse_point(path):
+            if path == marked:
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(path)
+
+        with patch.object(Path, 'lstat', marked_as_reparse_point):
+            await self.restart()
+        self.assertEqual(self.db.all('SELECT id FROM ideas'), [{'id': kept['item']['id']}])
+        self.assertEqual(self.db.all('SELECT id FROM ideas_media'), [{'id': kept['item']['media'][0]['id']}])
+        self.assertEqual(set(root.iterdir()), {kept_file, marked, plugin})
+        for path in (old_file, loose, orphan_media):
+            self.assertFalse(path.exists())
+
+    async def test_waiting_submission_and_publication_cannot_revive_deleted_class(self):
+        _, original = await self.submit(images=(PNG,))
+        finish = asyncio.Event()
+        upload_read, review_started = asyncio.Event(), asyncio.Event()
+        read_upload, staff = self.engine.read_upload, self.engine.staff
+
+        async def delayed_upload(request):
+            result = await read_upload(request)
+            upload_read.set()
+            await finish.wait()
+            return result
+
+        def watch_review(request, **kwargs):
+            review_started.set()
+            return staff(request, **kwargs)
+
+        async def streamed_review():
+            yield b'{"version":1,'
+            await finish.wait()
+            yield b'"status":"adopted","published":true,"publishedTitle":"title","publishedText":"summary"}'
+
+        with patch.object(self.engine, 'read_upload', delayed_upload), patch.object(self.engine, 'staff', watch_review):
+            uploading = asyncio.create_task(self.submit(images=(PNG,), audio=wav_bytes()))
+            publishing = asyncio.create_task(self.client.patch('/api/ideas/admin/' + original['item']['id'],
+                data=streamed_review(), headers=self.admin_headers))
+            try:
+                await asyncio.wait_for(asyncio.gather(upload_read.wait(), review_started.wait()), 5)
+                async with self.engine.digest_lock:
+                    response, result = await self.delete_class()
+                    self.assertEqual(response.status, 503, result)
+                response, result = await self.delete_class()
+                self.assertEqual(response.status, 200, result)
+            finally:
+                finish.set()
+                (upload, _), review = await asyncio.gather(uploading, publishing)
+        self.assertEqual((upload.status, review.status), (401, 404))
+        self.assertEqual(self.db.all('SELECT id FROM ideas'), [])
+        self.assertEqual(list(self.engine.media_root.iterdir()), [])
 
     async def test_student_context_uses_authenticated_binding(self):
         response = await self.client.get('/api/ideas/student/context?classId=spoofed', headers=self.device_headers())
@@ -542,6 +718,31 @@ class IdeasTests(ServerTestCase):
         self.assertEqual(response.status, 200, await response.text())
         self.assertEqual((await response.json())['item']['reply'], '手机评审')
         self.assertEqual((await self.client.put(path, json=payload, headers=authorized)).status, 409)
+
+    async def test_web_and_native_review_commit_with_audit_without_copying_private_content(self):
+        _, data = await self.submit()
+        idea_id = data['item']['id']
+        path = '/api/ideas/admin/' + idea_id
+        self.db.run('''CREATE TRIGGER fail_review_audit BEFORE INSERT ON audit_events
+            WHEN NEW.action='idea.review' BEGIN SELECT RAISE(ABORT, 'test failed audit'); END''')
+        payload = {'version': 1, 'status': 'adopted', 'reply': '内部评审意见'}
+        with self.assertLogs('iceclass', level='WARNING'):
+            response = await self.client.patch(path, json=payload, headers=self.admin_headers)
+        self.assertEqual(response.status, 503)
+        self.assertEqual(self.db.one('SELECT version,reply FROM ideas WHERE id=?', (idea_id,)),
+                         {'version': 1, 'reply': ''})
+        self.db.run('DROP TRIGGER fail_review_audit')
+        for version, method in enumerate(('PATCH', 'PUT'), 1):
+            response = await self.client.request(method, path, json={**payload, 'version': version}, headers=self.admin_headers)
+            self.assertEqual(response.status, 200, await response.text())
+        rows = self.db.all('''SELECT actor_id,detail FROM audit_events WHERE target_id=? AND action='idea.review'
+                              AND target_type='idea' ORDER BY rowid''', (idea_id,))
+        owner = self.db.one("SELECT id FROM users WHERE username='ICe'")['id']
+        self.assertEqual([row['actor_id'] for row in rows], [owner, owner])
+        self.assertEqual([json.loads(row['detail']) for row in rows], [
+            {'classId': self.device['classId'], 'status': 'adopted', 'published': False, 'version': version}
+            for version in (2, 3)
+        ])
 
     async def test_showcase_exposes_only_explicit_public_projection(self):
         _, data = await self.submit(text='原始私密内容', name='学生真实姓名', images=(PNG,), audio=wav_bytes())

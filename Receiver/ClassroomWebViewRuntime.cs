@@ -23,6 +23,8 @@ internal static class ClassroomWebViewRuntime
 
     private sealed class RuntimeException(string message, Exception? cause = null) : Exception(message, cause) { }
 
+    internal static bool IsUnavailable(Exception error) => error is RuntimeException;
+
     private static bool Suitable(string version) =>
         Version.TryParse(version.Split(' ', 2)[0], out var actual) && actual >= MinimumVersion;
 

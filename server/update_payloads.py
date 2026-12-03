@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -16,6 +18,8 @@ from teacher_capabilities import teacher_manual
 
 MAX_FILE_SIZE = 1024 ** 3
 MAX_TOTAL_SIZE = 2 * MAX_FILE_SIZE
+MAX_MANIFEST_SIZE = 128 * 1024
+MAX_SIGNATURE_TEXT_SIZE = 2048
 RESERVED_NAMES = {'CON', 'PRN', 'AUX', 'NUL',
                   *(f'COM{i}' for i in range(1, 10)), *(f'LPT{i}' for i in range(1, 10))}
 
@@ -90,6 +94,26 @@ def payload_digest(stream):
     return digest.hexdigest()
 
 
+def read_bounded(path, limit):
+    with path.open('rb') as stream:
+        data = stream.read(limit + 1)
+    if not 0 < len(data) <= limit:
+        raise ValueError('Invalid update metadata size')
+    return data
+
+
+def signed_fields(root, manifest):
+    try:
+        text = read_bounded(root / 'update-plan.sig', MAX_SIGNATURE_TEXT_SIZE).strip()
+    except FileNotFoundError:
+        # Older school packages still serve the original protocol. Upgraded clients require a signature.
+        return {}
+    signature = base64.b64decode(text, validate=True)
+    if len(signature) < 256:
+        raise ValueError('Invalid update signature size')
+    return {'signedManifest': base64.b64encode(manifest).decode('ascii'), 'signature': text.decode('ascii')}
+
+
 class UpdatePayloads:
     def __init__(self, root, executable, parse_version):
         self.root = Path(root).resolve()
@@ -106,8 +130,13 @@ class UpdatePayloads:
 
     def _load(self):
         try:
-            data = json.loads((self.root / 'update-plan.json').read_text(encoding='utf-8-sig'))
+            manifest = read_bounded(self.root / 'update-plan.json', MAX_MANIFEST_SIZE)
+            data = json.loads(manifest.decode('utf-8-sig'))
             plan = validate_plan(data, self.executable, self.parse_version)
+            signatures = signed_fields(self.root, manifest)
+            if signatures and (data.get('schema') != 1 or data.get('product') != (
+                    'classroom' if self.executable == 'ICeClass.exe' else 'teacher')):
+                raise ValueError('Invalid signed update format')
             sizes = {}
             for item in plan['files']:
                 for payload in (item, *item['deltas']):
@@ -131,8 +160,8 @@ class UpdatePayloads:
                 verified[digest] = identity
             # Retain only hashes belonging to this complete, current plan.
             self.verified = verified
-            return plan, sizes
-        except (OSError, UnicodeError, ValueError):
+            return plan, sizes, signatures
+        except (OSError, UnicodeError, ValueError, binascii.Error):
             self.verified = {}
             return None
 
@@ -159,7 +188,7 @@ def install_update_payloads(app, root, *, executable, prefix, reply, parse_versi
         release = await payloads.load()
         if release is None:
             return reply({'available': False})
-        data, _ = release
+        data, _, signatures = release
         if parse_version(data['version']) <= current:
             return reply({'available': False, 'version': data['version']})
 
@@ -171,7 +200,7 @@ def install_update_payloads(app, root, *, executable, prefix, reply, parse_versi
 
         files = [{**with_url(item), 'deltas': [with_url(delta) for delta in item['deltas']]}
                  for item in data['files']]
-        return reply({'available': True, 'version': data['version'], 'files': files})
+        return reply({'available': True, 'version': data['version'], 'files': files, **signatures})
 
     async def payload(request):
         if authenticate and not authenticate(request):

@@ -33,14 +33,17 @@ def identifier(value):
         return False
 
 
+def migrate_schema_v2(db):
+    db.run_schema_script(SCHEMA)
+    db.run('''INSERT INTO reading_rule_history(effective_at,value)
+        SELECT 0,value FROM reading_settings WHERE id=1
+        AND NOT EXISTS (SELECT 1 FROM reading_rule_history)''')
+
+
 class OfflineReading:
     def __init__(self, feature):
         self.f = feature
         self.db = feature.db
-        self.db.db.executescript(SCHEMA)
-        if not self.db.one('SELECT id FROM reading_rule_history LIMIT 1'):
-            self.db.run('INSERT INTO reading_rule_history(effective_at,value) VALUES(0,?)',
-                        (json.dumps(feature.config()),))
 
     def save_rule(self, config):
         self.db.run('INSERT INTO reading_rule_history(effective_at,value) VALUES(?,?)',

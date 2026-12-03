@@ -1,7 +1,6 @@
 (() => {
   'use strict';
-  const escape = value => String(value ?? '').replace(/[&<>"']/g, char =>
-    ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[char]));
+  const escape = window.ICeClassEscapeHtml;
   const scripts = '₀₁₂₃₄₅₆₇₈₉₊₋₍₎ₐₑₓ⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁽⁾ᵐⁿ⁄';
   const baseline = '0123456789+−()aex0123456789+−()mn/';
   const normalize = text => Array.from(text, ch => scripts.includes(ch) ? baseline[scripts.indexOf(ch)] : ch).join('').replace(/[-－]/g, '−');

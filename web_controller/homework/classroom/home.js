@@ -2,7 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const setText = (element, value) => { const text=String(value??'');if(element.textContent!==text)element.textContent=text; };
-  const esc = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const esc = window.ICeClassEscapeHtml;
   const icon = name => `<svg aria-hidden="true"><use href="#icon-${name}"/></svg>`;
   const pending = new Map();
   let sequence=0, initialized=false, view='management', className='', termLabel='', home, island, voice={recording:false,sending:false}, voicePanel=false;
@@ -113,8 +113,11 @@
         const name=esc(lesson.name),start=esc(lesson.start),end=esc(lesson.end),date=esc(value.date);
         return `<li class="day-lesson${lesson.current?' is-current':''}"${lesson.next?' data-next':''}${lesson.current?` aria-current="true" aria-label="${name}，正在上课，${start}-${end}"`:''}><div class="lesson-subject"><strong>${name}</strong></div><small><time datetime="${date}T${start}:00+08:00">${start}</time>-<time datetime="${date}T${end}:00+08:00">${end}</time></small></li>`;
       }).join('');
-      return `<section class="period-block" aria-labelledby="period-${period.key}"><header class="period-header"><h2 id="period-${period.key}"><span class="module-icon blue period-icon"><img src="./icons/${period.key}.webp" alt="${period.label}" title="${period.label}" width="144" height="192" decoding="async"></span></h2></header><ol class="period-lessons" style="--lesson-columns:${Math.ceil(period.lessons.length/2)}">${lessons}</ol></section>`;
+      return `<section class="period-block" aria-labelledby="period-${period.key}"><header class="period-header"><h2 id="period-${period.key}"><span class="module-icon blue period-icon"><img src="./icons/${period.key}.webp" alt="${period.label}" title="${period.label}" width="144" height="192" decoding="async"></span></h2></header><ol class="period-lessons">${lessons}</ol></section>`;
     }).join(''):`<p class="schedule-empty" role="status">${value.scheduleKnown?'今天没有课程':'课表同步后显示全天课程'}</p>`;
+    list.querySelectorAll('.period-lessons').forEach(lessons=>{
+      lessons.style.setProperty('--lesson-columns', Math.ceil(lessons.childElementCount / 2));
+    });
   }
   function renderIsland(value){
     if(!value)return;

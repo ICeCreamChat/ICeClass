@@ -1,10 +1,13 @@
 import json
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import app as service
 import test_banban as fixtures
 from banban_history import BanbanHistory
+from database_backup import copy_database, verify_upgrade
 from reading import SHANGHAI
 from test_app import ServerTestCase
 import test_banban_agent as agent_fixtures
@@ -271,10 +274,19 @@ class HistoryTest(ServerTestCase):
         messages = [{'role':'user' if n % 2 == 0 else 'assistant','content':f'原对话 {n}'} for n in range(26)]
         self.db.run('INSERT INTO banban_conversations VALUES(?,?,?,?,?)',
                     (user['id'], json.dumps(self.agent.access(user)), json.dumps(messages), json.dumps(self.scope()), 0))
-        migrated = BanbanHistory(self.db, service.now_ms, self.agent.access)
-        saved = migrated.load(user)
+        database = Path(self.temp.name) / 'test.db'
+        backup = database.parent / 'before-conversations'
+        self.db.run('PRAGMA user_version=1')
+        copy_database(database, backup / database.name)
+        with closing(service.Store(database)) as db:
+            saved = BanbanHistory(db, service.now_ms, self.agent.access).load(user)
         self.assertEqual(saved['messages'], messages)
         self.assertEqual(saved['messageCount'], 26)
-        again = BanbanHistory(self.db, service.now_ms, self.agent.access)
-        self.assertEqual(again.load(user)['id'], saved['id'])
-        self.assertEqual(len(again.listing(user)['conversations']), 1)
+        with closing(service.Store(database)) as db:
+            again = BanbanHistory(db, service.now_ms, self.agent.access)
+            self.assertEqual(again.load(user)['id'], saved['id'])
+            self.assertEqual(len(again.listing(user)['conversations']), 1)
+        verify_upgrade(database, backup)
+        self.db.run('UPDATE banban_conversation_messages SET body=? WHERE id=1', (json.dumps(messages[1]),))
+        with self.assertRaisesRegex(RuntimeError, 'banban_conversations'):
+            verify_upgrade(database, backup)

@@ -16,61 +16,76 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
+def _rename_legacy_table(db, table, columns, expected):
+    # The old shapes have different columns or keys. A custom object may need its own migration.
+    if columns != expected or db.one('''SELECT 1 FROM sqlite_master WHERE tbl_name=? COLLATE NOCASE
+            AND type IN ('index','trigger') AND sql IS NOT NULL''', (table,)):
+        raise RuntimeError(f'旧班班对话表 {table} 存在扩展字段或对象，请核对其迁移方式。')
+    legacy_table = table + '_legacy'
+    db.run(f'ALTER TABLE {table} RENAME TO {legacy_table}')
+    if db.one('''SELECT 1 FROM sqlite_master WHERE tbl_name<>? COLLATE NOCASE
+            AND instr(lower(sql), ?) > 0''', (legacy_table, f'"{legacy_table}"')):
+        raise RuntimeError(f'旧班班对话表 {table} 存在外部引用，请核对其迁移方式。')
+
+
+def migrate_schema_v2(db, now):
+    columns = {row['name'] for row in db.all('PRAGMA table_xinfo(banban_conversations)')}
+    active_columns = {row['name'] for row in db.all('PRAGMA table_xinfo(banban_active_conversations)')}
+    legacy = bool(columns) and 'id' not in columns
+    legacy_active = bool(active_columns) and 'access' not in active_columns
+    if legacy:
+        _rename_legacy_table(db, 'banban_conversations', columns, {'user_id', 'access', 'messages', 'scope', 'updated_at'})
+    if legacy_active:
+        _rename_legacy_table(db, 'banban_active_conversations', active_columns, {'user_id', 'conversation_id'})
+    db.run_schema_script('''
+        CREATE TABLE IF NOT EXISTS banban_conversations(
+            id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            access TEXT NOT NULL, title TEXT NOT NULL, scope TEXT NOT NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, message_count INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS banban_conversations_owner
+            ON banban_conversations(user_id,updated_at DESC,id DESC);
+        CREATE TABLE IF NOT EXISTS banban_conversation_messages(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL REFERENCES banban_conversations(id) ON DELETE CASCADE,
+            body TEXT NOT NULL, created_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS banban_messages_thread
+            ON banban_conversation_messages(conversation_id,id);
+        CREATE TABLE IF NOT EXISTS banban_active_conversations(
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, access TEXT NOT NULL,
+            conversation_id TEXT NOT NULL REFERENCES banban_conversations(id) ON DELETE CASCADE,
+            PRIMARY KEY(user_id,access));
+        CREATE TABLE IF NOT EXISTS banban_history_policy(
+            id INTEGER PRIMARY KEY CHECK(id=1), cycle TEXT NOT NULL,
+            next_cleanup_at INTEGER NOT NULL, last_cleanup_at INTEGER);
+    ''')
+    if legacy:
+        for row in db.all('SELECT * FROM banban_conversations_legacy'):
+            messages = json.loads(row['messages'])
+            cid = str(uuid.uuid4())
+            access = encoded(json.loads(row['access']))
+            title = BanbanHistory.title(next((m['content'] for m in messages if m['role'] == 'user'), '新对话'))
+            db.run('''INSERT INTO banban_conversations(id,user_id,access,title,scope,created_at,updated_at,message_count)
+                VALUES(?,?,?,?,?,?,?,?)''', (cid, row['user_id'], access, title, row['scope'],
+                                            row['updated_at'], row['updated_at'], len(messages)))
+            for message in messages:
+                db.run('INSERT INTO banban_conversation_messages(conversation_id,body,created_at) VALUES(?,?,?)',
+                       (cid, encoded(message), row['updated_at']))
+            db.run('INSERT INTO banban_active_conversations(user_id,access,conversation_id) VALUES(?,?,?)',
+                   (row['user_id'], access, cid))
+        db.run('DROP TABLE banban_conversations_legacy')
+    if legacy_active:
+        db.run('''INSERT INTO banban_active_conversations(user_id,access,conversation_id)
+            SELECT a.user_id,(SELECT c.access FROM banban_conversations c
+                WHERE c.id=a.conversation_id AND c.user_id=a.user_id),a.conversation_id
+            FROM banban_active_conversations_legacy a''')
+        db.run('DROP TABLE banban_active_conversations_legacy')
+    db.run('INSERT OR IGNORE INTO banban_history_policy(id,cycle,next_cleanup_at,last_cleanup_at) VALUES(1,?,?,NULL)',
+           ('monthly', BanbanHistory.next_boundary('monthly', now)))
+
+
 class BanbanHistory:
     def __init__(self, db, now, access):
         self.db, self.now, self.access = db, now, access
-        legacy = bool(db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='banban_conversations'"))
-        legacy = legacy and 'id' not in {row['name'] for row in db.all('PRAGMA table_info(banban_conversations)')}
-        active_columns = {row['name'] for row in db.all('PRAGMA table_info(banban_active_conversations)')}
-        legacy_active = bool(active_columns) and 'access' not in active_columns
-        with db.transaction():
-            if legacy:
-                db.run('ALTER TABLE banban_conversations RENAME TO banban_conversations_legacy')
-            if legacy_active:
-                db.run('ALTER TABLE banban_active_conversations RENAME TO banban_active_conversations_legacy')
-            for sql in [
-                '''CREATE TABLE IF NOT EXISTS banban_conversations(
-                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    access TEXT NOT NULL, title TEXT NOT NULL, scope TEXT NOT NULL,
-                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, message_count INTEGER NOT NULL DEFAULT 0)''',
-                '''CREATE INDEX IF NOT EXISTS banban_conversations_owner
-                    ON banban_conversations(user_id,updated_at DESC,id DESC)''',
-                '''CREATE TABLE IF NOT EXISTS banban_conversation_messages(
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    conversation_id TEXT NOT NULL REFERENCES banban_conversations(id) ON DELETE CASCADE,
-                    body TEXT NOT NULL, created_at INTEGER NOT NULL)''',
-                '''CREATE INDEX IF NOT EXISTS banban_messages_thread
-                    ON banban_conversation_messages(conversation_id,id)''',
-                '''CREATE TABLE IF NOT EXISTS banban_active_conversations(
-                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, access TEXT NOT NULL,
-                    conversation_id TEXT NOT NULL REFERENCES banban_conversations(id) ON DELETE CASCADE,
-                    PRIMARY KEY(user_id,access))''',
-                '''CREATE TABLE IF NOT EXISTS banban_history_policy(
-                    id INTEGER PRIMARY KEY CHECK(id=1), cycle TEXT NOT NULL,
-                    next_cleanup_at INTEGER NOT NULL, last_cleanup_at INTEGER)''',
-            ]:
-                db.run(sql)
-            if legacy:
-                for row in db.all('SELECT * FROM banban_conversations_legacy'):
-                    messages = json.loads(row['messages'])
-                    cid = str(uuid.uuid4())
-                    title = self.title(next((m['content'] for m in messages if m['role'] == 'user'), '新对话'))
-                    db.run('INSERT INTO banban_conversations VALUES(?,?,?,?,?,?,?,?)',
-                           (cid, row['user_id'], encoded(json.loads(row['access'])), title, row['scope'],
-                            row['updated_at'], row['updated_at'], len(messages)))
-                    for message in messages:
-                        db.run('INSERT INTO banban_conversation_messages(conversation_id,body,created_at) VALUES(?,?,?)',
-                               (cid, encoded(message), row['updated_at']))
-                    db.run('INSERT INTO banban_active_conversations VALUES(?,?,?)',
-                           (row['user_id'], encoded(json.loads(row['access'])), cid))
-                db.run('DROP TABLE banban_conversations_legacy')
-            if legacy_active:
-                db.run('''INSERT OR IGNORE INTO banban_active_conversations
-                    SELECT a.user_id,c.access,a.conversation_id FROM banban_active_conversations_legacy a
-                    JOIN banban_conversations c ON c.id=a.conversation_id AND c.user_id=a.user_id''')
-                db.run('DROP TABLE banban_active_conversations_legacy')
-            db.run('INSERT OR IGNORE INTO banban_history_policy VALUES(1,?,?,NULL)',
-                   ('monthly', self.next_boundary('monthly', self.now())))
 
     @staticmethod
     def title(message):
@@ -135,15 +150,19 @@ class BanbanHistory:
 
     def create(self, user):
         self.cleanup_due()
+        with self.db.transaction():
+            cid = self.create_in_transaction(user)
+        return self.load(user, cid)
+
+    def create_in_transaction(self, user):
         current = self.current(user)
         if current and current['message_count'] == 0:
-            return self.load(user, current['id'])
+            return current['id']
         timestamp, cid = self.now(), str(uuid.uuid4())
-        with self.db.transaction():
-            self.db.run('INSERT INTO banban_conversations VALUES(?,?,?,?,?,?,?,0)',
-                        (cid, *self.owner_clause(user), '新对话', '{}', timestamp, timestamp))
-            self.activate(user, cid)
-        return self.load(user, cid)
+        self.db.run('INSERT INTO banban_conversations VALUES(?,?,?,?,?,?,?,0)',
+                    (cid, *self.owner_clause(user), '新对话', '{}', timestamp, timestamp))
+        self.activate(user, cid)
+        return cid
 
     def activate(self, user, cid):
         self.db.run('''INSERT INTO banban_active_conversations VALUES(?,?,?) ON CONFLICT(user_id,access)

@@ -182,7 +182,8 @@ def _store_payload(source: Path, directory: Path, info: dict):
 def prepare_release(project_file: Path, executable: Path, release_directory: Path, *,
                     voice_directory: Path | None = None,
                     previous_release_directory: Path | None = None,
-                    webview2_cab: Path | None = None) -> dict:
+                    webview2_cab: Path | None = None,
+                    video_booth_zip: Path | None = None) -> dict:
     """Always publish full file payloads; advertise only smaller, verified RAW patches."""
     versions = {element.text.strip() for element in ET.parse(project_file).getroot().iter()
                 if element.tag.rsplit("}", 1)[-1] == "Version" and element.text and element.text.strip()}
@@ -192,11 +193,14 @@ def prepare_release(project_file: Path, executable: Path, release_directory: Pat
     if executable.name != expected_executable:
         raise ValueError(f"Invalid update executable: {executable.name}")
     sources = {expected_executable: (executable.resolve(), _file_info(executable))}
+    if video_booth_zip is not None and voice_directory is None:
+        raise ValueError("VideoBooth is only a classroom update payload")
     if voice_directory is not None:
         for relative, value in _voice_files(voice_directory.resolve()).items():
             sources["VoiceResources/" + relative] = value
         manifest_path = _safe_child(release_directory, "program-manifest.json")
-        runtime = json.loads(manifest_path.read_text("utf-8-sig")).get("webView2") if manifest_path.is_file() else None
+        install = json.loads(manifest_path.read_text("utf-8-sig")) if manifest_path.is_file() else {}
+        runtime = install.get("webView2")
         if runtime is not None or webview2_cab is not None:
             try:
                 _validate_info(runtime)
@@ -210,13 +214,25 @@ def prepare_release(project_file: Path, executable: Path, release_directory: Pat
                 raise ValueError(f"Invalid WebView2 update payload: {error}") from error
             # The existing classroom updater accepts this resource path, including on pre-WebView2 releases.
             sources["VoiceResources/WebView2-x64.cab"] = (cab.resolve(), info)
+        booth = install.get("videoBooth")
+        if booth is not None or video_booth_zip is not None:
+            _validate_info(booth)
+            if video_booth_zip is None or video_booth_zip.is_symlink() or not video_booth_zip.is_file():
+                raise ValueError("Missing VideoBooth ZIP for the classroom update")
+            info = _file_info(video_booth_zip)
+            if not 0 < info["size"] <= 1024 ** 3 or info != {key: booth[key] for key in ("size", "sha256")}:
+                raise ValueError("VideoBooth ZIP size or checksum mismatch")
+            sources["VoiceResources/VideoBooth.zip"] = (video_booth_zip.resolve(), info)
+            if sum(item["size"] for _, item in sources.values()) > 2 * 1024 ** 3:
+                raise ValueError("Classroom update with VideoBooth exceeds the updater size limit")
     previous = _previous_files(previous_release_directory)
     if previous_release_directory is not None and release_directory.resolve() == previous_release_directory.resolve():
         raise ValueError("Previous and new release directories must differ")
     release_directory.mkdir(parents=True, exist_ok=True)
     payload_directory = _safe_child(release_directory, "payloads")
     payload_directory.mkdir(exist_ok=True)
-    plan = {"version": versions.pop(), "files": []}
+    plan = {"schema": 1, "product": "classroom" if voice_directory is not None else "teacher",
+            "version": versions.pop(), "files": []}
     engine = None
     with tempfile.TemporaryDirectory(prefix=".update-payloads-", dir=release_directory) as temporary:
         work = Path(temporary)
@@ -256,12 +272,14 @@ def main():
     parser.add_argument("--release-directory", type=Path, required=True)
     parser.add_argument("--voice-directory", type=Path)
     parser.add_argument("--webview2-cab", type=Path)
+    parser.add_argument("--video-booth-zip", type=Path)
     parser.add_argument("--previous-release-directory", type=Path)
     args = parser.parse_args()
     plan = prepare_release(args.project, args.executable, args.release_directory,
                            voice_directory=args.voice_directory,
                            previous_release_directory=args.previous_release_directory,
-                           webview2_cab=args.webview2_cab)
+                           webview2_cab=args.webview2_cab,
+                           video_booth_zip=args.video_booth_zip)
     delta_count = sum(len(entry["deltas"]) for entry in plan["files"])
     print(f"Update {plan['version']}: {len(plan['files'])} files, {delta_count} verified MSDelta patches; {args.release_directory}")
 

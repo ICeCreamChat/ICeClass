@@ -16,11 +16,12 @@ class ReleaseChecks(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.source = self.root / "source"
-        for folder in ("Receiver", "Desktop", "docs", "scripts", "dist/release"):
+        for folder in ("Receiver", "Desktop", "server", "docs", "scripts", "dist/release"):
             (self.source / folder).mkdir(parents=True, exist_ok=True)
         for name in ("Receiver/Receiver.csproj", "Desktop/ICeClass.Desktop.csproj"):
             (self.source / name).write_text("<Project><PropertyGroup><Version>2.4.0</Version></PropertyGroup></Project>", encoding="utf-8")
         (self.source / "package.json").write_text(json.dumps({"version": "2.4.0"}), encoding="utf-8")
+        (self.source / "server/version.py").write_text('SERVER_VERSION = "2.4.0"\n', encoding="utf-8")
         (self.source / "package-lock.json").write_text(json.dumps({"version": "2.4.0", "packages": {"": {"version": "2.4.0"}}}), encoding="utf-8")
         (self.source / "docs/发布记录-2.4.0.md").write_text("# 2.4.0\nRelease notes.\n", encoding="utf-8")
         (self.source / "scripts/update-ubuntu.sh").write_bytes(b"#!/bin/bash\r\nset -e\r\n")
@@ -41,7 +42,7 @@ class ReleaseChecks(unittest.TestCase):
                 release.version_from_tag(value)
 
     def test_all_project_versions_must_match(self):
-        for name in ("Receiver/Receiver.csproj", "Desktop/ICeClass.Desktop.csproj", "package.json", "package-lock.json"):
+        for name in ("Receiver/Receiver.csproj", "Desktop/ICeClass.Desktop.csproj", "server/version.py", "package.json", "package-lock.json"):
             path = self.source / name
             original = path.read_text("utf-8")
             path.write_text(original.replace("2.4.0", "2.3.0"), encoding="utf-8")

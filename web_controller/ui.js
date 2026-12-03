@@ -16,7 +16,7 @@
     if (!Number.isFinite(value) || !Number.isFinite(max) || max <= 0) return '';
     return `<meter class="wb-meter" aria-hidden="true" max="${max}" value="${Math.min(max, Math.max(0, value))}"></meter>`;
   }
-  const escapeText = value => String(value).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const escapeText = value => window.ICeClassEscapeHtml(String(value), 'text');
   function metric(label, value, glyph, {unit = '', bar = '', className = ''} = {}) {
     return `<div class="wb-metric ${className}"><span class="wb-metric-label">${icon(glyph)}${escapeText(label)}</span><span><strong>${escapeText(value)}</strong>${unit ? ` <small>${escapeText(unit)}</small>` : ''}</span>${bar}</div>`;
   }
@@ -131,6 +131,10 @@
       window.ICeClass.toast('页面内容已变化，操作未执行。请重新确认。');
       return false;
     }
+    for (const label of current.dirty) {
+      const discard = drafts.get(label)?.().onDiscard;
+      if (discard && !await discard()) return false;
+    }
     return true;
   }
   function navigateConfirmed(navigate) {
@@ -149,7 +153,7 @@
   });
 
   const pendingFocus = new WeakMap();
-  const keyOf = item => item.id ? '#' + item.id : JSON.stringify([item.tagName, item.name, item.type,
+  const keyOf = item => item.id ? '#' + item.id : item.dataset.focusKey ? ':' + item.dataset.focusKey : JSON.stringify([item.tagName, item.name, item.type,
     [...item.attributes].filter(attr => attr.name.startsWith('data-') && attr.name !== 'data-dirty').map(attr => [attr.name, attr.value])]);
   const canFocus = item => item?.isConnected && !item.matches(':disabled, [aria-disabled=true]') &&
     !item.closest('[inert]') && item.getClientRects().length && getComputedStyle(item).visibility !== 'hidden';

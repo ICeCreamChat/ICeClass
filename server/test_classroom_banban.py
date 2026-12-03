@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import closing
+from pathlib import Path
 from banban_history import BanbanHistory
 from test_app import ServerTestCase
 import app as service
@@ -192,15 +194,19 @@ class ClassroomBanbanTest(ServerTestCase):
             user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
             conversation_id TEXT NOT NULL REFERENCES banban_conversations(id) ON DELETE CASCADE)''')
         self.db.run('INSERT INTO banban_active_conversations VALUES(?,?)', (self.teacher, first))
+        self.db.run('PRAGMA user_version=1')
+        database = Path(self.temp.name) / 'test.db'
+        with closing(service.Store(database)) as db:
+            self.assertEqual(BanbanHistory(db, service.now_ms, self.agent.access).load(teacher)['id'], first)
         history = BanbanHistory(self.db, service.now_ms, self.agent.access)
-        self.assertEqual(history.load(teacher)['id'], first)
         classroom = await self.identity()
         own = history.create(classroom)['id']
         history.append(classroom, own, self.agent.access(classroom), {}, [{'role': 'user', 'content': '教室对话'}])
         self.assertEqual(history.load(teacher)['id'], first)
-        again = BanbanHistory(self.db, service.now_ms, self.agent.access)
-        self.assertEqual(again.load(teacher)['id'], first)
-        self.assertEqual(again.load(classroom)['id'], own)
+        with closing(service.Store(database)) as db:
+            again = BanbanHistory(db, service.now_ms, self.agent.access)
+            self.assertEqual(again.load(teacher)['id'], first)
+            self.assertEqual(again.load(classroom)['id'], own)
 
     async def test_binding_selects_teacher_without_login_or_new_session(self):
         before = self.db.one('SELECT COUNT(*) AS n FROM sessions')['n']

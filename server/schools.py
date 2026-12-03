@@ -12,6 +12,7 @@ from aiohttp import hdrs, web
 from multidict import CIMultiDict
 
 from banban_web_asr import VOICE_SOCKET_PATH
+from login_security import PasswordWorkers
 from reading import COOKIE as READING_COOKIE
 from student_report_demo import TOKEN_PREFIX as REPORT_TOKEN_PREFIX
 from teacher_capabilities import teacher_action, teacher_read
@@ -62,6 +63,12 @@ def seed_default_classes(db, timestamp):
                        (str(uuid.uuid4()), name, timestamp, timestamp))
 
 
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS schools (
+    code TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+'''
+
+
 class SchoolPlatform:
     def __init__(self, app, database_path: Path, service, build):
         self.app, self.service, self.build = app, service, build
@@ -70,8 +77,7 @@ class SchoolPlatform:
         self.runners: dict[str, web.AppRunner] = {}
         self.banban_handoffs = {}
         self.lock = asyncio.Lock()
-        self.db.run('''CREATE TABLE IF NOT EXISTS schools (
-            code TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL)''')
+        self.password_workers = PasswordWorkers()
         with self.db.transaction():
             now = service.now_ms()
             added = self.db.run('INSERT OR IGNORE INTO schools VALUES(?,?,?)',

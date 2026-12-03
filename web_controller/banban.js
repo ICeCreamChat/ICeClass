@@ -785,9 +785,9 @@
           const line = buffer.slice(0, position); buffer = buffer.slice(position + 1);
           if (!line.trim()) continue;
           const event = JSON.parse(line);
+          receive(event);
           if (event.type === 'error') throw new Error(event.error);
           if (event.type === 'done') finished = true;
-          receive(event);
         }
       }
       if (!finished || buffer.trim()) throw new Error('回复中途断开，已收到的内容保留，可以重试。');
@@ -893,8 +893,8 @@
       await streamQuestion(text, controller.signal, event => {
         if (revision !== rev || controller.signal.aborted) return;
         if (inputMode === 'voice') voice?.event(event);
+        if (event.quota) applyQuota(event.quota);
         if (event.type === 'meta') {
-          applyQuota(event.quota);
           conversationId = event.conversationId || conversationId;
           replyMode = event.mode;
           replyDetail = Boolean(event.detailRequested);

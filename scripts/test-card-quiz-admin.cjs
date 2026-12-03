@@ -30,12 +30,14 @@ async function setup(t,width=1280){
       const value=accounts();
       return{json:{...value,credentials:value.students.filter(s=>body.studentIds.includes(s.studentId)).map(s=>({accountId:s.accountId,username:s.username,password:'001234',classId:value.classId,className:value.className,studentId:s.studentId,cardNumber:s.cardNumber}))}};
     }
-    if(relative==='/images'&&body)return{json:{id:'image1'}};
+    if(relative==='/images'&&body)return fixture.imageResponse?.(body) || {json:{draftKey:body.draftKey, ...(body.abandon?{abandoned:true}:{})}};
     if(relative.startsWith('/images/'))return{body:png,contentType:'image/png'};
     if(relative==='/questions'&&method==='GET')return fixture.readError?{status:503,json:{error:'隔离题库读取失败'}}:{json:{questions:copy(fixture.questions)}};
     if(relative.startsWith('/questions')&&body){
+      if(fixture.questionError)return{status:400,json:{error:fixture.questionError}};
       if(fixture.conflict){fixture.conflict=false;return{status:409,json:{error:'题目版本冲突，请重新载入'}};}
       const id=relative.split('/')[2]||'q'+(fixture.questions.length+1),saved={...body.value,id,revision:(body.revision||0)+1};
+      if(body.draftKey) saved.imageId='image1';
       const i=fixture.questions.findIndex(q=>q.id===id);if(i<0)fixture.questions.push(saved);else fixture.questions[i]=saved;
       return{json:copy(saved)};
     }
@@ -78,20 +80,78 @@ test('真实教师入口分配卡号，未保存离开保护，保存及单卡�
 test('文字图片题保存、版本冲突保留草稿，题单按序发布和撤回',async t=>{
   const{page,fixture}=await setup(t);
   const questionText=page.getByRole('textbox',{name:'题干',exact:true});
+  const specialText = `<b>甲</b> "乙" '丙' & 丁`;
+  const stem = '新建图文题 ' + specialText;
   await page.locator('[data-cq-tab=bank]').click();await page.locator('[data-cq-action=new-question]').click();
-  await questionText.fill('新建图文题');await page.locator('[name=count]').selectOption('2');await page.locator('[name=answer]').selectOption('B');await page.locator('[name=tags]').fill('集合，函数');
+  await questionText.fill(stem);await page.locator('[name=count]').selectOption('2');await page.locator('[name=answer]').selectOption('B');await page.locator('[name=tags]').fill('集合，函数');
+  await page.locator('[name=option-0]').fill(specialText);
   await page.locator('[name=image]').setInputFiles({name:'fixture.png',mimeType:'image/png',buffer:png});
   await page.locator('[data-cq-action=save-question]').click();await page.locator('[data-cq-action=new-question]').waitFor();
   assert.equal(fixture.questions[1].imageId,'image1');assert.equal(fixture.questions[1].answer,'B');assert.deepEqual(fixture.questions[1].tags,['集合','函数']);
-  await page.locator('[data-cq-action=edit-question][data-id=q2]').click();await questionText.fill('未保存的冲突草稿');fixture.conflict=true;
+  assert.ok(fixture.writes[0].body.draftKey);
+  assert.equal(fixture.writes[0].body.draftKey,fixture.writes[1].body.draftKey);
+  assert.equal(fixture.writes[1].body.value.imageId,null);
+  await page.getByText(stem,{exact:true}).waitFor();
+  await page.locator('[data-cq-action=edit-question][data-id=q2]').click();
+  assert.equal(await questionText.inputValue(),stem);
+  assert.equal(await page.locator('[name=option-0]').inputValue(),specialText);
+  await questionText.fill('未保存的冲突草稿');fixture.conflict=true;
   await page.locator('[data-cq-action=save-question]').click();await page.locator('.cq-feedback.cq-error').waitFor();assert.equal(await questionText.inputValue(),'未保存的冲突草稿');
   assert.equal(await page.locator('[data-cq-action=save-question]').isDisabled(),true);
   await page.locator('[data-cq-action=cancel-editor]').click();await page.locator('#workbenchConfirm[open] #workbenchConfirmAccept').click();
   await page.locator('[data-cq-tab=decks]').click();await page.locator('[data-cq-action=new-deck]').click();await page.locator('[name=title]').fill('复习题单');
   await page.locator('[data-deck-question=q1]').check();await page.locator('[data-deck-question=q2]').check();await page.locator('[data-cq-action=deck-up][data-index="1"]').click();
   await page.locator('[data-cq-action=save-deck]').click();await page.locator('[data-cq-action=publish]').click();await page.locator('#workbenchConfirm[open] #workbenchConfirmAccept').click();
-  await page.locator('.cq-panel details.cq-item summary').click();await page.locator('[data-cq-action=withdraw]').waitFor();assert.deepEqual(fixture.decks[0].questionIds,['q2','q1']);assert.equal(fixture.publications[0].questions[0].text,'新建图文题');
+  await page.locator('.cq-panel details.cq-item summary').click();await page.locator('[data-cq-action=withdraw]').waitFor();assert.deepEqual(fixture.decks[0].questionIds,['q2','q1']);assert.equal(fixture.publications[0].questions[0].text,stem);
   await page.locator('[data-cq-action=withdraw]').click();await page.locator('#workbenchConfirm[open] #workbenchConfirmAccept').click();await page.locator('[data-cq-action=withdraw]').waitFor({state:'hidden'});assert.equal(fixture.publications.length,0);
+});
+test('更换、移除和离开编辑时只清理实际上传的草稿',async t=>{
+  const {page,fixture}=await setup(t,390);
+  const action=name=>page.locator(`[data-cq-action=${name}]`);
+  const choose=name=>page.locator('[name=image]').setInputFiles({name,mimeType:'image/png',buffer:png});
+  const currentFile=name=>page.getByRole('status').filter({hasText:name}).waitFor();
+  const error=text=>page.getByRole('alert').filter({hasText:text}).waitFor();
+  const stem=page.getByRole('textbox',{name:'题干',exact:true});
+  fixture.questionError='请检查选项';
+  await page.locator('[data-cq-tab=bank]').click(); await action('new-question').click();
+  await stem.fill('保留未保存的题干');
+  await choose('first.png'); await currentFile('first.png');
+  await action('save-question').press('Enter'); await error('请检查选项');
+  const [first] = fixture.writes;
+  await choose('second.png'); await currentFile('second.png');
+  assert.deepEqual(fixture.writes[2].body,{draftKey:first.body.draftKey,abandon:true});
+  assert.equal(await stem.inputValue(),'保留未保存的题干');
+  await action('save-question').click(); await error('请检查选项');
+  const second=fixture.writes[3];
+  assert.notEqual(second.body.draftKey,first.body.draftKey);
+  fixture.imageResponse=body=>body.abandon?{status:503,json:{error:'暂未清理配图，请重试'}}:null;
+  await action('remove-image').click(); await error('暂未清理配图'); await currentFile('second.png');
+  fixture.imageResponse=null;
+  await action('remove-image').click(); await action('remove-image').waitFor({state:'hidden'});
+  assert.deepEqual(fixture.writes.slice(-2).map(write=>write.body),Array(2).fill({draftKey:second.body.draftKey,abandon:true}));
+  await choose('third.png'); await currentFile('third.png');
+  await action('save-question').click(); await error('请检查选项');
+  const {draftKey}=fixture.writes.at(-1).body;
+  await action('cancel-editor').click(); await page.locator('#workbenchConfirmCancel').click(); await currentFile('third.png');
+  assert.equal(fixture.writes.at(-1).body.abandon,undefined);
+  await action('cancel-editor').click(); await page.locator('#workbenchConfirmAccept').click(); await action('new-question').waitFor();
+  assert.deepEqual(fixture.writes.at(-1).body,{draftKey,abandon:true});
+});
+
+test('从课堂另存只有配图的题，随新题一次提交草稿配图',async t=>{
+  const {page,fixture}=await setup(t);
+  Object.assign(fixture.detail.session.questions[0],{text:'',imageId:'original-room-image'});
+  await page.locator('[data-cq-tab=reports]').click();
+  await page.locator('[data-cq-action=open-session]').click();
+  await page.locator('[data-cq-action=copy-session]').click();
+  await page.locator('[data-cq-action=save-question]').click();
+  await page.getByText('题目已保存到我的私有题库。').waitFor();
+  const [upload,create]=fixture.writes;
+  assert.ok(upload.body.draftKey);
+  assert.equal(create.body.draftKey,upload.body.draftKey);
+  assert.equal(create.body.value.text,'');
+  assert.equal(create.body.value.imageId,null);
+  assert.equal(fixture.questions.at(-1).imageId,'image1');
 });
 test('课堂翻页保留全班统计，往期课堂可打开并返回原页，切学科回到首页',async t=>{
   const {page,fixture}=await setup(t,390);
@@ -145,7 +205,10 @@ test('教师报告展示样本和未答，课后修订及本人认领、CSV下�
   await page.locator('[data-cq-action=claim]').click();await page.waitForFunction(()=>document.querySelector('.cq-feedback').textContent.includes('认领'));
   assert.equal(fixture.detail.session.teacherId,'review-teacher');assert.equal(fixture.detail.session.questions[0].text,'课后补录题干');
   await page.locator('.cq-round summary').click();assert.match(await page.locator('#cardQuizRoot').innerText(),/未答/);
-  await page.locator('[data-cq-action=close-detail]').click();await page.locator('[data-cq-action=export]').waitFor();const downloadEvent=page.waitForEvent('download');await page.locator('[data-cq-action=export]').click();assert.match((await downloadEvent).suggestedFilename(),/\.csv$/);
+  await page.locator('[data-cq-action=close-detail]').click();await page.locator('[data-cq-action=export]').waitFor();const downloadEvent=page.waitForEvent('download');await page.locator('[data-cq-action=export]').click();
+  const download = await downloadEvent;
+  assert.match(download.suggestedFilename(),/\.csv$/);
+  assert.equal(await download.failure(),null);
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await page.keyboard.press('Tab');assert.ok(await page.evaluate(()=>document.activeElement!==document.body));
 });
 

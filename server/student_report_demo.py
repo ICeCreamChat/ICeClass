@@ -25,7 +25,6 @@ PAGE = '/card-quiz/student-example.html'
 class StudentReportDemo:
     def __init__(self, accounts, cookie):
         self.db, self.service, self.quiz, self.cookie = accounts.db, accounts.service, accounts.quiz, cookie
-        self.db.db.executescript(SCHEMA)
 
     def start(self, account, verifier, token, csrf, expires_at):
         # Recheck after password verification yielded to a worker thread.

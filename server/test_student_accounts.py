@@ -8,6 +8,7 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
+from database_backup import snapshot, verify_upgrade
 from homework import defaults
 from teacher_capabilities import actions, reads, undeclared_routes
 from test_card_quiz import CardQuizHttpCase, PNG, STAMP, question
@@ -252,6 +253,7 @@ class StudentAccountsTests(CardQuizHttpCase):
         mixed = self.historical_student_session(cards[0]['accountId'])
         current = await self.signin(cards[-1])
         accounts = self.db.all('SELECT * FROM student_accounts ORDER BY id')
+        self.db.run('PRAGMA user_version=0')
         await self.restart_accounts_service()
         self.assertTrue(self.db.all('SELECT * FROM student_accounts ORDER BY id') == accounts)
         self.assertIsNone(self.db.one("SELECT 1 FROM sqlite_master WHERE name='student_card_login_aliases'"))
@@ -263,13 +265,18 @@ class StudentAccountsTests(CardQuizHttpCase):
         for session in (mixed, current):
             _, result = await self.student('GET', '/session', headers=session)
             self.assertTrue(result['authenticated'])
-        for n, card in enumerate(cards, 1):
-            self.assertEqual(card['username'], f'261109{n:02d}')
-            for prefix in ('01009', '26009'):
-                await self.assert_invalid_login(f'{prefix}{n:03d}', card)
-            session = await self.signin(card)
-            _, result = await self.student('GET', '/session', headers=session)
-            self.assertEqual(result['student']['id'], card['accountId'])
+        login_time = service.now_ms() - 600_000
+        for offset in range(0, len(cards), 30):
+            # Each group exercises the same retired IDs in a fresh source-rate-limit window.
+            with patch('app.now_ms', return_value=login_time):
+                for n, card in enumerate(cards[offset:offset + 30], offset + 1):
+                    self.assertEqual(card['username'], f'261109{n:02d}')
+                    for prefix in ('01009', '26009'):
+                        await self.assert_invalid_login(f'{prefix}{n:03d}', card)
+                    session = await self.signin(card)
+                    _, result = await self.student('GET', '/session', headers=session)
+                    self.assertEqual(result['student']['id'], card['accountId'])
+            login_time += 600_000
         self.assertEqual(self.db.one('SELECT COUNT(*) n FROM student_sessions')['n'], 62)
         replacement = (await self.number_cards(1, 1, reset=True))['credentials'][0]
         self.assertEqual((replacement['username'], replacement['accountId']), ('26110901', cards[0]['accountId']))
@@ -368,6 +375,43 @@ class StudentAccountsTests(CardQuizHttpCase):
             repeated = await self.number_cards(1, 3)
         self.assertEqual((repeated['credentials'], repeated['revision']), ([], issued['revision']))
         self.assertTrue(self.db.all('SELECT * FROM student_accounts ORDER BY id') == snapshot)
+
+    async def test_upgrade_verifies_legacy_number_cards_without_accepting_identity_changes(self):
+        self.db.run('UPDATE classes SET name=? WHERE id=?', ('高一（9）班', self.cid))
+        first = self.legacy_number_card(1, '01009001')
+        last = self.legacy_number_card(157, '01009157')
+        other = await self.other_class()
+        self.legacy_number_card(12, '02008012', cid=other)
+        self.db.run('INSERT INTO student_account_versions VALUES(?,4)', (self.cid,))
+        self.db.run('INSERT INTO student_account_links VALUES(?,?,?)', (self.cid, 'holder-1', first['accountId']))
+        root = Path(self.temp.name)
+        database, backup = root / 'test.db', root / 'before-upgrade'
+        snapshot(database, backup)
+
+        with patch.dict('os.environ', {'ICECLASS_UPGRADE_PROBE': '1'}):
+            await self.restart_accounts_service()
+        accounts = self.db.all('SELECT username FROM student_accounts ORDER BY holder_card_number')
+        self.assertEqual([account['username'] for account in accounts], ['26110901', '25120812', '261109157'])
+        verify_upgrade(database, backup)
+
+        self.db.run('UPDATE student_accounts SET username=? WHERE id=?', ('261110157', last['accountId']))
+        with self.assertRaisesRegex(RuntimeError, 'student_accounts'):
+            verify_upgrade(database, backup)
+        self.db.run('UPDATE student_accounts SET username=? WHERE id=?', ('261109157', last['accountId']))
+
+        self.db.run('UPDATE student_account_versions SET revision=6 WHERE class_id=?', (self.cid,))
+        with self.assertRaisesRegex(RuntimeError, 'student_account_versions'):
+            verify_upgrade(database, backup)
+        self.db.run('UPDATE student_account_versions SET revision=5 WHERE class_id=?', (self.cid,))
+
+        self.db.run('UPDATE student_account_links SET account_id=? WHERE student_id=?', (last['accountId'], 'holder-1'))
+        with self.assertRaisesRegex(RuntimeError, 'student_account_links'):
+            verify_upgrade(database, backup)
+        self.db.run('UPDATE student_account_links SET account_id=? WHERE student_id=?', (first['accountId'], 'holder-1'))
+
+        self.db.run('UPDATE student_accounts SET password_hash=? WHERE id=?', ('changed', last['accountId']))
+        with self.assertRaisesRegex(RuntimeError, 'student_accounts'):
+            verify_upgrade(database, backup)
 
     async def test_old_cards_use_grade_and_class_number_at_issue_after_promotion(self):
         other = await self.other_class()

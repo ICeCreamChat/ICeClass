@@ -1,6 +1,7 @@
 """Scoped school management and classroom enrollment."""
 from __future__ import annotations
 
+import asyncio
 import hmac
 import ipaddress
 import json
@@ -9,14 +10,14 @@ import uuid
 from datetime import date, datetime, timedelta
 
 from aiohttp import web
+from ideas import IDEAS_KEY
 from reading import SHANGHAI
 from permissions import MANAGER_ROLES, SCHOOL_ROLES
 from schools import PLATFORM_KEY
 from teacher_capabilities import teacher_action, teacher_read
 
 
-def install_management(app, service):
-    db = app[service.STORE_KEY]
+def migrate_schema_v2(db):
     for table in ('users', 'devices'):
         if 'deleted_at' not in {row['name'] for row in db.all(f'PRAGMA table_info({table})')}:
             db.run(f'ALTER TABLE {table} ADD COLUMN deleted_at INTEGER')
@@ -29,6 +30,9 @@ def install_management(app, service):
     db.run('''CREATE TABLE IF NOT EXISTS school_enrollment (
         id INTEGER PRIMARY KEY CHECK(id=1), code_hash TEXT NOT NULL,
         expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)''')
+
+
+def install_management(app, service):
     feature = Management(app, service)
     app.router.add_delete('/api/classes/{class_id}', feature.delete_class)
     app.router.add_delete('/api/classes/{class_id}/records', feature.clear_records)
@@ -107,19 +111,6 @@ class Management:
             return self.service.json_response({'error': '请准确输入名称以确认操作。'}, 400)
         return body
 
-    def unlink_audio(self, paths):
-        root = self.app[self.service.AUDIO_ROOT_KEY].resolve()
-        for relative in paths:
-            if not isinstance(relative, str) or not relative:
-                continue
-            target = (root / relative).resolve()
-            if root not in target.parents:
-                continue
-            try:
-                target.unlink(missing_ok=True)
-            except OSError:
-                self.app[self.service.LOGGER_KEY].warning('Could not remove cleared audio file: %s', target.name)
-
     @teacher_action('class.rename-batch', '批量更名或升班', fields='changes', roles=tuple(sorted(MANAGER_ROLES)),
                     impact='将同时修改所列班级的名称和管理范围。')
     async def rename_classes(self, request):
@@ -181,16 +172,26 @@ class Management:
         if not row: return self.service.json_response({'error': '班级不存在。'}, 404)
         body = await self.confirmed(request, row['name'])
         if isinstance(body, web.Response): return body
-        paths = [r['audio_path'] for table in ('shouts', 'classroom_voice_messages')
-                 for r in self.db.all(f'SELECT audio_path FROM {table} WHERE class_id=?', (cid,))]
+        ideas = self.app[IDEAS_KEY]
         with self.db.transaction():
             user = self.service.require_manager(request)
             if isinstance(user, web.Response): return user
             if not self.service.can_access_class(self.db, user, cid, include_disabled=True):
                 return self.service.json_response({'error': '没有此班级的管理权限。'}, 403)
+            if self.db.one('SELECT name FROM classes WHERE id=?', (cid,))['name'] != body['confirmName']:
+                return self.service.json_response({'error': '班级名称已变化，请刷新后重新确认。'}, 409)
             if self.db.one('SELECT 1 FROM student_accounts WHERE class_id=? AND holder_card_number IS NULL', (cid,)):
                 return self.service.json_response({
                     'error': '本班仍有关联的学生账号。请先将学生关联到新班级，或停用班级以保留账号和个人历史。'}, 409)
+            if self.db.one('''SELECT 1 FROM classroom_voice_messages m JOIN devices d ON d.id=m.device_id
+                              WHERE d.class_id=? AND m.class_id<>? LIMIT 1''', (cid, cid)):
+                return self.service.json_response({
+                    'error': '本班设备仍关联其他班级的来音记录，请先调整设备绑定或等待这些记录到期。'}, 409)
+            if ideas.digest_lock.locked():
+                return self.service.json_response({'error': '创意摘要正在发送，请稍后再试。'}, 503)
+            paths = [r['audio_path'] for table in ('shouts', 'classroom_voice_messages')
+                     for r in self.db.all(f'SELECT audio_path FROM {table} WHERE class_id=?', (cid,))]
+            attachments = ideas.delete_class_content(cid)
             # A confirmed class deletion removes this class's history, not identities moved elsewhere.
             self.db.run('DELETE FROM student_accounts WHERE class_id=? AND holder_card_number IS NOT NULL', (cid,))
             self.db.run('DELETE FROM student_account_links WHERE class_id=?', (cid,))
@@ -208,8 +209,9 @@ class Management:
             self.db.run('DELETE FROM devices WHERE class_id=?', (cid,))
             self.db.run('DELETE FROM classes WHERE id=?', (cid,))
             self.service.audit(self.db, user['id'], 'class.delete', 'class', cid, json.dumps({'name': row['name']}, ensure_ascii=False))
+        ideas.unlink_media(attachments)
+        self.service.unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
         await self.service.rooms(request).disconnect_all(cid)
-        self.unlink_audio(paths)
         return self.service.json_response({'deleted': True})
 
     @teacher_action('user.delete', '删除账号', target='user', roles=tuple(sorted(MANAGER_ROLES)),
@@ -224,10 +226,19 @@ class Management:
             return self.service.json_response({'error': '不能删除本人、上级或其他范围的账号。'}, 403)
         body = await self.confirmed(request, row['username'])
         if isinstance(body, web.Response): return body
+        password_hash = await asyncio.to_thread(self.service.hash_password, self.service.random_token())
+        user = self.service.require_manager(request)
+        if isinstance(user, web.Response): return user
+        current = self.db.one('SELECT id,username,role FROM users WHERE id=? AND deleted_at IS NULL', (uid,))
+        if not current: return self.service.json_response({'error': '账号不存在。'}, 404)
+        if not self.service.can_manage_user(self.db, user, current):
+            return self.service.json_response({'error': '不能删除本人、上级或其他范围的账号。'}, 403)
+        if current['username'] != body['confirmName']:
+            return self.service.json_response({'error': '账号名称已变化，请刷新后重新确认。'}, 409)
         with self.db.transaction():
             # Keep the historical author and audit references, revoke credentials and free the username.
             self.db.run('UPDATE users SET username=?,password_hash=?,enabled=0,deleted_at=?,updated_at=? WHERE id=?',
-                        ('deleted-' + uid, self.service.hash_password(self.service.random_token()), self.service.now_ms(), self.service.now_ms(), uid))
+                        ('deleted-' + uid, password_hash, self.service.now_ms(), self.service.now_ms(), uid))
             self.db.run('DELETE FROM sessions WHERE user_id=?', (uid,))
             self.db.run('DELETE FROM teacher_classes WHERE user_id=?', (uid,))
             self.db.run('DELETE FROM teaching_classes WHERE user_id=?', (uid,))
@@ -242,22 +253,32 @@ class Management:
         user = self.service.require_manager(request)
         if isinstance(user, web.Response): return user
         did = request.match_info['device_id']
-        row = self.db.one('SELECT name,class_id FROM devices WHERE id=? AND deleted_at IS NULL', (did,))
+        row = self.db.one('SELECT name,class_id,token_hash FROM devices WHERE id=? AND deleted_at IS NULL', (did,))
         if not row: return self.service.json_response({'error': '设备不存在。'}, 404)
         if not self.service.can_access_class(self.db, user, row['class_id'], include_disabled=True):
             return self.service.json_response({'error': '没有此设备的管理权限。'}, 403)
         body = await self.confirmed(request, row['name'])
         if isinstance(body, web.Response): return body
-        paths = [r['audio_path'] for r in self.db.all('SELECT audio_path FROM classroom_voice_messages WHERE device_id=?', (did,))]
         with self.db.transaction():
+            user = self.service.require_manager(request)
+            if isinstance(user, web.Response): return user
+            current = self.db.one('SELECT name,class_id,token_hash FROM devices WHERE id=? AND deleted_at IS NULL', (did,))
+            if not current: return self.service.json_response({'error': '设备不存在。'}, 404)
+            if not self.service.can_access_class(self.db, user, current['class_id'], include_disabled=True):
+                return self.service.json_response({'error': '没有此设备的管理权限。'}, 403)
+            if current != row:
+                return self.service.json_response({'error': '设备名称或绑定已变化，请刷新后重新确认。'}, 409)
+            voice_scope = (did, current['class_id'])
+            paths = [r['audio_path'] for r in self.db.all(
+                'SELECT audio_path FROM classroom_voice_messages WHERE device_id=? AND class_id=?', voice_scope)]
             self.db.run('UPDATE devices SET enabled=0,token_hash=?,deleted_at=?,updated_at=? WHERE id=?',
                         (self.service.sha256(self.service.random_token()), self.service.now_ms(), self.service.now_ms(), did))
             self.db.run('DELETE FROM reading_launches WHERE device_id=?', (did,))
             self.db.run('DELETE FROM reading_browser_sessions WHERE device_id=?', (did,))
-            self.db.run('DELETE FROM classroom_voice_messages WHERE device_id=?', (did,))
+            self.db.run('DELETE FROM classroom_voice_messages WHERE device_id=? AND class_id=?', voice_scope)
             self.service.audit(self.db, user['id'], 'device.delete', 'device', did, json.dumps({'name': row['name'], 'classId': row['class_id']}, ensure_ascii=False))
+        self.service.unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
         await self.service.rooms(request).disconnect_device(row['class_id'], did)
-        self.unlink_audio(paths)
         return self.service.json_response({'deleted': True})
 
     @teacher_action('records.clear', '清理班级记录', fields='kind start end allDates', target='class',
@@ -286,6 +307,13 @@ class Management:
                 return self.service.json_response({'error': '请选择有效的起止日期。'}, 400)
         paths, count = [], 0
         with self.db.transaction():
+            user = self.service.require_manager(request)
+            if isinstance(user, web.Response): return user
+            if not self.service.can_access_class(self.db, user, cid, include_disabled=True):
+                return self.service.json_response({'error': '没有此班级的管理权限。'}, 403)
+            current = self.db.one('SELECT name FROM classes WHERE id=?', (cid,))
+            if not current or current['name'] != body['confirmName']:
+                return self.service.json_response({'error': '班级名称已变化，请刷新后重新确认。'}, 409)
             if kind == 'reading':
                 self.db.run('INSERT INTO reading_record_resets VALUES(?,?,?,?)', (cid, start, end, self.service.now_ms()))
                 for table in ('reading_events', 'reading_buckets'):
@@ -305,7 +333,7 @@ class Management:
                 if kind == 'voice':
                     self.db.run('DELETE FROM classroom_voice_totals WHERE class_id=? AND day BETWEEN ? AND ?', (cid, start, end))
             self.service.audit(self.db, user['id'], 'class.records_clear', 'class', cid, json.dumps({'kind': kind, 'start': start, 'end': end, 'count': count}))
-        self.unlink_audio(paths)
+        self.service.unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
         return self.service.json_response({'cleared': True, 'count': count})
 
     @teacher_read('enrollment.school', '查看全校绑定码状态', roles=tuple(sorted(SCHOOL_ROLES)), workflow='private-result')

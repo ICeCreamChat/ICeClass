@@ -23,7 +23,7 @@ const heading = (page, position) => page.getByRole('heading', {name:'审阅第 '
 const feedback = (page, text) => page.locator('.cq-feedback').filter({hasText:text}).waitFor();
 
 async function setup(t, width = 1280) {
-  const state = {recognitions:[], images:[], posts:[], bank:[], reads:0,
+  const state = {recognitions:[], images:[], imageByKey:new Map(), abandons:[], posts:[], bank:[], reads:0,
     recognize:() => ({json:{drafts:[multiple,single,judgment]}})};
   const result = await open(browser, {width, handle:async ({url, request}) => {
     const method = request.method(), path = url.pathname;
@@ -33,19 +33,27 @@ async function setup(t, width = 1280) {
       return state.recognize(body);
     }
     if (path === '/api/card-quiz/images' && method === 'POST') {
-      state.images.push(request.postDataJSON().dataUrl);
-      return await state.upload?.() || {json:{id:'image-' + state.images.length}};
+      const {dataUrl,draftKey,abandon} = request.postDataJSON();
+      if (abandon) {
+        state.abandons.push(draftKey);
+        state.imageByKey.delete(draftKey);
+        return {json:{draftKey,abandoned:true}};
+      }
+      state.images.push(dataUrl);
+      if (!state.imageByKey.has(draftKey)) state.imageByKey.set(draftKey,'image-' + state.images.length);
+      return await state.upload?.(draftKey) || {json:{draftKey}};
     }
     if (path === '/api/card-quiz/questions' && method === 'GET') {
       state.reads++;
       return {json:{questions:state.bank}};
     }
     if (path === '/api/card-quiz/questions' && method === 'POST') {
-      const {value} = request.postDataJSON();
+      const {value,draftKey} = request.postDataJSON();
       state.posts.push(value);
       const failure = await state.write?.();
       if (failure) return failure;
       const saved = {...value, id:'question-' + (state.bank.length + 1), revision:1};
+      if (draftKey) saved.imageId = state.imageByKey.get(draftKey);
       state.bank.push(saved);
       return {json:saved};
     }
@@ -217,12 +225,12 @@ test('文件类型、实际内容和 2 MiB 边界均在发请求前校验', asyn
   assert.equal(state.posts.length+state.images.length,0);
 });
 
-test('配图与题目保存各自可重试，复用裁图和已上传编号并锁住保存操作', async t => {
+test('配图与题目保存各自使用稳定的重试编号并锁住保存操作', async t => {
   const {page,state} = await setup(t);
   const saveKeys = [];
   page.on('request', request => {
     if (request.method() === 'POST' && /\/api\/card-quiz\/(images|questions)$/.test(request.url()))
-      saveKeys.push(request.postDataJSON().requestKey);
+      saveKeys.push(request.postDataJSON());
   });
   const source = await screenshot(page);
   await choose(page,source.file); await recognize(page); await heading(page,'1 / 3');
@@ -248,10 +256,29 @@ test('配图与题目保存各自可重试，复用裁图和已上传编号并�
     assert.ok(await page.getByRole('textbox',{name:'题干',exact:true}).isDisabled());
   } finally { finish.resolve(); }
   await heading(page,'2 / 3');
-  assert.equal(state.bank[0].text,'重试时保留修订'); assert.equal(state.bank[0].imageId,'image-2');
+  assert.equal(state.bank[0].text,'重试时保留修订'); assert.equal(state.bank[0].imageId,'image-1');
   assert.equal(state.images.length,2); assert.equal(state.recognitions.length,1);
-  assert.equal(saveKeys.length,4); assert.ok(saveKeys[0]); assert.equal(new Set(saveKeys).size,1);
+  assert.equal(saveKeys.length,4);
+  assert.ok(saveKeys[0].draftKey); assert.equal(new Set(saveKeys.map(write=>write.draftKey)).size,1);
+  assert.ok(saveKeys[2].requestKey); assert.equal(saveKeys[2].requestKey,saveKeys[3].requestKey);
+  assert.equal(saveKeys[2].value.imageId,null);
   assert.equal(await page.evaluate(() => window.encodings),1);
+});
+
+test('只在正式放弃截图后请求清理配图，下一题仍能入库', async t => {
+  const {page,state} = await setup(t);
+  await choose(page,(await screenshot(page)).file); await recognize(page); await heading(page,'1 / 3');
+  state.write = () => ({status:400,json:{error:'请检查识别结果'}});
+  await save(page); await feedback(page,'请检查识别结果');
+  const [first] = state.imageByKey.keys();
+  await action(page,'cancel-editor').click(); await page.locator('#workbenchConfirmCancel').click();
+  assert.deepEqual(state.abandons,[]);
+  await action(page,'skip-import').press('Enter'); await heading(page,'2 / 3');
+  assert.deepEqual(state.abandons,[first]);
+  assert.equal(state.imageByKey.size,0);
+  state.write = null;
+  await save(page); await heading(page,'3 / 3');
+  assert.equal(state.bank[0].imageId,'image-2');
 });
 
 test('高细节 JPEG 裁图超过 PNG 上限时保留题框和原像素尺寸', async t => {
@@ -385,16 +412,16 @@ test('离开、注销和页面隐藏释放截图，迟到的识别响应不能�
 test('保存截图配图时换账号，旧上传不能继续新建题目', async t => {
   const {page,state} = await setup(t);
   const uploading = Promise.withResolvers(), late = Promise.withResolvers();
-  state.upload = () => { uploading.resolve(); return late.promise; };
+  state.upload = draftKey => { uploading.resolve(draftKey); return late.promise; };
   await choose(page,(await screenshot(page)).file); await recognize(page); await heading(page,'1 / 3');
-  await save(page); await uploading.promise;
+  await save(page); const draftKey = await uploading.promise;
   await page.evaluate(async () => {
     window.dispatchEvent(new Event('iceclass-logout'));
     window.ICeClass.state.user = {...window.ICeClass.state.user,id:'other-owner'};
     await window.ICeClassCardQuiz.load();
   });
   const delivered = page.waitForResponse(r=>r.url().endsWith('/api/card-quiz/images'));
-  late.resolve({json:{id:'old-image'}});
+  late.resolve({json:{draftKey}});
   await (await delivered).finished();
   await page.locator('[data-cq-tab=bank]:enabled').click(); await action(page,'open-import').waitFor();
   assert.deepEqual(state.posts,[]); assert.equal(await action(page,'edit-question').count(),0);

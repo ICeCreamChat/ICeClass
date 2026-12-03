@@ -435,6 +435,8 @@ class MathReviewTest(ServerTestCase):
             record = self.reviews().records[prepared['reviewId']]
             self.assertEqual(record.state, 'failed')
             self.assertIsNone(record.question)
+            quota = await self.client.get('/api/banban/quota', headers=self.device_headers)
+            self.assertEqual((await quota.json())['used'], 0)
 
     async def test_abnormal_http_disconnect_cancels_wait_and_releases_inputs(self):
         prepared = await self.prepare()

@@ -3,13 +3,48 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import zipfile
+
+from github_release import verify_archive_index
+
+SCHOOL_MANIFEST = 'ICeClass-school-downloads.json'
+SCHOOL_SIGNATURE = 'ICeClass-school-downloads.sig'
+
+
+def run_signer(*arguments):
+    signer = Path(__file__).resolve().parent / 'UpdateSigning/UpdateSigning.csproj'
+    subprocess.run([os.environ.get('ICECLASS_DOTNET') or 'dotnet', 'run', '--project', str(signer),
+                    '-c', 'Release', '--no-launch-profile', '--', *map(str, arguments)], check=True, timeout=120)
+
+
+def verify_signature(manifest):
+    run_signer('verify-manifest', manifest, manifest.with_suffix('.sig'))
+
+
+def verify_authenticode(*executables):
+    if os.name != 'nt':
+        raise RuntimeError('Authenticode release verification requires Windows and the Windows SDK')
+    system = ctypes.create_unicode_buffer(32768)
+    length = ctypes.WinDLL('kernel32', use_last_error=True).GetSystemDirectoryW(system, len(system))
+    if not 0 < length < len(system):
+        raise ctypes.WinError(ctypes.get_last_error())
+    powershell = Path(system.value) / 'WindowsPowerShell/v1.0/powershell.exe'
+    script = Path(__file__).resolve().with_name('release-authenticode.ps1')
+    environment = os.environ.copy()
+    environment.pop('PSMODULEPATH', None)
+    subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', str(script), '-Operation', 'Verify', *map(str, executables)],
+                   check=True, timeout=300, env=environment)
 
 
 def sha256(path):
@@ -17,7 +52,21 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-async def boot_packaged_server(root):
+def verified_update_program(directory, plan, filename):
+    entries = [item for item in plan['files'] if item['path'] == filename]
+    if len(entries) != 1:
+        raise ValueError(f'{directory.name}: expected one update entry for {filename}')
+    entry = entries[0]
+    digest = entry['sha256']
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError(f'{directory.name}: invalid update digest for {filename}')
+    payload = directory / 'payloads' / digest
+    if payload.stat().st_size != entry['size'] or sha256(payload) != digest:
+        raise ValueError(f'{directory.name}: update payload differs from its plan for {filename}')
+    return entry, payload
+
+
+async def boot_packaged_server(root, version):
     # This process imports only the extracted modules, not the working tree.
     sys.path.insert(0, str(root / "server"))
     import app as service
@@ -35,9 +84,18 @@ async def boot_packaged_server(root):
             async with ClientSession() as client:
                 async with client.get(f"http://127.0.0.1:{port}/api/bootstrap") as response:
                     assert response.status == 200, await response.text()
-                    await response.json()
+                    status = await response.json()
+                    assert status.get("platform") == "ICeClass"
+                    if (root / 'server/version.py').is_file():
+                        assert status.get("version") == version, "Packaged server reports the wrong version"
                 async with client.get(f"http://127.0.0.1:{port}/api/island/device?deviceId=unbound") as response:
                     assert response.status == 401, await response.text()
+                downloads = root / 'client-downloads'
+                if (downloads / SCHOOL_MANIFEST).is_file():
+                    for kind, filename in [('manifest', SCHOOL_MANIFEST), ('signature', SCHOOL_SIGNATURE)]:
+                        async with client.get(f'http://127.0.0.1:{port}/api/client/download/{kind}') as response:
+                            assert response.status == 200, await response.text()
+                            assert await response.read() == (downloads / filename).read_bytes(), filename
         finally:
             await runner.cleanup()
     print("PASS extracted backend imports, database initialization, HTTP startup and island routes")
@@ -47,8 +105,12 @@ def verify(args):
     root, version = args.directory.resolve(), args.version
     checks, artifacts = [], []
     lightweight = tuple(map(int, version.split('.'))) >= (2, 5, 5)
+    if args.require_authenticode and not lightweight:
+        raise ValueError('Authenticode verification requires the full and lightweight Windows packages')
     kinds = ['windows-x64', 'server', 'classroom', 'desktop-windows-x64']
     if lightweight: kinds += ['classroom-offline', 'desktop-windows-x64-offline']
+    if args.require_signatures:
+        verify_signature(root / f'ICeClass-{version}-archives.json')
     for kind in kinds:
         path = root / f"ICeClass-{version}-{kind}.zip"
         with zipfile.ZipFile(path) as archive:
@@ -59,27 +121,39 @@ def verify(args):
                 assert Path(name).name.lower() not in {"config.json", ".env", "iceclass.db", "island-settings.json", "banban-settings.json", "credentials.dpapi", "agents.md", "腾讯云api运维.md"}, name
         checks.append(path.name + ": CRC, safe paths and no machine binding/preferences")
         artifacts.append({"file": path.name, "size": path.stat().st_size, "sha256": sha256(path)})
+    if args.require_signatures:
+        verify_archive_index(root, version, [dict(name=item['file'], size=item['size'], sha256=item['sha256'])
+                                             for item in artifacts])
+        checks.append('pinned release key verifies the index for every packaged ZIP')
     with tempfile.TemporaryDirectory(prefix="iceclass-package-") as temporary:
         with zipfile.ZipFile(root / f"ICeClass-{version}-server.zip") as archive:
             archive.extractall(temporary)
         server = Path(temporary) / "ICeClass-server"
+        if args.require_signatures:
+            assert (server / 'server/version.py').is_file(), 'Signed package is missing the server version'
+            verify_signature(server / 'receiver_release' / SCHOOL_MANIFEST)
+            checks.append('pinned release key verifies the school download index')
         hashes = {}
         for directory, filename in [("receiver_release", "ICeClass.exe"), ("desktop_release", "ICeClass.Desktop.exe")]:
+            if args.require_signatures:
+                verify_signature(server / directory / 'update-plan.json')
+                checks.append(directory + ': pinned release key verifies the packaged update plan')
             manifest = json.loads((server / directory / "manifest.json").read_text("utf-8-sig"))
             executable = server / directory / filename
             assert manifest["version"] == version, directory
             assert manifest["size"] == executable.stat().st_size, directory
-            assert manifest["sha256"] == sha256(executable), directory
+            digest = sha256(executable)
+            if manifest["sha256"] != digest:
+                raise ValueError(f'{directory}: executable differs from its manifest')
             with executable.open('rb') as stream: assert stream.read(2) == b'MZ', filename
-            hashes[filename] = manifest["sha256"]
+            hashes[filename] = digest
             checks.append(directory + ": version, size and executable checksum")
         voice_files = []
         runtime = None
         if lightweight:
             receiver_release = server / 'receiver_release'
             plan = json.loads((receiver_release / 'update-plan.json').read_text('utf-8-sig'))
-            core = next(item for item in plan['files'] if item['path'] == 'ICeClass.exe')
-            assert sha256(receiver_release / 'payloads' / core['sha256']) == core['sha256']
+            core, core_payload = verified_update_program(receiver_release, plan, 'ICeClass.exe')
             voice_files = [item for item in plan['files'] if item['path'] in (
                 'VoiceResources/Asr/model.int8.onnx', 'VoiceResources/Asr/tokens.txt')]
             assert len(voice_files) == 2
@@ -90,6 +164,17 @@ def verify(args):
                 cabinet = receiver_release / 'payloads' / update['sha256']
                 assert cabinet.stat().st_size == runtime['size'] and sha256(cabinet) == runtime['sha256']
                 checks.append('classroom update includes the installation package WebView2 cabinet')
+        if args.require_authenticode:
+            desktop_release = server / 'desktop_release'
+            desktop_exe = desktop_release / 'ICeClass.Desktop.exe'
+            desktop_plan = json.loads((desktop_release / 'update-plan.json').read_text('utf-8-sig'))
+            desktop_entry, _ = verified_update_program(desktop_release, desktop_plan, desktop_exe.name)
+            if desktop_entry['sha256'] != hashes[desktop_exe.name]:
+                raise ValueError('Teacher update payload differs from the packaged teacher executable')
+            core_exe = Path(temporary) / 'ICeClass.exe'
+            shutil.copyfile(core_payload, core_exe)
+            verify_authenticode(receiver_release / 'ICeClass.exe', core_exe, desktop_exe)
+            checks.append('full classroom, classroom update core and teacher EXEs have trusted SHA256 Authenticode, the approved publisher and RFC 3161 timestamps')
         if tuple(map(int, version.split("."))) >= (2, 5, 1):
             for filename in ("install.ps1", "安装或升级.cmd", "program-manifest.json", "一步使用说明.txt"):
                 assert (server / "receiver_release" / filename).is_file(), "server classroom download missing " + filename
@@ -109,20 +194,21 @@ def verify(args):
                        "sherpa-onnx-LICENSE.txt", "ONNXRuntime-LICENSE.txt", "3D-Speaker-LICENSE.txt"]:
             assert (server / "docs/licenses" / notice).is_file(), notice
         checks.append("voice sentence protocol, client assets and third-party notices are included")
-        result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--server-root", str(server)],
-            cwd=temporary, capture_output=True, text=True, encoding="utf-8", timeout=40)
-        assert result.returncode == 0, result.stdout + result.stderr
-        checks.append("extracted backend imports, initializes a fresh database and serves authenticated island routes")
+        boot_root = server
         if tuple(map(int, version.split("."))) >= (2, 5, 1):
             # Run only the update script's Python package-preparation block.
             # No shell commands, service changes or deployment are performed.
             update_script = (server / "scripts/update-ubuntu.sh").read_text("utf-8-sig")
-            preflight = update_script.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+            command = '''python3 - "$PACKAGE" "$STAGE" "$VERSION" <<'PY'\n'''
+            _, start, remainder = update_script.partition(command)
+            preflight, end, _ = remainder.partition("\nPY\n")
+            assert start and end, 'Missing Ubuntu package-preparation block'
             prepared = Path(temporary) / "server-download"
             prepared.mkdir()
+            # Rebuilding all four client downloads includes the offline models and fixed runtimes.
             result = subprocess.run([sys.executable, "-c", preflight,
                 str(root / f"ICeClass-{version}-server.zip"), str(prepared), version],
-                capture_output=True, text=True, encoding="utf-8", timeout=300)
+                capture_output=True, text=True, encoding="utf-8", timeout=600)
             assert result.returncode == 0, result.stdout + result.stderr
             download_root = prepared / 'ICeClass-server/client-downloads' if lightweight else prepared
             with zipfile.ZipFile(download_root / "ICeClass-classroom.zip") as download, \
@@ -140,16 +226,32 @@ def verify(args):
                         assert [(f.filename, f.file_size, f.CRC) for f in generated.infolist()] == [
                             (f.filename, f.file_size, f.CRC) for f in packaged.infolist()], release
                 checks.append('Ubuntu preparation regenerates all four identical client package contents')
+            if args.require_signatures:
+                for filename in (SCHOOL_MANIFEST, SCHOOL_SIGNATURE):
+                    assert (download_root / filename).read_bytes() == (server / 'receiver_release' / filename).read_bytes(), filename
+                for kind in ('classroom', 'classroom-offline', 'teacher', 'teacher-offline'):
+                    run_signer('verify-school-archive', download_root / SCHOOL_MANIFEST, download_root / SCHOOL_SIGNATURE,
+                               version, download_root / f'ICeClass-{kind}.zip')
+                checks.append('all four regenerated school downloads pass the public installer verification command')
+                boot_root = prepared / 'ICeClass-server'
+        result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--server-root", str(boot_root), "--version", version],
+            cwd=temporary, capture_output=True, text=True, encoding="utf-8", timeout=40)
+        assert result.returncode == 0, result.stdout + result.stderr
+        checks.append("extracted backend imports, initializes a fresh database and serves authenticated island routes")
+        if args.require_signatures:
+            checks.append('school HTTP download endpoints serve the original detached manifest and signature')
         clients = [("classroom", "ICeClass.exe"), ("desktop-windows-x64", "ICeClass.Desktop.exe"),
                    ("windows-x64", "ICeClass.exe"), ("windows-x64", "ICeClass.Desktop.exe")]
         if lightweight: clients += [('classroom-offline', 'ICeClass.exe'), ('desktop-windows-x64-offline', 'ICeClass.Desktop.exe')]
         for kind, filename in clients:
             with zipfile.ZipFile(root / f"ICeClass-{version}-{kind}.zip") as archive:
                 names = [name for name in archive.namelist() if name.endswith("/" + filename)]
-                assert len(names) == 1, names
+                if len(names) != 1:
+                    raise ValueError(f'{kind}: expected one {filename}')
                 expected = core['sha256'] if lightweight and kind == 'classroom' else hashes[filename]
                 with archive.open(names[0]) as stream:
-                    assert hashlib.file_digest(stream, 'sha256').hexdigest() == expected, filename
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+                        raise ValueError(f'{kind}: {filename} differs from the verified executable')
                 directory = names[0].rsplit('/', 1)[0] + '/'
                 if filename == "ICeClass.exe" and tuple(map(int, version.split("."))) >= (2, 5, 1):
                     directory = names[0].rsplit("/", 1)[0] + "/"
@@ -198,10 +300,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, default=Path(__file__).resolve().parent.parent / "dist/release")
     parser.add_argument("--version", default="2.4.0")
+    parser.add_argument("--require-signatures", action="store_true")
+    parser.add_argument("--require-authenticode", action="store_true")
     parser.add_argument("--output", type=Path, default=Path("output/release-verification.json"))
     parser.add_argument("--server-root", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.server_root:
-        asyncio.run(boot_packaged_server(args.server_root))
+        asyncio.run(boot_packaged_server(args.server_root, args.version))
     else:
         verify(args)

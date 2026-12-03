@@ -3,6 +3,12 @@ namespace ICeClass.Receiver;
 internal static class AboutReleaseNotes
 {
     internal const string Text = """
+        2.5.35
+        更新、教室授权与题图
+        · 自动更新和创意工坊插件校验发布签名。视频展台在独立的 Windows 沙箱运行。
+        · 班班电脑控制需在白板上授权，查看窗口画面另行确认。
+        · 纸卡题目可单独使用配图。删除班级时同步清理学生创意及其附件。
+
         2.5.34 · 2026-11-28
         旧白板网页组件
         · 教室端更新会携带白板网页组件。系统组件过旧或初始化失败时，使用经校验的随包组件。

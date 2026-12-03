@@ -39,12 +39,16 @@ def validate(body):
     return revision, normalized
 
 
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS about_acknowledgements (
+    id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL,
+    value TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL
+);
+'''
+
+
 def install_acknowledgements(app, service):
     db = app[service.STORE_KEY]
-    db.run('''CREATE TABLE IF NOT EXISTS about_acknowledgements (
-        id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL,
-        value TEXT NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL
-    )''')
 
     def payload():
         row = db.one('SELECT revision,value,updated_at FROM about_acknowledgements WHERE id=1')

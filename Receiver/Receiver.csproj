@@ -7,7 +7,8 @@
     <UseWPF>false</UseWPF>
     <AssemblyName>ICeClass</AssemblyName>
     <RootNamespace>ICeClass.Receiver</RootNamespace>
-    <Version>2.5.34</Version>
+    <DefineConstants>$(DefineConstants);ICECLASS_RECEIVER</DefineConstants>
+    <Version>2.5.35</Version>
     <EmbedVoiceResources Condition="'$(EmbedVoiceResources)' == ''">true</EmbedVoiceResources>
     <Product>ICeClass 班伴</Product>
     <Title>ICeClass 班伴 · 教室端</Title>
@@ -21,6 +22,9 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <Compile Include="..\scripts\UpdateSigning\VideoBoothReceipt.cs" Link="VideoBoothReceipt.cs" />
+    <EmbeddedResource Include="$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)" LogicalName="ICeClass.Update.ReleasePublicKey.pem"
+                      Condition="'$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)' != ''" />
     <EmbeddedResource Include="..\web_controller\acknowledgements-default.json" LogicalName="ICeClass.About.acknowledgements.json" />
     <EmbeddedResource Include="..\scripts\classroom-webview2.json" LogicalName="ICeClass.Classroom.WebView2.json" />
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
@@ -69,4 +73,5 @@
       <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf' Or '%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
     </ItemGroup>
   </Target>
+  <Import Project="ClassroomPluginTrust.targets" />
 </Project>

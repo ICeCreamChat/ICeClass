@@ -1,0 +1,13 @@
+<Project>
+  <ItemGroup Condition="'$(VideoBoothManifest)' != '' and '$(VideoBoothSignature)' != ''">
+    <EmbeddedResource Include="$(VideoBoothManifest)" LogicalName="ICeClass.Classroom.VideoBooth.json" />
+    <EmbeddedResource Include="$(VideoBoothSignature)" LogicalName="ICeClass.Classroom.VideoBooth.sig" />
+  </ItemGroup>
+  <Target Name="ValidateVideoBoothTrustInputs" BeforeTargets="PrepareForBuild"
+          Condition="'$(VideoBoothManifest)' != '' or '$(VideoBoothSignature)' != ''">
+    <Error Condition="!Exists('$(VideoBoothManifest)') or !Exists('$(VideoBoothSignature)')"
+           Text="A video booth build requires VideoBoothManifest and VideoBoothSignature." />
+    <Error Condition="!Exists('$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)')"
+           Text="A video booth build requires ICECLASS_UPDATE_PUBLIC_KEY_FILE." />
+  </Target>
+</Project>

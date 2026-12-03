@@ -23,6 +23,7 @@
   }
   function classButton(row, cls) {
     const b = node('button', undefined, cls); b.type = 'button'; b.dataset.classId = row.classId;
+    b.dataset.focusKey = cls + ':' + row.classId;
     b.setAttribute('aria-label', `查看${row.className}的早读日历，有效发声${duration(row.effectiveSeconds)}，${syncLabels[row.sync?.state] || syncLabels.unconfirmed}`);
     b.onclick = () => window.ICeClassCalendar.showClass(row.classId, latest.end);
     b.classList.toggle('is-selected', row.classId === selectedClass);
@@ -171,22 +172,25 @@
       requestAnimationFrame(() => { if ($('rankingScroll')) $('rankingScroll').scrollLeft = restore; updateScroll(); });
     }
   }
-  function render(report) {
+  function render(report, sameQuery) {
     latest = report;
     const range = report.start + '/' + report.end + '/' + report.rows.map(row => row.classId).sort().join(',');
-    const root = $('readingRanking'), scroll = range === lastRange ? (view === 'chart' ? ($('rankingScroll')?.scrollLeft ?? chartScroll) : chartScroll) : 0;
-    const focused = root.contains(document.activeElement) ? { id: document.activeElement.dataset.classId, cls: document.activeElement.className.split(' ')[0] } : null;
-    root.replaceChildren(chart(report, range !== lastRange), table(report)); lastRange = range;
-    if (!report.rows.length) {
-      const empty = report.grades?.length ? '所选年级暂无获授权班级，可以切换年级查看。' : '还没有获授权的班级。';
-      $('rankingChart').replaceChildren(node('div', empty, 'empty'));
-      $('rankingTable').replaceChildren(node('div', empty, 'empty'));
-    }
-    chartScroll = scroll;
-    root.setAttribute('aria-busy', 'false'); setView(view);
-    if ($('rankingScroll')) $('rankingScroll').scrollLeft = scroll;
-    requestAnimationFrame(updateScroll);
-    if (focused?.id) [...root.querySelectorAll('button[data-class-id]')].find(button => button.dataset.classId === focused.id && button.classList.contains(focused.cls))?.focus({ preventScroll: true });
+    const root = $('readingRanking');
+    const scroll = sameQuery ? (view === 'chart' ? $('rankingScroll')?.scrollLeft ?? chartScroll : chartScroll) : 0;
+    const tableScroll = sameQuery ? $('rankingTable')?.scrollLeft ?? 0 : 0;
+    window.ICeClassUI.preserveFocus(root, () => {
+      root.replaceChildren(chart(report, range !== lastRange), table(report)); lastRange = range;
+      if (!report.rows.length) {
+        const empty = report.grades?.length ? '所选年级暂无获授权班级，可以切换年级查看。' : '还没有获授权的班级。';
+        $('rankingChart').replaceChildren(node('div', empty, 'empty'));
+        $('rankingTable').replaceChildren(node('div', empty, 'empty'));
+      }
+      chartScroll = scroll;
+      root.setAttribute('aria-busy', 'false'); setView(view);
+      if ($('rankingScroll')) $('rankingScroll').scrollLeft = scroll;
+      $('rankingTable').scrollLeft = tableScroll;
+      updateScroll();
+    }, () => view === 'table' ? $('rankingTable') : $('rankingScroll') || $('rankingChartView'));
   }
   function updateScroll() {
     const scroll = $('rankingScroll'); if (!scroll) return;

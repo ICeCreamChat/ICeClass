@@ -1,11 +1,11 @@
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./cards.js'), require('./qr-code.js'));
-  else root.CardQuizPrintCard = factory(root.CardQuizCards, root.CardQuizQr);
-})(globalThis, function (cards, qr) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory(require('./cards.js'), require('./qr-code.js'), require('../assets/html-escape.js'));
+  } else root.CardQuizPrintCard = factory(root.CardQuizCards, root.CardQuizQr, root.ICeClassEscapeHtml);
+})(globalThis, function (cards, qr, esc) {
   'use strict';
 
   const studentAddress = 'iceclass.icecreamchat.top/student';
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const portalImages = new Map();
 
   function portal(numberCard, schoolCode) {

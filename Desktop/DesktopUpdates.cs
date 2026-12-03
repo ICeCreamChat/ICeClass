@@ -1,16 +1,15 @@
 using System.Diagnostics;
 using System.Net;
-using System.Net.Http.Headers;
-using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ICeClass.Updates;
 
 namespace ICeClass.Desktop;
 
-public sealed record DesktopRelease(string Version, string Sha256, long Size, string DownloadUrl);
-
-internal sealed record DesktopUpdate(string Version, UpdatePlan? Plan, DesktopRelease? Legacy);
+internal sealed record DesktopUpdate(UpdatePlan Plan)
+{
+    internal string Version => Plan.Version;
+}
 internal sealed record DesktopUpdateActivity(bool Known, bool InClass, TimeSpan ValidFor)
 {
     private readonly long _received = Stopwatch.GetTimestamp();
@@ -20,84 +19,40 @@ internal sealed class DesktopUpdatePausedException(string message) : OperationCa
 
 public static class DesktopUpdates
 {
-    private const long MaxBytes = 180L * 1024 * 1024;
+    private const string ExecutableName = "ICeClass.Desktop.exe";
+    private const string LegacyMarker = ".updates/desktop-started.ok";
     private static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(12) };
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     public static string CurrentVersion => typeof(DesktopUpdates).Assembly.GetName().Version?.ToString(3) ?? "2.3.0";
-    public static bool IsValid(string endpoint, DesktopRelease release)
-    {
-        return Version.TryParse(release.Version, out var version) && version > Version.Parse(CurrentVersion) &&
-            release.Size is > 0 and <= MaxBytes && release.Sha256 is { Length: 64 } && release.Sha256.All(Uri.IsHexDigit) && !string.IsNullOrWhiteSpace(release.DownloadUrl) &&
-            Uri.TryCreate(new Uri(DesktopSettings.NormalizeEndpoint(endpoint) + "/"), release.DownloadUrl, out var download) &&
-            DesktopSettings.SameOrigin(endpoint, download.AbsoluteUri);
-    }
-    public static Task<DesktopRelease?> CheckAsync(string endpoint, CancellationToken token) => CheckAsync(endpoint, token, Client);
-    internal static async Task<DesktopRelease?> CheckAsync(string endpoint, CancellationToken token, HttpClient client)
-    {
-        var uri = new Uri(DesktopSettings.NormalizeEndpoint(endpoint) + "/api/desktop/update?currentVersion=" + Uri.EscapeDataString(CurrentVersion));
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-        if (response.StatusCode == HttpStatusCode.NotFound) throw new InvalidOperationException("学校平台尚未提供桌面更新服务。");
-        response.EnsureSuccessStatusCode();
-        if (response.Content.Headers.ContentLength is > 16384) throw new InvalidOperationException("更新信息无效。");
-        await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
-        using var bounded = new MemoryStream(); var buffer = new byte[4096];
-        while (true) { var count = await source.ReadAsync(buffer, timeout.Token); if (count == 0) break; if (bounded.Length + count > 16384) throw new InvalidOperationException("更新信息无效。"); bounded.Write(buffer, 0, count); }
-        var manifest = JsonSerializer.Deserialize<JsonElement>(bounded.ToArray());
-        if (!manifest.TryGetProperty("available", out var available) || !available.GetBoolean()) return null;
-        var release = manifest.Deserialize<DesktopRelease>(JsonOptions);
-        if (release is null || !IsValid(endpoint, release)) throw new InvalidOperationException("更新信息无效。");
-        return release;
-    }
-
-    internal static async Task<DesktopUpdate?> CheckPlanFirstAsync(string endpoint, CancellationToken token, HttpClient? client = null)
+    internal static async Task<DesktopUpdate?> CheckPlanFirstAsync(string endpoint, CancellationToken token, HttpClient? client = null,
+        UpdateTrust? trust = null)
     {
         client ??= Client;
         var origin = new Uri(DesktopSettings.NormalizeEndpoint(endpoint) + "/");
-        var plan = await IncrementalUpdates.FetchPlanAsync(origin,
-            "/api/desktop/update/plan?currentVersion=" + Uri.EscapeDataString(CurrentVersion), CurrentVersion, client, null, token);
-        if (plan is not null)
-        {
-            IncrementalUpdates.Validate(plan, origin, "ICeClass.Desktop.exe");
-            return new(plan.Version, plan, null);
-        }
-        var legacy = await CheckAsync(endpoint, token, client);
-        return legacy is null ? null : new(legacy.Version, null, legacy);
+        var query = "?currentVersion=" + Uri.EscapeDataString(CurrentVersion);
+        var plan = await IncrementalUpdates.FetchPlanAsync(origin, "/api/desktop/update/plan" + query,
+            ExecutableName, CurrentVersion, client, null, token, trust);
+        if (plan is not null) return new(plan);
+        await IncrementalUpdates.CheckLegacyOfferAsync(origin, "/api/desktop/update" + query, CurrentVersion, client, null, token);
+        return null;
     }
 
     internal static Task<PreparedUpdate> PrepareAsync(string endpoint, DesktopUpdate update, IProgress<UpdateProgress>? progress,
-        CancellationToken token, string? installDirectory = null, HttpClient? client = null)
+        CancellationToken token, string? installDirectory = null, HttpClient? client = null, UpdateTrust? trust = null)
     {
         installDirectory ??= AppContext.BaseDirectory;
         client ??= Client;
         // Shared hashing, file copies and native patch application must never start on the UI thread.
-        return Task.Run(async () =>
-        {
-            if (update.Plan is not null)
-                return await IncrementalUpdates.PrepareAsync(new Uri(DesktopSettings.NormalizeEndpoint(endpoint) + "/"),
-                    update.Plan, installDirectory, "ICeClass.Desktop.exe", client, null, null, progress, token);
-            var release = update.Legacy ?? throw new InvalidDataException("桌面更新信息无效。");
-            var path = await DownloadAsync(endpoint, release, progress, token, Path.Combine(installDirectory, ".updates"), client);
-            var prepared = new PreparedUpdate(release.Version, "ICeClass.Desktop.exe",
-                [new("ICeClass.Desktop.exe", path, release.Size, release.Sha256)]);
-            token.ThrowIfCancellationRequested();
-            UpdateInstaller.SavePending(installDirectory, prepared);
-            return prepared;
-        }, token);
+        return Task.Run(() => IncrementalUpdates.PrepareAsync(new Uri(DesktopSettings.NormalizeEndpoint(endpoint) + "/"),
+            update.Plan, installDirectory, ExecutableName, CurrentVersion, client, null, null, progress, token, trust), token);
     }
 
-    internal static Task<PreparedUpdate?> PendingAsync(CancellationToken token, string? installDirectory = null) => Task.Run(async () =>
+    internal static Task<PreparedUpdate?> PendingAsync(CancellationToken token, string? installDirectory = null, UpdateTrust? trust = null) => Task.Run(async () =>
     {
         installDirectory ??= AppContext.BaseDirectory;
-        var pending = UpdateInstaller.LoadPending(installDirectory, "ICeClass.Desktop.exe");
-        if (pending is not null && Version.Parse(pending.Version) <= Version.Parse(CurrentVersion))
-        {
-            File.Delete(IncrementalUpdates.SafePath(installDirectory, ".updates/pending.json"));
-            return null;
-        }
+        var pending = UpdateInstaller.LoadPending(installDirectory, ExecutableName, CurrentVersion, trust);
         if (pending is not null)
-            await UpdateInstaller.ValidateAsync(pending, installDirectory, "ICeClass.Desktop.exe", token);
+            await UpdateInstaller.ValidateAsync(pending, installDirectory, ExecutableName, token, trust);
         return pending;
     }, token);
 
@@ -192,63 +147,23 @@ public static class DesktopUpdates
 
     private sealed record ActivityResponse([property: JsonRequired] bool Known,
         [property: JsonRequired] bool InClass, [property: JsonRequired] long ValidUntil);
-    public static async Task<string> DownloadAsync(string endpoint, DesktopRelease release, IProgress<UpdateProgress>? progress, CancellationToken token)
-        => await DownloadAsync(endpoint, release, progress, token, Path.Combine(AppContext.BaseDirectory, ".updates"), Client);
 
-    internal static async Task<string> DownloadAsync(string endpoint, DesktopRelease release, IProgress<UpdateProgress>? progress, CancellationToken token, string directory, HttpClient client)
+    internal static bool IsConfirmationLaunch => UpdateInstaller.IsUpdateLaunch || HasLegacyLaunchMarker();
+
+    internal static Task ConfirmLaunchAsync(Func<Task<bool>> stillReady, CancellationToken token)
     {
-        if (!IsValid(endpoint, release)) throw new InvalidOperationException("更新信息无效。");
-        progress?.Report(new(UpdateStage.Preparing));
-        Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, "ICeClass.Desktop-" + Version.Parse(release.Version) + ".download");
-        // Bytes are reused only for this exact release; the final digest is always checked.
-        var metadata = JsonSerializer.Serialize(release);
-        if (!File.Exists(path + ".json") || File.ReadAllText(path + ".json") != metadata)
-        { if (File.Exists(path)) File.Delete(path); File.WriteAllText(path + ".json", metadata); }
-        var offset = File.Exists(path) ? new FileInfo(path).Length : 0;
-        if (offset > release.Size) { File.Delete(path); offset = 0; }
-        if (offset == release.Size)
-        { if (await Verify(path, release, token)) return path; File.Delete(path); offset = 0; }
-        using var transfer = new UpdateTransferProgress(progress, release.Size);
-        transfer.Report(offset);
-        var uri = new Uri(new Uri(DesktopSettings.NormalizeEndpoint(endpoint) + "/"), release.DownloadUrl);
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
-        using var connectionTimeout = CancellationTokenSource.CreateLinkedTokenSource(token); connectionTimeout.CancelAfter(TimeSpan.FromSeconds(30));
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, connectionTimeout.Token);
-        response.EnsureSuccessStatusCode();
-        if (response.StatusCode == HttpStatusCode.OK) offset = 0;
-        else if (response.StatusCode != HttpStatusCode.PartialContent || response.Content.Headers.ContentRange?.From != offset || response.Content.Headers.ContentRange.Length != release.Size)
-            throw new InvalidOperationException("下载续传范围不正确。");
-        transfer.Report(offset);
-        await using var input = await response.Content.ReadAsStreamAsync(token);
-        await using (var output = new FileStream(path, offset > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 131072, true))
-        {
-            var buffer = new byte[131072]; long total = offset;
-            while (true)
-            {
-                using var stalled = CancellationTokenSource.CreateLinkedTokenSource(token); stalled.CancelAfter(TimeSpan.FromSeconds(30));
-                var count = await input.ReadAsync(buffer, stalled.Token); if (count == 0) break;
-                total += count; if (total > release.Size) throw new InvalidOperationException("更新文件大小不正确。");
-                await output.WriteAsync(buffer.AsMemory(0, count), token); transfer.Report(total);
-            }
-            await output.FlushAsync(token);
-        }
-        progress?.Report(new(UpdateStage.Verifying, release.Size, release.Size));
-        if (!await Verify(path, release, token)) { File.Delete(path); throw new InvalidOperationException("更新文件未通过完整性检查，请重新下载。"); }
-        return path;
+        if (HasLegacyLaunchMarker())
+            File.WriteAllText(IncrementalUpdates.SafePath(AppContext.BaseDirectory, LegacyMarker), "started");
+        return UpdateInstaller.ConfirmLaunchAsync(AppContext.BaseDirectory, stillReady, token);
     }
-    private static async Task<bool> Verify(string path, DesktopRelease release, CancellationToken token)
+
+    private static bool HasLegacyLaunchMarker()
     {
-        if (new FileInfo(path).Length != release.Size) return false;
-        await using var stream = File.OpenRead(path);
-        return Convert.ToHexString(await SHA256.HashDataAsync(stream, token)).Equals(release.Sha256, StringComparison.OrdinalIgnoreCase);
-    }
-    internal static void ConfirmLaunch()
-    {
-        var args = Environment.GetCommandLineArgs(); var index = Array.IndexOf(args, "--update-marker");
-        if (index < 0 || index + 1 >= args.Length) return;
-        var marker = Path.GetFullPath(args[index + 1]);
-        if (marker == Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".updates", "desktop-started.ok"))) File.WriteAllText(marker, "started");
+        var args = Environment.GetCommandLineArgs();
+        var index = Array.IndexOf(args, "--update-marker");
+        if (index < 0 || index + 1 >= args.Length) return false;
+        var expected = Path.GetFullPath(LegacyMarker, AppContext.BaseDirectory);
+        try { return Path.GetFullPath(args[index + 1]).Equals(expected, StringComparison.OrdinalIgnoreCase); }
+        catch (ArgumentException) { return false; }
     }
 }

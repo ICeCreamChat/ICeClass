@@ -2,9 +2,7 @@
   'use strict';
   const el = id => document.getElementById(id);
   const formatter = window.StudentReportText;
-  const escape = formatter ? formatter.escape : text => String(text).replace(/[&<>]/g, ch => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;'
-  })[ch]);
+  const escape = formatter ? formatter.escape : text => window.ICeClassEscapeHtml(String(text), 'text');
   const math = formatter && CSS.supports('math-style', 'normal') ? formatter.math : escape;
   const letter = index => String.fromCharCode(65 + index);
   let report, exercises = [], choices = [], index = 0, version = 0, pending, signingOut = false;

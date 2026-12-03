@@ -53,6 +53,8 @@ public sealed class ReceiverConfig
 
     internal static bool CanUseDefaultBinding(ReceiverConfig requested) => Store.CanUseDefaultBinding(requested);
 
+    internal static bool HasBindingFile() => Store.HasBindingFile();
+
     public static void Save(ReceiverConfig config, bool updateStartup = true)
     {
         Store.Save(config);
@@ -126,6 +128,14 @@ internal sealed class ReceiverConfigStore(string installationDirectory, string u
     private static readonly object Sync = new();
     private string LegacyPath => Path.Combine(installationDirectory, "config.json");
     private string UserPath => Path.Combine(userDataDirectory, "config.json");
+
+    public bool HasBindingFile() => IsPresent(LegacyPath) || IsPresent(UserPath);
+
+    private static bool IsPresent(string path)
+    {
+        try { File.GetAttributes(path); return true; }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return false; }
+    }
 
     private static bool SameBinding(ReceiverConfig first, ReceiverConfig second) =>
         ReceiverConfig.NormalizeEndpoint(first.Endpoint) == ReceiverConfig.NormalizeEndpoint(second.Endpoint) &&

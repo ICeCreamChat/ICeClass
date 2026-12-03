@@ -1,5 +1,7 @@
 using System.IO.Compression;
-using System.Text;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text.Json;
 using ICeClass.Receiver;
 
@@ -17,28 +19,104 @@ Directory.CreateDirectory(root);
 var count = 0;
 void Check(bool value, string text) { if (!value) throw new Exception(text); count++; }
 void Reject(Action action, string text) { try { action(); } catch (InvalidDataException) { count++; return; } throw new Exception("Accepted " + text); }
-string Package(string name, string? entry = null, string runtime = "win-x64", string? extra = null, bool duplicate = false, bool link = false) {
+async Task RejectAsync(Func<Task> action, string text)
+{
+    try { await action(); }
+    catch (InvalidDataException) { count++; return; }
+    throw new Exception("Accepted " + text);
+}
+string Package(string name, string? entry = null, string runtime = "win-x64", string? extra = null, bool duplicate = false,
+    bool link = false, string resourceContent = "approved bytes") {
     var path = Path.Combine(root, name + ".zip");
     using var zip = ZipFile.Open(path, ZipArchiveMode.Create);
     using (var writer = new StreamWriter(zip.CreateEntry("plugin.json").Open())) writer.Write(JsonSerializer.Serialize(new {
         schemaVersion=1,id="iceclass.video-booth",name="视频展台",version="1.0.0",hostApiVersion=1,runtime,entryPoint=entry??"ICeClass.VideoBooth.exe" }));
     var exe = zip.CreateEntry("ICeClass.VideoBooth.exe");
     using (var stream=exe.Open()) { var bytes = new byte[256]; bytes[0]=77;bytes[1]=90;bytes[60]=128;bytes[128]=80;bytes[129]=69;bytes[132]=0x64;bytes[133]=0x86;stream.Write(bytes); }
+    using (var support = new StreamWriter(zip.CreateEntry("browser/synthetic-resource.bin", CompressionLevel.NoCompression).Open()))
+        support.Write(resourceContent);
+    using (var browser = new StreamWriter(zip.CreateEntry("browser/msedgewebview2.exe").Open()))
+        browser.Write("inert fixture for WebView2 runtime permissions");
     if(extra is not null) { var item=zip.CreateEntry(extra);if(link)item.ExternalAttributes=unchecked((int)0xA1FF0000);using var writer=new StreamWriter(item.Open());writer.Write("fixture"); }
     if(duplicate) { using var writer=new StreamWriter(zip.CreateEntry("iceclass.videobooth.EXE").Open());writer.Write("fixture"); }
     return path;
 }
-var package = new ClassroomPluginPackage(Path.Combine(root,"profile","Plugins"), "win-x64");
 var valid = Package("valid");
+ClassroomPluginTrust receipt;
+using (var file = File.OpenRead(valid)) receipt = new("1.0.0", file.Length, Convert.ToHexString(SHA256.HashData(file)));
+var plugins = Path.Combine(root, "profile", "Plugins");
+var installed = Path.Combine(plugins, ClassroomPluginPackage.PluginId);
+var package = new ClassroomPluginPackage(plugins, "win-x64", receipt);
+var untrusted = new ClassroomPluginPackage(Path.Combine(root, "untrusted"), "win-x64");
+File.WriteAllText(Path.ChangeExtension(valid, ".json"), JsonSerializer.Serialize(receipt));
+using (var candidate = ClassroomPluginPackage.Open(valid))
+{
+    await RejectAsync(() => untrusted.InspectApprovedAsync(candidate, CancellationToken.None), "adjacent self-declared receipt");
+    await RejectAsync(() => untrusted.InstallAsync(candidate, CancellationToken.None), "unsigned import through installation");
+}
+Check(untrusted.Read() is null && !Directory.Exists(Path.Combine(root, "untrusted")), "rejected import never extracts");
+var unapproved = Package("same-manifest", resourceContent: "modified bytes");
+Check(new FileInfo(unapproved).Length == receipt.Size && package.Inspect(unapproved).Version == "1.0.0",
+    "lookalike has the same size and valid structure");
+using (var candidate = ClassroomPluginPackage.Open(unapproved))
+    await RejectAsync(() => package.InstallAsync(candidate, CancellationToken.None), "same-size lookalike with only a data resource changed");
 using (var candidate = ClassroomPluginPackage.Open(valid)) {
-    Check(package.Inspect(candidate).Version=="1.0.0", "manifest version");
+    Check((await package.InspectApprovedAsync(candidate, CancellationToken.None)).Version=="1.0.0", "official manifest version");
     try { using var replacement = new FileStream(valid,FileMode.Create,FileAccess.Write);throw new Exception("replaced confirmed package"); }
     catch(IOException) { count++; }
     await package.InstallAsync(candidate, CancellationToken.None);
 }
 Check(package.Read() is { Enabled:false }, "installation must start disabled");
+try { using var disallowed = await package.VerifyLaunchAsync(true, CancellationToken.None); throw new Exception("allowed a disabled installation"); }
+catch (InvalidOperationException) { count++; }
 package.SetEnabled(true);
-Check(new ClassroomPluginPackage(Path.Combine(root,"profile","Plugins"),"win-x64").Read() is {Enabled:true}, "enabled must persist");
+var restarted = new ClassroomPluginPackage(plugins, "win-x64", receipt);
+Check(restarted.Read() is {Enabled:true}, "enabled must persist");
+var resource = Path.Combine(installed, "browser", "synthetic-resource.bin");
+using (var verified = await restarted.VerifyLaunchAsync(true, CancellationToken.None))
+{
+    Check(File.Exists(verified.EntryPoint), "through restart the approved full set resolves its fixed entry");
+    var browserRules = new FileInfo(Path.Combine(installed, "browser", "msedgewebview2.exe"))
+        .GetAccessControl(AccessControlSections.Access).GetAccessRules(true, true, typeof(SecurityIdentifier));
+    foreach (var identity in new[] { "S-1-15-2-1", "S-1-15-2-2" })
+        Check(browserRules.OfType<FileSystemAccessRule>().Any(rule => rule.IdentityReference.Value == identity &&
+            rule.AccessControlType == AccessControlType.Allow && rule.IsInherited &&
+            (rule.FileSystemRights & FileSystemRights.ReadAndExecute) == FileSystemRights.ReadAndExecute),
+            "the fixed WebView2 runtime inherits read and execute for its renderers");
+    try { File.WriteAllText(resource, "modified bytes"); throw new Exception("replaced verified runtime resource"); }
+    catch (IOException) { count++; }
+    try { Directory.Move(installed, installed + "-moved"); throw new Exception("moved verified runtime directory"); }
+    catch (IOException) { count++; }
+}
+File.WriteAllText(resource, "modified bytes");
+await RejectAsync(() => restarted.VerifyLaunchAsync(true, CancellationToken.None), "changed browser resource");
+File.WriteAllText(resource, "approved bytes");
+var extra = Path.Combine(installed, "unapproved.txt");
+File.WriteAllText(extra, "benign extra file");
+await RejectAsync(() => restarted.VerifyLaunchAsync(true, CancellationToken.None), "extra file in otherwise approved directory");
+File.Delete(extra);
+File.Delete(resource);
+await RejectAsync(() => restarted.VerifyLaunchAsync(true, CancellationToken.None), "missing file in otherwise approved directory");
+File.WriteAllText(resource, "approved bytes");
+var legacyRoot = Path.Combine(root, "legacy");
+var legacyInstall = Path.Combine(legacyRoot, ClassroomPluginPackage.PluginId);
+ZipFile.ExtractToDirectory(valid, legacyInstall);
+File.WriteAllText(Path.Combine(legacyRoot, "video-booth-state.json"), "{\"enabled\":true}");
+var legacy = new ClassroomPluginPackage(legacyRoot, "win-x64");
+Check(legacy.Read() is { Enabled: true }, "legacy registration is preserved");
+await RejectAsync(() => legacy.VerifyLaunchAsync(true, CancellationToken.None), "legacy enabled without build approval");
+var restored = new ClassroomPluginPackage(legacyRoot, "win-x64", receipt, valid);
+using (await restored.VerifyLaunchAsync(true, CancellationToken.None))
+    Check(File.Exists(Path.Combine(legacyInstall, "plugin.json")), "exact legacy tree validates in place against the embedded bundle");
+var preinstalledRoot = Path.Combine(root, "preinstalled");
+var bundled = new ClassroomPluginPackage(preinstalledRoot, "win-x64", receipt, valid);
+Check(await bundled.ProvisionBundledAsync(CancellationToken.None), "approved bundle provisions on a fresh profile");
+Check(bundled.Read() is { Enabled: true }, "preinstalled bundle retains its enabled default");
+using (await bundled.VerifyLaunchAsync(true, CancellationToken.None)) { count++; }
+bundled.Uninstall();
+Check(!await bundled.ProvisionBundledAsync(CancellationToken.None) && bundled.Read() is null, "explicit uninstall persists through provisioning");
+var rejectedBundle = new ClassroomPluginPackage(Path.Combine(root, "rejected-bundle"), "win-x64", receipt, unapproved);
+await RejectAsync(() => rejectedBundle.ProvisionBundledAsync(CancellationToken.None), "bundled location with unapproved bytes");
 Reject(()=>package.Inspect(Package("escape",extra:"../outside.txt")),"path traversal");
 Reject(()=>package.Inspect(Package("absolute",extra:"C:/outside.txt")),"absolute path");
 Reject(()=>package.Inspect(Package("duplicate",duplicate:true)),"duplicate case-insensitive file");

@@ -2,10 +2,10 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const modal = $('homework-dialog'), confirmDialog = $('confirm-dialog');
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const esc = window.ICeClassEscapeHtml;
   let data, selectedSubject = '', selectedItem = '', missing = new Set(), draftStatus = 'submitted';
   let search = '', onlyMissing = false, busy = false, pendingConfirm, feedbackTimer;
-  let refreshPending = false;
+  let refreshPending = false, bindingLost = false, datePoll;
   const dayFormat = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
   const today = () => window.ICeClassNativeHome ? window.ICeClassHost.date || data?.serverDate : dayFormat.format(new Date());
   const term = () => data?.value.terms.find(t => t.id === data.value.activeTermId);
@@ -39,8 +39,10 @@
         headers: body ? {'Content-Type':'application/json'} : {},
         body: body ? JSON.stringify(body) : undefined
       });
+      if (response.status === 401) { bindingLost = true; stopDatePoll(); }
       const value = await response.json();
       if (!response.ok) throw new Error(value.error || '请求失败，请稍后重试。');
+      if (bindingLost) { bindingLost = false; syncDatePoll(); }
       return value;
     } catch (error) {
       if (controller.signal.aborted) throw new DOMException('连接超时。', 'TimeoutError');
@@ -90,11 +92,20 @@
       queueMicrotask(() => {void refreshToday();});
   }
   async function refreshToday(force = false) {
+    if (bindingLost && !force) return false;
     if (!force && !refreshPending && data?.date === today()) return true;
     refreshPending = true;
     if (busy || modal.open || pendingConfirm || dirty() || document.hidden) return false;
     refreshPending = false;
     return load(undefined, false);
+  }
+  function stopDatePoll() {
+    clearInterval(datePoll);
+    datePoll = undefined;
+  }
+  function syncDatePoll() {
+    if (window.ICeClassNativeHome || document.hidden || bindingLost) stopDatePoll();
+    else if (datePoll === undefined) datePoll = setInterval(() => void refreshToday(), 60000);
   }
   function renderPage() {
     const count = data.records.filter(r => r.status === 'submitted').length;
@@ -216,9 +227,13 @@
   window.addEventListener('beforeunload',event=>{if(dirty()||busy){event.preventDefault();event.returnValue='';}});
   window.addEventListener('classroom-day-change',()=>{void refreshToday();});
   window.addEventListener('classroom-view-change',event=>{if(event.detail==='management')void refreshToday();});
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshToday();});
+  document.addEventListener('visibilitychange',()=>{syncDatePoll();if(!document.hidden)void refreshToday();});
   // Standalone embedded pages do not receive native island date events.
-  if (!window.ICeClassNativeHome) setInterval(()=>{if(!document.hidden)void refreshToday();},60000);
+  if (!window.ICeClassNativeHome) {
+    window.addEventListener('pagehide', stopDatePoll);
+    window.addEventListener('pageshow', event=>{syncDatePoll();if(event.persisted)void refreshToday();});
+    syncDatePoll();
+  }
   window.ICeClassHomework={prepareToLeave:canLeave,reload:()=>refreshToday(true)};
   load(undefined,false);
 })();

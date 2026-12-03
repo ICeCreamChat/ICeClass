@@ -85,12 +85,36 @@ class StewardTest(ServerTestCase):
         self.assertTrue(claim['claimed'])
         _, repeated = await self.json_request('POST', path + '/client-start', {'clientId': 'fixture-client'}, csrf=True)
         self.assertFalse(repeated['claimed'])
+        audits = self.app[service.STORE_KEY].all(
+            "SELECT target_type FROM audit_events WHERE action='banban.operation.execute' AND target_id=?", (operation['id'],))
+        self.assertEqual(audits, [{'target_type': 'teacher'}])
         _, receipt = await self.json_request('POST', path + '/client-result', {
             'clientId': 'fixture-client', 'success': True, 'verified': True, 'detail': '已打开关于窗口'}, csrf=True)
         self.assertEqual(receipt['status'], 'succeeded', receipt)
         _, duplicate = await self.json_request('POST', path + '/client-result', {
             'clientId': 'fixture-client', 'success': False, 'verified': False, 'detail': '重复回执'}, csrf=True)
         self.assertEqual(duplicate, receipt)
+
+    async def test_native_claim_requires_execution_audit(self):
+        client = {'clientId': 'fixture-client', 'actions': [
+            {'id': 'teacher.about', 'title': '关于班伴', 'fields': [], 'confirmation': False}]}
+        response, operation = await self.json_request('POST', '/api/banban/operations', {
+            'kind': 'teacher', 'teacherClient': client, 'args': {'action': 'teacher.about'}}, csrf=True)
+        self.assertEqual(response.status, 200, operation)
+        self.assertEqual(operation['status'], 'awaiting_client')
+        db = self.app[service.STORE_KEY]
+        db.run("""CREATE TRIGGER fixture_execution_audit_failure BEFORE INSERT ON audit_events
+            WHEN NEW.action='banban.operation.execute'
+            BEGIN SELECT RAISE(ABORT, 'fixture audit error'); END""")
+        path = '/api/banban/operations/' + operation['id'] + '/client-start'
+        with self.assertLogs('iceclass', level='ERROR'):
+            response, claim = await self.json_request('POST', path, {'clientId': client['clientId']}, csrf=True)
+        self.assertEqual(response.status, 200, claim)
+        self.assertFalse(claim['claimed'])
+        self.assertEqual(claim['operation']['status'], 'failed')
+        db.run('DROP TRIGGER fixture_execution_audit_failure')
+        _, repeated = await self.json_request('POST', path, {'clientId': client['clientId']}, csrf=True)
+        self.assertEqual(repeated, claim)
 
     async def test_browser_cannot_prepare_native_action_without_client(self):
         response, data = await self.json_request('POST', '/api/banban/operations', {

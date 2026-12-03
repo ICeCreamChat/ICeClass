@@ -103,3 +103,27 @@
 @media(forced-colors:active){.reading-game #dashboard .dash-btn.lg-pane,.reading-game #big-start-btn.lg-pane{background:Canvas!important;color:CanvasText!important}}
 @media(max-width:900px){.reading-liquid .carving-setup{grid-template-columns:250px minmax(0,1fr);gap:16px;padding:16px}.reading-liquid .poem-library,.reading-liquid .poem-preparation{padding:19px}.reading-liquid .carving-settings{grid-template-columns:1fr}.reading-liquid .mode-choices{gap:18px}.reading-liquid .particle-setup{gap:18px;padding:18px}}
 @media(max-width:760px){.reading-liquid{--reading-toolbar-height:60px}.reading-liquid .classic-toolbar{padding:8px 16px}.reading-liquid .classic-toolbar .brand span{font-size:15px}.reading-liquid .classic-toolbar .brand strong{font-size:20px}.reading-liquid .home-view{padding:25px 18px}.reading-liquid .mode-choices{grid-template-columns:1fr}.reading-liquid .home-heading h1{font-size:29px}.reading-liquid .mode-art{height:150px}.reading-liquid .carving-setup{display:flex;flex-direction:column;overflow:auto;gap:17px;padding:17px}.reading-liquid .poem-library{flex:none;max-height:330px;min-height:260px}.reading-liquid .poem-preparation{flex:none;overflow:visible}.reading-liquid .carving-settings{grid-template-columns:1fr}.reading-liquid .poem-preview{max-height:310px;font-size:21px}.reading-liquid .particle-setup{display:flex;flex-direction:column;overflow:auto;padding:17px}.reading-liquid .particle-preparation-art{flex:none;min-height:220px}.reading-liquid .particle-preparation-panel{flex:none}.reading-liquid .home-note,.reading-liquid .settings-note,.reading-liquid .library-note,.reading-liquid .speed-scale{font-size:15px}.reading-liquid .mode-copy{padding:22px}.reading-game #dashboard{padding:17px}.reading-game .modal-content{padding:22px}}
+
+.reading-panel-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;font:700 13px var(--font-ui);color:var(--muted,#637568);margin:-8px -8px -4px 0;flex-shrink:0}
+.panel-heading-actions{display:flex;align-items:center;gap:4px;margin-left:auto;flex-shrink:0}
+.panel-heading-actions .panel-icon-button{display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;min-width:44px;padding:0;border:1px solid transparent;border-radius:9px;background:transparent;color:inherit;cursor:pointer;touch-action:manipulation;transition:background .15s,color .15s}
+.panel-icon-button svg{display:block;width:20px;height:20px;pointer-events:none}
+.panel-pin svg{transform:rotate(35deg);transition:transform .15s}
+.panel-heading-actions .panel-icon-button:hover{background:rgba(128,141,136,.13)}
+.panel-heading-actions .panel-pin[aria-pressed="true"]{color:#38674c;background:#e4eee4;border-color:#b3c8b8}
+.panel-pin[aria-pressed="true"] svg{transform:rotate(0);fill:currentColor;fill-opacity:.12}
+.carving-panel-heading .panel-pin[aria-pressed="true"]{color:#f2cf8c;background:#3b3222;border-color:#74603c}
+body[data-panel-managed="true"] #dashboard{max-height:calc(100dvh - 32px);overflow-y:auto;scrollbar-width:thin}
+body[data-panel-hidden="true"] #dashboard{opacity:0!important;visibility:hidden;pointer-events:none!important}
+body[data-panel-managed="true"][data-panel-immersive="true"] #dashboard{top:68px;max-height:calc(100dvh - 84px)}
+body[data-panel-managed="true"][data-panel-hidden="false"] #settlement-text{left:calc(50% + 168px);width:max-content;max-width:calc(100% - 384px)}
+#reading-panel-reveal{position:fixed;left:0;top:52px;bottom:0;width:28px;z-index:30;border:0;background:transparent;padding:0;touch-action:manipulation}
+#reading-panel-reveal:focus-visible{--focus-offset:-3px;background:#d9edfc70}
+@media(max-width:650px){body[data-panel-managed="true"] #dashboard,body[data-panel-managed="true"][data-panel-immersive="true"] #dashboard{top:auto;bottom:16px;left:16px;width:calc(100% - 32px);max-height:min(52dvh,380px)}}
+@media(max-width:650px){body[data-panel-managed="true"][data-panel-hidden="false"] #settlement-text{left:50%;bottom:calc(min(52dvh,380px) + 32px);max-width:calc(100% - 32px);padding:10px 16px;font-size:16px}}
+@media(prefers-reduced-motion:reduce){.panel-icon-button,.panel-pin svg{transition:none}}
+
+html[data-reading-touch-fullscreen="true"] body{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+html[data-reading-touch-fullscreen] :is(input,textarea,[contenteditable="true"]){user-select:text;-webkit-user-select:text}
+html[data-reading-touch-fullscreen="false"] #fullscreen-btn{display:none}
+html[data-reading-touch-fullscreen="false"] #settings-btn{grid-column:1/-1}

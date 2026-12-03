@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import re
+import sqlite3
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
@@ -187,6 +188,7 @@ class Review:
     binding: tuple
     expires_at: int
     state: str = 'prepared'
+    quota_month: str | None = None
     question: ReviewImage | None = None
     answer: ReviewImage | None = None
     fingerprint: bytes | None = None
@@ -233,8 +235,11 @@ class MathReviews:
     async def cleanup_loop(self):
         while True:
             await asyncio.sleep(.25)
-            async with self.lock:
-                self.prune()
+            try:
+                async with self.lock:
+                    self.prune()
+            except sqlite3.Error:
+                self.f.app[self.s.LOGGER_KEY].exception('Math review cleanup failed')
 
     def binding(self, owner):
         device, class_id, teacher, _ = owner
@@ -273,6 +278,9 @@ class MathReviews:
         record.task = None
         if task and task is not asyncio.current_task() and not task.done():
             task.cancel()
+        if state == 'failed' and record.quota_month is not None:
+            self.f.quotas.refund(('device', record.owner[0]), record.quota_month)
+        record.quota_month = None
 
     def lookup(self, ident, owner):
         self.prune()
@@ -425,7 +433,7 @@ class MathReviews:
             self.check_connection(request, record)
             if record.state == 'prepared':
                 cfg = self.config(user)
-                self.f.quotas.consume(request, user)
+                record.quota_month = self.f.quotas.consume(request, user)['month']
                 record.question, record.answer, record.fingerprint = question, answer, fingerprint
                 record.state = 'analysing'
                 record.task = asyncio.create_task(self.run(record, cfg, False))

@@ -198,6 +198,35 @@ class BanbanQuotaTest(ServerTestCase):
         self.assertEqual(response.status, 429, blocked)
         self.assertEqual(blocked['code'], 'banban_quota_exhausted')
 
+    async def test_failed_operation_registration_rolls_back_debit(self):
+        await self.policy(account=1)
+        self.db.run("""CREATE TRIGGER fixture_unavailable BEFORE INSERT ON banban_operations
+            BEGIN SELECT RAISE(ABORT, 'fixture storage error'); END""")
+        body = {'kind': 'platform', 'args': {'operation': 'class.create', 'payload': {'name': '存储测试班'}},
+                'requestKey': 'fixture-operation'}
+        response, _ = await self.request('POST', '/api/banban/operations', body)
+        self.assertEqual(response.status, 500)
+        self.assertEqual((await self.own())['used'], 0)
+        self.assertIsNone(self.db.one('SELECT id FROM banban_operations WHERE request_key=?', (body['requestKey'],)))
+
+        self.db.run('DROP TRIGGER fixture_unavailable')
+        response, result = await self.request('POST', '/api/banban/operations', body)
+        self.assertEqual(response.status, 200, result)
+        self.assertEqual((await self.own())['used'], 1)
+
+    async def test_failed_new_chat_registration_rolls_back_debit(self):
+        await self.policy(account=1)
+        self.db.run("""CREATE TRIGGER fixture_unavailable BEFORE INSERT ON banban_conversations
+            BEGIN SELECT RAISE(ABORT, 'fixture storage error'); END""")
+        response, _ = await self.chat(self.teacher, stream=True)
+        self.assertEqual(response.status, 500)
+        self.assertEqual((await self.own(self.teacher))['used'], 0)
+
+        self.db.run('DROP TRIGGER fixture_unavailable')
+        response, result = await self.chat(self.teacher, stream=True)
+        self.assertEqual(response.status, 200, result)
+        self.assertEqual((await self.own(self.teacher))['used'], 1)
+
     async def test_invalid_requests_and_history_do_not_consume_and_exhaustion_keeps_safety_paths(self):
         await self.policy(device=1, account=1)
         for stream in (True, False):
@@ -268,6 +297,32 @@ class BanbanQuotaTest(ServerTestCase):
         self.assertTrue(all(item['status'] == 'succeeded' for item in operations), operations)
         self.assertIsNotNone(self.db.one('SELECT id FROM quiet_periods WHERE name=?', ('计次测试1',)))
         self.assertEqual((await self.own())['used'], 1)
+
+    async def test_stream_failure_refunds_only_when_no_operation_was_saved(self):
+        from banban_agent import BanbanAgent
+        await self.request('PUT', '/api/banban/settings', {
+            'enabled': True, 'model': 'fixture', 'apiKey': 'fixture-only'})
+        await self.policy(account=1)
+
+        async def provider(agent, cfg, messages, allow_tools=True):
+            if messages[-1]['role'] == 'user' and messages[-1]['content'] == '更新禁言设置':
+                yield {'tool_calls': [{'index': 0, 'id': 'quiet-update', 'function': {
+                    'name': 'operate_platform', 'arguments': json.dumps({
+                        'operation': 'quiet.update', 'payload': {'periods': [
+                            {'name': '原回执保留', 'weekdays': [1], 'startTime': '08:00', 'endTime': '08:40'}]}})}}]}
+            else:
+                raise asyncio.TimeoutError
+
+        with patch.object(BanbanAgent, 'provider', provider):
+            for message, used in (('分析早读记录', 0), ('更新禁言设置', 1)):
+                response, stream = await self.request('POST', '/api/banban/chat/stream', {
+                    'message': message, 'voice': {'mode': 'voice'}})
+                self.assertEqual(response.status, 200, stream)
+                events = [json.loads(line) for line in stream.splitlines()]
+                self.assertEqual(events[-1]['type'], 'error', events)
+                self.assertEqual(events[-1]['quota']['used'], used)
+                self.assertEqual((await self.own())['used'], used)
+        self.assertIsNotNone(self.db.one('SELECT id FROM quiet_periods WHERE name=?', ('原回执保留',)))
 
     async def test_exhaustion_keeps_explicit_device_stop_available(self):
         ws = await self.client.ws_connect('/ws/device?deviceId=' + self.device['deviceId'],

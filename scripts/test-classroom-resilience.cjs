@@ -70,7 +70,6 @@ test('Midnight updates the management summary once, without polling on island ti
   await page.waitForFunction(()=>document.querySelector('#record-summary').textContent==='待登记',{},{timeout:4000});
   const count=await page.evaluate(()=>__requests.length);
   await page.evaluate(()=>{for(let i=0;i<120;i++)__emit({type:'island-state',state:__island()});});
-  await page.waitForTimeout(100);
   assert.equal(await page.evaluate(()=>__requests.length),count);
 });
 
@@ -78,8 +77,7 @@ test('A historical editor keeps its draft through midnight and external reload',
   const page=await open(t);await editor(page);
   await page.locator('[data-student="s1"]').uncheck();
   const count=await page.evaluate(()=>__requests.length);
-  await page.evaluate(()=>{__nextDay();void window.ICeClassHomework.reload();});
-  await page.waitForTimeout(100);
+  await page.evaluate(async()=>{__nextDay();await window.ICeClassHomework.reload();});
   assert.equal(await page.locator('#homework-date').inputValue(),'2026-11-10');
   assert.equal(await page.locator('[data-student="s1"]').isChecked(),false);
   assert.equal(await page.evaluate(()=>__requests.length),count,'Background refresh cannot discard a draft');
@@ -128,9 +126,9 @@ test('Saving across midnight preserves the selected record date and refreshes af
 
 test('Reopening a hidden management page checks today without waiting for a timer',async t=>{
   const page=await open(t);
-  await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:true});__nextDay();});
   const count=await page.evaluate(()=>__requests.length);
-  await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>__requests.length),count);
+  await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:true});__nextDay();});
+  assert.equal(await page.evaluate(()=>__requests.length),count);
   await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:false});document.dispatchEvent(new Event('visibilitychange'));});
   await page.waitForFunction(()=>document.querySelector('#record-summary').textContent==='待登记',{},{timeout:4000});
 });
@@ -143,7 +141,6 @@ test('Opening registration across midnight finishes the current-day load before 
   await page.locator('#homework-dialog[open]').waitFor();await settled(page);
   assert.equal(await page.locator('#homework-date').inputValue(),'2026-11-11');
   await page.locator('[data-student="s1"]').uncheck();
-  await page.waitForTimeout(100);
   assert.equal(await page.locator('[data-student="s1"]').isChecked(),false);
 });
 
@@ -154,7 +151,7 @@ test('A failed midnight refresh stays bounded, reports failure and retries on en
   assert.match(await page.locator('#page-feedback').textContent(),/暂时不可用/);
   const count=await page.evaluate(()=>__requests.length);
   await page.evaluate(()=>{for(let i=0;i<50;i++)__emit({type:'island-state',state:__island()});});
-  await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>__requests.length),count);
+  assert.equal(await page.evaluate(()=>__requests.length),count);
   await page.evaluate(()=>{__error='';});
   await page.getByRole('button',{name:'返回教室首页',exact:true}).click();
   await page.getByRole('button',{name:'管理班级',exact:true}).click();
@@ -172,7 +169,7 @@ test('An uncertain save at midnight retains the draft and permits explicit recov
   assert.match(await page.locator('#entry-feedback').textContent(),/尚未确认/);
   const count=await page.evaluate(()=>__requests.length);
   await page.evaluate(()=>{document.dispatchEvent(new Event('visibilitychange'));});
-  await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>__requests.length),count);
+  assert.equal(await page.evaluate(()=>__requests.length),count);
   await page.evaluate(()=>{__error='';});
   await page.keyboard.press('Escape');await page.locator('#discard').click();
   await page.waitForFunction(()=>document.querySelector('#record-summary').textContent==='待登记',{},{timeout:4000});

@@ -1,14 +1,13 @@
 'use strict';
 // Contracts: server/card_quiz_relay.py, card_quiz.py and web_controller/card-quiz/model.js.
 const AR = require('./paper-vendor/aruco');
+const requestId = require('./request-id');
 const LETTERS = 'ABCD';
 const TYPES = [{ id: 'single', name: '单选题' }, { id: 'boolean', name: '判断题' }, { id: 'multiple', name: '多选题' }];
-let serial = 0;
 const fail = message => { throw new Error(message); };
 const integer = (value, min = 0, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(value) && value >= min && value <= max;
 const id = value => typeof value === 'string' && Boolean(value.trim()) && Array.from(value).length <= 128 && !/[\u0000-\u001f]/.test(value) && !value.startsWith('data:') && !Array.from(value).some(char => { const n = char.codePointAt(0); return n >= 0xd800 && n <= 0xdfff; });
 const copy = value => JSON.parse(JSON.stringify(value));
-function requestId() { return 'mp-' + Date.now().toString(36) + '-' + (++serial).toString(36) + '-' + Math.random().toString(36).slice(2, 12); }
 function readPair(value, classId, sessionId) {
   if (!value || !id(value.pairId) || !id(value.classId) || !id(value.sessionId) || !integer(value.expiresAt, 1)) fail('配对响应不完整，请在教室端重新生成配对码。');
   if (classId && value.classId !== classId || sessionId && value.sessionId !== sessionId) fail('配对码属于其他班级或课堂，未接入。请核对教室端并使用新的配对码。');

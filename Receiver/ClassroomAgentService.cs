@@ -1,45 +1,67 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace ICeClass.Receiver;
 
+internal delegate Task ClassroomCaptureApproval(string target, bool includesInput, Func<CancellationToken, Task> approved, CancellationToken token);
+
 /// <summary>One bounded operation at a time. The websocket receive loop remains free to stop it.</summary>
 internal sealed class ClassroomAgentService : IDisposable
 {
-    private readonly SemaphoreSlim _serial = new(1, 1);
-    private readonly ConcurrentDictionary<string, Lazy<Task<JsonObject>>> _jobs = new();
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _active = new();
     private readonly Dictionary<string, ObservedFile> _files = new();
-    private sealed record ObservedFile(string Path, long Length, long ModifiedTicks, long ObservedAt);
-    private readonly object _fileGate = new();
+    private sealed record ObservedFile(string Path, AgentFileVersion Version, long ObservedAt);
     private readonly ClassroomAgentWorker _windows = new();
     private readonly Func<ClassroomAgentPolicy> _policyLoader;
     private readonly Func<ReceiverConfig, string, JsonElement, CancellationToken, Task<JsonObject>>? _paperOperation;
+    private readonly ClassroomCaptureApproval? _captureApproval;
+    private readonly Func<string, JsonElement, IReadOnlyList<AgentApplication>, CancellationToken, Task<JsonObject>> _windowOperation;
+    private readonly string _stateRoot;
     private readonly object _stopGate = new();
+    private CancellationTokenSource? _active;
+    private Guid _activeId;
+    private bool _disposed;
     private bool _stopping;
     private long _stoppedThrough;
-    private string _binding = "";
+    private Guid _observedConsent;
     internal event Action<string>? StatusChanged;
     internal string Status { get; private set; } = "暂无电脑操作";
-    internal bool IsBusy => !_active.IsEmpty;
+    internal bool IsBusy { get { lock (_stopGate) return _active is not null; } }
     internal bool PaperClassroomAvailable => _paperOperation is not null;
 
     internal ClassroomAgentService(Func<ClassroomAgentPolicy>? policyLoader = null,
-        Func<ReceiverConfig, string, JsonElement, CancellationToken, Task<JsonObject>>? paperOperation = null)
-        => (_policyLoader, _paperOperation) = (policyLoader ?? ClassroomAgentPolicy.Load, paperOperation);
+        Func<ReceiverConfig, string, JsonElement, CancellationToken, Task<JsonObject>>? paperOperation = null,
+        ClassroomCaptureApproval? captureApproval = null, string? stateRoot = null,
+        Func<string, JsonElement, IReadOnlyList<AgentApplication>, CancellationToken, Task<JsonObject>>? windowOperation = null)
+    {
+        _stateRoot = stateRoot ?? ClassroomAgentPolicy.Root;
+        _policyLoader = policyLoader ?? (() => ClassroomAgentPolicy.LoadFrom(_stateRoot));
+        _paperOperation = paperOperation;
+        _captureApproval = captureApproval;
+        _windowOperation = windowOperation ?? _windows.OperateAsync;
+    }
+
+    internal ClassroomAgentPolicy LoadLocalPolicy() => _policyLoader();
+
+    internal void SaveLocalPolicy(ClassroomAgentPolicy policy, ReceiverConfig? binding)
+    {
+        lock (_stopGate)
+        {
+            // Synchronize the local save with command admission and cancel any
+            // operation or queued reply that still holds the previous grant.
+            _active?.Cancel();
+            policy.SaveLocal(_stateRoot, binding);
+            _observedConsent = Guid.Empty;
+        }
+    }
 
     internal void Stop()
     {
-        var active = false;
-        foreach (var token in _active.Values)
+        lock (_stopGate)
         {
-            try { token.Cancel(); active = true; }
-            catch (ObjectDisposedException) { }
+            _active?.Cancel();
+            if (!_stopping) SetStatus(_active is not null ? "正在停止电脑操作…" : "当前没有正在执行的电脑操作");
         }
-        lock (_stopGate) { if (_stopping) return; }
-        SetStatus(active ? "正在停止电脑操作…" : "当前没有正在执行的电脑操作");
     }
 
     internal void BeginTaskStop()
@@ -58,118 +80,164 @@ internal sealed class ClassroomAgentService : IDisposable
     internal void TaskStopFailed() => SetStatus("本机操作已暂停，未能确认平台停止结果。请检查连接后重试。");
 
     private void SetStatus(string value) { Status = value; StatusChanged?.Invoke(value); }
-    internal Task<JsonObject> ExecuteAsync(JsonElement command, ReceiverConfig binding, CancellationToken connection)
+    internal async Task<JsonObject> ExecuteAsync(JsonElement command, ReceiverConfig binding, CancellationToken connection)
     {
-        var id = Text(command, "commandId", 100);
-        if (!Guid.TryParse(id, out _)) throw new InvalidOperationException("操作编号无效。");
-        var copy = command.Clone();
-        // A read-only image is transient, never an entry in the persistent
-        // write-receipt or completed-task cache.
-        if (copy.TryGetProperty("parameters", out var readArgs) && readArgs.TryGetProperty("action", out var readAction) &&
-            readAction.GetString() is "capture_window" or "paper_status" or "paper_result") return RunAsync(copy, binding, connection);
-        // Concurrent duplicate messages share the same task/result.
-        return _jobs.GetOrAdd(id, _ => new Lazy<Task<JsonObject>>(() => RunAsync(copy, binding, connection))).Value;
+        JsonObject? reply = null;
+        await ExecuteAndReplyAsync(command, binding, connection, (result, _) => { reply = result; return Task.CompletedTask; });
+        return reply!;
     }
 
-    private async Task<JsonObject> RunAsync(JsonElement command, ReceiverConfig config, CancellationToken connection)
+    internal async Task ExecuteAndReplyAsync(JsonElement command, ReceiverConfig config, CancellationToken connection,
+        Func<JsonObject, CancellationToken, Task> sendReply)
     {
         var id = Text(command, "commandId", 100);
         JsonObject Reply(bool success, JsonObject? result = null, string? error = null, bool cancelled = false) => new()
         {
             ["type"] = "device_command_ack", ["commandId"] = id, ["action"] = "agent_control",
             ["success"] = success, ["cancelled"] = cancelled, ["result"] = result, ["error"] = error,
-            ["outputVolume"] = ClassroomControlService.ReadVolume()
+            ["outputVolume"] = result?["outputVolume"]?.DeepClone()
         };
-        var entered = false;
+        var sending = false;
+        async Task Send(JsonObject reply, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            sending = true;
+            await sendReply(reply, token);
+        }
         CancellationTokenSource? lifetime = null;
         try
         {
+            if (!Guid.TryParse(id, out var operationId)) throw new InvalidOperationException("操作编号无效。");
             ValidateEnvelope(command, config);
             var args = command.GetProperty("parameters");
             var action = Text(args, "action", 80);
+            var readOnly = action is "inspect" or "list_files" or "inspect_controls" or "wait_for_control" or "read_document" or
+                "capture_window" or "paper_status" or "paper_result";
+            var visualInput = ClassroomAgentWindows.IsVisualInput(action);
+            var needsCapture = action == "capture_window" || visualInput;
+            if (!readOnly && !visualInput && !IsInteraction(action) && action != "stop")
+                throw new InvalidOperationException("此电脑操作不在本机支持范围内。");
+
+            ClassroomAgentPolicy policy;
+            lock (_stopGate)
+            {
+                connection.ThrowIfCancellationRequested();
+                if (_disposed) throw new OperationCanceledException();
+                if (action != "stop" && (_stopping || command.GetProperty("issuedAt").GetInt64() <= _stoppedThrough))
+                    throw new OperationCanceledException();
+                policy = _policyLoader();
+                if (!policy.HasConsent(config) || !policy.Enabled)
+                    throw new InvalidOperationException("本机尚未授权此教室使用班班电脑控制，请在教室端托盘设置中授权。");
+                if (!readOnly && action != "stop" && !policy.AllowInteraction)
+                    throw new InvalidOperationException("本机当前仅允许查看，请在教室端设置中允许操作。");
+                if (needsCapture && (!policy.AllowWindowCapture || _captureApproval is null))
+                    throw new InvalidOperationException("本机未允许共享窗口画面。请在教室端设置中启用，并在本机确认本次请求。");
+                if (action != "stop")
+                {
+                    if (_active is not null) throw new InvalidOperationException("本机正在执行另一项操作，请等待结果或停止。");
+                    lifetime = CancellationTokenSource.CreateLinkedTokenSource(connection);
+                    var remaining = command.GetProperty("expiresAt").GetInt64() - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    lifetime.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(remaining, 0, 18000)));
+                    (_active, _activeId) = (lifetime, operationId);
+                    if (_observedConsent != policy.ConsentRevision)
+                    {
+                        _observedConsent = policy.ConsentRevision;
+                        _files.Clear();
+                        _windows.Reset();
+                    }
+                }
+            }
             if (action == "stop")
             {
                 if (args.TryGetProperty("operationId", out var stopId))
                 {
-                    var originalId = stopId.GetString() ?? "";
-                    if (_active.TryGetValue(originalId, out var cancellation)) cancellation.Cancel();
-                    else return Reply(false, error: "目标操作已结束或当前没有执行；已完成的操作不会撤销。");
+                    lock (_stopGate)
+                    {
+                        if (!Guid.TryParse(stopId.GetString(), out var originalId) || _active is null || originalId != _activeId)
+                            throw new InvalidOperationException("目标操作已结束或当前没有执行；已完成的操作不会撤销。");
+                        _active.Cancel();
+                    }
                 }
                 else Stop();
-                return Reply(true, new() { ["verified"] = true, ["detail"] = "已停止待执行输入；已完成的操作不会撤销。" });
+                await Send(Reply(true, new() { ["verified"] = true, ["detail"] = "已停止待执行输入；已完成的操作不会撤销。" }), connection);
+                return;
             }
-            var policy = _policyLoader();
-            if (!policy.Enabled) throw new InvalidOperationException("本机已关闭班班电脑控制，请在教室端设置中开启。");
-            if (!policy.AllowInteraction && action is not ("inspect" or "list_files" or "inspect_controls" or "wait_for_control" or "read_document" or "capture_window" or "paper_status" or "paper_result"))
-                throw new InvalidOperationException("本机当前仅允许查看，请在教室端设置中允许操作。");
-            // Never queue commands behind a long or hung application.
-            entered = await _serial.WaitAsync(0, connection);
-            if (!entered) throw new InvalidOperationException("本机正在执行另一项操作，请等待结果或停止。");
-            lifetime = CancellationTokenSource.CreateLinkedTokenSource(connection);
-            lifetime.CancelAfter(TimeSpan.FromSeconds(18));
-            _active[id] = lifetime;
-            // Block arrivals while the whole turn is being cancelled, including
-            // commands already sent by the server before its stop acknowledgement.
-            lock (_stopGate)
-                if (_stopping || command.GetProperty("issuedAt").GetInt64() <= _stoppedThrough)
-                    lifetime.Cancel();
-            lifetime.Token.ThrowIfCancellationRequested();
-            var bindingKey = config.Endpoint + "|" + config.DeviceId + "|" + config.ClassId;
-            if (_binding != bindingKey) { _binding = bindingKey; lock (_fileGate) _files.Clear(); _windows.Reset(); }
-            Task<JsonObject> RunAction() => action.StartsWith("paper_", StringComparison.Ordinal)
-                ? (_paperOperation ?? throw new InvalidOperationException("当前白板未开启纸卡对话操作。"))(config, id, args, lifetime.Token)
-                : RunActionAsync(action, args, policy, config, lifetime.Token);
-            if (action is "capture_window" or "paper_status" or "paper_result")
+            var token = lifetime!.Token;
+            token.ThrowIfCancellationRequested();
+            void CheckCurrent(CancellationToken operationToken)
             {
-                var captured = await RunAction();
-                lifetime.Token.ThrowIfCancellationRequested();
-                SetStatus(action == "capture_window" ? "已读取当前窗口画面" : "已读取纸卡课堂记录");
-                return Reply(true, captured);
+                operationToken.ThrowIfCancellationRequested();
+                ValidateEnvelope(command, config);
             }
-            var receipt = ReceiptPath(config, id);
-            if (File.Exists(receipt))
-                return JsonNode.Parse(await File.ReadAllTextAsync(receipt, lifetime.Token))?.AsObject() ?? Reply(false, error: "上次操作结果无法读取，未重复执行。");
-            Directory.CreateDirectory(Path.GetDirectoryName(receipt)!);
-            // Persist before touching another application, so restarting this
-            // client can never replay an uncertain write/input operation.
-            await File.WriteAllTextAsync(receipt, Reply(true, new() { ["verified"] = false, ["detail"] = "上次操作被中断，结果未确认，未重复执行。" }).ToJsonString(), lifetime.Token);
-            SetStatus("正在执行：" + action);
-            var result = await RunAction();
-            lifetime.Token.ThrowIfCancellationRequested();
-            var reply = Reply(true, result);
-            var stored = reply.DeepClone().AsObject();
-            ReleaseFrame(stored);
-            await File.WriteAllTextAsync(receipt, stored.ToJsonString(), CancellationToken.None);
-            SetStatus(result["detail"]?.GetValue<string>() ?? "电脑操作已完成");
-            PruneReceipts(Path.GetDirectoryName(receipt)!);
-            return reply;
+            async Task Perform(CancellationToken operationToken)
+            {
+                CheckCurrent(operationToken);
+                if (!readOnly) ReserveReceipt(config, operationId);
+                SetStatus("正在执行：" + action);
+                operationToken.ThrowIfCancellationRequested();
+                var result = action.StartsWith("paper_", StringComparison.Ordinal)
+                    ? await (_paperOperation ?? throw new InvalidOperationException("当前白板未开启纸卡对话操作。"))(config, id, args, operationToken)
+                    : await RunActionAsync(action, args, policy, config, operationToken);
+                var reply = Reply(true, result);
+                try
+                {
+                    CheckCurrent(operationToken);
+                    if (!needsCapture && result.ContainsKey("screenshot")) throw new InvalidOperationException("此操作无权返回窗口画面。");
+                    SetStatus(result["detail"]?.GetValue<string>() ?? "电脑操作已完成");
+                    await Send(reply, operationToken);
+                }
+                finally { ReleaseFrame(reply); }
+            }
+
+            if (needsCapture)
+            {
+                var target = await _windowOperation("describe_capture_target", args, policy.AuthorizedApplications(), token);
+                CheckCurrent(token);
+                var label = target["label"]?.GetValue<string>() ?? throw new InvalidOperationException("无法核对待共享的窗口。");
+                await _captureApproval!(label, visualInput, Perform, token);
+            }
+            else await Perform(token);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!sending)
         {
             bool stopping;
             lock (_stopGate) stopping = _stopping;
             if (!stopping) SetStatus("电脑操作已停止；已完成的操作不会撤销");
-            return Reply(false, new() { ["verified"] = false }, "操作已停止；已完成的操作不会撤销。", true);
+            await sendReply(Reply(false, new() { ["verified"] = false }, "操作已停止；已完成的操作不会撤销。", true), connection);
         }
-        catch (Exception error)
+        catch (Exception error) when (!sending)
         {
-            AppLog.Error("Classroom agent operation failed", error);
+            if (error is not (InvalidOperationException or JsonException or KeyNotFoundException or FormatException or ArgumentException))
+                AppLog.Error("Classroom agent operation failed", error);
             lock (_stopGate)
                 if (!_stopping) SetStatus("电脑操作未完成：" + error.Message);
-            return Reply(false, error: error.Message);
+            await sendReply(Reply(false, error: error.Message), connection);
         }
         finally
         {
-            _active.TryRemove(id, out _);
-            lifetime?.Dispose();
-            if (entered) _serial.Release();
-            // Retain completed tasks until their short command lifetime ends.
-            if (_jobs.Count > 300)
-                foreach (var old in _jobs.Where(p => p.Value.IsValueCreated && p.Value.Value.IsCompleted).Take(100)) _jobs.TryRemove(old.Key, out _);
+            if (lifetime is not null)
+                lock (_stopGate)
+                {
+                    _active = null;
+                    lifetime.Dispose();
+                }
         }
     }
 
-    internal static void ReleaseFrame(JsonObject reply)
+    private static bool IsInteraction(string action) => action is
+        "open_file" or "recycle_file" or "open_app" or "open_website" or "set_volume" or "open_reading" or
+        "focus_window" or "close_window" or "minimize_window" or "maximize_window" or "restore_window" or
+        "presentation_start" or "presentation_next" or "presentation_previous" or "presentation_goto" or "presentation_end" or
+        "browser_back" or "browser_forward" or "browser_reload" or "browser_next_tab" or "browser_previous_tab" or "browser_fullscreen" or
+        "invoke_control" or "set_control_value" or "type_text" or "focus_control" or "select_control" or "expand_control" or
+        "collapse_control" or "scroll_control" or "set_control_toggle" or "set_control_range" or "press_control_key" or
+        "save_document" or "replace_document_text" or "create_presentation" or "create_document" or
+        "paper_start" or "paper_restore" or "paper_collect" or "paper_pause" or "paper_seal" or "paper_select_option" or
+        "paper_add_question" or "paper_edit_question" or "paper_set_answer" or "paper_reveal" or "paper_mark_explained" or
+        "paper_set_exempt" or "paper_phone_invite" or "paper_source_board" or "paper_camera_open" or "paper_camera_close" or
+        "paper_next" or "paper_finish" or "paper_retry_sync" or "paper_return";
+
+    private static void ReleaseFrame(JsonObject reply)
     {
         if (reply["result"] is JsonObject result && result["screenshot"] is JsonObject screenshot) screenshot.Remove("dataUrl");
     }
@@ -181,7 +249,7 @@ internal sealed class ClassroomAgentService : IDisposable
             throw new InvalidOperationException("教室绑定已变化，此操作不会执行。");
         var issued = command.GetProperty("issuedAt").GetInt64();
         var expires = command.GetProperty("expiresAt").GetInt64();
-        if (issued > now + 5000 || issued < now - 30000 || expires <= now || expires > issued + 30000)
+        if (issued > now + 5000 || issued < now - 30000 || expires <= now || expires <= issued || expires > issued + 30000)
             throw new InvalidOperationException("操作已过期，请重新提出操作。");
         if (!command.TryGetProperty("parameters", out var args) || args.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException("操作参数无效。");
@@ -190,7 +258,8 @@ internal sealed class ClassroomAgentService : IDisposable
     private async Task<JsonObject> RunActionAsync(string action, JsonElement args, ClassroomAgentPolicy policy, ReceiverConfig config, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var applications = policy.Available(config);
+        if (action == "list_files") return ListFiles(policy, args, token);
+        var applications = policy.AuthorizedApplications();
         if (action == "inspect")
         {
             var result = await _windows.InspectAsync(applications, token);
@@ -204,18 +273,14 @@ internal sealed class ClassroomAgentService : IDisposable
             result["detail"] = "已读取当前允许的应用和窗口。";
             return result;
         }
-        if (action == "list_files") return ListFiles(policy, args, token);
         if (action == "recycle_file")
         {
             var fileId = Text(args, "fileId", 100);
-            ObservedFile? file;
-            lock (_fileGate) _files.TryGetValue(fileId, out file);
-            if (file is null || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - file.ObservedAt >= 120000)
-                throw new InvalidOperationException("文件信息已过期或已经使用，请重新查找指定文件。");
-            if (!policy.FileVisible(file.Path)) throw new InvalidOperationException("文件已移动或不在当前允许的文件夹中，请重新查找。");
-            var result = await _windows.OperateAsync(action, JsonSerializer.SerializeToElement(new {
-                path = file.Path, length = file.Length, modifiedTicks = file.ModifiedTicks }), applications, token);
-            if (result["recycled"]?.GetValue<bool>() == true) lock (_fileGate) _files.Remove(fileId);
+            var file = FindObservedFile(fileId);
+            if (policy.ObserveFile(file.Path) != file.Version || !ClassroomAgentFiles.CanRecycle(file.Path, file.Version))
+                throw new InvalidOperationException("文件已变化或不能回收，请重新查找。");
+            var result = await _windowOperation(action, JsonSerializer.SerializeToElement(new { path = file.Path, observed = file.Version }), applications, token);
+            if (result["recycled"]?.GetValue<bool>() == true) _files.Remove(fileId);
             return result;
         }
         if (action == "set_volume")
@@ -231,17 +296,17 @@ internal sealed class ClassroomAgentService : IDisposable
         if (action is "open_app" or "open_file" or "open_website")
         {
             var appId = Text(args, "appId", 100, false);
-            string? path = null;
+            ObservedFile? file = null;
             if (action == "open_file")
             {
-                var fileId = Text(args, "fileId", 100);
-                lock (_fileGate) path = _files.GetValueOrDefault(fileId)?.Path;
-                if (path is null || !policy.FileAllowed(path)) throw new InvalidOperationException("文件已移动、不在允许文件夹中或不是可打开的文档类型，请重新查找。");
+                file = FindObservedFile(Text(args, "fileId", 100));
+                if (!ClassroomAgentPolicy.IsDocument(file.Path) || policy.ObserveFile(file.Path) != file.Version)
+                    throw new InvalidOperationException("文件已变化、不在允许的文件夹中或不能打开，请重新查找。");
             }
             var app = applications.SingleOrDefault(a => a.Id == appId);
             if (app is null && action == "open_file" && string.IsNullOrEmpty(appId))
             {
-                var extension = Path.GetExtension(path!);
+                var extension = Path.GetExtension(file!.Path);
                 var kinds = extension.ToLowerInvariant() switch
                 {
                     ".ppt" or ".pptx" or ".pps" or ".ppsx" or ".dps" or ".dpt" => new[] { "powerpoint", "wps-presentation" },
@@ -252,7 +317,8 @@ internal sealed class ClassroomAgentService : IDisposable
                 app = kinds.Select(kind => applications.FirstOrDefault(a => a.Kind == kind)).FirstOrDefault(a => a is not null);
             }
             if (app is null && action == "open_website" && string.IsNullOrEmpty(appId)) app = applications.FirstOrDefault(a => a.Kind == "browser");
-            if (app is null) throw new InvalidOperationException("应用未安装或未在本机允许，请先查看应用或在教室端添加。");
+            if (app is null)
+                throw new InvalidOperationException("应用未安装或未在本机允许，请在教室端选择应用。");
             if (action == "open_website" && app.Kind != "browser") throw new InvalidOperationException("请选择允许的浏览器。");
             if (action == "open_app")
             {
@@ -264,8 +330,9 @@ internal sealed class ClassroomAgentService : IDisposable
                     return focused;
                 }
             }
+            if (!ClassroomAgentPolicy.CanAuthorizeApplication(app.Path)) throw new InvalidOperationException("本机允许的应用已变化，请重新选择。");
             var start = new ProcessStartInfo(app.Path) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(app.Path)! };
-            if (action == "open_file") start.ArgumentList.Add(path!);
+            if (file is not null) start.ArgumentList.Add(file.Path);
             if (action == "open_website") start.ArgumentList.Add(Website(Text(args, "url", 1000)));
             token.ThrowIfCancellationRequested();
             using var launched = Process.Start(start) ?? throw new InvalidOperationException("应用未启动。");
@@ -288,7 +355,14 @@ internal sealed class ClassroomAgentService : IDisposable
             }
             return result;
         }
-        return await _windows.OperateAsync(action, args, applications, token);
+        return await _windowOperation(action, args, applications, token);
+    }
+
+    private ObservedFile FindObservedFile(string id)
+    {
+        if (!_files.TryGetValue(id, out var file) || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - file.ObservedAt >= 120000)
+            throw new InvalidOperationException("文件信息已过期或已经使用，请重新查找指定文件。");
+        return file;
     }
 
     internal static string Website(string value)
@@ -312,20 +386,19 @@ internal sealed class ClassroomAgentService : IDisposable
         var offset = 0;
         if (args.TryGetProperty("offset", out var page) && (page.ValueKind != JsonValueKind.Number || !page.TryGetInt32(out offset) || offset is < 0 or > 5000))
             throw new InvalidOperationException("文件列表位置无效，请重新浏览文件夹。");
-        var locations = policy.FileLocations();
-        var roots = requested.Length > 0 ? new[] { policy.ResolveFolder(requested) } : locations.Select(l => l.Path).ToArray();
-        if (requested.Length > 0 && !policy.FolderAllowed(roots[0]))
-            throw new InvalidOperationException("文件夹不存在、当前 Windows 账号无法访问，或未在本机允许范围内。");
+        string[] roots;
+        if (requested.Length == 0) roots = policy.FileLocations().Select(l => l.Path).ToArray();
+        else if (policy.TryFolder(policy.ResolveFolder(requested), out var resolved)) roots = [resolved];
+        else throw new InvalidOperationException("文件夹不存在、当前 Windows 账号无法访问，或未在本机允许范围内。");
         var files = new JsonArray();
         var directories = new JsonArray();
         var scanned = 0;
         var matched = 0;
         var more = false;
         var incomplete = false;
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        lock (_fileGate)
-            foreach (var old in _files.Where(pair => now - pair.Value.ObservedAt >= 120000).Select(pair => pair.Key).ToArray()) _files.Remove(old);
+        foreach (var old in _files.Where(pair => now - pair.Value.ObservedAt >= 120000).Select(pair => pair.Key).ToArray()) _files.Remove(old);
         var options = new EnumerationOptions { RecurseSubdirectories = recursive, IgnoreInaccessible = true,
             AttributesToSkip = FileAttributes.ReparsePoint | (policy.AllowAllFolders ? 0 : FileAttributes.Hidden | FileAttributes.System) };
         foreach (var folder in roots.Where(policy.FolderAllowed))
@@ -339,7 +412,8 @@ internal sealed class ClassroomAgentService : IDisposable
                     if (++scanned > 5000) { incomplete = true; break; }
                     if (!Path.GetFileName(path).Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
                     var isDirectory = Directory.Exists(path);
-                    if (isDirectory ? !policy.FolderAllowed(path) : !policy.FileVisible(path)) continue;
+                    var file = isDirectory ? null : policy.ObserveFile(path);
+                    if (isDirectory ? !policy.FolderAllowed(path) : file is null) continue;
                     if (matched++ < offset) continue;
                     if (files.Count + directories.Count >= 80) { more = true; break; }
                     if (isDirectory)
@@ -347,13 +421,11 @@ internal sealed class ClassroomAgentService : IDisposable
                         directories.Add(new JsonObject { ["name"] = Path.GetFileName(path), ["path"] = path });
                         continue;
                     }
-                    var info = new FileInfo(path);
-                    if (!info.Exists) continue;
                     var id = Guid.NewGuid().ToString("N");
-                    lock (_fileGate) _files[id] = new(path, info.Length, info.LastWriteTimeUtc.Ticks, now);
-                    files.Add(new JsonObject { ["id"] = id, ["name"] = info.Name, ["folder"] = folder, ["path"] = path,
-                        ["relativePath"] = Path.GetRelativePath(folder, path), ["canOpen"] = policy.FileAllowed(path),
-                        ["canRecycle"] = ClassroomAgentFiles.CanRecycle(path) });
+                    _files[id] = new(path, file!, now);
+                    files.Add(new JsonObject { ["id"] = id, ["name"] = Path.GetFileName(path), ["folder"] = folder, ["path"] = path,
+                        ["relativePath"] = Path.GetRelativePath(folder, path), ["canOpen"] = ClassroomAgentPolicy.IsDocument(path),
+                        ["canRecycle"] = ClassroomAgentFiles.CanRecycle(path, file!) });
                 }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -379,11 +451,28 @@ internal sealed class ClassroomAgentService : IDisposable
         return value;
     }
 
-    private static string ReceiptPath(ReceiverConfig config, string id) => Path.Combine(ClassroomAgentPolicy.Root, "receipts", ClassroomAgentPolicy.Identity(config.Endpoint + "|" + config.DeviceId + "|" + config.ClassId), id + ".json");
+    private void ReserveReceipt(ReceiverConfig config, Guid operationId)
+    {
+        var folder = Path.Combine(_stateRoot, "receipts", ClassroomAgentPolicy.Identity(config.Endpoint + "|" + config.DeviceId + "|" + config.ClassId));
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, operationId.ToString("D") + ".json");
+        try { using var record = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None); }
+        catch (IOException) when (File.Exists(path))
+        { throw new InvalidOperationException("此操作编号已处理，未重复执行；请核对先前操作的结果。"); }
+        PruneReceipts(folder);
+    }
     private static void PruneReceipts(string folder)
     {
         try { foreach (var path in new DirectoryInfo(folder).EnumerateFiles("*.json").Where(f => f.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-1))) path.Delete(); }
         catch (IOException) { }
     }
-    public void Dispose() { Stop(); _windows.Reset(); }
+    public void Dispose()
+    {
+        lock (_stopGate)
+        {
+            _disposed = true;
+            _active?.Cancel();
+            _windows.Reset();
+        }
+    }
 }

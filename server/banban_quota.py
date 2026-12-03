@@ -1,5 +1,6 @@
 """Persistent monthly admission limits for authenticated Banban callers."""
 import json
+from contextlib import contextmanager
 from datetime import datetime
 from math import ceil
 
@@ -8,7 +9,8 @@ from reading import SHANGHAI
 from teacher_capabilities import teacher_action, teacher_read
 
 
-CHARGED_KEY = web.AppKey('banban_quota_charged', dict)
+CHARGED_KEY = getattr(web, 'RequestKey', web.AppKey)('banban_quota_charged', dict)
+QUOTA_WORK_SAVED = getattr(web, 'RequestKey', web.AppKey)('banban_quota_work_saved', bool)
 MAX_LIMIT = 1_000_000
 
 
@@ -28,22 +30,25 @@ class QuotaExceeded(Exception):
             headers={'Retry-After': str(max(1, ceil((self.quota['resetsAt'] - service.now_ms()) / 1000)))})
 
 
+def migrate_schema_v2(db, now):
+    db.run_schema_script('''
+        CREATE TABLE IF NOT EXISTS banban_quota_policy(
+            id INTEGER PRIMARY KEY CHECK(id=1), device_limit INTEGER, account_limit INTEGER,
+            revision INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS banban_quota_overrides(
+            kind TEXT NOT NULL CHECK(kind IN ('device','account')), subject_id TEXT NOT NULL,
+            monthly_limit INTEGER, PRIMARY KEY(kind,subject_id));
+        CREATE TABLE IF NOT EXISTS banban_quota_usage(
+            kind TEXT NOT NULL CHECK(kind IN ('device','account')), subject_id TEXT NOT NULL,
+            month TEXT NOT NULL, used INTEGER NOT NULL CHECK(used>=0), PRIMARY KEY(kind,subject_id,month));
+    ''')
+    # Keep existing installations usable until the superadmin sets limits.
+    db.run('INSERT OR IGNORE INTO banban_quota_policy(id,updated_at) VALUES(1,?)', (now,))
+
+
 class BanbanQuota:
     def __init__(self, feature):
         self.f, self.s, self.db = feature, feature.s, feature.db
-        self.db.db.executescript('''
-            CREATE TABLE IF NOT EXISTS banban_quota_policy(
-                id INTEGER PRIMARY KEY CHECK(id=1), device_limit INTEGER, account_limit INTEGER,
-                revision INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS banban_quota_overrides(
-                kind TEXT NOT NULL CHECK(kind IN ('device','account')), subject_id TEXT NOT NULL,
-                monthly_limit INTEGER, PRIMARY KEY(kind,subject_id));
-            CREATE TABLE IF NOT EXISTS banban_quota_usage(
-                kind TEXT NOT NULL CHECK(kind IN ('device','account')), subject_id TEXT NOT NULL,
-                month TEXT NOT NULL, used INTEGER NOT NULL CHECK(used>=0), PRIMARY KEY(kind,subject_id,month));
-        ''')
-        # Keep existing installations usable until the superadmin sets limits.
-        self.db.run('INSERT OR IGNORE INTO banban_quota_policy(id,updated_at) VALUES(1,?)', (self.s.now_ms(),))
 
     def install(self):
         self.f.app.router.add_get('/api/banban/quota', self.own)
@@ -73,14 +78,22 @@ class BanbanQuota:
                 'source': 'custom' if override else 'default'}
 
     def consume(self, request, user):
-        # Only server code can set this request-local marker. Tool calls within
-        # an admitted turn share it; confirmations and receipts never call here.
         if request.get(CHARGED_KEY) is not None:
             return request[CHARGED_KEY]
+        with self.admission(request, user) as quota:
+            return quota
+
+    @contextmanager
+    def admission(self, request, user, *, charge=True):
+        # Tool calls share a turn's debit. Set the marker only after commit.
+        quota = request.get(CHARGED_KEY)
+        new_charge = charge and quota is None
         with self.db.transaction():
-            quota = self.consume_in_transaction(user)
-        request[CHARGED_KEY] = quota
-        return quota
+            if new_charge:
+                quota = self.consume_in_transaction(user)
+            yield quota
+        if new_charge:
+            request[CHARGED_KEY] = quota
 
     def consume_in_transaction(self, user):
         """Debit once inside the caller's transaction, alongside its request receipt."""
@@ -94,6 +107,19 @@ class BanbanQuota:
         if quota['remaining'] is not None:
             quota['remaining'] -= 1
         return quota
+
+    def refund(self, subject, month):
+        kind, ident = subject
+        with self.db.transaction():
+            self.db.run('''UPDATE banban_quota_usage SET used=used-1
+                WHERE kind=? AND subject_id=? AND month=? AND used>0''', (kind, ident, month))
+
+    def refund_request(self, request, user):
+        debit = request.get(CHARGED_KEY)
+        if debit is not None and not request.get(QUOTA_WORK_SAVED):
+            self.refund(self.subject(user), debit['month'])
+            del request[CHARGED_KEY]
+        return self.status(user)
 
     def admin(self, request):
         user = self.s.require_user(request)

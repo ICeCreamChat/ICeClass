@@ -59,6 +59,9 @@ public sealed class DesktopSettings
 
 internal sealed record LaunchOptions(string DataDirectory, string? Endpoint, bool Review)
 {
+    internal static string DefaultDataDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Desktop");
+
     internal string RestartArguments(bool preserveEndpoint = true)
     {
         var arguments = new List<string>();
@@ -87,6 +90,6 @@ internal sealed record LaunchOptions(string DataDirectory, string? Endpoint, boo
             if (args[index] == "--server" && index + 1 < args.Length) endpoint = DesktopSettings.NormalizeEndpoint(args[++index]);
             else if (args[index] == "--data-dir" && index + 1 < args.Length) directory = Path.GetFullPath(args[++index]);
         }
-        return new(directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Desktop"), endpoint, directory is not null);
+        return new(directory ?? DefaultDataDirectory, endpoint, directory is not null);
     }
 }

@@ -205,6 +205,14 @@ def draft_result(result, subject):
     return {'drafts': drafts}
 
 
+# Only deduplication receipts survive restart. No images, OCR or connection secrets on disk.
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS card_quiz_recognition_requests(
+    owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, request_key TEXT NOT NULL,
+    fingerprint BLOB NOT NULL, PRIMARY KEY(owner_id,request_key)) WITHOUT ROWID;
+'''
+
+
 class CardQuizRecognition:
     def __init__(self, quiz, banban):
         self.quiz, self.banban = quiz, banban
@@ -212,10 +220,6 @@ class CardQuizRecognition:
         self.running = {}
         self.recent = {}
         self.client = None
-        # Only deduplication receipts survive restart. No images, OCR or connection secrets on disk.
-        quiz.db.run('''CREATE TABLE IF NOT EXISTS card_quiz_recognition_requests(
-            owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, request_key TEXT NOT NULL,
-            fingerprint BLOB NOT NULL, PRIMARY KEY(owner_id,request_key)) WITHOUT ROWID''')
 
     @teacher_manual('需教师本人选择题目截图并提交给本人当前的班班模型，原始图片不进入班班操作参数或历史。')
     async def recognize(self, request):

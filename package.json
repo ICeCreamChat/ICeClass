@@ -1,6 +1,6 @@
 {
   "name": "iceclass",
-  "version": "2.5.34",
+  "version": "2.5.35",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "scripts": {
@@ -10,12 +10,14 @@
     "deploy:cloud-legacy": "wrangler deploy",
     "db:local": "wrangler d1 migrations apply iceclass --local",
     "db:remote": "wrangler d1 migrations apply iceclass --remote",
+    "lint": "eslint web_controller miniprogram/teacher plugins/VideoBooth/Site scripts tests --ext .js,.cjs,.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.22.0",
     "@cloudflare/workers-types": "^5.20260916.1",
+    "eslint": "10.16.0",
     "typescript": "^5.9.2",
     "vitest": "^4.1.0",
     "wrangler": "^4.132.0"

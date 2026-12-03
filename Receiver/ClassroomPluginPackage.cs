@@ -1,6 +1,12 @@
+using System.ComponentModel;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 
 namespace ICeClass.Receiver;
 
@@ -8,10 +14,127 @@ internal sealed record ClassroomPluginManifest(int SchemaVersion, string Id, str
     int HostApiVersion, string Runtime, string EntryPoint);
 internal sealed record ClassroomPluginInstallation(ClassroomPluginManifest Manifest, bool Enabled);
 
+// The app obtains its ZIP pin from the signed build resources. Local tests can supply a fixture pin.
+internal sealed record ClassroomPluginTrust(string Version, long Size, string Sha256)
+{
+    internal string? Runtime { get; private init; }
+
+#if ICECLASS_RECEIVER
+    internal static ClassroomPluginTrust? ReadEmbedded()
+    {
+        var assembly = typeof(ClassroomPluginTrust).Assembly;
+        using var receipt = assembly.GetManifestResourceStream("ICeClass.Classroom.VideoBooth.json");
+        using var signature = assembly.GetManifestResourceStream("ICeClass.Classroom.VideoBooth.sig");
+        using var keyResource = assembly.GetManifestResourceStream("ICeClass.Update.ReleasePublicKey.pem");
+        if (receipt is null || signature is null || keyResource is null) return null;
+        try
+        {
+            using var reader = new StreamReader(keyResource);
+            using var key = ICeClass.Updates.ReleaseSignatures.OpenPublicKey(reader.ReadToEnd());
+            var verified = ICeClass.Updates.VideoBoothReceipt.Verify(receipt, signature, key);
+            return new(verified.Version, verified.Size, verified.Sha256) { Runtime = verified.Runtime };
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or FormatException or CryptographicException or JsonException)
+        {
+            return null;
+        }
+    }
+#endif
+}
+
+internal sealed class ClassroomPluginLaunchFiles(string entryPoint) : IDisposable
+{
+    private const uint ReadAttributes = 0x80, ListDirectory = 0x01, GenericRead = 0x80000000;
+    private readonly List<IDisposable> _handles = [];
+    internal string EntryPoint { get; } = entryPoint;
+
+    internal void LockDirectory(string path) => _handles.Add(Open(path, ListDirectory | ReadAttributes, FileShare.ReadWrite, directory: true));
+
+    internal void AllowAppContainer(SecurityIdentifier sid) =>
+        ClassroomPluginPackage.GrantAppContainerAccess(new DirectoryInfo(Path.GetDirectoryName(EntryPoint)!), sid, writable: false);
+
+    internal FileStream OpenFile(string path)
+    {
+        var handle = Open(path, GenericRead, FileShare.Read, directory: false);
+        try
+        {
+            var file = new FileStream(handle, FileAccess.Read);
+            _handles.Add(file);
+            return file;
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    internal static void AssertSingleLink(string path)
+    {
+        using var handle = Open(path, ReadAttributes, FileShare.ReadWrite | FileShare.Delete, directory: false);
+        if (!GetFileStandardInformation(handle, 1, out var info, (uint)Marshal.SizeOf<FileStandardInfo>()) || info.NumberOfLinks != 1)
+            throw new InvalidDataException("展台资料包含硬链接，无法安全授予 Windows AppContainer 访问权限。");
+    }
+
+    private static SafeFileHandle Open(string path, uint access, FileShare share, bool directory)
+    {
+        const uint openExisting = 3, noTraverse = 0x00200000, openDirectory = 0x02000000;
+        var handle = CreateFile(path, access, share, IntPtr.Zero,
+            openExisting, noTraverse | (directory ? openDirectory : 0), IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = new Win32Exception(Marshal.GetLastWin32Error());
+            handle.Dispose();
+            throw new IOException("无法安全打开视频展台文件。", error);
+        }
+        if (!GetFileInformationByHandleEx(handle, 9, out var attributes, 8) ||
+            (attributes.Attributes & FileAttributes.ReparsePoint) != 0 ||
+            ((attributes.Attributes & FileAttributes.Directory) != 0) != directory)
+        {
+            handle.Dispose();
+            throw new InvalidDataException("视频展台的运行目录或文件无效。");
+        }
+        return handle;
+    }
+
+    public void Dispose()
+    {
+        for (var i = _handles.Count - 1; i >= 0; i--) _handles[i].Dispose();
+        _handles.Clear();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileAttributeTag
+    {
+        public FileAttributes Attributes;
+        public uint Tag;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileStandardInfo
+    {
+        public long AllocationSize, EndOfFile;
+        public uint NumberOfLinks;
+        public byte DeletePending, Directory;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, IntPtr securityAttributes,
+        uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass, out FileAttributeTag data, uint size);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileStandardInformation(SafeFileHandle file, int informationClass, out FileStandardInfo data, uint size);
+}
+
 /// <summary>Only the local VideoBooth package is supported. Personal booth data lives outside this tree.</summary>
-internal sealed class ClassroomPluginPackage(string root, string runtime)
+internal sealed class ClassroomPluginPackage(string root, string runtime, ClassroomPluginTrust? trust = null, string? bundledArchive = null)
 {
     internal const string PluginId = "iceclass.video-booth";
+    internal const string BundledArchivePath = "VoiceResources/VideoBooth.zip";
+    internal const string Unapproved = "本版教室端只能运行已校验的官方视频展台。请使用带官方展台的教室端安装包。";
+    private const string ExecutableName = "ICeClass.VideoBooth.exe";
+    private const string ArchiveCopyName = ".iceclass-approved.zip";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, MaxDepth = 8 };
     private readonly string _root = Path.GetFullPath(root);
@@ -19,41 +142,153 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
     private string StatePath => Path.Combine(_root, "video-booth-state.json");
     private const long MaximumArchiveBytes = 2L * 1024 * 1024 * 1024;
     private const long MaximumExpandedBytes = 3L * 1024 * 1024 * 1024;
+    private Dictionary<string, (long Length, byte[] Sha256)>? _approvedFiles;
+
+    internal bool HasApprovedBuild => trust is { Size: > 0 and <= MaximumArchiveBytes, Sha256.Length: 64 }
+        && (trust.Runtime is null || trust.Runtime == runtime)
+        && trust.Sha256.All(char.IsAsciiHexDigit) && Version.TryParse(trust.Version, out _);
 
     internal ClassroomPluginInstallation? Read()
     {
         AssertNoLinks(_root);
         if (!Directory.Exists(InstalledDirectory)) return null;
-        AssertTree(InstalledDirectory);
-        var manifest = ParseManifest(File.ReadAllBytes(Path.Combine(InstalledDirectory, "plugin.json")));
-        if (!File.Exists(StatePath)) throw new InvalidDataException("插件安装登记不完整，请卸载后重新安装。");
-        using var state = JsonDocument.Parse(File.ReadAllBytes(StatePath));
+        var manifestPath = Path.Combine(InstalledDirectory, "plugin.json");
+        AssertNoLinks(manifestPath);
+        using var manifestFile = File.OpenRead(manifestPath);
+        var manifest = ParseManifest(ReadManifestBytes(manifestFile));
+        using var state = ReadState() ?? throw new InvalidDataException("插件安装登记不完整。");
         return new(manifest, state.RootElement.GetProperty("enabled").GetBoolean());
     }
 
-    internal string EntryPoint()
+    internal async Task<ClassroomPluginLaunchFiles> VerifyLaunchAsync(bool requireEnabled, CancellationToken token)
     {
+        if (!HasApprovedBuild) throw new InvalidDataException(Unapproved);
         var installation = Read() ?? throw new InvalidOperationException("请先安装视频展台插件。");
-        var path = SafePath(InstalledDirectory, installation.Manifest.EntryPoint);
-        if (!File.Exists(path)) throw new InvalidDataException("插件运行文件缺失，请卸载后重新安装。");
-        return path;
+        if (requireEnabled && !installation.Enabled) throw new InvalidOperationException("请先启用视频展台插件。");
+        if (installation.Manifest.Version != trust!.Version) throw new InvalidDataException(Unapproved);
+        var files = await ReadApprovedFilesAsync(token);
+        var lease = new ClassroomPluginLaunchFiles(Path.Combine(InstalledDirectory, ExecutableName));
+        try
+        {
+            // Keep verified loadable files open without write/delete sharing while the process runs.
+            lease.LockDirectory(_root);
+            var remaining = new HashSet<string>(files.Keys, StringComparer.Ordinal);
+            foreach (var path in EnumerateFiles(InstalledDirectory, lease.LockDirectory))
+            {
+                token.ThrowIfCancellationRequested();
+                var relative = Path.GetRelativePath(InstalledDirectory, path).Replace('\\', '/');
+                if (relative == ArchiveCopyName) continue;
+                if (!remaining.Remove(relative)) throw new InvalidDataException(Unapproved);
+                var expected = files[relative];
+                var handle = lease.OpenFile(path);
+                if (handle.Length != expected.Length || !(await SHA256.HashDataAsync(handle, token)).AsSpan().SequenceEqual(expected.Sha256))
+                    throw new InvalidDataException(Unapproved);
+            }
+            if (remaining.Count != 0) throw new InvalidDataException(Unapproved);
+            if (files.ContainsKey("browser/msedgewebview2.exe"))
+            {
+                token.ThrowIfCancellationRequested();
+                AllowFixedBrowserRenderers(Path.Combine(InstalledDirectory, "browser"));
+            }
+            return lease;
+        }
+        catch { lease.Dispose(); throw; }
     }
 
+    private static void AllowFixedBrowserRenderers(string path)
+    {
+        // Fixed-version WebView2 renderers on Windows 10 and 11 need these identities on the browser tree.
+        var directory = new DirectoryInfo(path);
+        var acl = directory.GetAccessControl(AccessControlSections.Access);
+        const InheritanceFlags inheritance = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        foreach (var sid in new[] { "S-1-15-2-1", "S-1-15-2-2" })
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid), FileSystemRights.ReadAndExecute,
+                inheritance, PropagationFlags.None, AccessControlType.Allow));
+        directory.SetAccessControl(acl);
+    }
+
+    internal static void PrepareBoothData(string path, SecurityIdentifier sid)
+    {
+        AssertNoLinks(path);
+        var directory = Directory.CreateDirectory(path);
+        AssertNoLinks(directory.FullName);
+        GrantAppContainerAccess(directory, sid, writable: true);
+    }
+
+    internal static void GrantAppContainerAccess(DirectoryInfo directory, SecurityIdentifier sid, bool writable)
+    {
+        const InheritanceFlags children = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        FileSystemAccessRule Grant(FileSystemRights rights, InheritanceFlags inheritance, PropagationFlags propagation) =>
+            new(sid, rights, inheritance, propagation, AccessControlType.Allow);
+        FileSystemAccessRule[] required = writable
+            ? [Grant(FileSystemRights.ReadAndExecute | FileSystemRights.Write, InheritanceFlags.None, PropagationFlags.None),
+                Grant(FileSystemRights.Modify, children, PropagationFlags.InheritOnly)]
+            : [Grant(FileSystemRights.ReadAndExecute, children, PropagationFlags.None)];
+        var acl = directory.GetAccessControl(AccessControlSections.Access);
+        var existing = acl.GetAccessRules(true, false, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>()
+            .Where(rule => rule.AccessControlType == AccessControlType.Allow && rule.IdentityReference.Equals(sid)).ToArray();
+        var missing = required.Where(rule => !existing.Any(entry => entry.InheritanceFlags == rule.InheritanceFlags &&
+            entry.PropagationFlags == rule.PropagationFlags && (entry.FileSystemRights & rule.FileSystemRights) == rule.FileSystemRights)).ToArray();
+        if (missing.Length == 0) return;
+
+        if (writable)
+        {
+            // A first grant also propagates to existing data. Check for aliases before changing the ACL.
+            var pending = new Stack<DirectoryInfo>();
+            pending.Push(directory);
+            while (pending.TryPop(out var current))
+            {
+                foreach (var item in current.EnumerateFileSystemInfos())
+                {
+                    if ((item.Attributes & FileAttributes.ReparsePoint) != 0)
+                        throw new InvalidDataException("展台资料目录包含链接，无法安全授予 Windows AppContainer 访问权限。");
+                    if (item is DirectoryInfo child) pending.Push(child);
+                    else ClassroomPluginLaunchFiles.AssertSingleLink(item.FullName);
+                }
+            }
+        }
+        foreach (var rule in missing) acl.AddAccessRule(rule);
+        directory.SetAccessControl(acl);
+    }
+
+    // Structural inspection for the packaging checks. Production import always uses InspectApprovedAsync.
     internal ClassroomPluginManifest Inspect(string archivePath)
     {
-        using var archive = Open(archivePath);
+        using var file = Open(archivePath);
+        using var archive = new ZipArchive(file, ZipArchiveMode.Read);
         return Inspect(archive);
     }
 
-    internal async Task InstallAsync(ZipArchive archive, CancellationToken token)
+    internal async Task<ClassroomPluginManifest> InspectApprovedAsync(FileStream file, CancellationToken token)
+    {
+        using var archive = await OpenApprovedAsync(file, token);
+        return InspectApproved(archive);
+    }
+
+    internal Task InstallAsync(FileStream file, CancellationToken token) => InstallAsync(file, bundled: false, token);
+
+    internal async Task<bool> ProvisionBundledAsync(CancellationToken token)
+    {
+        if (!HasApprovedBuild || bundledArchive is null || !File.Exists(bundledArchive) || Directory.Exists(InstalledDirectory))
+            return false;
+        using var state = ReadState();
+        if (state is not null && state.RootElement.TryGetProperty("uninstalled", out var removed) && removed.ValueKind == JsonValueKind.True)
+            return false;
+        await using var file = Open(bundledArchive);
+        await InstallAsync(file, bundled: true, token);
+        return true;
+    }
+
+    private async Task InstallAsync(FileStream file, bool bundled, CancellationToken token)
     {
         AssertNoLinks(_root);
         if (Directory.Exists(InstalledDirectory)) throw new InvalidOperationException("此插件已安装，请先卸载再安装新包。展台资料会保留。");
+        using var archive = await OpenApprovedAsync(file, token);
+        InspectApproved(archive);
         Directory.CreateDirectory(_root);
         var staging = Path.Combine(_root, ".install-" + Guid.NewGuid().ToString("N"));
         try
         {
-            Inspect(archive);
             Directory.CreateDirectory(staging);
             foreach (var item in archive.Entries)
             {
@@ -66,10 +301,19 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
                 await source.CopyToAsync(output, token);
                 if (output.Length != item.Length) throw new InvalidDataException("插件包文件长度不符。");
             }
+            if (!bundled)
+            {
+                // Keep the exact authorized ZIP for future launches of a manually installed build.
+                archive.Dispose();
+                file.Position = 0;
+                await using var copy = new FileStream(Path.Combine(staging, ArchiveCopyName), FileMode.CreateNew,
+                    FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                await file.CopyToAsync(copy, token);
+            }
             token.ThrowIfCancellationRequested();
             AssertTree(staging);
             Directory.Move(staging, InstalledDirectory);
-            try { SaveState(false); }
+            try { SaveState(bundled); }
             catch { AssertTree(InstalledDirectory); Directory.Delete(InstalledDirectory, true); throw; }
         }
         finally
@@ -87,24 +331,83 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
     internal void Uninstall()
     {
         AssertNoLinks(_root);
-        if (Directory.Exists(InstalledDirectory)) { AssertTree(InstalledDirectory); Directory.Delete(InstalledDirectory, true); }
-        if (File.Exists(StatePath)) File.Delete(StatePath);
+        if (Directory.Exists(InstalledDirectory)) AssertTree(InstalledDirectory);
+        Directory.CreateDirectory(_root);
+        SaveState(false, uninstalled: true);
+        if (Directory.Exists(InstalledDirectory)) Directory.Delete(InstalledDirectory, true);
+        _approvedFiles = null;
     }
 
-    private void SaveState(bool enabled)
+    private JsonDocument? ReadState()
     {
-        AssertNoLinks(_root);
+        AssertNoLinks(StatePath);
+        if (!File.Exists(StatePath)) return null;
+        using var file = File.OpenRead(StatePath);
+        return JsonDocument.Parse(ReadManifestBytes(file));
+    }
+
+    private void SaveState(bool enabled, bool uninstalled = false)
+    {
+        AssertNoLinks(StatePath);
         var temporary = StatePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try { File.WriteAllText(temporary, JsonSerializer.Serialize(new { enabled }, Json)); File.Move(temporary, StatePath, true); }
+        try { File.WriteAllText(temporary, JsonSerializer.Serialize(new { enabled, uninstalled }, Json)); File.Move(temporary, StatePath, true); }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
     // Keep this read-only handle open from confirmation through installation.
-    internal static ZipArchive Open(string path)
+    internal static FileStream Open(string path)
     {
-        var file = new FileInfo(path);
-        if (!file.Exists || file.Length is <= 0 or > MaximumArchiveBytes) throw new InvalidDataException("请选择有效的视频展台 ZIP 插件包。");
-        return ZipFile.OpenRead(path);
+        AssertNoLinks(path);
+        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        if (file.Length is > 0 and <= MaximumArchiveBytes) return file;
+        file.Dispose();
+        throw new InvalidDataException("请选择有效的视频展台 ZIP 插件包。");
+    }
+
+    private async Task<ZipArchive> OpenApprovedAsync(FileStream file, CancellationToken token)
+    {
+        if (!HasApprovedBuild || file.Length != trust!.Size) throw new InvalidDataException(Unapproved);
+        file.Position = 0;
+        if (!Convert.ToHexString(await SHA256.HashDataAsync(file, token)).Equals(trust.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(Unapproved);
+        file.Position = 0;
+        return new ZipArchive(file, ZipArchiveMode.Read, leaveOpen: true);
+    }
+
+    private ClassroomPluginManifest InspectApproved(ZipArchive archive)
+    {
+        var manifest = Inspect(archive);
+        if (manifest.Version != trust!.Version) throw new InvalidDataException(Unapproved);
+        return manifest;
+    }
+
+    private async Task<Dictionary<string, (long Length, byte[] Sha256)>> ReadApprovedFilesAsync(CancellationToken token)
+    {
+        if (_approvedFiles is not null) return _approvedFiles;
+        var cached = Path.Combine(InstalledDirectory, ArchiveCopyName);
+        var path = File.Exists(cached) ? cached : bundledArchive;
+        if (path is null || !File.Exists(path)) throw new InvalidDataException(Unapproved);
+        await using var file = Open(path);
+        using var archive = await OpenApprovedAsync(file, token);
+        InspectApproved(archive);
+        var files = new Dictionary<string, (long Length, byte[] Sha256)>(StringComparer.Ordinal);
+        foreach (var item in archive.Entries)
+        {
+            token.ThrowIfCancellationRequested();
+            if (IsDirectory(item)) continue;
+            using var source = item.Open();
+            files.Add(item.FullName.Replace('\\', '/'), (item.Length, await SHA256.HashDataAsync(source, token)));
+        }
+        return _approvedFiles = files;
+    }
+
+    private static byte[] ReadManifestBytes(Stream source)
+    {
+        var bytes = new byte[16385];
+        var read = source.ReadAtLeast(bytes, bytes.Length, false);
+        if (read is 0 or > 16384) throw new InvalidDataException("插件清单大小无效。");
+        return bytes[..read];
     }
 
     private ClassroomPluginManifest ParseManifest(byte[] bytes)
@@ -116,7 +419,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
         if (manifest is null || manifest.SchemaVersion != 1 || manifest.HostApiVersion != 1 || manifest.Id != PluginId ||
             manifest.Name != "视频展台" || manifest.Runtime is not ("win-x64" or "win-x86") || manifest.Runtime != runtime ||
             manifest.Version is null || !System.Text.RegularExpressions.Regex.IsMatch(manifest.Version, @"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", System.Text.RegularExpressions.RegexOptions.CultureInvariant) ||
-            manifest.EntryPoint is null || !manifest.EntryPoint.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            manifest.EntryPoint != ExecutableName)
             throw new InvalidDataException("插件清单或架构不适用于本机，请选择 " + runtime + " 视频展台包。");
         SafePath(_root, manifest.EntryPoint);
         return manifest;
@@ -131,7 +434,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
         {
             var path = SafePath(_root, item.FullName);
             var relative = Path.GetRelativePath(_root, path);
-            var directory = item.FullName.EndsWith('/') || item.FullName.EndsWith('\\');
+            var directory = IsDirectory(item);
             if (!entries.TryAdd(relative, directory)) throw new InvalidDataException("插件包包含重复文件名。");
             var kind = (item.ExternalAttributes >> 16) & 0xF000;
             if (kind is not (0 or 0x8000 or 0x4000) || (item.ExternalAttributes & 0x400) != 0)
@@ -139,7 +442,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
             if (item.Length < 0 || (expanded = checked(expanded + item.Length)) > MaximumExpandedBytes)
                 throw new InvalidDataException("插件包解压大小超出限制。");
             var parts = relative.Split(Path.DirectorySeparatorChar);
-            if (parts.Any(p => p.Equals("data", StringComparison.OrdinalIgnoreCase) || p.Equals("preserved-data", StringComparison.OrdinalIgnoreCase) || p.Equals("User Data", StringComparison.OrdinalIgnoreCase)) ||
+            if (parts.Any(p => p.Equals(ArchiveCopyName, StringComparison.OrdinalIgnoreCase) || p.Equals("data", StringComparison.OrdinalIgnoreCase) || p.Equals("preserved-data", StringComparison.OrdinalIgnoreCase) || p.Equals("User Data", StringComparison.OrdinalIgnoreCase)) ||
                 Path.GetExtension(relative).ToLowerInvariant() is ".pfx" or ".p12" or ".pem" or ".key" or ".dpapi" or ".db" ||
                 Path.GetFileName(relative).ToLowerInvariant() is "config.json" or "state.json" or "settings.json" or "video-booth-state.json")
                 throw new InvalidDataException("插件包含个人资料、缓存或密钥，请使用干净的插件分发包。");
@@ -155,8 +458,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
         }
         var manifestEntry = archive.GetEntry("plugin.json") ?? throw new InvalidDataException("插件包根目录缺少 plugin.json。");
         if (manifestEntry.Length > 16384) throw new InvalidDataException("插件清单过大。");
-        using var source = manifestEntry.Open(); using var memory = new MemoryStream(); source.CopyTo(memory);
-        var manifest = ParseManifest(memory.ToArray());
+        using var source = manifestEntry.Open();
+        var manifest = ParseManifest(ReadManifestBytes(source));
         var executable = archive.Entries.SingleOrDefault(e => string.Equals(e.FullName.Replace('/', '\\'), manifest.EntryPoint.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase));
         if (executable is null || executable.Length < 64) throw new InvalidDataException("插件入口不存在或不是有效的程序。");
         using var stream = executable.Open(); using var reader = new BinaryReader(stream);
@@ -169,6 +472,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
             throw new InvalidDataException("插件运行程序的架构与清单不符。");
         return manifest;
     }
+
+    private static bool IsDirectory(ZipArchiveEntry item) => item.FullName.EndsWith('/') || item.FullName.EndsWith('\\');
 
     private static string SafePath(string directory, string value)
     {
@@ -191,17 +496,38 @@ internal sealed class ClassroomPluginPackage(string root, string runtime)
     private static void AssertNoLinks(string path)
     {
         for (string? current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
-            if ((File.Exists(current) || Directory.Exists(current)) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidDataException("插件目录不能包含符号链接或目录联接。");
+        {
+            try
+            {
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("插件目录不能包含符号链接或目录联接。");
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
     }
-    private static void AssertTree(string path)
+    private static IEnumerable<string> EnumerateFiles(string path, Action<string>? lockDirectory = null)
     {
         AssertNoLinks(path);
-        foreach (var child in Directory.EnumerateFileSystemEntries(path))
+        var directories = new Stack<string>();
+        directories.Push(path);
+        var count = 0;
+        while (directories.TryPop(out var directory))
         {
-            var attributes = File.GetAttributes(child);
-            if ((attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("插件文件包含链接，请先恢复原安装文件。");
-            if ((attributes & FileAttributes.Directory) != 0) AssertTree(child);
+            lockDirectory?.Invoke(directory);
+            foreach (var child in Directory.EnumerateFileSystemEntries(directory))
+            {
+                if (++count > 24000) throw new InvalidDataException("插件目录的文件数量无效。");
+                var attributes = File.GetAttributes(child);
+                if ((attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("插件文件包含链接，请先恢复原安装文件。");
+                if ((attributes & FileAttributes.Directory) != 0) directories.Push(child);
+                else yield return child;
+            }
         }
+    }
+
+    private static void AssertTree(string path)
+    {
+        foreach (var file in EnumerateFiles(path)) { }
     }
 }

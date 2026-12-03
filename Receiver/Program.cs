@@ -1,5 +1,5 @@
 using Avalonia;
-using Avalonia.Threading;
+using ICeClass.Diagnostics;
 using ICeClass.Updates;
 using System.Runtime.InteropServices;
 
@@ -13,12 +13,13 @@ internal static class Program
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int MessageBoxW(IntPtr owner, string text, string title, uint type);
 
-    private static bool IsUpdateArgument(string value) =>
+    internal static bool IsUpdateArgument(string value) =>
         value == "--incremental-update-started" || value.StartsWith("--update-marker=", StringComparison.Ordinal);
 
     [STAThread]
     public static void Main(string[] args)
     {
+        ProcessFailures.Register(AppLog.ProcessFailure);
         if (args is ["--banban-computer-worker"]) { ClassroomAgentWorker.Run(); return; }
         if (args is ["--install-classroom-webview2", var destination, var cabinet])
         {
@@ -66,17 +67,7 @@ internal static class Program
             }
             catch (Exception error) { AppLog.Error("Could not apply prepared update at startup", error); }
             if (UpdateInstaller.IsUpdateLaunch) ClassroomWebViewRuntime.PrepareAfterUpdate();
-            var app = BuildAvaloniaApp();
-            if (PaperBinding is not null && confirmingUpdate)
-            {
-                // The isolated paper classroom skips the daily client's update-confirmation hooks.
-                app.AfterSetup(_ => Dispatcher.UIThread.Post(() =>
-                {
-                    ReceiverUpdateService.ConfirmUpdatedLaunch();
-                    UpdateInstaller.ConfirmLaunch(AppContext.BaseDirectory);
-                }, DispatcherPriority.Background));
-            }
-            app.StartWithClassicDesktopLifetime(args);
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         finally { instance.ReleaseMutex(); }
     }

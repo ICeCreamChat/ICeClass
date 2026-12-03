@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import struct
 import time
@@ -31,6 +32,9 @@ STATUS_LABELS = {'pending': '待评审', 'adopted': '已采纳', 'implementing':
 PUBLIC_STATUSES = {'adopted', 'implementing', 'launched'}
 SHANGHAI = timezone(timedelta(hours=8), 'Asia/Shanghai')
 RETRY_MS = 5 * 60_000
+CLASS_EXISTS = 'EXISTS (SELECT 1 FROM classes c WHERE c.id=class_id)'
+MEDIA_FILENAME = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(?:jpg|png|webp|wav)')
+DIGEST_ID = re.compile(r'^   创意编号：([0-9a-f-]+)$', re.MULTILINE)
 
 
 def now_ms() -> int:
@@ -214,19 +218,8 @@ def validate_wav(data: bytes) -> int:
     return (audio_size * 1000 + 31999) // 32000
 
 
-class Ideas:
-    def __init__(self, app: web.Application, service):
-        self.app, self.service = app, service
-        self.db = app[service.STORE_KEY]
-        self.media_root = Path(self.db.one('PRAGMA database_list')['file']).parent / 'ideas-media'
-        self.logger = app[service.LOGGER_KEY]
-        self.enabled = os.environ.get('ICECLASS_IDEAS_DIGEST_ENABLED', 'true').strip().lower() not in ('false', '0', 'no', 'off')
-        self.digest_lock = asyncio.Lock()
-        self.task: asyncio.Task | None = None
-        self._schema()
-
-    def _schema(self):
-        self.db.db.executescript("""
+def migrate_schema_v2(db):
+    db.run_schema_script("""
             CREATE TABLE IF NOT EXISTS ideas_digest_batches (
                 id TEXT PRIMARY KEY, scheduled_at INTEGER NOT NULL, body TEXT NOT NULL,
                 sent_at INTEGER, created_at INTEGER NOT NULL
@@ -264,11 +257,92 @@ class Ideas:
             CREATE INDEX IF NOT EXISTS idx_ideas_digest ON ideas(digest_batch_id);
             CREATE INDEX IF NOT EXISTS idx_ideas_media_idea ON ideas_media(idea_id,sort_order);
             CREATE INDEX IF NOT EXISTS idx_ideas_deleted_device_time ON ideas_deleted_requests(device_id,created_at);
-        """)
-        self.db.run('INSERT OR IGNORE INTO ideas_digest_state(id,next_at) VALUES (1,?)', (daily_at(now_ms()),))
+    """)
+    db.run('INSERT OR IGNORE INTO ideas_digest_state(id,next_at) VALUES (1,?)', (daily_at(now_ms()),))
+
+
+class Ideas:
+    def __init__(self, app: web.Application, service):
+        self.app, self.service = app, service
+        self.db = app[service.STORE_KEY]
+        self.media_root = Path(self.db.one('PRAGMA database_list')['file']).parent / 'ideas-media'
+        self.logger = app[service.LOGGER_KEY]
+        self.enabled = os.environ.get('ICECLASS_IDEAS_DIGEST_ENABLED', 'true').strip().lower() not in ('false', '0', 'no', 'off')
+        self.digest_lock = asyncio.Lock()
+        self.task: asyncio.Task | None = None
 
     def reply(self, data, status=200):
         return self.service.json_response(data, status)
+
+    def unlink_media(self, filenames: list[str] | None = None):
+        if self.db.db.in_transaction or filenames == []:
+            return
+        try:
+            if not self.service.plain_media_path(self.media_root, directory=True):
+                return
+            names = filenames if filenames is not None else (path.name for path in self.media_root.iterdir())
+            for name in names:
+                if not isinstance(name, str) or not MEDIA_FILENAME.fullmatch(name):
+                    continue
+                if self.db.one('SELECT 1 FROM ideas_media WHERE file_name=?', (name,)):
+                    continue
+                file = self.media_root / name
+                try:
+                    if self.service.plain_media_path(file):
+                        file.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    self.logger.warning('Ideas media cleanup failed: %s', name)
+        except FileNotFoundError:
+            return
+        except (OSError, sqlite3.Error):
+            self.logger.exception('Could not check ideas media for cleanup')
+
+    def _repair_digests(self, batch_ids: set[str], withdrawn_ids: set[str] | None = None):
+        # Older withdrawals could leave their IDs in a sent digest after the idea row was gone.
+        if withdrawn_ids:
+            for batch in self.db.run("SELECT id,body FROM ideas_digest_batches WHERE body<>''"):
+                if withdrawn_ids.intersection(DIGEST_ID.findall(batch['body'])):
+                    batch_ids.add(batch['id'])
+        for batch_id in batch_ids:
+            batch = self.db.one('SELECT sent_at,scheduled_at FROM ideas_digest_batches WHERE id=?', (batch_id,))
+            if not batch:
+                continue
+            if batch['sent_at'] is None:
+                self.db.run('UPDATE ideas SET digest_batch_id=NULL WHERE digest_batch_id=?', (batch_id,))
+            else:
+                remaining = self.db.all('SELECT id,class_name,title,status FROM ideas WHERE digest_batch_id=? ORDER BY created_at,id',
+                                        (batch_id,))
+                if remaining:
+                    self.db.run('UPDATE ideas_digest_batches SET body=? WHERE id=?',
+                                (self._digest_body(batch['scheduled_at'], remaining), batch_id))
+                    continue
+            self.db.run('DELETE FROM ideas_digest_batches WHERE id=?', (batch_id,))
+
+    def delete_class_content(self, class_id: str | None = None) -> list[str]:
+        """Remove one class's ideas, or missing classes' ideas, in the caller's transaction."""
+        condition, params = ('class_id=?', (class_id,)) if class_id is not None else ('NOT ' + CLASS_EXISTS, ())
+        filenames = [row['file_name'] for row in self.db.all(
+            f'SELECT file_name FROM ideas_media WHERE idea_id IN (SELECT id FROM ideas WHERE {condition})', params)]
+        batch_ids = {row['digest_batch_id'] for row in self.db.all(
+            f'SELECT DISTINCT digest_batch_id FROM ideas WHERE digest_batch_id IS NOT NULL AND {condition}', params)}
+        withdrawn_ids = {row['idea_id'] for row in self.db.all(
+            f'SELECT idea_id FROM ideas_deleted_requests WHERE {condition}', params)}
+        self.db.run(f'DELETE FROM ideas WHERE {condition}', params)
+        self.db.run(f'DELETE FROM ideas_deleted_requests WHERE {condition}', params)
+        self._repair_digests(batch_ids, withdrawn_ids)
+        return filenames
+
+    def _prune_orphan_rows(self):
+        with self.db.transaction():
+            self.delete_class_content()
+            self.db.run('DELETE FROM ideas_media WHERE NOT EXISTS (SELECT 1 FROM ideas i WHERE i.id=ideas_media.idea_id)')
+
+    def prune_orphans(self):
+        if not self.digest_lock.locked():
+            self._prune_orphan_rows()
+        self.unlink_media()
 
     def device(self, request):
         return self.service.authenticate_device(request, request.headers.get('X-ICeClass-Device-Id') or None)
@@ -311,6 +385,7 @@ class Ideas:
 
     def listing(self, request, where, params, *, public=False, student=False):
         page, size = self.pagination(request)
+        where += ' AND ' + CLASS_EXISTS
         total = self.db.one('SELECT COUNT(*) n FROM ideas WHERE ' + where, params)['n']
         fields = 'id,class_name,status,published_title,published_text,updated_at' if public else '*'
         rows = self.db.all('SELECT ' + fields + ' FROM ideas WHERE ' + where
@@ -405,39 +480,39 @@ class Ideas:
             return self.reply({'error': '本次上传合计不能超过 8 MB。'}, 413)
         except (ValueError, UnicodeError, AssertionError, KeyError, LookupError, RecursionError):
             return self.reply({'error': '内容或附件不正确；文字最多 3000 字，图片最多 3 张，单个附件最多 2 MB，录音最长 60 秒。'}, 400)
-        current = self.device(request)
-        if not current or current != device:
-            return self.reply({'error': '教室绑定已变化，请重新打开后提交。'}, 401)
-        deleted = self.db.one('SELECT 1 FROM ideas_deleted_requests WHERE class_id=? AND device_id=? AND request_id=?',
-                              (device['class_id'], device['id'], request_id))
-        if deleted:
-            return self.reply({'error': '原提交已被删除，请作为新创意重新提交。'}, 410)
-        previous = self.db.one('SELECT * FROM ideas WHERE class_id=? AND device_id=? AND request_id=?',
-                               (device['class_id'], device['id'], request_id))
-        if previous:
-            return self.reply({'item': self.item(previous, student=True)}, 201)
-        timestamp, item_id, created_paths = now_ms(), str(uuid.uuid4()), []
-        recent = self.db.one('''SELECT (SELECT COUNT(*) FROM ideas WHERE device_id=? AND created_at>?)
-                            + (SELECT COUNT(*) FROM ideas_deleted_requests WHERE device_id=? AND created_at>?) n''',
-                             (device['id'], timestamp - 60_000, device['id'], timestamp - 60_000))['n']
-        if recent >= 3:
-            return self.reply({'error': '一分钟内最多提交 3 条创意，请稍后再试。'}, 429)
-        classroom = self.db.one('SELECT name FROM classes WHERE id=?', (device['class_id'],))
+        created_files = []
         title = text.splitlines()[0][:80] if text else ('图片与语音创意' if len({value['kind'] for value in media}) == 2
                                                       else '图片创意' if media[0]['kind'] == 'image' else '语音创意')
         try:
             with self.db.transaction():
+                if self.device(request) != device:
+                    return self.reply({'error': '教室绑定已变化，请重新打开后提交。'}, 401)
+                submission = (device['class_id'], device['id'], request_id)
+                if self.db.one('SELECT 1 FROM ideas_deleted_requests WHERE class_id=? AND device_id=? AND request_id=?', submission):
+                    return self.reply({'error': '原提交已被删除，请作为新创意重新提交。'}, 410)
+                previous = self.db.one('SELECT * FROM ideas WHERE class_id=? AND device_id=? AND request_id=?', submission)
+                if previous:
+                    return self.reply({'item': self.item(previous, student=True)}, 201)
+                timestamp, item_id = now_ms(), str(uuid.uuid4())
+                recent = self.db.one('''SELECT (SELECT COUNT(*) FROM ideas WHERE device_id=? AND created_at>?)
+                                    + (SELECT COUNT(*) FROM ideas_deleted_requests WHERE device_id=? AND created_at>?) n''',
+                                     (device['id'], timestamp - 60_000, device['id'], timestamp - 60_000))['n']
+                if recent >= 3:
+                    return self.reply({'error': '一分钟内最多提交 3 条创意，请稍后再试。'}, 429)
+                classroom = self.db.one('SELECT name FROM classes WHERE id=?', (device['class_id'],))
                 self.db.run('''INSERT INTO ideas(id,request_id,device_id,class_id,class_name,title,text,name,created_at,updated_at)
                                VALUES (?,?,?,?,?,?,?,?,?,?)''',
                             (item_id, request_id, device['id'], device['class_id'], classroom['name'], title, text, name, timestamp, timestamp))
                 if media:
                     self.media_root.mkdir(parents=True, exist_ok=True)
+                    if not self.service.plain_media_path(self.media_root, directory=True):
+                        raise OSError('Invalid ideas storage directory')
                 for index, value in enumerate(media):
                     media_id = str(uuid.uuid4())
                     filename = media_id + '.' + value['extension']
                     path = self.media_root / filename
                     with path.open('xb') as output:
-                        created_paths.append(path)
+                        created_files.append(filename)
                         output.write(value['data'])
                         output.flush()
                         os.fsync(output.fileno())
@@ -445,17 +520,12 @@ class Ideas:
                                    VALUES (?,?,?,?,?,?,?,?)''',
                                 (media_id, item_id, value['kind'], value['content_type'], len(value['data']),
                                  value['duration_ms'], filename, index))
+                item = self.item(self.db.one('SELECT * FROM ideas WHERE id=?', (item_id,)), student=True)
         except (OSError, sqlite3.Error) as error:
-            if self.db.db.in_transaction:
-                self.db.db.rollback()
-            for path in created_paths:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    self.logger.warning('Ideas media cleanup failed: %s', path.name)
+            self.unlink_media(created_files)
             self.logger.warning('Ideas storage failed: %s', type(error).__name__)
             return self.reply({'error': '创意暂未保存成功，请保留内容后重试。'}, 503)
-        return self.reply({'item': self.item(self.db.one('SELECT * FROM ideas WHERE id=?', (item_id,)), student=True)}, 201)
+        return self.reply({'item': item}, 201)
 
     async def delete_student(self, request):
         device = self.device(request)
@@ -472,15 +542,14 @@ class Ideas:
                 raise ValueError('删除请求无效。')
         except (ValueError, UnicodeError, RecursionError):
             return self.reply({'error': '请刷新创意后再删除。'}, 400)
-        if self.device(request) != device:
-            return self.reply({'error': '教室绑定已变化，请重新打开。'}, 401)
         if self.digest_lock.locked():
             return self.reply({'error': '创意摘要正在发送，请稍后再试。'}, 503)
         item_id = request.match_info['idea_id']
-        files = []
         async with self.digest_lock:
             try:
                 with self.db.transaction():
+                    if self.device(request) != device:
+                        return self.reply({'error': '教室绑定已变化，请重新打开。'}, 401)
                     row = self.db.one('SELECT * FROM ideas WHERE id=?', (item_id,))
                     if row is None:
                         deleted = self.db.one('SELECT class_id FROM ideas_deleted_requests WHERE idea_id=?', (item_id,))
@@ -493,27 +562,17 @@ class Ideas:
                         return self.reply({'error': '这条创意已处理，不能删除。'}, 409)
                     if row['version'] != body['version']:
                         return self.reply({'error': '创意已更新，请刷新后再删除。'}, 409)
-                    files = self.db.all('SELECT file_name FROM ideas_media WHERE idea_id=?', (item_id,))
+                    files = [media['file_name'] for media in self.db.all('SELECT file_name FROM ideas_media WHERE idea_id=?', (item_id,))]
                     self.db.run('''INSERT INTO ideas_deleted_requests(idea_id,class_id,device_id,request_id,created_at)
                                    VALUES (?,?,?,?,?)''',
                                 (row['id'], row['class_id'], row['device_id'], row['request_id'], row['created_at']))
-                    # Rebuild an unsent digest from its remaining ideas instead of mailing deleted content.
-                    if row['digest_batch_id']:
-                        batch = self.db.one('SELECT sent_at FROM ideas_digest_batches WHERE id=?', (row['digest_batch_id'],))
-                        if batch and batch['sent_at'] is None:
-                            self.db.run('UPDATE ideas SET digest_batch_id=NULL WHERE digest_batch_id=?', (row['digest_batch_id'],))
-                            self.db.run('DELETE FROM ideas_digest_batches WHERE id=?', (row['digest_batch_id'],))
                     self.db.run('DELETE FROM ideas WHERE id=?', (item_id,))
+                    if row['digest_batch_id']:
+                        self._repair_digests({row['digest_batch_id']})
             except sqlite3.Error as error:
                 self.logger.warning('Ideas deletion failed: %s', type(error).__name__)
                 return self.reply({'error': '删除暂未完成，请稍后重试。'}, 503)
-        for row in files:
-            filename = row['file_name']
-            if Path(filename).name == filename:
-                try:
-                    (self.media_root / filename).unlink(missing_ok=True)
-                except OSError:
-                    self.logger.warning('Deleted idea media cleanup failed: %s', filename)
+        self.unlink_media(files)
         return self.reply({'deleted': True})
 
     async def media(self, request):
@@ -522,16 +581,25 @@ class Ideas:
             user = self.staff(request, superadmin=True)
             if isinstance(user, web.Response):
                 return user
-        row = self.db.one('''SELECT m.*,i.class_id FROM ideas_media m JOIN ideas i ON i.id=m.idea_id WHERE m.id=?''',
+        row = self.db.one('''SELECT m.*,i.class_id FROM ideas_media m JOIN ideas i ON i.id=m.idea_id
+                             JOIN classes c ON c.id=i.class_id WHERE m.id=?''',
                            (request.match_info['media_id'],))
         if row is None:
             return self.reply({'error': '附件不存在。'}, 404)
         if device and row['class_id'] != device['class_id']:
             return self.reply({'error': '只能查看本班的创意附件。'}, 403)
         filename = row['file_name']
-        if Path(filename).name != filename or not (self.media_root / filename).is_file():
+        if not isinstance(filename, str) or not MEDIA_FILENAME.fullmatch(filename):
             return self.reply({'error': '附件暂不可用。'}, 404)
-        return web.FileResponse(self.media_root / filename, headers={'Content-Type': row['content_type'],
+        path = self.media_root / filename
+        try:
+            available = (self.service.plain_media_path(self.media_root, directory=True)
+                         and self.service.plain_media_path(path))
+        except OSError:
+            available = False
+        if not available:
+            return self.reply({'error': '附件暂不可用。'}, 404)
+        return web.FileResponse(path, headers={'Content-Type': row['content_type'],
             'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
     async def showcase(self, request):
@@ -592,27 +660,33 @@ class Ideas:
                     body[key] = text_value(body[key], maximum)
         except (ValueError, UnicodeError, RecursionError):
             return self.reply({'error': '评审内容格式不正确或超出长度限制。'}, 400)
-        row = self.db.one('SELECT * FROM ideas WHERE id=?', (request.match_info['idea_id'],))
-        if row is None:
-            return self.reply({'error': '创意不存在。'}, 404)
-        if row['version'] != body['version']:
-            return self.reply({'error': '创意已被更新，请刷新后再保存。', 'item': self.item(row)}, 409)
-        status = body.get('status', row['status'])
-        published = body.get('published', bool(row['published']))
-        title, text = body.get('publishedTitle', row['published_title']), body.get('publishedText', row['published_text'])
-        if published and (status not in PUBLIC_STATUSES or not title or not text):
-            return self.reply({'error': '公开前请选择已采纳、实现中或已上线，并填写公开标题与摘要。'}, 400)
         try:
-            changed = self.db.run('''UPDATE ideas SET status=?,reply=?,published=?,published_title=?,published_text=?,
-                updated_at=?,version=version+1 WHERE id=? AND version=?''',
-                (status, body.get('reply', row['reply']), int(published), title, text, now_ms(), row['id'], body['version'])).rowcount
+            with self.db.transaction():
+                user = self.staff(request, superadmin=True)
+                if isinstance(user, web.Response):
+                    return user
+                row = self.db.one(f'SELECT * FROM ideas WHERE id=? AND {CLASS_EXISTS}', (request.match_info['idea_id'],))
+                if row is None:
+                    return self.reply({'error': '创意不存在。'}, 404)
+                if row['version'] != body['version']:
+                    return self.reply({'error': '创意已被更新，请刷新后再保存。', 'item': self.item(row)}, 409)
+                status = body.get('status', row['status'])
+                published = body.get('published', bool(row['published']))
+                title = body.get('publishedTitle', row['published_title'])
+                text = body.get('publishedText', row['published_text'])
+                if published and (status not in PUBLIC_STATUSES or not title or not text):
+                    return self.reply({'error': '公开前请选择已采纳、实现中或已上线，并填写公开标题与摘要。'}, 400)
+                self.db.run('''UPDATE ideas SET status=?,reply=?,published=?,published_title=?,published_text=?,
+                    updated_at=?,version=version+1 WHERE id=?''',
+                    (status, body.get('reply', row['reply']), int(published), title, text, now_ms(), row['id']))
+                self.service.audit(self.db, user['id'], 'idea.review', 'idea', row['id'], json.dumps({
+                    'classId': row['class_id'], 'status': status, 'published': published, 'version': row['version'] + 1,
+                }))
+                item = self.item(self.db.one('SELECT * FROM ideas WHERE id=?', (row['id'],)))
         except sqlite3.Error as error:
             self.logger.warning('Ideas review failed: %s', type(error).__name__)
             return self.reply({'error': '评审暂未保存成功，请稍后重试。'}, 503)
-        latest = self.db.one('SELECT * FROM ideas WHERE id=?', (row['id'],))
-        if not changed:
-            return self.reply({'error': '创意已被更新，请刷新后再保存。', 'item': self.item(latest)}, 409)
-        return self.reply({'item': self.item(latest)})
+        return self.reply({'item': item})
 
     @teacher_manual('微信客户端的人工评审表单使用 PUT；复用已声明的 idea.review 处理器。')
     async def review_from_form(self, request):
@@ -629,8 +703,21 @@ class Ideas:
         user = self.staff(request, superadmin=True)
         if isinstance(user, web.Response):
             return user
-        counts = self.db.one("SELECT COUNT(*) total,COALESCE(SUM(status='pending'),0) pending,COALESCE(SUM(published),0) published FROM ideas")
+        counts = self.db.one(f"""SELECT COUNT(*) total,COALESCE(SUM(status='pending'),0) pending,
+            COALESCE(SUM(published),0) published FROM ideas WHERE {CLASS_EXISTS}""")
         return self.reply({**counts, 'digest': self.digest_summary()})
+
+    @staticmethod
+    def _digest_body(timestamp, rows):
+        local = datetime.fromtimestamp(timestamp / 1000, SHANGHAI)
+        lines = ['千人创意计划 · 每日摘要', f'日期：{local:%Y-%m-%d}（北京时间）', f'新增创意：{len(rows)} 条', '']
+        for index, row in enumerate(rows, 1):
+            title = ' '.join(row['title'].split())
+            classroom = ' '.join(row['class_name'].split())
+            lines.append(f'{index}. {classroom} · {title} · {STATUS_LABELS[row["status"]]}')
+            lines.append(f'   创意编号：{row["id"]}')
+        lines.extend(['', '请登录班伴超级管理员账号查看和评审创意。'])
+        return '\n'.join(lines)
 
     def digest_batch(self, timestamp):
         batch = self.db.one('SELECT * FROM ideas_digest_batches WHERE sent_at IS NULL ORDER BY scheduled_at,id LIMIT 1')
@@ -641,15 +728,7 @@ class Ideas:
             self.db.run("UPDATE ideas_digest_state SET next_at=?,last_error='' WHERE id=1", (next_daily_at(timestamp),))
             return None
         batch_id = str(uuid.uuid4())
-        local = datetime.fromtimestamp(timestamp / 1000, SHANGHAI)
-        lines = ['千人创意计划 · 每日摘要', f'日期：{local:%Y-%m-%d}（北京时间）', f'新增创意：{len(rows)} 条', '']
-        for index, row in enumerate(rows, 1):
-            title = ' '.join(row['title'].split())
-            classroom = ' '.join(row['class_name'].split())
-            lines.append(f'{index}. {classroom} · {title} · {STATUS_LABELS[row["status"]]}')
-            lines.append(f'   创意编号：{row["id"]}')
-        lines.extend(['', '请登录班伴超级管理员账号查看和评审创意。'])
-        body = '\n'.join(lines)
+        body = self._digest_body(timestamp, rows)
         with self.db.transaction():
             self.db.run('INSERT INTO ideas_digest_batches(id,scheduled_at,body,created_at) VALUES (?,?,?,?)',
                         (batch_id, timestamp, body, timestamp))
@@ -665,6 +744,7 @@ class Ideas:
             state = self.db.one('SELECT * FROM ideas_digest_state WHERE id=1')
             if timestamp < state['next_at']:
                 return
+            self._prune_orphan_rows()
             batch = self.digest_batch(timestamp)
             if batch is None:
                 return
@@ -714,7 +794,7 @@ class Ideas:
             await asyncio.sleep(30)
 
     async def lifecycle(self, app):
-        if self.enabled:
+        if self.enabled and not app.get(self.service.UPGRADE_PROBE_KEY):
             self.task = asyncio.create_task(self.run(), name='ideas-daily-digest')
         yield
         if self.task:

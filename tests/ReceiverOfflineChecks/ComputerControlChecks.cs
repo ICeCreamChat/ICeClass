@@ -12,27 +12,33 @@ internal static class ComputerControlChecks
         var sibling = Path.Combine(root, "courseware-other"); Directory.CreateDirectory(sibling);
         var outside = Path.Combine(sibling, "lesson.pptx"); File.WriteAllText(outside, "fixture");
         var script = Path.Combine(folder, "not-a-lesson.ps1"); File.WriteAllText(script, "fixture");
-        Check(new ClassroomAgentPolicy().FileAllowed(outside), "a new classroom installation can access a document without selecting its folder first");
-        var policy = new ClassroomAgentPolicy { AllowAllFolders = false, Folders = [folder] };
+        var defaults = new ClassroomAgentPolicy();
+        Check(!defaults.Enabled && !defaults.AllowInteraction && !defaults.AllowAllFolders && !defaults.AllowWindowCapture,
+            "a new installation grants no computer control permissions");
+        Check(defaults.FileLocations().Count == 0 && !defaults.FileAllowed(outside), "a new installation has no readable folders");
+        var policy = new ClassroomAgentPolicy { Folders = [folder] };
         Check(policy.FileAllowed(file), "a courseware document inside an allowed root is accessible");
         Check(!policy.FileAllowed(outside), "a sibling sharing a folder prefix cannot escape the configured root");
         Check(!policy.FileAllowed(script), "scripts are not opened as courseware");
         Check(!policy.FileAllowed("lesson.pptx"), "relative file paths cannot select local files");
         Check(!policy.FileAllowed(Path.Combine(folder, "missing.pptx")), "missing courseware never passes validation");
+        Check(!policy.FileAllowed(folder + "\\.\\lesson.pptx"), "ambiguous Win32 path segments are rejected");
+        Check(!policy.FileVisible(file + ":fixture"), "alternate data streams are rejected");
+        Check(!policy.FolderAllowed(@"//?/" + folder.Replace('\\', '/')), "device namespace paths with alternate separators are rejected");
         var launcher = Path.Combine(root, "launcher.exe");
         var runtime = Path.Combine(root, "application.exe");
         File.WriteAllText(launcher, "fixture"); File.WriteAllText(runtime, "fixture");
         var application = new AgentApplication("fixture", "fixture", "application", launcher, runtime);
         Check(application.MatchesPath(ClassroomAgentPolicy.ApplicationPath(runtime)), "a registered runtime belongs to its launcher application");
+        var casedRuntime = Path.Combine(root, "APPLICATION.EXE");
+        Check(application.MatchesPath(casedRuntime) == File.Exists(casedRuntime), "casing differences only match the same executable");
         Check(!application.MatchesPath(ClassroomAgentPolicy.ApplicationPath(outside)), "unrelated executables do not inherit a launcher's permission");
-        var registration = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\ICeClassFixture-" + Guid.NewGuid().ToString("N") + ".exe";
-        try
-        {
-            using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(registration)) key.SetValue("", Environment.ProcessPath!);
-            Check(policy.Available().Any(app => app.MatchesPath(ClassroomAgentPolicy.ApplicationPath(Environment.ProcessPath!))),
-                "standard Windows app registration discovers an unfamiliar installed application");
-        }
-        finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKey(registration, false); }
+        var restricted = Path.Combine(root, "cmd.exe");
+        File.WriteAllText(restricted, "inert fixture");
+        Check(defaults.AuthorizedApplications().Count == 0, "the installed-application catalogue does not grant remote authority");
+        policy.Applications = [launcher, restricted];
+        Check(policy.AuthorizedApplications().Single().MatchesPath(ClassroomAgentPolicy.ApplicationPath(launcher)),
+            "only explicitly chosen ordinary applications can be authorized; system shells are excluded");
         foreach (var value in new[] { "file:///C:/Windows/notepad.exe", "javascript:alert(1)", "http://school.example", "https://127.0.0.1/", "https://user:secret@example.com/", "https://example.com/\n" })
         {
             try { ClassroomAgentService.Website(value); throw new Exception("unsafe website accepted"); }

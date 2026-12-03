@@ -4,7 +4,9 @@
   let initialized = false, config = null, report = null, settingsDirty = false, boundClasses = new Set(), reportGeneration = 0;
   let saving = false;
   const draftLabel = '早读规则', ui = window.ICeClassUI;
-  let reportRequest = null, controlsRequest = null, controlsSignature = '';
+  let reportRequest = null, reportQuery = '', rankingSignature = '', dailySignature = '', reportOverview = '';
+  let controlsRequest = null, renderedControlClass = '', controlsSignature = '', optionsSignature = '', overviewSignature = '';
+  let controlBusy = false, devicesById = new Map();
   const visible = view => !document.hidden && !$(`view-${view}`).classList.contains('hidden');
   const selectedGrades = new Set();
   async function canLeave() {
@@ -21,10 +23,11 @@
   const completed = c => [['carrots', '颗萝卜'], ['poems', '篇诗词'], ['badges', '次徽章'], ['launches', '次发射'], ['energy', '格能量']].filter(([k]) => c[k]).map(([k, label]) => c[k] + label).join('、') || '—';
   const minute = text => { const parts = text.split(':').map(Number); return parts[0] * 60 + parts[1]; };
   function node(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; }
-  function table(headers, rows) {
+  function table(headers, rows, { id, label = '统计明细，可左右滚动' } = {}) {
     const wrap = node('div', undefined, 'table-wrap'), t = document.createElement('table');
+    if (id) wrap.id = id;
     wrap.tabIndex = 0; wrap.setAttribute('role', 'region');
-    wrap.setAttribute('aria-label', '统计明细，可左右滚动');
+    wrap.setAttribute('aria-label', label);
     const head = t.createTHead().insertRow(); headers.forEach(h => { const th = node('th', h); th.scope = 'col'; head.append(th); });
     const body = t.createTBody(); rows.forEach(values => { const row = body.insertRow(); values.forEach(v => row.insertCell().append(v instanceof Node ? v : document.createTextNode(v ?? '—'))); });
     wrap.append(t); return wrap;
@@ -110,29 +113,52 @@
     }
     if (request !== reportGeneration) return;
     $('readingOverview').setAttribute('aria-busy', 'false');
-    const unchanged = report && JSON.stringify(report) === JSON.stringify(data);
+    const sameQuery = reportQuery === key;
+    reportQuery = key;
     report = data;
     const scope = report.grades?.join('、') || '全部年级';
-    $('readingReportStatus').textContent = `${scope} · ${report.start} - ${report.end} · 更新于 ` + new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit'}).format(new Date());
-    if (unchanged) {
-      $('readingRanking').setAttribute('aria-busy', 'false');
-      void window.ICeClassCalendar?.refresh();
-      return;
+    const status = $('readingReportStatus');
+    const checked = `${scope} · ${report.start} - ${report.end} · 更新于 ` + new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit'}).format(new Date());
+    if (status.textContent !== checked) status.textContent = checked;
+    // The rank shows the sync state, which can stay unchanged across sync timestamps.
+    const nextRanking = JSON.stringify([report.start, report.end, report.grades,
+      report.rows.map(({ sync, enabled, ...row }) => [row, sync?.state]),
+      report.daily.map(row => [row.className, row.day, row.effectiveSeconds])]);
+    const nextDaily = JSON.stringify(report.daily);
+    if (nextRanking !== rankingSignature) {
+      rankingSignature = nextRanking;
+      renderOverview(scope);
+      window.ICeClassRanking.render(report, sameQuery);
+    } else $('readingRanking').setAttribute('aria-busy', 'false');
+    if (nextDaily !== dailySignature) {
+      dailySignature = nextDaily;
+      const root = $('readingDaily'), previous = $('readingDailyScroll');
+      const scrollLeft = sameQuery ? previous?.scrollLeft ?? 0 : 0;
+      const details = report.daily.length ? table(['日期', '班级', '使用次数', '运行时长', '有效发声', '完成量'],
+        report.daily.map(r => [r.day, r.className, `${r.sessions} 次`, duration(r.activeSeconds), duration(r.effectiveSeconds), completed(r.completed)]),
+        { id: 'readingDailyScroll' }) : node('div', '所选日期还没有早读记录。', 'empty');
+      ui.preserveFocus(root, () => { root.replaceChildren(details); details.scrollLeft = scrollLeft; },
+        () => root.closest('details').querySelector('summary'));
     }
-    $('rankingTitle').textContent = (report.grades?.length ? scope : '') + '班级排行榜';
+    void window.ICeClassCalendar?.refresh();
+  }
+  function renderOverview(scope) {
+    const title = (report.grades?.length ? scope : '') + '班级排行榜';
+    if ($('rankingTitle').textContent !== title) $('rankingTitle').textContent = title;
     const used = report.rows.filter(r => r.activeSeconds > 0), total = report.rows.reduce((sum, r) => sum + r.effectiveSeconds, 0);
+    const sessions = used.reduce((sum, r) => sum + r.sessions, 0);
+    const signature = JSON.stringify([total, used.length, report.rows.length, sessions]);
+    if (signature === reportOverview) return;
+    reportOverview = signature;
     $('readingOverview').replaceChildren();
     const symbols = ['M5 12h2l3-7 4 14 3-7h2', 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z', 'M6 5v14l12-7z'];
-    [['有效发声总时长', duration(total)], ['使用班级 / 总班级', `${used.length} / ${report.rows.length}`], ['使用次数', used.reduce((sum, r) => sum + r.sessions, 0)]].forEach(([label, value], i) => {
+    [['有效发声总时长', duration(total)], ['使用班级 / 总班级', `${used.length} / ${report.rows.length}`], ['使用次数', sessions]].forEach(([label, value], i) => {
       const item = node('div', undefined, 'metric'), heading = node('div',undefined,'metric-heading'), symbol = node('span',undefined,'metric-symbol');
       const svg = document.createElementNS('http://www.w3.org/2000/svg','svg'), path = document.createElementNS(svg.namespaceURI,'path'); svg.setAttribute('viewBox','0 0 24 24'); svg.setAttribute('aria-hidden','true'); path.setAttribute('d',symbols[i]); svg.append(path); symbol.append(svg);
       heading.append(node('span',label),symbol); const strong = node('strong');
       String(value).split(/(分|秒|\/)/).filter(Boolean).forEach(part => strong.append(node(/^(分|秒|\/)$/.test(part)?'small':'span',part.trim())));
       item.append(heading, strong); $('readingOverview').append(item);
     });
-    window.ICeClassRanking.render(report);
-    $('readingDaily').replaceChildren(report.daily.length ? table(['日期', '班级', '使用次数', '运行时长', '有效发声', '完成量'], report.daily.map(r => [r.day, r.className, `${r.sessions} 次`, duration(r.activeSeconds), duration(r.effectiveSeconds), completed(r.completed)])) : node('div', '所选日期还没有早读记录。', 'empty'));
-    void window.ICeClassCalendar?.refresh();
   }
   async function exportReport() {
     const button = $('readingExport'), params = query(); params.set('format', 'xlsx');
@@ -151,62 +177,93 @@
   }
   async function fetchControls() {
     const data = await api('/api/classroom-controls');
-    const available = window.ICeClass.state.classes.filter(c => Number(c.enabled)===1 && data.devices.some(d => d.class_id===c.id && Number(d.enabled)===1));
-    const signature = JSON.stringify([data, available, $('controlClass').value]);
-    if (signature === controlsSignature) return;
+    const devices = data.devices, online = devices.filter(d => d.online);
+    const onlineClasses = new Set(online.map(d => d.class_id));
+    const enabledClasses = new Set(devices.filter(d => Number(d.enabled) === 1).map(d => d.class_id));
+    const available = window.ICeClass.state.classes.filter(c => Number(c.enabled) === 1 && enabledClasses.has(c.id));
+    boundClasses = new Set(available.map(c => c.id));
+    devicesById = new Map(devices.map(d => [d.id, d]));
+    const select = $('controlClass');
+    const options = available.map(c => [c.id, c.name + (onlineClasses.has(c.id) ? ' · 在线' : ' · 离线')]);
+    const nextOptions = JSON.stringify(options);
+    if (nextOptions !== optionsSignature) {
+      optionsSignature = nextOptions;
+      const previous = select.value;
+      select.replaceChildren(new Option('请选择已绑定班级', ''));
+      if (available.length) select.append(new Option('全部已绑定班级', 'all'));
+      select.append(...options.map(([id, name]) => new Option(name, id)));
+      if ([...select.options].some(option => option.value === previous)) select.value = previous;
+    }
+    const nextOverview = JSON.stringify([available.length, online.length, devices.length]);
+    if (nextOverview !== overviewSignature) {
+      overviewSignature = nextOverview;
+      $('controlOverview').innerHTML = [ui.metric('已绑定班级', available.length, 'grid'),
+        ui.metric('在线设备', `${online.length} / ${devices.length}`, 'monitor')].join('');
+    }
+    updateControlActions();
+    const selected = select.value;
+    const rows = devices.filter(d => !selected || selected === 'all' || d.class_id === selected).map(deviceRow);
+    const signature = JSON.stringify(rows);
+    const sameClass = renderedControlClass === selected;
+    renderedControlClass = selected;
+    if (signature === controlsSignature && sameClass) return;
     controlsSignature = signature;
-    boundClasses = new Set(available.map(c=>c.id));
-    const previous=$('controlClass').value;
-    $('controlClass').replaceChildren(new Option('请选择已绑定班级',''));
-    if (available.length) $('controlClass').append(new Option('全部已绑定班级','all'));
-    available.forEach(c=>$('controlClass').append(new Option(c.name + (data.devices.some(d=>d.class_id===c.id && d.online)?' · 在线':' · 离线'),c.id)));
-    if([...$('controlClass').options].some(o=>o.value===previous)) $('controlClass').value=previous;
-    const selected=$('controlClass').value;
-    const rows = data.devices.filter(d => !selected || selected === 'all' || d.class_id === selected);
-    const onlineCount = data.devices.filter(d => d.online).length;
-    $('controlOverview').innerHTML = [
-      ui.metric('已绑定班级', available.length, 'grid'),
-      ui.metric('在线设备', `${onlineCount} / ${data.devices.length}`, 'monitor'),
-    ].join('');
-    document.querySelectorAll('.control-actions button').forEach(b=>b.disabled=!available.length);
+    renderControlDevices(rows, sameClass);
+  }
+  const volumeText = volume => volume === null ? '—' : volume + '%';
+  function deviceRow(d) {
+    const state = !d.enabled ? '已停用' : !d.capabilities.includes('volume') ? '需安装 ICeClass 班伴 · 教室端 2.0.0' : d.command_error && d.command_id === d.desired_command ? d.command_error
+      : d.desired_volume === null ? '尚未设置' : !d.online ? '待上线应用' : d.command_id !== d.desired_command ? '等待教室确认'
+      : d.actual_volume === null ? '无法读取当前音量' : d.actual_volume !== d.desired_volume ? '当前音量已变化' : '已应用';
+    return { id: d.id, name: `${d.class_name} / ${d.name}`, computer: d.computer_name || '等待电脑上报', code: d.device_code,
+      addresses: (d.local_addresses || []).join('、') || '局域网地址尚未上报', note: d.binding_note, verified: Boolean(d.verified_at),
+      count: d.class_device_count > 1 ? d.class_device_count : 0, online: d.online,
+      actual: volumeText(d.actual_volume), desired: volumeText(d.desired_volume), state: state + ' · ' + (d.receiver_version || '版本未上报') };
+  }
+  function renderControlDevices(rows, sameClass) {
     const badge = (text, cls, glyph) => {
       const element = node('span', undefined, 'status ' + cls);
       element.append(ui.iconNode(glyph), text);
       return element;
     };
-    $('controlDevices').replaceChildren(rows.length ? table(['班级 / 电脑', '绑定核实', '在线状态', '当前音量', '管理员设置', '应用状态', '操作'], rows.map(d => {
-      const supports = d.capabilities.includes('volume');
-      const state = !d.enabled ? '已停用' : !supports ? '需安装 ICeClass 班伴 · 教室端 2.0.0' : d.command_error && d.command_id === d.desired_command ? d.command_error
-        : d.desired_volume === null ? '尚未设置' : !d.online ? '待上线应用' : d.command_id !== d.desired_command ? '等待教室确认'
-        : d.actual_volume === null ? '无法读取当前音量' : d.actual_volume !== d.desired_volume ? '当前音量已变化' : '已应用';
-      const identity=node('div',undefined,'device-detail');identity.append(node('strong',d.class_name+' / '+d.name),node('span',d.computer_name || '等待电脑上报'),node('span',d.device_code,'device-code'),node('span',(d.local_addresses || []).join('、') || '局域网地址尚未上报'));
-      if(d.binding_note)identity.append(node('span',d.binding_note));
-      const verification=node('div',undefined,'device-detail');verification.append(badge(d.verified_at?'已核实':'待核实',d.verified_at?'enabled':'sent',d.verified_at?'check':'clock'));
-      if(d.class_device_count>1)verification.append(node('span',`同班 ${d.class_device_count} 台 · 请核对`));
-      const manage=node('button','核实 / 改绑','btn');manage.type='button';manage.onclick=()=>window.ICeClassAdmin.openDevice(d);
-      return [identity, verification, badge(d.online ? '在线' : '离线',d.online?'enabled':'offline',d.online?'check':'monitor'), d.actual_volume === null ? '—' : d.actual_volume + '%', d.desired_volume === null ? '—' : d.desired_volume + '%', state+' · '+(d.receiver_version || '版本未上报'), manage];
-    })) : node('div', '所选班级还没有绑定教室设备。', 'empty'));
-    const controlsTable = $('controlDevices').querySelector('table');
-    if (controlsTable) {
-      controlsTable.classList.add('control-device-table');
-      const wrap = controlsTable.parentElement;
-      wrap.tabIndex = 0; wrap.setAttribute('role', 'region');
-      wrap.setAttribute('aria-label', '教室设备状态，可左右滚动');
-    }
+    const root = $('controlDevices'), previous = $('controlDeviceScroll');
+    const scrollLeft = sameClass ? previous?.scrollLeft ?? 0 : 0;
+    const content = rows.length ? table(['班级 / 电脑', '绑定核实', '在线状态', '当前音量', '管理员设置', '应用状态', '操作'], rows.map(row => {
+      const identity = node('div', undefined, 'device-detail');
+      identity.append(node('strong', row.name), node('span', row.computer), node('span', row.code, 'device-code'), node('span', row.addresses));
+      if (row.note) identity.append(node('span', row.note));
+      const verification = node('div', undefined, 'device-detail');
+      verification.append(badge(row.verified ? '已核实' : '待核实', row.verified ? 'enabled' : 'sent', row.verified ? 'check' : 'clock'));
+      if (row.count) verification.append(node('span', `同班 ${row.count} 台 · 请核对`));
+      const manage = node('button', '核实 / 改绑', 'btn');
+      manage.type = 'button'; manage.dataset.deviceId = row.id;
+      manage.onclick = () => window.ICeClassAdmin.openDevice(devicesById.get(row.id));
+      return [identity, verification, badge(row.online ? '在线' : '离线', row.online ? 'enabled' : 'offline', row.online ? 'check' : 'monitor'), row.actual, row.desired, row.state, manage];
+    }), { id: 'controlDeviceScroll', label: '教室设备状态，可左右滚动' }) : node('div', '所选班级还没有绑定教室设备。', 'empty');
+    content.querySelector('table')?.classList.add('control-device-table');
+    ui.preserveFocus(root, () => { root.replaceChildren(content); content.scrollLeft = scrollLeft; },
+      () => $('controlDeviceScroll') || $('controlClass'));
+  }
+  function updateControlActions() {
+    document.querySelectorAll('.control-actions button').forEach(button => {
+      const disabled = controlBusy || !boundClasses.size;
+      if (button.disabled !== disabled) button.disabled = disabled;
+    });
   }
   async function control(action, volume) {
+    if (controlBusy) return;
     const selected = $('controlClass').value;
     if (!selected) return window.ICeClass.toast('请先选择操作班级。');
     if (action === 'set_volume' && (!Number.isInteger(volume) || volume < 0 || volume > 100)) return window.ICeClass.toast('音量需要在 0 至 100 之间。');
     const classes = window.ICeClass.state.classes.filter(c => boundClasses.has(c.id) && Number(c.enabled) === 1 && (selected === 'all' || c.id === selected));
     if (!classes.length) return window.ICeClass.toast('该班级没有启用的已绑定设备，请刷新后重试。');
-    const buttons = [...document.querySelectorAll('.control-actions button')]; buttons.forEach(b => b.disabled = true);
+    controlBusy = true; updateControlActions();
     try {
       const results = await Promise.all(classes.map(c => api(`/api/classes/${encodeURIComponent(c.id)}/control`, { method: 'POST', body: JSON.stringify({ action, volume }) })));
       const delivered = results.reduce((sum, r) => sum + r.delivered, 0);
       $('controlMessage').textContent = action === 'set_volume' ? `已为 ${classes.length} 个班级保存 ${volume}% 播放音量，发往 ${delivered} 台在线教室端。请查看下方应用状态。` : `打开早读的指令已发往 ${delivered} 台在线教室端。`;
       await loadControls();
-    } catch (e) { error(e); } finally { buttons.forEach(b => b.disabled = !boundClasses.size); }
+    } catch (e) { error(e); } finally { controlBusy = false; updateControlActions(); }
   }
   function syncClasses() {
     const reading = $('readingClass').value, control = $('controlClass').value;

@@ -49,6 +49,32 @@ def install_banban(app, service):
     return feature
 
 
+def migrate_schema_v2(db, now):
+    # Preserve aggregate counts beyond the existing audio's short lifetime.
+    needs_backfill = db.one("""SELECT 1 FROM sqlite_master
+        WHERE type='table' AND name='classroom_voice_totals'""") is None
+    db.run_schema_script('''
+        CREATE TABLE IF NOT EXISTS banban_meta(
+            id INTEGER PRIMARY KEY CHECK(id=1), tracking_started_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS classroom_voice_totals(
+            class_id TEXT NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+            day TEXT NOT NULL, messages INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+            PRIMARY KEY(class_id,day));
+        CREATE TRIGGER IF NOT EXISTS banban_voice_count
+            AFTER INSERT ON classroom_voice_messages BEGIN
+            INSERT INTO classroom_voice_totals(class_id,day,messages,duration_ms)
+            VALUES(NEW.class_id,date(NEW.created_at/1000,'unixepoch','+8 hours'),1,NEW.audio_duration_ms)
+            ON CONFLICT(class_id,day) DO UPDATE
+            SET messages=messages+1,duration_ms=duration_ms+NEW.audio_duration_ms;
+        END;
+    ''')
+    if needs_backfill:
+        db.run('''INSERT INTO classroom_voice_totals(class_id,day,messages,duration_ms)
+            SELECT class_id,date(created_at/1000,'unixepoch','+8 hours'),COUNT(*),SUM(audio_duration_ms)
+            FROM classroom_voice_messages GROUP BY class_id,date(created_at/1000,'unixepoch','+8 hours')''')
+    db.run('INSERT OR IGNORE INTO banban_meta(id,tracking_started_at) VALUES(1,?)', (now,))
+
+
 class Banban:
     def __init__(self, app, service):
         self.app = app
@@ -59,24 +85,6 @@ class Banban:
         self.busy = set()
         self.connections = AccountConnections(self.db, self.config)
         self.quotas = BanbanQuota(self)
-        # Preserve aggregate counts beyond the existing audio's short lifetime.
-        fresh = not self.db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='classroom_voice_totals'")
-        self.db.db.executescript('''
-            CREATE TABLE IF NOT EXISTS banban_meta(id INTEGER PRIMARY KEY CHECK(id=1), tracking_started_at INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS classroom_voice_totals(
-                class_id TEXT NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
-                day TEXT NOT NULL, messages INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
-                PRIMARY KEY(class_id,day));
-            CREATE TRIGGER IF NOT EXISTS banban_voice_count AFTER INSERT ON classroom_voice_messages BEGIN
-                INSERT INTO classroom_voice_totals VALUES(NEW.class_id,date(NEW.created_at/1000,'unixepoch','+8 hours'),1,NEW.audio_duration_ms)
-                ON CONFLICT(class_id,day) DO UPDATE SET messages=messages+1,duration_ms=duration_ms+NEW.audio_duration_ms;
-            END;
-        ''')
-        self.db.run('INSERT OR IGNORE INTO banban_meta VALUES(1,?)', (self.s.now_ms(),))
-        if fresh:
-            self.db.run('''INSERT INTO classroom_voice_totals
-                SELECT class_id,date(created_at/1000,'unixepoch','+8 hours'),COUNT(*),SUM(audio_duration_ms)
-                FROM classroom_voice_messages GROUP BY class_id,date(created_at/1000,'unixepoch','+8 hours')''')
 
     @staticmethod
     def runtime_key(user):
@@ -327,8 +335,9 @@ class Banban:
             answer = await self.complete(cfg, messages)
             return self.s.json_response({'mode': 'deepseek', 'answer': answer, 'snapshot': snapshot, 'quota': quota})
         except (asyncio.TimeoutError, ClientError):
-            return self.s.json_response({'error': '连接较慢，本次未收到回答。您的问题还在，可以稍后重试。'}, 504)
+            return self.s.json_response({'error': '连接较慢，本次未收到回答。您的问题还在，可以稍后重试。',
+                                         'quota': self.quotas.refund_request(request, user)}, 504)
         except ValueError as error:
-            return self.s.json_response({'error': str(error)}, 502)
+            return self.s.json_response({'error': str(error), 'quota': self.quotas.refund_request(request, user)}, 502)
         finally:
             self.busy.discard(self.runtime_key(user))

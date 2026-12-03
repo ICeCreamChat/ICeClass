@@ -466,12 +466,16 @@ def bulk_template_details(before, after, sections):
     return details
 
 
+def migrate_schema_v2(db):
+    db.run_schema_script(SCHEMA)
+    db.run('INSERT OR IGNORE INTO island_visibility(id,revision,value) VALUES(1,0,?)',
+           (json.dumps(SCHOOL_VISIBILITY),))
+
+
 class IslandFeature:
     def __init__(self, service, app):
         self.s = service
         self.db = app[service.STORE_KEY]
-        self.db.db.executescript(SCHEMA)
-        self.db.run('INSERT OR IGNORE INTO island_visibility VALUES(1,0,?)', (json.dumps(SCHOOL_VISIBILITY),))
 
     def school_visibility(self):
         row = self.db.one('SELECT revision,value FROM island_visibility WHERE id=1')

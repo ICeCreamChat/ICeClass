@@ -17,17 +17,21 @@ import re
 import secrets
 import signal
 import sqlite3
+import stat
 import sys
 import time
 import uuid
 import wave
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import contextmanager, suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from aiohttp import WSMsgType, web
-from reading import install_reading
+from aiohttp import ETag, WSMsgType, web
+from aiohttp.web_response import ContentCoding
+from reading import SHANGHAI, install_reading
 from permissions import (GRADES, STAFF_ROLES, SCHOOL_ROLES, MANAGER_ROLES, scope_sql,
                          class_ids, can_manage_user, managed_roles, capabilities, class_grade, can_manage_grade)
 from management import install_management, check_school_code, record_computer_info, device_summary
@@ -41,7 +45,7 @@ from client_downloads import install_client_downloads
 from island import install_island
 from feedback import install_feedback
 from client_diagnostics import install_client_diagnostics, cleanup_client_diagnostics
-from ideas import install_ideas
+from ideas import IDEAS_KEY, install_ideas
 from homework import install_homework
 from card_quiz import install as install_card_quiz
 from student_accounts import install as install_student_accounts
@@ -49,6 +53,8 @@ from acknowledgements import install_acknowledgements
 from teacher_capabilities import teacher_action, teacher_read, teacher_manual
 from self_study import install_self_study
 from schools import DEFAULT_SCHOOL, PLATFORM_KEY, PLATFORM_PATHS, PLATFORM_SESSION_PATHS, SchoolPlatform, class_name_key, seed_default_classes, token_school
+from login_security import DUMMY_PASSWORD_HASH, LOGIN_FAILURE_LIMIT, LoginThrottle, PasswordWorkersBusy
+from version import SERVER_VERSION
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,6 +62,7 @@ WEB_ROOT = ROOT / "web_controller"
 RECEIVER_RELEASE_ROOT = ROOT / "receiver_release"
 RECEIVER_EXECUTABLE_NAME = "ICeClass.exe"
 SCHEMA_PATH = ROOT / "cloud" / "migrations" / "0001_initial.sql"
+CORE_SCHEMA_VERSION = 2
 DATABASE_PATH = Path(os.environ.get("ICECLASS_DATABASE_PATH", ROOT / "data" / "iceclass.db"))
 BOOTSTRAP_TOKEN = os.environ.get("ICECLASS_BOOTSTRAP_TOKEN", "").strip()
 SESSION_DAYS = max(1, min(30, int(os.environ.get("ICECLASS_SESSION_DAYS", "14"))))
@@ -69,9 +76,6 @@ AUDIO_TTL_MS = 30 * 60_000
 CLASSROOM_VOICE_TTL_MS = 30 * 60_000
 CLASSROOM_VOICE_RATE_WINDOW_MS = 60_000
 CLASSROOM_VOICE_RATE_LIMIT = 3
-LOGIN_FAILURE_LIMIT = 10
-LOGIN_FAILURE_WINDOW_MS = 300_000
-LOGIN_BLOCK_MS = 300_000
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 SECURITY_HEADERS = {
@@ -121,7 +125,7 @@ def verify_password(password: str, encoded: str) -> bool:
             return False
         expected = b64url_decode(expected_text)
         actual = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), b64url_decode(salt_text), iterations, dklen=len(expected)
+            "sha256", password.encode("utf-8"), b64url_decode(salt_text), iterations, dklen=32
         )
         return hmac.compare_digest(actual, expected)
     except (ValueError, TypeError):
@@ -213,37 +217,175 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA busy_timeout=5000")
-        if not self._has_schema():
-            self.db.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
-        self._ensure_staff_roles()
-        self._ensure_feature_schema()
+        try:
+            self._migrate_core_schema()
+        except BaseException:
+            self.db.close()
+            raise
 
-    def _ensure_staff_roles(self) -> None:
-        definition = self.db.execute("SELECT sql FROM sqlite_master WHERE name='users'").fetchone()[0]
-        if "'grade_leader'" in definition and "'subject_teacher'" in definition:
-            return
-        # Rebuild the parent table with foreign keys suspended, preserving child rows.
-        schema = SCHEMA_PATH.read_text(encoding="utf-8")
-        replacement = re.search(r"CREATE TABLE users \([\s\S]*?\n\);", schema).group(0)
-        replacement = replacement.replace("'grade_leader'", "'grade_leader', 'subject_teacher'")
-        extras = self.db.execute("SELECT sql FROM sqlite_master WHERE tbl_name='users' AND type IN ('index','trigger') AND sql IS NOT NULL").fetchall()
-        columns = [row[1] for row in self.db.execute('PRAGMA table_info(users)')]
-        self.db.execute("PRAGMA foreign_keys=OFF")
+    def _migrate_core_schema(self) -> None:
+        migrations = {1: self._upgrade_legacy_schema, 2: self._upgrade_module_schema}
+        # SQLite must suspend foreign keys before opening a transaction that can rebuild a parent table.
+        self.db.execute('PRAGMA foreign_keys=OFF')
         try:
             with self.transaction():
-                self.db.execute(replacement.replace("CREATE TABLE users", "CREATE TABLE users_role_upgrade", 1))
-                if 'deleted_at' in columns:
-                    self.db.execute('ALTER TABLE users_role_upgrade ADD COLUMN deleted_at INTEGER')
-                names = ','.join(columns)
-                self.db.execute(f"INSERT INTO users_role_upgrade ({names}) SELECT {names} FROM users")
-                self.db.execute("DROP TABLE users")
-                self.db.execute("ALTER TABLE users_role_upgrade RENAME TO users")
-                for item in extras:
-                    self.db.execute(item[0])
-                if self.db.execute("PRAGMA foreign_key_check").fetchone():
-                    raise sqlite3.IntegrityError("账号升级后外键检查失败。")
+                version = self.db.execute('PRAGMA user_version').fetchone()[0]
+                if version < 0 or version > CORE_SCHEMA_VERSION:
+                    raise RuntimeError(f'此学校数据库的结构版本为 {version}，请使用相应版本的学校服务。')
+                if version == CORE_SCHEMA_VERSION:
+                    return
+                for target in range(version + 1, CORE_SCHEMA_VERSION + 1):
+                    migrations[target]()
+                if self.db.execute('PRAGMA foreign_key_check').fetchone():
+                    raise sqlite3.IntegrityError('学校数据库升级后外键检查失败。')
+                if self.db.execute('PRAGMA integrity_check(1)').fetchone()[0] != 'ok':
+                    raise sqlite3.IntegrityError('学校数据库升级后完整性检查失败。')
+                self.db.execute(f'PRAGMA user_version={CORE_SCHEMA_VERSION}')
         finally:
-            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.execute('PRAGMA foreign_keys=ON')
+
+    def run_schema_script(self, sql: str) -> None:
+        # sqlite3.executescript commits the migration transaction before it runs the script.
+        if not self.db.in_transaction:
+            raise RuntimeError('学校数据库结构脚本必须在迁移事务内执行。')
+        parts = sql.split(';')
+        statement = ''
+        for part in parts[:-1]:
+            statement += part + ';'
+            if sqlite3.complete_statement(statement):
+                self.run(statement)
+                statement = ''
+        if (statement + parts[-1]).strip():
+            raise RuntimeError('学校数据库结构脚本包含未结束的语句。')
+
+    def _upgrade_legacy_schema(self) -> None:
+        if not self._has_schema():
+            self.run_schema_script(SCHEMA_PATH.read_text(encoding='utf-8'))
+        self._ensure_staff_roles()
+        self._ensure_feature_schema()
+        self.db.execute('''CREATE TABLE IF NOT EXISTS login_scope_failures (
+            key TEXT PRIMARY KEY, failures INTEGER NOT NULL,
+            window_started_at INTEGER NOT NULL, blocked_until INTEGER)''')
+        aliases = {row['name'] for row in self.all('PRAGMA table_xinfo(student_card_login_aliases)')}
+        if aliases:
+            if aliases != {'username', 'account_id'} or self.one("""SELECT 1 FROM main.sqlite_master
+                WHERE name<>'student_card_login_aliases' COLLATE NOCASE
+                AND instr(lower(sql), 'student_card_login_aliases') > 0"""):
+                raise RuntimeError('已退役的学生登录别名表存在扩展字段或依赖，请核对其迁移方式。')
+            self.run('DROP TABLE student_card_login_aliases')
+
+    def _upgrade_module_schema(self) -> None:
+        import acknowledgements
+        import banban
+        import banban_connections
+        import banban_history
+        import banban_operations
+        import banban_quota
+        import card_quiz
+        import card_quiz_recognition
+        import client_diagnostics
+        import homework
+        import ideas
+        import island
+        import management
+        import offline_reading
+        import reading
+        import schools
+        import self_study
+        import student_accounts
+        import student_lesson_analysis
+        import student_report_demo
+
+        self._ensure_quiet_override()
+        migrated_at = now_ms()
+        if self.school_code == DEFAULT_SCHOOL:
+            self.run_schema_script(schools.SCHEMA)
+        reading.migrate_schema_v2(self)
+        offline_reading.migrate_schema_v2(self)
+        management.migrate_schema_v2(self)
+        island.migrate_schema_v2(self)
+        banban.migrate_schema_v2(self, migrated_at)
+        self.run_schema_script(banban_connections.SCHEMA)
+        banban_quota.migrate_schema_v2(self, migrated_at)
+        banban_history.migrate_schema_v2(self, migrated_at)
+        self.run_schema_script(banban_operations.SCHEMA)
+        self_study.migrate_schema_v2(self)
+        self.run_schema_script(client_diagnostics.SCHEMA)
+        ideas.migrate_schema_v2(self)
+        self.run_schema_script(homework.SCHEMA)
+        card_quiz.migrate_schema_v2(self)
+        self.run_schema_script(card_quiz_recognition.SCHEMA)
+        student_accounts.migrate_schema_v2(self)
+        self.run_schema_script(student_report_demo.SCHEMA)
+        self.run_schema_script(student_lesson_analysis.SCHEMA)
+        self.run_schema_script(acknowledgements.SCHEMA)
+
+    def _table_definition(self, table: str) -> str:
+        return self.db.execute("""SELECT sql FROM main.sqlite_master
+            WHERE type='table' AND name=? COLLATE NOCASE""", (table,)).fetchone()[0]
+
+    @staticmethod
+    def _schema_code(definition: str) -> str:
+        # Mask quoted text and comments while keeping the offsets into the table definition.
+        quoted = r"""--[^\r\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^]]*\]"""
+        return re.sub(quoted, lambda match: ' ' * len(match[0]), definition)
+
+    def _rebuild_table(self, table: str, definition: str) -> None:
+        replacement = f'{table}_schema_upgrade'
+        extras = self.db.execute('''SELECT sql FROM main.sqlite_master
+            WHERE tbl_name=? COLLATE NOCASE AND type IN ('index','trigger') AND sql IS NOT NULL
+            ORDER BY rowid''', (table,)).fetchall()
+        columns = self.all(f'PRAGMA main.table_xinfo({table})')
+        names = ['"' + col['name'].replace('"', '""') + '"' for col in columns if not col['hidden']]
+        code = self._schema_code(definition)
+        if not re.search(r'\bWITHOUT\s+ROWID\b', code.rpartition(')')[2], re.IGNORECASE):
+            used = {col['name'].lower() for col in columns}
+            rowid = next((name for name in ('rowid', '_rowid_', 'oid') if name not in used), None)
+            if rowid:
+                names.insert(0, rowid)
+        selected = ','.join(names)
+        self.run(f'CREATE TABLE {replacement} {definition[code.index("("):]}')
+        self.run(f'INSERT INTO {replacement} ({selected}) SELECT {selected} FROM {table}')
+        self.run(f'DROP TABLE {table}')
+        legacy_alter = self.db.execute('PRAGMA legacy_alter_table').fetchone()[0]
+        self.run('PRAGMA legacy_alter_table=ON')
+        try:
+            # Views and foreign keys keep the original table name while it is temporarily absent.
+            self.run(f'ALTER TABLE {replacement} RENAME TO {table}')
+        finally:
+            self.run(f'PRAGMA legacy_alter_table={legacy_alter}')
+        for (sql,) in extras:
+            self.run(sql)
+
+    def _ensure_staff_roles(self) -> None:
+        definition = self._table_definition('users')
+        code = self._schema_code(definition)
+        pattern = r'\bCHECK\s*\(\s*(?:role|"role"|\[role\]|\x60role\x60)\s+IN\s*\(([^()]+)\)\s*\)'
+        roles = next((match for match in re.finditer(pattern, definition, re.IGNORECASE)
+                      if code[match.start()] != ' '), None)
+        if not roles:
+            raise RuntimeError('旧账号表的角色约束无法识别。')
+        allowed = {role.strip() for role in roles[1].split(',')}
+        missing = [f"'{role}'" for role in ('director', 'principal', 'grade_leader', 'subject_teacher')
+                   if f"'{role}'" not in allowed]
+        if missing:
+            end = roles.end(1)
+            self._rebuild_table('users', definition[:end] + ', ' + ', '.join(missing) + definition[end:])
+
+    def _ensure_quiet_override(self) -> None:
+        if 'quiet_override' not in {row['name'] for row in self.all('PRAGMA table_info(shouts)')}:
+            self.run('ALTER TABLE shouts ADD COLUMN quiet_override INTEGER NOT NULL DEFAULT 0 CHECK (quiet_override IN (0,1))')
+            return
+        definition = self._table_definition('shouts')
+        code = self._schema_code(definition)
+        # The core migration and the original shared schema extension use this inline form.
+        if re.search(r',\s*quiet_override\s+INTEGER\s+NOT\s+NULL\s+DEFAULT\s+0\s+CHECK\s*'
+                     r'\(\s*quiet_override\s+IN\s*\(\s*0\s*,\s*1\s*\)\s*\)', code, re.IGNORECASE):
+            return
+        if self.one('SELECT 1 FROM shouts WHERE quiet_override IS NULL OR quiet_override NOT IN (0,1) LIMIT 1'):
+            raise sqlite3.IntegrityError('通知历史包含不符合约束的 quiet_override，请核对原值后再升级。')
+        end = code.rindex(')')
+        self._rebuild_table('shouts', f'{definition[:end]}, CHECK (quiet_override IS NOT NULL AND quiet_override IN (0,1)){definition[end:]}')
 
     def _ensure_feature_schema(self) -> None:
         if 'grade' not in {row['name'] for row in self.all('PRAGMA table_info(classes)')}:
@@ -265,7 +407,7 @@ class Store:
             "audio_path": "TEXT",
             "audio_size": "INTEGER",
             "audio_duration_ms": "INTEGER",
-            "quiet_override": "INTEGER NOT NULL DEFAULT 0",
+            "quiet_override": "INTEGER NOT NULL DEFAULT 0 CHECK (quiet_override IN (0,1))",
             "acknowledged_at": "INTEGER",
         }
         for name, definition in additions.items():
@@ -322,11 +464,14 @@ class Store:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
-        except Exception:
-            self.db.execute("ROLLBACK")
-            raise
-        else:
             self.db.execute("COMMIT")
+        except BaseException:
+            if self.db.in_transaction:
+                try:
+                    self.db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    logging.getLogger("iceclass").exception("Could not roll back database transaction")
+            raise
 
     def close(self) -> None:
         self.db.close()
@@ -444,26 +589,27 @@ class Rooms:
                    status_detail='教室已点击“已知晓”' WHERE id=? AND class_id=?""",
                 (timestamp, timestamp, timestamp, message_id, class_id),
             )
-            delete_audio_file(self.store, self.audio_root, message_id)
+            clear_shout_audio(self.store, self.audio_root, message_id, class_id)
         elif status == "displayed":
             self.store.run(
                 """UPDATE shouts SET status='displayed', displayed_at=COALESCE(displayed_at, ?), received_at=COALESCE(received_at, ?),
                    status_detail=CASE WHEN acknowledged_at IS NULL THEN ? ELSE status_detail END WHERE id=? AND class_id=?""",
                 (timestamp, timestamp, detail, message_id, class_id),
             )
-            delete_audio_file(self.store, self.audio_root, message_id)
+            clear_shout_audio(self.store, self.audio_root, message_id, class_id)
         else:
             self.store.run(
                 "UPDATE shouts SET status='failed', status_detail=? WHERE id=? AND class_id=? AND status!='displayed'",
                 (detail or "教室端处理失败", message_id, class_id),
             )
-            delete_audio_file(self.store, self.audio_root, message_id)
+            clear_shout_audio(self.store, self.audio_root, message_id, class_id)
 
 
 STORE_KEY = web.AppKey("store", Store)
 ROOMS_KEY = web.AppKey("rooms", Rooms)
 LOGGER_KEY = web.AppKey("logger", logging.Logger)
 CLEANUP_TASK_KEY = web.AppKey("cleanup_task", asyncio.Task)
+UPGRADE_PROBE_KEY = web.AppKey("upgrade_probe", bool)
 RECEIVER_RELEASE_ROOT_KEY = web.AppKey("receiver_release_root", Path)
 AUDIO_ROOT_KEY = web.AppKey("audio_root", Path)
 
@@ -723,30 +869,76 @@ def can_access_class(db: Store, user: dict[str, Any], class_id: str, include_dis
     return bool(row)
 
 
-def delete_audio_file(db: Store, audio_root: Path, message_id: str) -> None:
-    row = db.one("SELECT audio_path FROM shouts WHERE id=?", (message_id,))
-    relative = row.get("audio_path") if row else None
-    if not isinstance(relative, str) or not relative:
-        return
-    target = (audio_root / relative).resolve()
-    if audio_root.resolve() not in target.parents:
-        return
-    with suppress(FileNotFoundError, OSError):
-        target.unlink()
-    db.run("UPDATE shouts SET audio_path=NULL WHERE id=?", (message_id,))
+AUDIO_FILENAME = re.compile(r"(?:classroom/)?(?:preview-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.wav")
 
 
-def delete_classroom_voice_file(db: Store, audio_root: Path, message_id: str) -> None:
-    row = db.one("SELECT audio_path FROM classroom_voice_messages WHERE id=?", (message_id,))
-    relative = row.get("audio_path") if row else None
-    if not isinstance(relative, str) or not relative:
+def plain_media_path(path: Path, *, directory: bool = False) -> bool:
+    info = path.lstat()
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    return expected_type(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def unlink_audio_files(db: Store, root: Path, paths: Iterable[str | None]) -> None:
+    candidates = {path for path in paths if isinstance(path, str) and AUDIO_FILENAME.fullmatch(path)}
+    if not candidates or db.db.in_transaction:
         return
-    target = (audio_root / relative).resolve()
-    if audio_root.resolve() not in target.parents:
+    logger = logging.getLogger("iceclass")
+    try:
+        if not plain_media_path(root, directory=True):
+            return
+        rows = db.all("""SELECT audio_path FROM shouts WHERE audio_path IS NOT NULL
+                         UNION ALL SELECT audio_path FROM classroom_voice_messages WHERE audio_path IS NOT NULL""")
+        referenced = {os.path.normcase(os.path.abspath(root / row["audio_path"])) for row in rows
+                      if isinstance(row["audio_path"], str)}
+    except FileNotFoundError:
         return
-    with suppress(FileNotFoundError, OSError):
-        target.unlink()
-    db.run("UPDATE classroom_voice_messages SET audio_path=NULL WHERE id=?", (message_id,))
+    except (OSError, sqlite3.Error):
+        logger.exception("Could not check audio files for cleanup")
+        return
+    for relative in candidates:
+        target = root / relative
+        if os.path.normcase(os.path.abspath(target)) in referenced:
+            continue
+        try:
+            if target.parent != root and not plain_media_path(target.parent, directory=True):
+                continue
+            if plain_media_path(target):
+                target.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning("Could not remove audio file: %s", target.name)
+
+
+def clear_shout_audio(db: Store, audio_root: Path, message_id: str, class_id: str) -> None:
+    row = db.one("SELECT audio_path FROM shouts WHERE id=? AND class_id=? AND audio_path IS NOT NULL",
+                 (message_id, class_id))
+    if row is None:
+        return
+    relative = row["audio_path"]
+    if db.run("UPDATE shouts SET audio_path=NULL WHERE id=? AND class_id=? AND audio_path=?",
+              (message_id, class_id, relative)).rowcount:
+        unlink_audio_files(db, audio_root, (relative,))
+
+
+def write_audio_file(db: Store, root: Path, relative: str, contents: bytes) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    if not plain_media_path(root, directory=True):
+        raise OSError("Invalid audio storage directory")
+    target = root / relative
+    if target.parent != root:
+        target.parent.mkdir(exist_ok=True)
+        if not plain_media_path(target.parent, directory=True):
+            raise OSError("Invalid classroom audio storage directory")
+    created = False
+    try:
+        with target.open("xb") as output:
+            created = True
+            output.write(contents)
+    except OSError:
+        if created:
+            unlink_audio_files(db, root, (relative,))
+        raise
 
 
 def validate_wav(data: bytes) -> tuple[int, int] | None:
@@ -795,7 +987,8 @@ async def read_multipart_shout(request: web.Request) -> tuple[dict[str, str], by
 
 async def bootstrap_status(request: web.Request) -> web.Response:
     row = store(request).one("SELECT COUNT(*) count FROM users")
-    return json_response({"required": int(row["count"] if row else 0) == 0, "platform": "ICeClass"})
+    return json_response({"required": int(row["count"] if row else 0) == 0,
+                          "platform": "ICeClass", "version": SERVER_VERSION})
 
 
 async def bootstrap(request: web.Request) -> web.Response:
@@ -812,12 +1005,15 @@ async def bootstrap(request: web.Request) -> web.Response:
     error = validate_password(password)
     if error:
         return json_response({"error": error}, 400)
+    encoded = await asyncio.to_thread(hash_password, password)
     timestamp = now_ms()
     try:
         with db.transaction():
+            if db.one("SELECT 1 FROM users LIMIT 1"):
+                return json_response({"error": "系统已由另一个请求完成初始化。"}, 409)
             db.run(
                 "INSERT INTO users(id, username, display_name, role, password_hash, enabled, created_at, updated_at) VALUES (?, 'ICe', 'ICe', 'superadmin', ?, 1, ?, ?)",
-                (str(uuid.uuid4()), hash_password(password), timestamp, timestamp),
+                (str(uuid.uuid4()), encoded, timestamp, timestamp),
             )
             seed_default_classes(db, timestamp)
     except sqlite3.IntegrityError:
@@ -825,12 +1021,13 @@ async def bootstrap(request: web.Request) -> web.Response:
     return json_response({"ok": True})
 
 
-def login_blocked_response(blocked_until: int, timestamp: int) -> web.Response:
+def login_blocked_response(blocked_until: int, timestamp: int, failures: int = 0) -> web.Response:
     retry_seconds = max(1, (blocked_until - timestamp + 999) // 1000)
     minutes, seconds = divmod(retry_seconds, 60)
     wait = f"{minutes} 分 {seconds} 秒" if minutes and seconds else f"{minutes} 分钟" if minutes else f"{seconds} 秒"
+    reason = f"已连续输错 {LOGIN_FAILURE_LIMIT} 次" if failures >= LOGIN_FAILURE_LIMIT else "登录尝试过多"
     return json_response({
-        "error": f"已连续输错 {LOGIN_FAILURE_LIMIT} 次，登录暂时受限，请在 {wait} 后重试。",
+        "error": f"{reason}，请在 {wait} 后重试。",
         "retryAfterSeconds": retry_seconds,
     }, 429, {"Retry-After": str(retry_seconds)})
 
@@ -839,43 +1036,44 @@ async def login(request: web.Request) -> web.Response:
     body = await read_json(request) or {}
     username = str(body.get("username", "")).strip()[:64]
     password = str(body.get("password", ""))
-    source = request.headers.get("X-Real-IP") or request.remote or "unknown"
-    failure_key = sha256(f"{source.lower()}\n{username.lower()}")
     timestamp = now_ms()
     db = store(request)
     platform = request.app[PLATFORM_KEY]
-    failure = db.one("SELECT failures, window_started_at, blocked_until FROM login_failures WHERE key=?", (failure_key,))
-    if (failure and failure["failures"] >= LOGIN_FAILURE_LIMIT
-            and failure["blocked_until"] and int(failure["blocked_until"]) > timestamp):
-        return login_blocked_response(int(failure["blocked_until"]), timestamp)
-    account = db.one("SELECT * FROM users WHERE username=? COLLATE NOCASE", (username,))
-    valid = bool(account and account["enabled"] == 1 and account['deleted_at'] is None
-                 and (account['role'] != 'superadmin' or db.school_code == DEFAULT_SCHOOL)
-                 and verify_password(password, account["password_hash"]))
-    if not valid:
-        window_start = failure["window_started_at"] if failure and timestamp - failure["window_started_at"] < LOGIN_FAILURE_WINDOW_MS else timestamp
-        failures = failure["failures"] + 1 if failure and window_start == failure["window_started_at"] else 1
-        blocked_until = timestamp + LOGIN_BLOCK_MS if failures >= LOGIN_FAILURE_LIMIT else None
-        db.run(
-            """INSERT INTO login_failures(key, failures, window_started_at, blocked_until) VALUES (?, ?, ?, ?)
-               ON CONFLICT(key) DO UPDATE SET failures=excluded.failures, window_started_at=excluded.window_started_at,
-               blocked_until=excluded.blocked_until""",
-            (failure_key, failures, window_start, blocked_until),
-        )
+    throttle = LoginThrottle(db, request, username, sha256)
+    if blocked_until := throttle.blocked_until(timestamp):
+        return login_blocked_response(blocked_until, timestamp)
+    account_query = """SELECT * FROM users WHERE username=? COLLATE NOCASE AND enabled=1
+        AND deleted_at IS NULL AND (role!='superadmin' OR ?=?)"""
+    account_args = (username, db.school_code, DEFAULT_SCHOOL)
+    account = db.one(account_query, account_args)
+    try:
+        verified = await platform.password_workers.run(
+            verify_password, password[:128], account["password_hash"] if account else DUMMY_PASSWORD_HASH)
+    except PasswordWorkersBusy:
+        return json_response({"error": "当前登录请求较多，请稍后重试。"}, 429, {"Retry-After": "1"})
+    timestamp = now_ms()
+    if not account or not verified or len(password) > 128:
+        failures, blocked_until = throttle.reject(timestamp)
         if blocked_until:
-            return login_blocked_response(blocked_until, timestamp)
+            return login_blocked_response(blocked_until, timestamp, failures)
         return json_response({
             "error": f"用户名或密码错误，已连续输错 {failures} 次，还可尝试 {LOGIN_FAILURE_LIMIT - failures} 次。",
         }, 401)
-    db.run("DELETE FROM login_failures WHERE key=?", (failure_key,))
-    token = db.issue_token()
-    csrf = random_token(24)
-    expires_at = timestamp + SESSION_DAYS * 86_400_000
-    active_school = platform.login_school(body) if account['role'] == 'superadmin' else db.school_code
-    db.run(
-        "INSERT INTO sessions(token_hash,user_id,csrf_token,expires_at,created_at,active_school) VALUES (?,?,?,?,?,?)",
-        (sha256(token), account["id"], csrf, expires_at, timestamp, active_school),
-    )
+    with db.transaction():
+        if blocked_until := throttle.blocked_until(timestamp):
+            return login_blocked_response(blocked_until, timestamp)
+        current = db.one(account_query, account_args)
+        if not current or current['id'] != account['id'] or current['password_hash'] != account['password_hash']:
+            return json_response({"error": "账号已变化，请重新登录。"}, 401)
+        account = current
+        token, csrf = db.issue_token(), random_token(24)
+        expires_at = timestamp + SESSION_DAYS * 86_400_000
+        active_school = platform.login_school(body) if account['role'] == 'superadmin' else db.school_code
+        throttle.clear()
+        db.run(
+            "INSERT INTO sessions(token_hash,user_id,csrf_token,expires_at,created_at,active_school) VALUES (?,?,?,?,?,?)",
+            (sha256(token), account["id"], csrf, expires_at, timestamp, active_school),
+        )
     response = json_response({"user": {
         "id": account["id"], "username": account["username"], "displayName": account["display_name"],
         "role": account["role"], "csrfToken": csrf,
@@ -921,11 +1119,20 @@ async def change_password(request: web.Request) -> web.Response:
         return json_response({"error": error}, 400)
     db = store(request)
     account = db.one("SELECT password_hash FROM users WHERE id=? AND enabled=1", (user["id"],))
-    if not account or not verify_password(str(body.get("currentPassword", "")), account["password_hash"]):
+    password = str(body.get("currentPassword", ""))
+    if not account or len(password) > 128 or not await asyncio.to_thread(verify_password, password, account["password_hash"]):
         return json_response({"error": "当前密码不正确。"}, 403)
+    encoded = await asyncio.to_thread(hash_password, body["newPassword"])
+    user = require_user(request)
+    if isinstance(user, web.Response):
+        return user
     timestamp = now_ms()
     with db.transaction():
-        db.run("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", (hash_password(body["newPassword"]), timestamp, user["id"]))
+        changed = db.run("""UPDATE users SET password_hash=?,updated_at=?
+                         WHERE id=? AND enabled=1 AND deleted_at IS NULL AND password_hash=?""",
+                         (encoded, timestamp, user["id"], account["password_hash"])).rowcount
+        if not changed:
+            return json_response({"error": "账号已变化，请重新登录。"}, 409)
         db.run("DELETE FROM sessions WHERE user_id=?", (user["id"],))
         audit(db, user["id"], "user.password_change", "user", user["id"], None)
     response = json_response({"ok": True})
@@ -1253,6 +1460,10 @@ async def create_teacher(request: web.Request) -> web.Response:
     error = validate_password(body.get("password"))
     if error:
         return json_response({"error": error}, 400)
+    encoded = await asyncio.to_thread(hash_password, body["password"])
+    user = require_manager(request)
+    if isinstance(user, web.Response):
+        return user
     teacher_id = str(uuid.uuid4())
     timestamp = now_ms()
     db = store(request)
@@ -1264,7 +1475,7 @@ async def create_teacher(request: web.Request) -> web.Response:
         with db.transaction():
             db.run(
                 "INSERT INTO users(id, username, display_name, role, password_hash, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                (teacher_id, username, display_name, role, hash_password(body["password"]), timestamp, timestamp),
+                (teacher_id, username, display_name, role, encoded, timestamp, timestamp),
             )
             save_staff_assignment(db, teacher_id, heads, teaching, grade)
             audit(db, user["id"], "teacher.create", "user", teacher_id, username)
@@ -1325,10 +1536,17 @@ async def reset_teacher_password(request: web.Request) -> web.Response:
     target = db.one('SELECT id,role FROM users WHERE id=? AND deleted_at IS NULL', (teacher_id,))
     if not target or not can_manage_user(db, user, target):
         return json_response({'error': '没有此账号的管理权限。'}, 403)
+    encoded = await asyncio.to_thread(hash_password, body["password"])
+    user = require_manager(request)
+    if isinstance(user, web.Response):
+        return user
     with db.transaction():
+        target = db.one('SELECT id,role FROM users WHERE id=? AND deleted_at IS NULL', (teacher_id,))
+        if not target or not can_manage_user(db, user, target):
+            return json_response({'error': '没有此账号的管理权限。'}, 403)
         cursor = db.run(
             "UPDATE users SET password_hash=?, updated_at=? WHERE id=? AND role!='superadmin' AND deleted_at IS NULL",
-            (hash_password(body["password"]), now_ms(), teacher_id),
+            (encoded, now_ms(), teacher_id),
         )
         if cursor.rowcount != 1:
             return json_response({"error": "账号不存在。"}, 404)
@@ -1461,27 +1679,30 @@ async def send_shout(request: web.Request) -> web.Response:
     audio_path: str | None = None
     audio_size: int | None = None
     audio_duration_ms: int | None = None
+    audio_root = request.app[AUDIO_ROOT_KEY]
     if is_audio:
         audio_duration_ms, audio_size = validate_wav(audio_bytes) or (None, None)
         audio_path = f"{message_id}.wav"
-        audio_root = request.app[AUDIO_ROOT_KEY]
-        audio_root.mkdir(parents=True, exist_ok=True)
         try:
-            (audio_root / audio_path).write_bytes(audio_bytes)
+            write_audio_file(db, audio_root, audio_path, audio_bytes)
         except OSError:
             return json_response({"error": "语音暂存失败，请稍后重试。"}, 503)
-    db.run(
-        """INSERT INTO shouts(id, class_id, sender_id, sender_name, text, alert_level, tts_volume, tts_speed,
-           display_duration_sec, status, status_detail, created_at, expires_at, content_type, audio_path, audio_size,
-           audio_duration_ms, quiet_override) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (message_id, class_id, user["id"], user["displayName"], text, alert_level, volume, speed, duration, status,
-         "已发送到教室实时通道" if online else "教室电脑当前离线", timestamp, expires_at, content_type, audio_path,
-         audio_size, audio_duration_ms, quiet_override),
-    )
+    try:
+        db.run(
+            """INSERT INTO shouts(id, class_id, sender_id, sender_name, text, alert_level, tts_volume, tts_speed,
+               display_duration_sec, status, status_detail, created_at, expires_at, content_type, audio_path, audio_size,
+               audio_duration_ms, quiet_override) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (message_id, class_id, user["id"], user["displayName"], text, alert_level, volume, speed, duration, status,
+             "已发送到教室实时通道" if online else "教室电脑当前离线", timestamp, expires_at, content_type, audio_path,
+             audio_size, audio_duration_ms, quiet_override),
+        )
+    except sqlite3.Error:
+        unlink_audio_files(db, audio_root, (audio_path,))
+        raise
     if not online:
         if is_audio:
             # Offline voice messages are never replayed; remove the temporary file immediately.
-            delete_audio_file(db, request.app[AUDIO_ROOT_KEY], message_id)
+            clear_shout_audio(db, audio_root, message_id, class_id)
         return json_response({"id": message_id, "status": "offline", "detail": "教室电脑当前离线，消息不会在恢复网络后补播。"}, 202)
     payload = {
         "type": "shout", "version": "1.0", "message_id": message_id, "timestamp": timestamp,
@@ -1496,7 +1717,7 @@ async def send_shout(request: web.Request) -> web.Response:
     if delivered < 1:
         db.run("UPDATE shouts SET status='offline', status_detail='教室连接已断开' WHERE id=?", (message_id,))
         if is_audio:
-            delete_audio_file(db, request.app[AUDIO_ROOT_KEY], message_id)
+            clear_shout_audio(db, audio_root, message_id, class_id)
         return json_response({"id": message_id, "status": "offline", "detail": "教室连接刚刚断开。"}, 202)
     return json_response({"id": message_id, "status": "sent"}, 202)
 
@@ -1536,6 +1757,8 @@ async def upload_classroom_voice(request: web.Request) -> web.Response:
     validation = validate_wav(audio_bytes)
     if validation is None:
         return json_response({"error": "录音格式不正确，请使用 0.5 至 30 秒的单声道 WAV 录音。"}, 400)
+    if authenticate_device(request) != device:
+        return json_response({"error": "教室身份验证失败。"}, 401)
     db = store(request)
     timestamp = now_ms()
     recent = db.one(
@@ -1548,12 +1771,8 @@ async def upload_classroom_voice(request: web.Request) -> web.Response:
     message_id = str(uuid.uuid4())
     relative_path = f"classroom/{message_id}.wav"
     audio_root = request.app[AUDIO_ROOT_KEY]
-    target = (audio_root / relative_path).resolve()
-    if audio_root.resolve() not in target.parents:
-        return json_response({"error": "录音保存位置无效。"}, 500)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(audio_bytes)
+        write_audio_file(db, audio_root, relative_path, audio_bytes)
     except OSError:
         return json_response({"error": "录音暂存失败，请稍后重试。"}, 503)
     try:
@@ -1562,9 +1781,8 @@ async def upload_classroom_voice(request: web.Request) -> web.Response:
                audio_duration_ms, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (message_id, device["class_id"], device["id"], relative_path, audio_size, duration_ms, timestamp, timestamp + CLASSROOM_VOICE_TTL_MS),
         )
-    except Exception:
-        with suppress(OSError):
-            target.unlink()
+    except sqlite3.Error:
+        unlink_audio_files(db, audio_root, (relative_path,))
         raise
     return json_response({"id": message_id, "status": "sent", "durationMs": duration_ms}, 202)
 
@@ -1631,18 +1849,15 @@ async def delete_classroom_voice(request: web.Request) -> web.Response:
         return user
     message_id = request.match_info["message_id"]
     db = store(request)
-    row = db.one(
-        "SELECT id, class_id, audio_path FROM classroom_voice_messages WHERE id=?",
-        (message_id,),
-    )
-    if not row:
-        return json_response({"error": "语音留言不存在或已经删除。"}, 404)
-    if not can_access_class(db, user, row["class_id"], include_disabled=True, include_teaching=False):
-        return json_response({"error": "没有执行此操作的权限。"}, 403)
     with db.transaction():
-        delete_classroom_voice_file(db, request.app[AUDIO_ROOT_KEY], message_id)
+        row = db.one("SELECT class_id, audio_path FROM classroom_voice_messages WHERE id=?", (message_id,))
+        if not row:
+            return json_response({"error": "语音留言不存在或已经删除。"}, 404)
+        if not can_access_class(db, user, row["class_id"], include_disabled=True, include_teaching=False):
+            return json_response({"error": "没有执行此操作的权限。"}, 403)
         db.run("DELETE FROM classroom_voice_messages WHERE id=?", (message_id,))
         audit(db, user["id"], "classroom_voice.delete", "classroom_voice", message_id, json.dumps({"classId": row["class_id"]}))
+    unlink_audio_files(db, request.app[AUDIO_ROOT_KEY], (row["audio_path"],))
     return json_response({"deleted": True, "id": message_id})
 
 
@@ -1725,25 +1940,22 @@ async def delete_history(request: web.Request) -> web.Response:
         return user
     message_id = request.match_info["message_id"]
     db = store(request)
-    row = db.one(
-        "SELECT id, class_id, audio_path FROM shouts WHERE id=?",
-        (message_id,),
-    )
-    if not row:
-        return json_response({"error": "喊话记录不存在或已经删除。"}, 404)
-    if not can_access_class(db, user, row["class_id"], include_disabled=True):
-        return json_response({"error": "没有执行此操作的权限。"}, 403)
     with db.transaction():
-        delete_audio_file(db, request.app[AUDIO_ROOT_KEY], message_id)
+        row = db.one("SELECT class_id, audio_path FROM shouts WHERE id=?", (message_id,))
+        if not row:
+            return json_response({"error": "喊话记录不存在或已经删除。"}, 404)
+        if not can_access_class(db, user, row["class_id"], include_disabled=True):
+            return json_response({"error": "没有执行此操作的权限。"}, 403)
         db.run("DELETE FROM shouts WHERE id=?", (message_id,))
         audit(db, user["id"], "history.delete", "shout", message_id, json.dumps({"classId": row["class_id"]}))
+    unlink_audio_files(db, request.app[AUDIO_ROOT_KEY], (row["audio_path"],))
     return json_response({"deleted": True, "id": message_id})
 
 
 def iso_time(value: Any) -> str:
     if not isinstance(value, int):
         return ""
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(value / 1000))
+    return datetime.fromtimestamp(value / 1000, SHANGHAI).isoformat(timespec="seconds")
 
 
 def alert_level_label(value: Any) -> str:
@@ -1797,6 +2009,40 @@ async def device_socket(request: web.Request) -> web.StreamResponse:
     return await rooms(request).connect(request, device)
 
 
+COMPRESSIBLE_ASSETS = {'.css', '.html', '.js', '.json', '.svg', '.txt'}
+FILE_PRECONDITIONS = ('If-Match', 'If-None-Match', 'If-Modified-Since', 'If-Unmodified-Since')
+
+
+def compress_static(request, response):
+    response.headers['Vary'] = 'Accept-Encoding'
+    if 'Range' in request.headers:
+        return response
+    # A FileResponse decides whether it has a body only during prepare().
+    # Its streaming gzip writer would emit an empty gzip member even for HEAD or 304.
+    if isinstance(response, web.FileResponse) and (
+            request.method == 'HEAD' or any(name in request.headers for name in FILE_PRECONDITIONS)):
+        return response
+    for item in request.headers.get('Accept-Encoding', '').lower().split(','):
+        coding, _, parameters = item.strip().partition(';')
+        if coding.strip() != 'gzip':
+            continue
+        try:
+            quality = float(parameters.strip().removeprefix('q=')) if parameters else 1
+        except ValueError:
+            break
+        if 0 < quality <= 1:
+            response.enable_compression(force=ContentCoding.gzip)
+        break
+    return response
+
+
+async def prepare_static_etag(request, response):
+    if isinstance(response, web.FileResponse) and response.compression and (tag := response.etag):
+        # Dynamically encoded bytes share only a weak validator with the identity representation.
+        response.etag = ETag(tag.value, is_weak=True)
+        response.headers.pop('Accept-Ranges', None)
+
+
 async def static_file(request: web.Request) -> web.Response:
     relative = request.match_info.get("path", "") or "index.html"
     if relative in {"reading", "reading/"}:
@@ -1833,8 +2079,11 @@ async def static_file(request: web.Request) -> web.Response:
         if relative.startswith("reading/assets/v2.2.4/"):
             # Only versioned, public activity resources can be reused offline/in later sessions.
             headers["Cache-Control"] = "public, max-age=86400"
-        return web.FileResponse(target, headers=headers)
-    response = web.Response(body=body, content_type=content_type)
+        else:
+            headers["Cache-Control"] = "public, max-age=3600" if request.query.get('v') else "public, no-cache"
+        resource = web.FileResponse(target, headers=headers)
+        return compress_static(request, resource) if target.suffix.lower() in COMPRESSIBLE_ASSETS else resource
+    response = web.Response(body=body, content_type=content_type, zlib_executor_size=65536)
     response.headers.update(SECURITY_HEADERS)
     origin = web_voice_origin(request) if relative == 'index.html' else None
     worklet = f' {origin}/banban-pcm-worklet.js' if origin else ''
@@ -1849,11 +2098,10 @@ async def static_file(request: web.Request) -> web.Response:
             "frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         )
     if relative == "reading/index.html":
-        # The bundled companion uses trusted inline scripts/styles and srcdoc game frames.
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
             "img-src 'self' data:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; "
-            "frame-src 'self' blob:; base-uri 'self'; frame-ancestors 'self'; form-action 'self'"
+            "frame-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'"
         )
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
     if relative.startswith("card-quiz/"):
@@ -1863,11 +2111,14 @@ async def static_file(request: web.Request) -> web.Response:
             "worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'"
         )
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
-    return response
+    return compress_static(request, response)
 
 
 @web.middleware
 async def error_and_security_middleware(request: web.Request, handler):
+    if request.app.get(UPGRADE_PROBE_KEY) and (
+            request.method not in {'GET', 'HEAD'} or request.match_info.handler not in {bootstrap_status, static_file}):
+        return json_response({"error": "学校服务正在验证升级。"}, 503)
     try:
         response = await handler(request)
     except web.HTTPException as error:
@@ -1880,35 +2131,26 @@ async def error_and_security_middleware(request: web.Request, handler):
     return response
 
 
-async def cleanup(app: web.Application) -> None:
-    db = app[STORE_KEY]
-    timestamp = now_ms()
-    cleanup_client_diagnostics(db, timestamp)
-    if history := app.get(BANBAN_HISTORY_KEY):
-        history.cleanup_due()
-    stale_audio_ids = [
-        row["id"] for row in db.all(
-            """SELECT id FROM shouts WHERE content_type='audio' AND audio_path IS NOT NULL
-               AND (status IN ('failed', 'offline', 'displayed') OR created_at<=?)""",
-            (timestamp - AUDIO_TTL_MS,),
-        )
-    ]
+def cleanup_records(db: Store, timestamp: int) -> None:
     with db.transaction():
         db.run("DELETE FROM sessions WHERE expires_at<=?", (timestamp,))
         db.run("DELETE FROM student_sessions WHERE expires_at<=?", (timestamp,))
         db.run("DELETE FROM enrollment_codes WHERE expires_at<=?", (timestamp,))
         db.run("DELETE FROM login_failures WHERE window_started_at<?", (timestamp - 86_400_000,))
+        db.run("DELETE FROM login_scope_failures WHERE window_started_at<?", (timestamp - 86_400_000,))
         db.run(
             "UPDATE shouts SET status='failed', status_detail='教室端在有效期内未确认' WHERE status IN ('sent', 'received') AND expires_at<=?",
             (timestamp,),
         )
+        db.run(
+            """UPDATE shouts SET audio_path=NULL WHERE content_type='audio' AND audio_path IS NOT NULL
+               AND (status IN ('failed', 'offline', 'displayed') OR created_at<=?)""",
+            (timestamp - AUDIO_TTL_MS,),
+        )
         if HISTORY_DAYS >= 30:
             db.run("DELETE FROM shouts WHERE created_at<?", (timestamp - HISTORY_DAYS * 86_400_000,))
-    for message_id in stale_audio_ids:
-        delete_audio_file(db, app[AUDIO_ROOT_KEY], message_id)
-    classroom_voice_ids = [
-        row["id"] for row in db.all(
-            """SELECT m.id FROM classroom_voice_messages m
+        db.run(
+            """UPDATE classroom_voice_messages AS m SET audio_path=NULL
                WHERE m.audio_path IS NOT NULL AND (
                    m.expires_at<=? OR NOT EXISTS (
                        SELECT 1 FROM users u
@@ -1925,22 +2167,58 @@ async def cleanup(app: web.Application) -> None:
                )""",
             (timestamp,),
         )
-    ]
-    # Keep the short-lived metadata row only until its audio has expired and been removed.
-    for message_id in classroom_voice_ids:
-        delete_classroom_voice_file(db, app[AUDIO_ROOT_KEY], message_id)
-    with db.transaction():
         db.run("DELETE FROM classroom_voice_messages WHERE expires_at<=? AND audio_path IS NULL", (timestamp,))
+
+
+def sweep_audio_files(db: Store, root: Path) -> None:
+    # Uploads write and register audio without yielding to this sweep.
+    paths = []
+    try:
+        if not plain_media_path(root, directory=True):
+            return
+        paths.extend(path.name for path in root.iterdir())
+        classroom = root / "classroom"
+        if plain_media_path(classroom, directory=True):
+            paths.extend("classroom/" + path.name for path in classroom.iterdir())
+    except FileNotFoundError:
+        pass
+    unlink_audio_files(db, root, paths)
+
+
+async def cleanup(app: web.Application) -> None:
+    db, timestamp = app[STORE_KEY], now_ms()
+    jobs = [
+        ("records", lambda: cleanup_records(db, timestamp)),
+        ("audio files", lambda: sweep_audio_files(db, app[AUDIO_ROOT_KEY])),
+        ("student ideas", app[IDEAS_KEY].prune_orphans),
+        ("client diagnostics", lambda: cleanup_client_diagnostics(db, timestamp)),
+    ]
+    if history := app.get(BANBAN_HISTORY_KEY):
+        jobs.append(("Banban history", history.cleanup_due))
+    for name, run in jobs:
+        try:
+            run()
+        except Exception:
+            app[LOGGER_KEY].exception("Periodic cleanup failed: %s", name)
+
+
+async def run_cleanup(app: web.Application) -> None:
+    try:
+        await cleanup(app)
+    except Exception:
+        app[LOGGER_KEY].exception("Could not run periodic cleanup")
 
 
 async def cleanup_loop(app: web.Application) -> None:
     while True:
         await asyncio.sleep(3600)
-        await cleanup(app)
+        await run_cleanup(app)
 
 
 async def on_startup(app: web.Application) -> None:
-    await cleanup(app)
+    if app[UPGRADE_PROBE_KEY]:
+        return
+    await run_cleanup(app)
     app[CLEANUP_TASK_KEY] = asyncio.create_task(cleanup_loop(app))
 
 
@@ -1971,6 +2249,8 @@ def create_app(database_path: Path | None = None, receiver_release_root: Path | 
 def _create_school_app(resolved_database, receiver_release_root, desktop_release_root, code, platform, build, web_voice):
     audio_root = resolved_database.parent / "audio"
     app = web.Application(middlewares=[error_and_security_middleware], client_max_size=9 * 1024 * 1024)
+    app.on_response_prepare.append(prepare_static_etag)
+    app[UPGRADE_PROBE_KEY] = os.environ.get('ICECLASS_UPGRADE_PROBE') == '1'
     app[STORE_KEY] = Store(resolved_database, code)
     app[AUDIO_ROOT_KEY] = audio_root
     app[ROOMS_KEY] = Rooms(app[STORE_KEY], audio_root)

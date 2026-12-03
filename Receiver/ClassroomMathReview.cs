@@ -12,6 +12,7 @@ internal sealed class ClassroomMathReview : IDisposable
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly ClassroomWorkshopService _workshop;
     private readonly Func<ReceiverConfig?> _binding;
+    private readonly Func<ClassroomAgentPolicy> _loadPolicy;
     private readonly ClassroomAgentWorker _windows = new();
     private Review? _current;
     private ClassroomMathImage? _question;
@@ -26,12 +27,15 @@ internal sealed class ClassroomMathReview : IDisposable
         internal readonly ReceiverConfig Binding = binding;
         internal readonly string RequestKey = Guid.NewGuid().ToString("N");
         internal readonly CancellationTokenSource Lifetime = new();
+        internal Guid? ConsentRevision;
         internal string? Csrf, ReviewId;
+        internal bool PrepareRequested;
         internal int CancelSent;
     }
-    internal ClassroomMathReview(ClassroomWorkshopService workshop, Func<ReceiverConfig?> binding)
+    internal ClassroomMathReview(ClassroomWorkshopService workshop, Func<ReceiverConfig?> binding, Func<ClassroomAgentPolicy>? loadPolicy = null)
     {
         _workshop = workshop; _binding = binding;
+        _loadPolicy = loadPolicy ?? ClassroomAgentPolicy.Load;
         workshop.ActionRequested += ActionRequested;
         workshop.ReviewInvalidated += EndSession;
     }
@@ -58,7 +62,13 @@ internal sealed class ClassroomMathReview : IDisposable
                 case "review_invalidated": Invalidate(); break;
                 case "question_requested":
                     if (_question is not null && _current is { } current && !_questionOpen)
-                    { _questionOpen = true; try { await ClassroomMathDialogs.ShowQuestionAsync(_question, current.Lifetime.Token); } finally { _questionOpen = false; } }
+                    {
+                        var token = current.Lifetime.Token;
+                        RequireWindowSharing(current, token);
+                        _questionOpen = true;
+                        try { await ClassroomMathDialogs.ShowQuestionAsync(_question, token); }
+                        finally { _questionOpen = false; }
+                    }
                     break;
             }
         }
@@ -68,6 +78,32 @@ internal sealed class ClassroomMathReview : IDisposable
     private bool Current(Review review) => !_disposed && ReferenceEquals(_current, review) && review.Generation == _generation;
     private static ReceiverConfig Copy(ReceiverConfig config) => new() { Endpoint = config.Endpoint, DeviceId = config.DeviceId,
         ClassId = config.ClassId, DeviceToken = config.DeviceToken, ClassName = config.ClassName, DeviceName = config.DeviceName };
+
+    internal static bool SameBinding(ReceiverConfig expected, ReceiverConfig? current) => current is not null &&
+        expected.Endpoint.TrimEnd('/') == current.Endpoint.TrimEnd('/') && expected.DeviceId == current.DeviceId &&
+        expected.ClassId == current.ClassId && expected.DeviceToken == current.DeviceToken;
+
+    private ClassroomAgentPolicy RequireWindowSharing(Review review, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var binding = _binding();
+        if (!SameBinding(review.Binding, binding) || string.IsNullOrWhiteSpace(review.Binding.DeviceToken))
+            throw new InvalidOperationException("教室绑定已变化，请重新开始点评。");
+        var policy = _loadPolicy();
+        policy.RequireWindowSharing(binding);
+        if (review.ConsentRevision is { } revision && revision != policy.ConsentRevision)
+            throw new InvalidOperationException("本机授权已变化，请重新开始点评。");
+        return policy;
+    }
+
+    private static AgentApplication[] WpsApplications(ClassroomAgentPolicy policy) => policy.AuthorizedApplications()
+        .Where(app => app.Kind.StartsWith("wps-", StringComparison.Ordinal)).ToArray();
+
+    private Task VerifyWindowAsync(Review review, string targetId, CancellationToken token)
+    {
+        var policy = RequireWindowSharing(review, token);
+        return _windows.OperateAsync("describe_capture_target", JsonSerializer.SerializeToElement(new { targetId }), WpsApplications(policy), token);
+    }
 
     internal async Task StartAsync(long pluginGeneration)
     {
@@ -85,25 +121,36 @@ internal sealed class ClassroomMathReview : IDisposable
         try
         {
             await State(review, new { state = "preparing", message = "正在确定本次题目…" });
-            var policy = ClassroomAgentPolicy.Load();
-            if (!policy.Enabled) throw new InvalidOperationException("本机已关闭班班电脑查看，请在班班电脑设置中开启查看后再点评。");
-            var apps = policy.Available(binding).Where(app => app.Kind.StartsWith("wps-", StringComparison.Ordinal)).ToArray();
+            var policy = RequireWindowSharing(review, token);
+            review.ConsentRevision = policy.ConsentRevision;
+            var apps = WpsApplications(policy);
+            if (apps.Length == 0) throw new InvalidOperationException("请先在班班电脑设置中允许本机的 WPS 演示，再开始点评。");
             var observed = await _windows.MathWindowsAsync(apps, token);
             var candidates = observed["windows"]!.AsArray().Select(window => new ClassroomQuestionWindow(window!["id"]!.GetValue<string>(), window["title"]!.GetValue<string>())).ToArray();
             if (candidates.Length == 0) throw new InvalidOperationException("未找到可用的 WPS 放映，请先开始放映，再点评当前题目。");
-            if (!candidates.Any(window => window.Id == _targetId)) _targetId = _targetId is null && candidates.Length == 1 ? candidates[0].Id
+            var targetId = _targetId;
+            if (!candidates.Any(window => window.Id == targetId)) targetId = targetId is null && candidates.Length == 1 ? candidates[0].Id
                 : await ClassroomMathDialogs.ChooseWindowAsync(candidates, token);
             if (!Current(review)) return;
-            if (_targetId is null) { await ContinueAsync(); return; }
+            if (targetId is null) { await ContinueAsync(); return; }
+            if (!candidates.Any(window => window.Id == targetId))
+                throw new InvalidOperationException("所选的 WPS 放映已变化，请重新开始点评。");
+            RequireWindowSharing(review, token);
+            _targetId = targetId;
 
             var session = await Request(review, "/api/session", null, token, 10);
+            if (!Current(review)) return;
             review.Csrf = session.GetProperty("user").GetProperty("csrfToken").GetString() ?? throw new InvalidOperationException("教室身份未就绪，请检查连接。");
+            RequireWindowSharing(review, token);
+            review.PrepareRequested = true;
             var prepared = await Request(review, "/api/banban/math-reviews", new { requestKey = review.RequestKey }, token, 15);
             review.ReviewId = prepared.GetProperty("reviewId").GetString();
             if (!Guid.TryParseExact(review.ReviewId, "N", out _)) throw new InvalidDataException("点评会话编号无效，请重新开始。");
             review.Lifetime.CancelAfter(TimeSpan.FromMinutes(5));
             if (!Current(review)) return;
 
+            await VerifyWindowAsync(review, targetId, token);
+            RequireWindowSharing(review, token);
             var captured = await _workshop.CommandAsync("freeze_frame", new { generation = review.PluginGeneration }, token);
             if (!captured.Payload.TryGetProperty("generation", out var frameGeneration) ||
                 !frameGeneration.TryGetInt64(out var sourceGeneration) || sourceGeneration != review.PluginGeneration)
@@ -112,28 +159,38 @@ internal sealed class ClassroomMathReview : IDisposable
             if (Math.Abs((decimal)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - answer.CapturedAt) > 2000)
                 throw new InvalidOperationException("视频画面不够新鲜，请恢复画面后继续展示再点评。");
             // Select first, freeze second, then read the already-observed HWND without changing focus.
-            var questionPayload = await _windows.MathCaptureAsync(_targetId, apps, token);
+            var capturePolicy = RequireWindowSharing(review, token);
+            var questionPayload = await _windows.MathCaptureAsync(targetId, WpsApplications(capturePolicy), token);
             var question = ClassroomMathImage.FromPayload(JsonSerializer.SerializeToElement(questionPayload));
             ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             if (!Current(review)) return;
-            _question = question;
             await State(review, new { state = "analysing", message = "正在阅读题目与作答…" });
+            await VerifyWindowAsync(review, targetId, token);
+            if (!Current(review)) return;
             var analysed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/analyse",
-                new { question = question.Payload(), answer = answer.Payload() }, token, 65);
+                new { question = question.Payload(), answer = answer.Payload() }, token, 65, () =>
+                {
+                    RequireWindowSharing(review, token);
+                    ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    _question = question;
+                });
             if (!Current(review)) return;
             var result = ResultFor(review, analysed);
             if (result.GetProperty("state").GetString() == "needs_question_selection")
             {
                 await State(review, new { state = "awaiting_selection", message = "请框选本次题目，确定后再判断作答。" });
+                RequireWindowSharing(review, token);
                 var selection = await ClassroomMathDialogs.SelectQuestionAsync(question, token);
                 if (!Current(review)) return;
                 if (selection is null) { await ContinueAsync(); return; }
                 await State(review, new { state = "analysing", message = "正在点评所选题目…" });
                 var resumed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/selection",
-                    new { x = selection.X, y = selection.Y, width = selection.Width, height = selection.Height }, token, 65);
+                    new { x = selection.X, y = selection.Y, width = selection.Width, height = selection.Height }, token, 65,
+                    () => RequireWindowSharing(review, token));
                 result = ResultFor(review, resumed);
             }
             if (!Current(review)) return;
+            RequireWindowSharing(review, token);
             var verdict = result.GetProperty("verdict").GetString();
             var strength = result.GetProperty("strength").GetString() ?? "";
             var nextStep = result.GetProperty("nextStep").GetString() ?? "";
@@ -146,6 +203,7 @@ internal sealed class ClassroomMathReview : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             if (!Current(review)) return;
+            _question = null;
             if (error is BindingExpiredException) { _workshop.Suspend(); return; }
             var message = error is OperationCanceledException ? "本次点评已超时，请继续展示后重新开始。"
                 : error is HttpRequestException ? "暂时无法连接学校服务，请检查网络后重试。"
@@ -188,13 +246,13 @@ internal sealed class ClassroomMathReview : IDisposable
     private void EndSession() { _targetId = null; _pluginGeneration = 0; Invalidate(); }
     private static async Task CancelRemoteAsync(Review review)
     {
-        if (review.Csrf is null || Interlocked.Exchange(ref review.CancelSent, 1) != 0) return;
+        if (!review.PrepareRequested || review.Csrf is null || Interlocked.Exchange(ref review.CancelSent, 1) != 0) return;
         try { using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             await Request(review, "/api/banban/math-reviews/cancel", new { requestKey = review.RequestKey }, limit.Token, 8); }
         catch (Exception error) when (error is not OutOfMemoryException) { }
     }
 
-    private static async Task<JsonElement> Request(Review review, string path, object? body, CancellationToken token, int seconds)
+    private static async Task<JsonElement> Request(Review review, string path, object? body, CancellationToken token, int seconds, Action? beforeSend = null)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(token); limit.CancelAfter(TimeSpan.FromSeconds(seconds));
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, review.Binding.Endpoint.TrimEnd('/') + path);
@@ -207,6 +265,7 @@ internal sealed class ClassroomMathReview : IDisposable
             if (json.Length > 6 * 1024 * 1024) throw new InvalidDataException("本次双图过大，请调整展示范围后重试。");
             request.Content = new ByteArrayContent(json); request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         }
+        beforeSend?.Invoke();
         using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token);
         await using var stream = await response.Content.ReadAsStreamAsync(limit.Token);
         using var memory = new MemoryStream(); var buffer = new byte[4096]; int read;

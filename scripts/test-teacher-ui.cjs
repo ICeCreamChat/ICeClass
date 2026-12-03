@@ -49,8 +49,9 @@ function fixture(url, role = 'superadmin') {
   }
 }
 
-async function open(browser, {role = 'superadmin', width = 1280, height = 850, authenticated = true, touch = false, nativeVoice = false, handle} = {}) {
+async function open(browser, {role = 'superadmin', width = 1280, height = 850, authenticated = true, touch = false, nativeVoice = false, prepareContext, handle} = {}) {
   const context = await browser.newContext({viewport:{width,height},hasTouch:touch,reducedMotion:'reduce'});
+  await prepareContext?.(context);
   const page = await context.newPage(), requests = [], errors = [];
   if (nativeVoice) await page.addInitScript(() => {
     window.ICeClassVoiceHost = {version:1, classroomAccount:true};
@@ -626,7 +627,20 @@ if (require.main === module) {
     const sent = [], corrected = [];
     let completeCorrection, signalCorrection;
     const correctionStarted = new Promise(resolve => { signalCorrection = resolve; });
-    const {page} = await setup(t, {width, height:640, handle:async ({url,request}) => {
+    let finishTranscription = false;
+    // Playwright injects the socket mock when the document is created.
+    const prepareContext = context => context.routeWebSocket('**/ws/banban-voice', socket => {
+      let captured = false;
+      socket.onMessage(message => {
+        if (message === 'fixture') socket.send(JSON.stringify({type:'ready'}));
+        else if (!captured && finishTranscription && Buffer.isBuffer(message)) {
+          captured = true;
+          socket.send(JSON.stringify({type:'partial',text:'打开教室'}));
+          socket.send(JSON.stringify({type:'final',text:'打开教室来英'}));
+        }
+      });
+    });
+    const {page} = await setup(t, {width, height:640, prepareContext, handle:async ({url,request}) => {
       if (url.pathname === '/api/banban/conversation') return {json:{id:'thread',messages:[]}};
       if (url.pathname === '/api/banban/draft/correct') {
         const text = request.postDataJSON().text;
@@ -653,18 +667,6 @@ if (require.main === module) {
         finally { URL.revokeObjectURL(url); }
       };
     }, fs.readFileSync(path.join(root, 'banban-pcm-worklet.js'), 'utf8'));
-    let finishTranscription = false;
-    await page.routeWebSocket('**/ws/banban-voice', socket => {
-      let captured = false;
-      socket.onMessage(message => {
-        if (message === 'fixture') socket.send(JSON.stringify({type:'ready'}));
-        else if (!captured && finishTranscription && Buffer.isBuffer(message)) {
-          captured = true;
-          socket.send(JSON.stringify({type:'partial',text:'打开教室'}));
-          socket.send(JSON.stringify({type:'final',text:'打开教室来英'}));
-        }
-      });
-    });
     await page.getByRole('button',{name:'打开班班'}).click();
     const input = page.locator('#bbInput'), send = page.locator('#bbSend'), status = page.locator('#bbDraftStatus');
     const composer = page.locator('#bbComposer'), frame = composer.locator('.bb-input-box');
@@ -1008,7 +1010,13 @@ if (require.main === module) {
     delayed=true; await page.locator('#historyClass').selectOption('c1'); await entered;
     await page.locator('#historyClass').selectOption('c2');
     await page.locator('#historyContainer').getByRole('cell',{name:'高二（1）班',exact:true}).waitFor();
-    release(); await page.waitForTimeout(100);
+    const staleResponse = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === '/api/history' && url.searchParams.get('limit') === '100' && url.searchParams.get('classId') === 'c1';
+    });
+    release();
+    await (await staleResponse).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.match(await page.locator('#historyContainer').innerText(),/高二/);
     assert.doesNotMatch(await page.locator('#historyContainer').innerText(),/slow-old-class/);
   });
@@ -1021,12 +1029,17 @@ if (require.main === module) {
     await navigate(page,'history'); await page.locator('#historyContainer .load-more').waitFor();
     const more=page.locator('#historyContainer .load-more');
     await more.focus();
+    await Promise.all([
+      page.waitForRequest(request => {
+        const url = new URL(request.url());
+        return url.pathname === '/api/history' && url.searchParams.get('offset') === '1';
+      }),
+      more.press('Enter')
+    ]);
     await more.press('Enter');
-    await more.press('Enter');
-    await page.waitForTimeout(50);
-    assert.equal(requests.filter(r => r.path === '/api/history' && r.query.includes('offset=1')).length,1);
     assert.equal(await page.locator('#historyContainer .load-more').isDisabled(),true);
     release(); await page.getByText('second-page',{exact:true}).waitFor();
+    assert.equal(requests.filter(r => r.path === '/api/history' && r.query.includes('offset=1')).length,1);
     assert.equal(await page.locator('#historyContainer tbody tr').count(),2);
     assert.equal(await more.count(),0);
     assert.equal(await page.getByRole('region',{name:'通知记录，可左右滚动'}).evaluate(e=>e===document.activeElement),true);
@@ -1082,10 +1095,13 @@ if (require.main === module) {
   });
   test('Refreshing classroom voice releases audio URLs and late downloads stay detached', async t => {
     let version=1,release; const gate=new Promise(resolve => {release=resolve;});
-    const message=() => ({id:'voice-'+version,class_name:'高一（1）班',audio_duration_ms:2000,created_at:1794000000000,audio_url:'/api/review-audio'});
+    const message=() => ({id:'voice-'+version,class_name:'高一（1）班',audio_duration_ms:2000,created_at:1794000000000,audio_url:'/api/review-audio?version='+version});
     const {page} = await setup(t,{handle:async ({url}) => {
       if(url.pathname==='/api/classroom-voice')return {json:{messages:[message()]}};
-      if(url.pathname==='/api/review-audio'){if(version===3)await gate;return {body:'fixture-audio',contentType:'audio/wav'};}
+      if(url.pathname==='/api/review-audio'){
+        if(url.searchParams.get('version')==='2')await gate;
+        return {body:'fixture-audio',contentType:'audio/wav'};
+      }
     }});
     t.after(() => release());
     await page.evaluate(() => {
@@ -1102,10 +1118,13 @@ if (require.main === module) {
     version=2;await page.locator('#refreshClassroomVoice').click();
     await page.getByRole('button',{name:'播放语音',exact:true}).waitFor();
     assert.equal(await page.evaluate(() => window.__audioCreated.every(url => window.__audioRevoked.includes(url))),true);
-    version=3;await page.getByRole('button',{name:'播放语音',exact:true}).click();
-    version=4;await page.locator('#refreshClassroomVoice').click();
-    await page.getByRole('button',{name:'播放语音',exact:true}).waitFor();
-    release();await page.waitForTimeout(80);
+    const pendingPlay = await page.locator('button[data-voice-playing="voice-2"]').elementHandle();
+    await Promise.all([page.waitForRequest(origin + '/api/review-audio?version=2'), pendingPlay.click()]);
+    assert.equal(await pendingPlay.getAttribute('aria-busy'),'true');
+    version=3;await page.locator('#refreshClassroomVoice').click();
+    await page.locator('button[data-voice-playing="voice-3"]').waitFor();
+    release();
+    await page.waitForFunction(button => !button.hasAttribute('aria-busy'), pendingPlay);
     assert.equal(await page.evaluate(() => window.__audioCreated.length),1,'Detached results never allocate another URL');
   });
   for (const width of [1280,880,390]) test(`All teacher pages fit at ${width}px and mobile navigation returns focus`, async t => {

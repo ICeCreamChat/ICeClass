@@ -132,7 +132,6 @@ class Homework:
     def __init__(self, app, service):
         self.service = service
         self.db = app[service.STORE_KEY]
-        self.db.db.executescript(SCHEMA)
 
     def reply(self, value, status=200):
         return self.service.json_response(value, status)

@@ -10,9 +10,9 @@
 
 | 组件 | 源码版本 | 技术 |
 | --- | --- | --- |
-| Windows 教室端 | 2.5.34 | .NET 8 / Avalonia / WebView2 |
-| Windows 教师端 | 2.5.34 | .NET 8 / Avalonia / WebView2 |
-| 学校服务 | 2.5.34 | Python / aiohttp / SQLite / WebSocket |
+| Windows 教室端 | 2.5.35 | .NET 8 / Avalonia / WebView2 |
+| Windows 教师端 | 2.5.35 | .NET 8 / Avalonia / WebView2 |
+| 学校服务 | 2.5.35 | Python / aiohttp / SQLite / WebSocket |
 | 视频展台插件 | 1.0.0 | .NET 10 / Windows Forms / WebView2 |
 
 本仓库包含教室端创意工坊中的视频展台和纸卡答题。源码、Release 附件和学校服务器分别更新，公开下载入口以实际发布内容为准。
@@ -140,16 +140,19 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 | `scripts/`、`tests/` | 构建、打包、部署和检查入口 |
 | `workflows/` | 视频展台与数学点评的交互、身份和生命周期约定 |
 
-主客户端 SDK 以根目录 global.json 为准，当前为 .NET 8；视频展台有自己的 global.json，使用 .NET 10。完整学校平台运行 server/，cloud/src/ 是旧通知服务参考实现。服务端要求 Python 3.10+，语音准备脚本要求 Python 3.11+；GitHub 构建使用 Python 3.12 与 Node.js 22。
+主客户端 SDK 以根目录 global.json 为准，当前为 .NET 8；视频展台有自己的 global.json，使用 .NET 10。完整学校平台运行 server/，cloud/src/ 是旧通知服务参考实现。服务端要求 Python 3.10+，语音准备脚本要求 Python 3.11+；GitHub 构建使用 Python 3.12 与 Node.js 22，运行 ESLint 需要 Node.js 22.13 或兼容版本。
 
 安装开发依赖并检查：
 
 ~~~powershell
 python -m pip install -r server/requirements.txt
+python -m pip install -r server/requirements-dev.txt
+python -m ruff check server scripts tests
 python -m unittest discover -s server -p "test_*.py"
 python -m unittest discover -s tests -p "test_*.py"
 
 npm ci
+npm run lint
 npm run typecheck
 npm test
 

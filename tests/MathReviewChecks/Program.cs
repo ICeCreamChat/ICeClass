@@ -11,12 +11,16 @@ static async Task Wait(Func<bool> condition) { using var limit = new Cancellatio
 
 try
 {
+await PrivacyChecks.RunAsync(Check);
+NativePrivacyChecks.Run(Check);
+
 await using (var fixture = new Fixture())
 {
-    ClassroomAgentWorker.Observations.Enqueue([new("A", "原题A"), new("B", "原题B")]);
-    ClassroomAgentWorker.Observations.Enqueue([new("B", "原题B")]);
+    ClassroomAgentWorker.Windows = [new("A", "原题A"), new("B", "原题B")];
     ClassroomMathDialogs.Choices.Enqueue("A"); ClassroomMathDialogs.Choices.Enqueue("B");
-    await fixture.StartAsync(); await fixture.Review.ContinueAsync(); await fixture.StartAsync();
+    await fixture.StartAsync(); await fixture.Review.ContinueAsync();
+    ClassroomAgentWorker.Windows = [new("B", "原题B")];
+    await fixture.StartAsync();
     Check(ClassroomMathDialogs.ChoiceCount == 2, "a lost selected window requires a new explicit choice even with one remaining window");
     Check(ClassroomAgentWorker.Captured.SequenceEqual(new[] { "A", "B" }), "the confirmed replacement is captured");
 }
@@ -62,7 +66,7 @@ await using (var fixture = new Fixture())
 
 await using (var fixture = new Fixture())
 {
-    ClassroomAgentWorker.Observations.Enqueue([]);
+    ClassroomAgentWorker.Windows = [];
     await fixture.StartAsync();
     Check(!fixture.Paths.Any(), "missing WPS stops before preparing a paid review");
 }
@@ -94,7 +98,7 @@ await using (var fixture = new Fixture())
     Check(fixture.Workshop.Commands.Last(command => command.Type == "resume").Payload.GetProperty("generation").GetInt64() == 8, "resume acknowledges the generation emitted after local clearing");
 }
 
-Console.WriteLine($"PASS {checks} math review coordinator checks");
+Console.WriteLine($"PASS {checks} math review checks");
 }
 catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
 
@@ -107,6 +111,15 @@ internal sealed class Fixture : IAsyncDisposable
     internal readonly TaskCompletionSource ReleaseAnalysis = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly ClassroomWorkshopService Workshop = new();
     internal readonly ClassroomMathReview Review;
+    internal readonly string SettingsRoot = Directory.CreateTempSubdirectory("iceclass-math-review-").FullName;
+    internal ReceiverConfig Binding;
+    internal ClassroomAgentPolicy Policy => ClassroomAgentPolicy.LoadFrom(SettingsRoot);
+    internal void UpdatePolicy(Action<ClassroomAgentPolicy> change)
+    {
+        var policy = Policy;
+        change(policy);
+        policy.SaveLocal(SettingsRoot, Binding);
+    }
     private long _generation;
     internal Task StartAsync() => Review.StartAsync(++_generation);
     internal bool WrongResultId, RequireSelection, HoldAnalysis;
@@ -126,7 +139,11 @@ internal sealed class Fixture : IAsyncDisposable
                 _handlers.Add(HandleAsync(context));
             }
         });
-        Review = new(Workshop, () => new ReceiverConfig { Endpoint = endpoint, DeviceId = "synthetic-device", ClassId = "synthetic-class", DeviceToken = "synthetic-token" });
+        Binding = new() { Endpoint = endpoint, DeviceId = "synthetic-device", ClassId = "synthetic-class", DeviceToken = "synthetic-token" };
+        var testApplication = Path.Combine(SettingsRoot, "wpp.exe");
+        File.Copy(typeof(Fixture).Assembly.Location, testApplication);
+        new ClassroomAgentPolicy { Enabled = true, AllowWindowCapture = true, Applications = [testApplication] }.SaveLocal(SettingsRoot, Binding);
+        Review = new(Workshop, () => Binding, () => Policy);
     }
     private async Task HandleAsync(HttpListenerContext context)
     {
@@ -165,23 +182,52 @@ internal sealed class Fixture : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         ReleaseAnalysis.TrySetResult(); Review.Dispose(); await Task.Delay(20); _listener.Close(); await _server; await Task.WhenAll(_handlers);
+        Directory.Delete(SettingsRoot, recursive: true);
     }
 }
 
 namespace ICeClass.Receiver
 {
-    internal class ReceiverConfig { public string Endpoint = "", DeviceId = "", ClassId = "", DeviceToken = "", ClassName = "", DeviceName = ""; }
-    internal record AgentApplication(string Kind);
-    internal class ClassroomAgentPolicy { internal bool Enabled => true; internal static ClassroomAgentPolicy Load() => new(); internal AgentApplication[] Available(ReceiverConfig config) => [new("wps-presentation")]; }
+    internal class ReceiverConfig
+    {
+        public string Endpoint = "", DeviceId = "", ClassId = "", DeviceToken = "", ClassName = "", DeviceName = "";
+        internal static bool TryLoad(out ReceiverConfig config) => throw new NotSupportedException("Use isolated test bindings.");
+    }
+    internal sealed class IslandLocalSettings { public List<string> AllowedApplications { get; } = []; }
+    internal sealed class IslandLocalStore
+    {
+        internal IslandLocalStore(string root) => throw new NotSupportedException(root);
+        internal static string RootFor(ReceiverConfig config) => throw new InvalidOperationException("Review may only use explicitly authorized apps.");
+        internal T? Read<T>(string name) => throw new NotSupportedException();
+    }
+    internal static class AppLog
+    {
+        internal static void Error(string message, Exception error) => throw new InvalidOperationException(message, error);
+        internal static void Info(string message) => throw new NotSupportedException(message);
+    }
+    internal static class ClassroomAgentService
+    {
+        internal static string Text(JsonElement args, string name, int max, bool required = true) => throw new NotSupportedException();
+    }
     internal record ClassroomQuestionWindow(string Id, string Title);
     internal record ClassroomQuestionSelection(int X, int Y, int Width, int Height);
     internal static class ClassroomMathDialogs
     {
         internal static readonly Queue<string?> Choices = new(); internal static int ChoiceCount; internal static ClassroomQuestionSelection? Selection;
-        internal static void ResetFixture() { Choices.Clear(); ChoiceCount = 0; Selection = null; }
-        internal static Task<string?> ChooseWindowAsync(IReadOnlyList<ClassroomQuestionWindow> windows, CancellationToken token) { ChoiceCount++; return Task.FromResult(Choices.TryDequeue(out var choice) ? choice : windows.First().Id); }
+        internal static Action? Choosing, Selecting;
+        internal static void ResetFixture() { Choices.Clear(); ChoiceCount = 0; Selection = null; Choosing = Selecting = null; }
+        internal static Task<string?> ChooseWindowAsync(IReadOnlyList<ClassroomQuestionWindow> windows, CancellationToken token)
+        {
+            ChoiceCount++;
+            Choosing?.Invoke();
+            return Task.FromResult(Choices.TryDequeue(out var choice) ? choice : windows.First().Id);
+        }
         internal static Task ShowQuestionAsync(ClassroomMathImage image, CancellationToken token) => Task.CompletedTask;
-        internal static Task<ClassroomQuestionSelection?> SelectQuestionAsync(ClassroomMathImage image, CancellationToken token) => Task.FromResult(Selection);
+        internal static Task<ClassroomQuestionSelection?> SelectQuestionAsync(ClassroomMathImage image, CancellationToken token)
+        {
+            Selecting?.Invoke();
+            return Task.FromResult(Selection);
+        }
     }
     internal sealed record ClassroomPluginMessage(JsonElement Payload);
     internal class ClassroomWorkshopService
@@ -189,25 +235,61 @@ namespace ICeClass.Receiver
         internal event Action<string, JsonElement>? ActionRequested;
         internal event Action? ReviewInvalidated;
         internal readonly List<(string Type, JsonElement Payload)> Commands = [];
+        internal Action<string, JsonElement>? OnCommand;
         internal IEnumerable<JsonElement> States => Commands.Where(command => command.Type == "review_state").Select(command => command.Payload);
         internal bool IsRunning => true;
         internal void Fire(string type, object payload) => ActionRequested?.Invoke(type, JsonSerializer.SerializeToElement(payload));
         internal Task<ClassroomPluginMessage> CommandAsync(string type, object payload, CancellationToken token)
         {
-            token.ThrowIfCancellationRequested(); Commands.Add((type, JsonSerializer.SerializeToElement(payload)));
+            token.ThrowIfCancellationRequested();
+            var data = JsonSerializer.SerializeToElement(payload);
+            Commands.Add((type, data));
+            OnCommand?.Invoke(type, data);
             var frame = JsonSerializer.SerializeToNode(ClassroomAgentWorker.Image())!.AsObject();
-            if (JsonSerializer.SerializeToElement(payload).TryGetProperty("generation", out var generation)) frame["generation"] = generation.GetInt64();
+            if (data.TryGetProperty("generation", out var generation)) frame["generation"] = generation.GetInt64();
             return Task.FromResult(new ClassroomPluginMessage(JsonSerializer.SerializeToElement(frame)));
         }
         internal void Suspend() => ReviewInvalidated?.Invoke();
     }
     internal class ClassroomAgentWorker
     {
-        internal static readonly Queue<ClassroomQuestionWindow[]> Observations = new(); internal static readonly List<string> Captured = []; internal static int QuestionOffset;
-        internal static void ResetFixture() { Observations.Clear(); Captured.Clear(); QuestionOffset = 0; }
+        internal static ClassroomQuestionWindow[] Windows = [];
+        internal static readonly List<string> Captured = [];
+        internal static int QuestionOffset, Observed, Described;
+        internal static Action<int>? OnDescribe;
+        internal static void ResetFixture()
+        {
+            Windows = [new("A", "原题A")]; Captured.Clear(); QuestionOffset = Observed = Described = 0; OnDescribe = null;
+        }
         internal static object Image(int offset = 0) => new { dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQ0AAAAASUVORK5CYII=", width = 1, height = 1, capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + offset };
-        internal Task<JsonObject> MathWindowsAsync(AgentApplication[] apps, CancellationToken token) => Task.FromResult(JsonSerializer.SerializeToNode(new { windows = Observations.TryDequeue(out var windows) ? windows.Select(window => new { id = window.Id, title = window.Title }).ToArray() : [new { id = "A", title = "原题A" }] })!.AsObject());
-        internal Task<JsonObject> MathCaptureAsync(string id, AgentApplication[] apps, CancellationToken token) { Captured.Add(id); return Task.FromResult(JsonSerializer.SerializeToNode(Image(QuestionOffset))!.AsObject()); }
+        internal Task<JsonObject> MathWindowsAsync(IReadOnlyList<AgentApplication> apps, CancellationToken token)
+        {
+            Observed++;
+            return Task.FromResult(JsonSerializer.SerializeToNode(new
+            {
+                windows = (apps.Count == 0 ? [] : Windows).Select(window => new { id = window.Id, title = window.Title })
+            })!.AsObject());
+        }
+        internal Task<JsonObject> MathCaptureAsync(string id, IReadOnlyList<AgentApplication> apps, CancellationToken token)
+        {
+            CheckTarget(id, apps, token);
+            Captured.Add(id);
+            return Task.FromResult(JsonSerializer.SerializeToNode(Image(QuestionOffset))!.AsObject());
+        }
+        internal Task<JsonObject> OperateAsync(string action, JsonElement args, IReadOnlyList<AgentApplication> apps, CancellationToken token)
+        {
+            if (action != "describe_capture_target") throw new NotSupportedException(action);
+            var window = CheckTarget(args.GetProperty("targetId").GetString(), apps, token);
+            Described++;
+            OnDescribe?.Invoke(Described);
+            return Task.FromResult(new JsonObject { ["label"] = window.Title });
+        }
+        private static ClassroomQuestionWindow CheckTarget(string? id, IReadOnlyList<AgentApplication> apps, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (apps.Count != 0 && Windows.SingleOrDefault(window => window.Id == id) is { } target) return target;
+            throw new InvalidOperationException("The selected window is no longer available or authorized.");
+        }
         internal void Reset() { }
     }
 }

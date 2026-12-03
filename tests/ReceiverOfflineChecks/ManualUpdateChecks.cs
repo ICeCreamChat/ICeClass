@@ -17,7 +17,7 @@ internal static class ManualUpdateChecks
 {
     private const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
 
-    internal static void Probe(string mode, string endpoint)
+    internal static void Probe(string mode, string endpoint, string publicKeyPath)
     {
         AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect().AfterSetup(_ => Dispatcher.UIThread.Post(async () =>
         {
@@ -26,7 +26,8 @@ internal static class ManualUpdateChecks
             {
                 var app = (App)RuntimeHelpers.GetUninitializedObject(typeof(App));
                 void Field(string name, object value) => typeof(App).GetField(name, Hidden)!.SetValue(app, value);
-                Field("_updates", new ReceiverUpdateService()); Field("_desktop", lifetime);
+                Field("_updates", new ReceiverUpdateService(AppContext.BaseDirectory, new UpdateTrust(File.ReadAllText(publicKeyPath))));
+                Field("_desktop", lifetime);
                 if (mode == "ready") Field("_readyUpdateVersion", "99.1.0");
                 var config = new ReceiverConfig { Endpoint = endpoint, DeviceId = "fixture", DeviceToken = "fixture" };
                 await (Task)typeof(App).GetMethod("CheckForUpdateAsync", Hidden)!.Invoke(app, [true, config, CancellationToken.None])!;
@@ -48,6 +49,14 @@ internal static class ManualUpdateChecks
         await RunProcess(compiler, ["/nologo", "/target:winexe", "/out:" + fixtureExe, fixtureSource]);
         var bytes = await File.ReadAllBytesAsync(fixtureExe);
         var digest = Convert.ToHexString(SHA256.HashData(bytes));
+        using var signer = new UpdateSigningFixture();
+        var publicKeyPath = Path.Combine(work, "fixture-public.pem");
+        File.WriteAllText(publicKeyPath, signer.PublicKeyPem);
+        var plan = signer.Sign("classroom", new() { Available = true, Version = "99.1.0", Files = [new UpdateFile
+        {
+            Path = "ICeClass.exe", Size = bytes.Length, Sha256 = digest, DownloadUrl = "/file",
+        }] });
+        var offer = JsonSerializer.SerializeToUtf8Bytes(plan, IncrementalUpdates.Json);
         var portProbe = new TcpListener(IPAddress.Loopback, 0); portProbe.Start();
         var port = ((IPEndPoint)portProbe.LocalEndpoint).Port; portProbe.Stop();
         var endpoint = $"http://127.0.0.1:{port}";
@@ -65,10 +74,7 @@ internal static class ManualUpdateChecks
                 byte[] content;
                 switch (context.Request.Url!.AbsolutePath)
                 {
-                    case "/api/receiver/update/plan": response.StatusCode = 404; continue;
-                    case "/api/receiver/update":
-                        content = JsonSerializer.SerializeToUtf8Bytes(new { available = true, version = "99.1.0", size = bytes.Length, sha256 = digest, downloadUrl = "/file" });
-                        break;
+                    case "/api/receiver/update/plan": content = offer; break;
                     case "/file": content = bytes; Interlocked.Increment(ref downloads); break;
                     default: response.StatusCode = 404; continue;
                 }
@@ -100,13 +106,15 @@ internal static class ManualUpdateChecks
                 {
                     var staged = Path.Combine(root, ".updates/fixture/ICeClass.exe");
                     Directory.CreateDirectory(Path.GetDirectoryName(staged)!); File.Copy(fixtureExe, staged);
-                    UpdateInstaller.SavePending(root, new("99.1.0", "ICeClass.exe", [new("ICeClass.exe", staged, bytes.Length, digest)]));
+                    UpdateInstaller.SavePending(root,
+                        new(plan.Version, "ICeClass.exe", [new("ICeClass.exe", staged, bytes.Length, digest)], plan.SignedManifest, plan.Signature),
+                        ReceiverUpdateService.CurrentVersionText, signer.Trust);
                 }
                 var host = Environment.ProcessPath!;
                 if (!Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
                     host = Path.GetFullPath(Path.Combine(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory(), "../../..", "dotnet.exe"));
                 await RunProcess(host, [Path.Combine(root, Path.GetFileName(typeof(ManualUpdateChecks).Assembly.Location)),
-                    "--manual-update-probe", mode, endpoint, "--incremental-update-started"]);
+                    "--manual-update-probe", mode, endpoint, publicKeyPath, "--incremental-update-started"]);
                 var deadline = Stopwatch.StartNew();
                 var receipt = Path.Combine(root, "new-version.txt");
                 while ((!File.Exists(receipt) || File.Exists(Path.Combine(root, ".updates/pending.json")) || File.Exists(Path.Combine(root, ".updates/applying.json"))) && deadline.Elapsed < TimeSpan.FromSeconds(10))
@@ -160,8 +168,14 @@ internal static class ManualUpdateChecks
                 var root = AppDomain.CurrentDomain.BaseDirectory;
                 File.WriteAllText(Path.Combine(root, "new-version.pid"), Process.GetCurrentProcess().Id.ToString());
                 File.WriteAllText(Path.Combine(root, "new-version.txt"), "99.1.0");
-                if (args.Contains("--incremental-update-started"))
-                    File.WriteAllText(Path.Combine(root, ".updates/incremental-started.ok"), "started");
+                if (args.Contains("--incremental-update-started")) {
+                    const string prefix = "--update-marker=incremental-";
+                    var attempt = args.Single(value => value.StartsWith(prefix)).Substring(prefix.Length);
+                    var marker = attempt + ":" + Process.GetCurrentProcess().Id;
+                    File.WriteAllText(Path.Combine(root, ".updates/incremental-started.ok"), marker);
+                    File.WriteAllText(Path.Combine(root, ".updates/incremental-healthy.ok"), marker);
+                    System.Threading.Thread.Sleep(2200);
+                }
             }
         }
         """;

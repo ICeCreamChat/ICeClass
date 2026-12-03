@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const root = document.getElementById('homeworkAdminRoot');
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const esc = window.ICeClassEscapeHtml;
   const clone = value => JSON.parse(JSON.stringify(value));
   const app = () => window.ICeClass;
   const localDay = () => new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai'}).format(new Date());

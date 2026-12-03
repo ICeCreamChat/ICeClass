@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace ICeClass.Updates;
@@ -25,44 +26,65 @@ internal sealed record UpdatePlan
     public bool Available { get; init; }
     public string Version { get; init; } = "";
     public List<UpdateFile> Files { get; init; } = [];
+    public string? SignedManifest { get; init; }
+    public string? Signature { get; init; }
 }
-internal sealed record PreparedFile(string Path, string StagedPath, long Size, string Sha256);
-internal sealed record PreparedUpdate(string Version, string ExecutableName, List<PreparedFile> Files);
+internal sealed record PreparedFile(string Path, string? StagedPath, long Size, string Sha256);
+internal sealed record PreparedUpdate(string Version, string ExecutableName, List<PreparedFile> Files,
+    string? SignedManifest = null, string? Signature = null);
 
 internal static class IncrementalUpdates
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal const long MaxFileBytes = 1024L * 1024 * 1024;
 
-    internal static async Task<UpdatePlan?> FetchPlanAsync(Uri origin, string url, string currentVersion, HttpClient client, string? bearer, CancellationToken token)
+    internal static async Task<UpdatePlan?> FetchPlanAsync(Uri origin, string url, string executableName, string currentVersion,
+        HttpClient client, string? bearer, CancellationToken token, UpdateTrust? trust = null)
+    {
+        var plan = await ReadOfferAsync(origin, url, client, bearer, token);
+        if (plan is null || !plan.Available) return null;
+        var version = ValidateOffer(plan, origin, executableName, trust ?? UpdateTrust.Pinned);
+        return version > ParseVersion(currentVersion) ? plan : null;
+    }
+
+    internal static async Task CheckLegacyOfferAsync(Uri origin, string url, string currentVersion,
+        HttpClient client, string? bearer, CancellationToken token)
+    {
+        var release = await ReadOfferAsync(origin, url, client, bearer, token);
+        if (release?.Available == true && ParseVersion(release.Version) > ParseVersion(currentVersion))
+            throw new UpdateTrustException(UpdateTrust.Unsigned);
+    }
+
+    private static async Task<UpdatePlan?> ReadOfferAsync(Uri origin, string url, HttpClient client, string? bearer, CancellationToken token)
     {
         using var request = Request(origin, url, bearer);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(20));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-        if (response.StatusCode == HttpStatusCode.NotFound) return null; // Existing schools can still serve the original whole-file update.
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
         response.EnsureSuccessStatusCode();
+        if (response.RequestMessage?.RequestUri is { } final) ValidateUrl(origin, final.AbsoluteUri);
         await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
         using var body = new MemoryStream(); var buffer = new byte[8192];
         while (true)
         {
             var count = await source.ReadAsync(buffer, timeout.Token); if (count == 0) break;
-            if (body.Length + count > 128 * 1024) throw new InvalidDataException("更新计划过大。");
+            if (body.Length + count > 512 * 1024) throw new InvalidDataException("更新计划过大。");
             body.Write(buffer, 0, count);
         }
-        var plan = JsonSerializer.Deserialize<UpdatePlan>(body.ToArray(), Json) ?? throw new InvalidDataException("更新计划为空。");
-        if (!plan.Available) return null;
-        if (!System.Version.TryParse(plan.Version, out var remote) || !System.Version.TryParse(currentVersion, out var current)) throw new InvalidDataException("更新版本无效。");
-        return remote > current ? plan : null;
+        return JsonSerializer.Deserialize<UpdatePlan>(body.ToArray(), Json) ?? throw new InvalidDataException("更新计划为空。");
     }
 
     internal static async Task<PreparedUpdate> PrepareAsync(Uri origin, UpdatePlan plan, string installDirectory, string executableName,
-        HttpClient client, string? bearer, Func<string, Stream?>? bundledFile, IProgress<UpdateProgress>? progress, CancellationToken token)
+        string currentVersion, HttpClient client, string? bearer, Func<string, Stream?>? bundledFile, IProgress<UpdateProgress>? progress,
+        CancellationToken token, UpdateTrust? trust = null)
     {
-        Validate(plan, origin, executableName);
+        trust ??= UpdateTrust.Pinned;
+        if (ValidateOffer(plan, origin, executableName, trust) <= ParseVersion(currentVersion))
+            throw new UpdateTrustException("更新版本必须高于当前运行版本。");
         installDirectory = Path.GetFullPath(installDirectory);
-        var identity = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(plan, Json))).ToLowerInvariant()[..16];
-        var stage = Path.Combine(installDirectory, ".updates", plan.Version + "-" + identity);
-        SafeDirectory(stage); Directory.CreateDirectory(stage);
+        var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(plan.SignedManifest!))).ToLowerInvariant()[..16];
+        var stage = SafePath(installDirectory, ".updates/" + plan.Version + "-" + identity);
+        Directory.CreateDirectory(stage);
         var files = new List<PreparedFile>();
         var downloads = new List<(UpdateFile File, string CurrentPath, string StagedPath, UpdateDelta? Delta)>();
         progress?.Report(new(UpdateStage.Preparing));
@@ -71,12 +93,16 @@ internal static class IncrementalUpdates
             token.ThrowIfCancellationRequested();
             var currentPath = SafePath(installDirectory, file.Path);
             var stagedPath = SafePath(stage, "files/" + file.Path);
-            if (await MatchesAsync(currentPath, file.Size, file.Sha256, token)) continue;
+            if (await MatchesAsync(currentPath, file.Size, file.Sha256, token))
+            {
+                files.Add(new(file.Path, null, file.Size, file.Sha256));
+                continue;
+            }
             Directory.CreateDirectory(Path.GetDirectoryName(stagedPath)!);
             if (!await MatchesAsync(stagedPath, file.Size, file.Sha256, token))
             {
                 TryDelete(stagedPath);
-                // A transitional full/offline executable already contains the exact signed-off resources.
+                // Reuse embedded resources only when they match the signed target.
                 using var bundled = bundledFile?.Invoke(file.Path);
                 var reusedBundled = false;
                 if (bundled is not null)
@@ -136,29 +162,64 @@ internal static class IncrementalUpdates
             else File.Copy(downloaded, stagedPath, true);
             if (!await MatchesAsync(stagedPath, file.Size, file.Sha256, token)) { TryDelete(stagedPath); throw new InvalidDataException("更新回建结果未通过完整性检查。"); }
         }
-        var prepared = new PreparedUpdate(plan.Version, executableName, files);
+        var prepared = new PreparedUpdate(plan.Version, executableName, files, plan.SignedManifest, plan.Signature);
         progress?.Report(new(UpdateStage.Verifying, completedBytes, totalBytes));
-        await UpdateInstaller.ValidateAsync(prepared, installDirectory, executableName, token);
-        UpdateInstaller.SavePending(installDirectory, prepared);
+        token.ThrowIfCancellationRequested();
+        UpdateInstaller.SavePending(installDirectory, prepared, currentVersion, trust);
         return prepared;
     }
 
-    internal static void Validate(UpdatePlan plan, Uri origin, string executableName)
+    private static Version ValidateOffer(UpdatePlan plan, Uri origin, string executableName, UpdateTrust trust)
     {
-        if (!plan.Available || !System.Version.TryParse(plan.Version, out _) || plan.Version.Any(c => !char.IsAsciiDigit(c) && c != '.') ||
-            plan.Files is null || plan.Files.Count is < 1 or > 128 || plan.Files.Any(f => f is null) ||
-            plan.Files.Count(f => f.Path == executableName) != 1 || plan.Files.Select(f => f.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != plan.Files.Count)
+        var manifest = trust.Verify(plan.SignedManifest, plan.Signature, executableName);
+        if (!plan.Available || plan.Version != manifest.Version || plan.Files is null || plan.Files.Count != manifest.Files.Count)
+            throw new UpdateTrustException("服务器提供的更新计划与发布签名不一致。");
+        foreach (var (file, signed) in plan.Files.Zip(manifest.Files))
+        {
+            if (file is null || file.Path != signed.Path || !MatchesReleaseFile(file.Size, file.Sha256, signed.Size, signed.Sha256) ||
+                file.Deltas is null || file.Deltas.Count != signed.Deltas.Count)
+                throw new UpdateTrustException("服务器提供的更新文件与发布签名不一致。");
+            ValidateUrl(origin, file.DownloadUrl);
+            foreach (var (delta, signedDelta) in file.Deltas.Zip(signed.Deltas))
+            {
+                if (delta is null || !string.Equals(delta.SourceSha256, signedDelta.SourceSha256, StringComparison.OrdinalIgnoreCase) ||
+                    !MatchesReleaseFile(delta.Size, delta.Sha256, signedDelta.Size, signedDelta.Sha256))
+                    throw new UpdateTrustException("服务器提供的更新补丁与发布签名不一致。");
+                ValidateUrl(origin, delta.DownloadUrl);
+            }
+        }
+        return ParseVersion(manifest.Version);
+    }
+
+    internal static bool MatchesReleaseFile(long size, string? hash, long signedSize, string signedHash) =>
+        size == signedSize && string.Equals(hash, signedHash, StringComparison.OrdinalIgnoreCase);
+
+    internal static bool TryVersion(string? text, out Version version)
+    {
+        version = new Version(0, 0, 0, 0);
+        if (text is null || text.Length > 43 || text.Any(c => !char.IsAsciiDigit(c) && c != '.') || !Version.TryParse(text, out var parsed)) return false;
+        version = new Version(parsed.Major, parsed.Minor, Math.Max(0, parsed.Build), Math.Max(0, parsed.Revision));
+        return true;
+    }
+
+    internal static Version ParseVersion(string text) => TryVersion(text, out var version) ? version : throw new InvalidDataException("更新版本无效。");
+
+    internal static void ValidateFiles(List<UpdateFile>? files, string executableName)
+    {
+        if (files is null || files.Count is < 1 or > 128 || files.Any(f => f is null) ||
+            files.Count(f => f.Path == executableName) != 1 || files.Select(f => f.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != files.Count)
             throw new InvalidDataException("更新计划无效。");
         long total = 0;
-        foreach (var file in plan.Files)
+        foreach (var file in files)
         {
             if (!ValidTarget(file.Path, executableName) || file.Size is < 1 or > MaxFileBytes || !ValidHash(file.Sha256) || file.Deltas is null || file.Deltas.Count > 8)
                 throw new InvalidDataException("更新文件信息无效。");
-            ValidateUrl(origin, file.DownloadUrl); total += file.Size;
+            if (files.Any(other => other.Path?.StartsWith(file.Path + "/", StringComparison.OrdinalIgnoreCase) == true))
+                throw new InvalidDataException("更新文件路径冲突。");
+            total += file.Size;
             foreach (var delta in file.Deltas)
             {
                 if (delta is null || !ValidHash(delta.SourceSha256) || !ValidHash(delta.Sha256) || delta.Size <= 0 || delta.Size >= file.Size) throw new InvalidDataException("更新补丁信息无效。");
-                ValidateUrl(origin, delta.DownloadUrl);
             }
         }
         if (total > 2 * MaxFileBytes) throw new InvalidDataException("更新计划超过大小限制。");

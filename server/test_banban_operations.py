@@ -2,11 +2,13 @@ import asyncio
 import json
 import time
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import app as service
 from banban_operations import KEY
 from banban_agent import BanbanAgent
+from database_backup import copy_database, verify_upgrade
 from reading import SHANGHAI
 from test_app import ServerTestCase
 import test_banban as fixtures
@@ -346,11 +348,92 @@ class OperationTest(ServerTestCase):
         self.assertEqual(repeated['id'], operation['id'])
         response, _ = await self.create('platform', {**args, 'payload': {'name': '高三（9）班'}}, 'same-request')
         self.assertEqual(response.status, 400)
-        _, done = await self.confirm(operation)
-        self.assertEqual(done['status'], 'succeeded', done)
-        _, again = await self.confirm(operation)
-        self.assertEqual(again['status'], 'succeeded')
+        for response, done in await asyncio.gather(self.confirm(operation), self.confirm(operation)):
+            self.assertEqual(response.status, 200, done)
+            self.assertEqual(done['status'], 'succeeded', done)
         self.assertEqual(self.db.one('SELECT COUNT(*) n FROM classes WHERE name=?', ('高三（8）班',))['n'], 1)
+        self.assertEqual(self.execution_audit_count(operation), 1)
+
+    def execution_audit_count(self, operation):
+        return self.db.one("SELECT COUNT(*) n FROM audit_events WHERE action='banban.operation.execute' AND target_id=?",
+                           (operation['id'],))['n']
+
+    async def test_upgrade_probe_preserves_pending_device_work_until_actual_restart(self):
+        await self.setup_device()
+        async with await self.socket() as ws:
+            _, operation = await self.computer()
+            self.assertEqual(operation['status'], 'running')
+            await ws.receive_json(timeout=2)
+            base = Path(self.temp.name)
+            trial = base / 'trial' / 'test.db'
+            backup = base / 'backup'
+            copy_database(base / 'test.db', backup / trial.name)
+            copy_database(backup / trial.name, trial)
+
+        with patch.dict('os.environ', {'ICECLASS_UPGRADE_PROBE': '1'}):
+            service.create_app(trial)[service.STORE_KEY].close()
+        verify_upgrade(trial, backup)
+        with patch.dict('os.environ', {'ICECLASS_UPGRADE_PROBE': '0'}):
+            restarted = service.create_app(trial)[service.STORE_KEY]
+        try:
+            row = restarted.one('SELECT status FROM banban_operations WHERE id=?', (operation['id'],))
+            self.assertEqual(row['status'], 'unconfirmed')
+        finally:
+            restarted.close()
+
+    async def test_execution_audit_failure_does_not_run_business_handler(self):
+        await self.setup_device()
+        args = {'operation': 'class.create', 'payload': {'name': '审计故障验收班'}}
+        _, operation = await self.create('platform', args, 'failed-execution-audit')
+        self.db.run("""CREATE TRIGGER fixture_execution_audit_failure BEFORE INSERT ON audit_events
+            WHEN NEW.action='banban.operation.execute'
+            BEGIN SELECT RAISE(ABORT, 'fixture audit error'); END""")
+        with self.assertLogs('iceclass', level='ERROR'):
+            response, failed = await self.confirm(operation)
+        self.assertEqual(response.status, 200, failed)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('审计', failed['result']['detail'])
+        self.assertEqual(self.execution_audit_count(operation), 0)
+        self.db.run('DROP TRIGGER fixture_execution_audit_failure')
+        self.assertEqual((await self.confirm(operation))[1], failed)
+        self.assertEqual((await self.create('platform', args, 'failed-execution-audit'))[1], failed)
+        self.assertIsNone(self.db.one('SELECT id FROM classes WHERE name=?', (args['payload']['name'],)))
+
+    async def test_execution_audit_failure_blocks_immediate_device_dispatch(self):
+        await self.setup_device()
+        async with await self.socket() as ws:
+            self.db.run("""CREATE TRIGGER fixture_execution_audit_failure BEFORE INSERT ON audit_events
+                WHEN NEW.action='banban.operation.execute'
+                BEGIN SELECT RAISE(ABORT, 'fixture audit error'); END""")
+            with self.assertLogs('iceclass', level='ERROR'):
+                response, failed = await self.computer()
+            self.assertEqual(response.status, 200, failed)
+            self.assertEqual(failed['status'], 'failed')
+            self.assertEqual(self.execution_audit_count(failed), 0)
+            await ws.send_json({'type': 'heartbeat'})
+            self.assertEqual((await ws.receive_json(timeout=2))['type'], 'heartbeat_ack')
+
+    async def test_receipt_write_failure_does_not_repeat_committed_business_change(self):
+        await self.setup_device()
+        response, created = await self.json_request('POST', '/api/classes', {'name': '回执故障验收班'}, csrf=True)
+        self.assertEqual(response.status, 201, created)
+        args = {'operation': 'class.delete', 'classId': created['id'], 'payload': {}}
+        _, operation = await self.create('platform', args, 'failed-receipt')
+        self.db.run("""CREATE TRIGGER fixture_success_write_failure BEFORE UPDATE OF status ON banban_operations
+            WHEN NEW.status='succeeded'
+            BEGIN SELECT RAISE(ABORT, 'fixture receipt error'); END""")
+        with self.assertLogs('iceclass', level='ERROR'):
+            response, unknown = await self.confirm(operation)
+        self.assertEqual(response.status, 200, unknown)
+        self.assertEqual(unknown['status'], 'unconfirmed')
+        self.assertIn('核对', unknown['result']['detail'])
+        self.assertIsNone(self.db.one('SELECT id FROM classes WHERE id=?', (created['id'],)))
+        self.db.run('DROP TRIGGER fixture_success_write_failure')
+        self.assertEqual((await self.confirm(operation))[1], unknown)
+        self.assertEqual((await self.create('platform', args, 'failed-receipt'))[1], unknown)
+        self.assertEqual(self.execution_audit_count(operation), 1)
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM audit_events WHERE action='class.delete' AND target_id=?",
+                                     (created['id'],))['n'], 1)
 
     async def test_password_only_enters_confirmation_not_model_or_history(self):
         await self.setup_device()
@@ -435,9 +518,11 @@ class OperationTest(ServerTestCase):
         ws = await self.socket()
         _, operation = await self.computer()
         self.assertEqual(operation['status'], 'running')
+        self.assertNotIn('bindingFingerprint', operation['parameters'])
         command = await ws.receive_json()
         self.assertEqual(command['deviceId'], self.device['deviceId'])
         self.assertEqual(command['classId'], self.cid)
+        self.assertNotIn('bindingFingerprint', command['parameters'])
         self.assertLessEqual(command['expiresAt'] - command['issuedAt'], 30000)
         self.ops.acknowledge('another-device', self.cid, {'action':'agent_control', 'commandId': operation['id'], 'success':True, 'result':{'verified':True}})
         self.assertEqual((await self.get(operation))['status'], 'running')
@@ -569,6 +654,63 @@ class OperationTest(ServerTestCase):
         response, _ = await self.confirm(pending)
         self.assertEqual(response.status, 403)
         await ws.close()
+
+    async def test_confirmation_rejects_previous_device_enrollment_in_same_class(self):
+        await self.setup_device()
+        async with await self.socket() as ws:
+            await self.prime_window(ws)
+            _, pending = await self.computer('close_window', targetId='window-one')
+            self.assertEqual(pending['status'], 'awaiting_confirmation')
+        response, enrollment = await self.json_request('POST', f'/api/classes/{self.cid}/enrollment-code', {}, csrf=True)
+        self.assertEqual(response.status, 200, enrollment)
+        response = await self.client.post('/api/device/enroll',
+            json={'code': enrollment['code'], 'replaceDeviceId': self.device['deviceId'], 'deviceName': '更新测试电脑'},
+            headers={'Authorization': 'Bearer ' + self.device['deviceToken']})
+        rebound = await response.json()
+        self.assertEqual(response.status, 200, rebound)
+        self.assertEqual((rebound['deviceId'], rebound['classId']), (self.device['deviceId'], self.cid))
+        async with await self.socket(rebound) as ws:
+            response, denied = await self.confirm(pending)
+            self.assertEqual(response.status, 403, denied)
+            self.assertEqual(self.execution_audit_count(pending), 0)
+            await ws.send_json({'type': 'heartbeat'})
+            self.assertEqual((await ws.receive_json(timeout=2))['type'], 'heartbeat_ack')
+
+    async def test_confirmation_rechecks_class_permission_after_staff_reassignment(self):
+        await self.seed()
+        teacher = await self.login_staff('teacher')
+        response, pending = await self.platform('classroom.volume.save', {'volume': 25}, classId=self.cid)
+        self.assertEqual(response.status, 200, pending)
+        self.assertEqual(pending['status'], 'awaiting_confirmation')
+        old_cookie, old_csrf = self.cookie, self.csrf
+        self.cookie, self.csrf = self.admin_cookie, self.admin_csrf
+        response, changed = await self.json_request('PATCH', f"/api/teachers/{teacher['id']}", {'classIds': [self.other]}, csrf=True)
+        self.assertEqual(response.status, 200, changed)
+        self.cookie, self.csrf = old_cookie, old_csrf
+        self.assertEqual((await self.confirm(pending))[0].status, 401)
+        response, login = await self.json_request('POST', '/api/auth/login', {'username': 'teacher', 'password': 'TeacherPassword123'})
+        self.assertEqual(response.status, 200, login)
+        self.cookie = response.headers['Set-Cookie'].split(';', 1)[0]
+        self.csrf = login['user']['csrfToken']
+        self.assertEqual((await self.confirm(pending))[0].status, 403)
+        self.assertIsNone(self.db.one('SELECT volume FROM classroom_controls WHERE class_id=?', (self.cid,)))
+        self.assertEqual(self.execution_audit_count(pending), 0)
+
+    async def test_notice_confirmation_rejects_reused_class_name(self):
+        await self.setup_device()
+        with patch.object(service, 'active_quiet_period', return_value={'name': '上课'}):
+            response, pending = await self.platform('notice.send', {'text': '确认目标验收'}, className=self.device['className'])
+            self.assertEqual(response.status, 200, pending)
+            self.assertEqual(pending['status'], 'awaiting_confirmation')
+            response, renamed = await self.json_request('PATCH', f'/api/classes/{self.cid}', {'name': '高一（2）班'}, csrf=True)
+            self.assertEqual(response.status, 200, renamed)
+            response, replacement = await self.json_request('POST', '/api/classes', {'name': self.device['className']}, csrf=True)
+            self.assertEqual(response.status, 201, replacement)
+            response, failed = await self.confirm(pending)
+        self.assertEqual(response.status, 200, failed)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertEqual(self.execution_audit_count(pending), 0)
+        self.assertIsNone(self.db.one('SELECT id FROM shouts WHERE text=?', ('确认目标验收',)))
 
     async def test_notice_only_succeeds_after_display_receipt(self):
         await self.setup_device()

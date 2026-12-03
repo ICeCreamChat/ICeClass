@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -23,11 +24,12 @@ def version_from_tag(tag):
     return tag[1:]
 
 
-def asset_names(version):
+def asset_names(version, archive_signatures=False):
     kinds = PACKAGE_KINDS
     if tuple(map(int, version.split("."))) >= (2, 5, 5):
         kinds += ("classroom-offline", "desktop-windows-x64-offline")
-    return [f"ICeClass-{version}-{kind}.zip" for kind in kinds] + [
+    signed = [f"ICeClass-{version}-archives.{suffix}" for suffix in ("json", "sig")] if archive_signatures else []
+    return [f"ICeClass-{version}-{kind}.zip" for kind in kinds] + signed + [
         f"update-ubuntu-{version}.sh", f"SHA256SUMS-{version}.txt"
     ]
 
@@ -42,6 +44,12 @@ def validate_source(source, tag):
     versions = {}
     for project in ("Receiver/Receiver.csproj", "Desktop/ICeClass.Desktop.csproj"):
         versions[project] = ET.parse(source / project).findtext("./PropertyGroup/Version")
+    server_path = source / "server/version.py"
+    if server_path.is_file() or (source / "scripts/UpdateSigning/UpdateSigning.csproj").is_file():
+        module = ast.parse(server_path.read_text("utf-8-sig"), filename=str(server_path))
+        versions["server/version.py"] = next((ast.literal_eval(statement.value) for statement in module.body
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name) and statement.targets[0].id == "SERVER_VERSION"), None)
     for filename in ("package.json", "package-lock.json"):
         package = json.loads((source / filename).read_text("utf-8-sig"))
         versions[filename] = package.get("version")
@@ -67,10 +75,11 @@ def source_commit(source, tag):
     return head
 
 
-def prepare(source, tag, directory):
+def prepare(source, tag, directory, require_archive_signatures=False):
     version = validate_source(source, tag)
     commit = source_commit(source, tag)
-    names = asset_names(version)
+    signed = require_archive_signatures or (source / "scripts/UpdateSigning/UpdateSigning.csproj").is_file()
+    names = asset_names(version, signed)
     *archives, update_script, checksum_file = names
     for name in archives:
         if not (source / "dist/release" / name).is_file():
@@ -99,20 +108,35 @@ def prepare(source, tag, directory):
         "assets": [{"name": name, "size": (directory / name).stat().st_size,
                     "sha256": sha256(directory / name)} for name in names]
     }
+    if signed:
+        verify_archive_index(directory, version, metadata["assets"])
+        metadata["archive_signatures"] = True
     (directory / "release-metadata.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
     return metadata
 
 
-def verify_assets(directory, tag):
+def verify_archive_index(directory, version, assets):
+    manifest = json.loads((directory / f"ICeClass-{version}-archives.json").read_text("utf-8"))
+    files = sorted(manifest["files"], key=lambda item: item["name"])
+    expected = sorted((asset for asset in assets if asset["name"].endswith(".zip")), key=lambda item: item["name"])
+    if (manifest.get("schema") != 1 or manifest.get("purpose") != "iceclass-install-archives"
+            or manifest.get("version") != version or files != expected):
+        raise ValueError("Signed archive index does not match the packaged ZIPs.")
+
+
+def verify_assets(directory, tag, require_archive_signatures=False):
     version = version_from_tag(tag)
     metadata = json.loads((directory / "release-metadata.json").read_text("utf-8"))
     if metadata.get("tag") != tag or metadata.get("version") != version:
         raise ValueError("Release metadata does not match the requested tag.")
     if not re.fullmatch(r"[0-9a-f]{40}", metadata.get("commit", "")):
         raise ValueError("Missing source commit.")
-    names = asset_names(version)
+    signed = metadata.get("archive_signatures") is True
+    if require_archive_signatures and not signed:
+        raise ValueError("Missing release archive signatures.")
+    names = asset_names(version, signed)
     if [asset["name"] for asset in metadata["assets"]] != names:
         raise ValueError("Unexpected release asset list.")
     for asset in metadata["assets"]:
@@ -124,6 +148,8 @@ def verify_assets(directory, tag):
         raise ValueError("Checksum list does not match release assets.")
     if not (directory / "release-notes.md").read_text("utf-8").startswith(MARKER):
         raise ValueError("Missing generated release notes.")
+    if signed:
+        verify_archive_index(directory, version, metadata["assets"])
     return metadata
 
 
@@ -140,8 +166,8 @@ def list_releases(repo):
     return [release for page in pages for release in page]
 
 
-def publish(directory, tag, repo):
-    metadata = verify_assets(directory, tag)
+def publish(directory, tag, repo, require_archive_signatures=False):
+    metadata = verify_assets(directory, tag, require_archive_signatures)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("Use an owner/repository name.")
     commit = gh_json("api", f"repos/{repo}/commits/{tag}")["sha"]
@@ -206,6 +232,7 @@ def main():
     parser.add_argument("--directory", type=Path, default=Path("release-assets"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument("--require-archive-signatures", action="store_true")
     args = parser.parse_args()
     if args.command == "validate":
         version = validate_source(args.source, args.tag)
@@ -215,15 +242,15 @@ def main():
                 output.write(f"version={version}\ncommit={commit}\n")
         print(f"Validated {args.tag} at {commit}")
     elif args.command == "prepare":
-        metadata = prepare(args.source, args.tag, args.directory)
+        metadata = prepare(args.source, args.tag, args.directory, args.require_archive_signatures)
         print(f"Prepared {len(metadata['assets'])} verified assets for {args.tag}")
     else:
-        url = publish(args.directory, args.tag, args.repo)
+        url = publish(args.directory, args.tag, args.repo, args.require_archive_signatures)
         print(f"Published {args.tag}: {url}")
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with Path(summary).open("a", encoding="utf-8") as output:
-                output.write(f"Published [{args.tag}]({url}) with six verified assets.\n")
+                output.write(f"Published [{args.tag}]({url}) with verified assets.\n")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0-windows</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
+    <Compile Include="../../Receiver/ClassroomAgentPolicy.cs" Link="ClassroomAgentPolicy.cs" />
+    <Compile Include="../../Receiver/ClassroomAgentFiles.cs" Link="ClassroomAgentFiles.cs" />
+    <Compile Include="../../Receiver/ClassroomAgentDocuments.cs" Link="ClassroomAgentDocuments.cs" />
+    <Compile Include="../../Receiver/ClassroomAgentWindows*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../../Receiver/ClassroomMathReview.cs" Link="ClassroomMathReview.cs" />
     <Compile Include="../../Receiver/ClassroomMathReviewInput.cs" Link="ClassroomMathReviewInput.cs" />
   </ItemGroup>

@@ -11,7 +11,10 @@ internal static class ProgressChecks
         Random.Shared.NextBytes(bytes);
         var file = new UpdateFile { Path = "ICeClass.exe", Size = bytes.Length,
             Sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), DownloadUrl = "/payload/progress" };
-        var plan = new UpdatePlan { Available = true, Version = "9.5.0", Files = [file] };
+        using var signer = new UpdateSigningFixture();
+        var trust = signer.Trust;
+        const string currentVersion = "8.0.0";
+        var plan = signer.Sign("classroom", new() { Available = true, Version = "9.5.0", Files = [file] });
         var transport = new PayloadHandler { FailAfterBytes = 262144 };
         transport.Payloads[file.DownloadUrl] = bytes;
         using var client = new HttpClient(transport);
@@ -19,12 +22,12 @@ internal static class ProgressChecks
         try
         {
             await IncrementalUpdates.PrepareAsync(new Uri("https://school.example/"), plan, install,
-                "ICeClass.exe", client, null, null, new Capture(values.Add), default);
+                "ICeClass.exe", currentVersion, client, null, null, new Capture(values.Add), default, trust);
         }
         catch (IOException) { }
         check(values.Any(value => value.Stage == UpdateStage.Downloading && value.Percentage is > 0 and < 100),
             "download progress advances before a large file finishes or its connection fails");
-        check(UpdateInstaller.LoadPending(install, "ICeClass.exe") is null,
+        check(UpdateInstaller.LoadPending(install, "ICeClass.exe", currentVersion, trust) is null,
             "an interrupted download is never presented as ready to install");
 
         var savedBytes = new FileInfo(Directory.GetFiles(install, "*.download", SearchOption.AllDirectories).Single()).Length;
@@ -32,17 +35,17 @@ internal static class ProgressChecks
             "an interrupted transfer publishes its final saved bytes even within the UI throttle interval");
         values.Clear(); transport.FailAfterBytes = null;
         await IncrementalUpdates.PrepareAsync(new Uri("https://school.example/"), plan, install,
-            "ICeClass.exe", client, null, null, new Capture(values.Add), default);
+            "ICeClass.exe", currentVersion, client, null, null, new Capture(values.Add), default, trust);
         var resumed = values.First(value => value.Stage == UpdateStage.Downloading);
         check(resumed.DownloadedBytes == savedBytes && resumed.TotalBytes == file.Size && transport.LastRange == savedBytes,
             "resuming displays previously saved bytes before receiving more data");
         check(values.Last() is { Stage: UpdateStage.Verifying, Percentage: 100 } &&
-              UpdateInstaller.LoadPending(install, "ICeClass.exe")?.Version == plan.Version,
+              UpdateInstaller.LoadPending(install, "ICeClass.exe", currentVersion, trust)?.Version == plan.Version,
             "download completion is followed by verification before the update becomes ready");
 
         values.Clear(); transport.Requests.Clear();
         await IncrementalUpdates.PrepareAsync(new Uri("https://school.example/"), plan, install,
-            "ICeClass.exe", client, null, null, new Capture(values.Add), default);
+            "ICeClass.exe", currentVersion, client, null, null, new Capture(values.Add), default, trust);
         check(transport.Requests.Count == 0 && values.All(value => value.Stage != UpdateStage.Downloading),
             "verified staged files are reused without showing a fictitious download");
 
@@ -54,9 +57,9 @@ internal static class ProgressChecks
             Sha256 = Convert.ToHexString(SHA256.HashData(bundledBytes)).ToLowerInvariant(), DownloadUrl = "/payload/reused" };
         transport.Payloads[voice.DownloadUrl] = voiceBytes;
         values.Clear(); transport.Requests.Clear();
-        await IncrementalUpdates.PrepareAsync(new Uri("https://school.example/"), plan with { Files = [file, bundled, voice] },
-            Path.Combine(root, "weighted-progress"), "ICeClass.exe", client, null,
-            path => path == bundled.Path ? new MemoryStream(bundledBytes, false) : null, new Capture(values.Add), default);
+        await IncrementalUpdates.PrepareAsync(new Uri("https://school.example/"), signer.Sign("classroom", plan with { Files = [file, bundled, voice] }),
+            Path.Combine(root, "weighted-progress"), "ICeClass.exe", currentVersion, client, null,
+            path => path == bundled.Path ? new MemoryStream(bundledBytes, false) : null, new Capture(values.Add), default, trust);
         var downloading = values.Where(value => value.Stage == UpdateStage.Downloading).ToList();
         check(downloading.All(value => value.TotalBytes == file.Size + voice.Size) &&
               transport.Requests.SequenceEqual([file.DownloadUrl, voice.DownloadUrl]),

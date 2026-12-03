@@ -7,7 +7,8 @@ param(
     [string]$BrowserX86,
     [string]$PreparationService = 'https://icecreamchat.top/videobooth-preparation/',
     [string]$CameraDomain = 'camera.icecreamchat.top',
-    [string]$OnlineService = 'https://icecreamchat.top/videobooth-connect'
+    [string]$OnlineService = 'https://icecreamchat.top/videobooth-connect',
+    [switch]$PrepareOnly
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -81,6 +82,10 @@ Push-Location $pluginRoot
 try {
     $sdk = & $Dotnet --version
     if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.') { throw '视频展台构建需要 .NET 10 SDK。' }
+    if (!$PrepareOnly) {
+        . (Join-Path $PSScriptRoot 'video-booth-release.ps1')
+        Invoke-VideoBoothSigningTool -SigningArguments @('check-key')
+    }
     New-Item -ItemType Directory -Path $OutputRoot | Out-Null
     foreach ($rid in $Runtime) {
         $package = Join-Path $OutputRoot "ICeClass-VideoBooth-$rid"
@@ -112,6 +117,22 @@ try {
             $stream = $archive.GetEntry('ICeClass.VideoBooth.exe').Open()
             try { Assert-Executable $stream $rid } finally { $stream.Dispose() }
         } finally { $archive.Dispose() }
+        $receiptPath = [IO.Path]::ChangeExtension($zipPath, '.json')
+        [ordered]@{
+            schema = 1
+            purpose = 'iceclass-video-booth-plugin'
+            id = 'iceclass.video-booth'
+            hostApiVersion = 1
+            runtime = $rid
+            version = $version
+            size = (Get-Item -LiteralPath $zipPath).Length
+            sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        } | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding utf8NoBOM
+        if ($PrepareOnly) {
+            Write-Host "已暂存待签展台包：$rid"
+        } else {
+            Invoke-VideoBoothSigningTool -SigningArguments @('sign-video-booth', $receiptPath, [IO.Path]::ChangeExtension($receiptPath, '.sig'), $rid, $zipPath)
+        }
         Write-Output $zipPath
     }
 } finally { Pop-Location }

@@ -105,14 +105,17 @@ def validate_config(body: dict) -> dict:
     return result
 
 
+def migrate_schema_v2(db):
+    db.run_schema_script(SCHEMA)
+    db.run('INSERT OR IGNORE INTO reading_settings(id,value) VALUES(1,?)', (json.dumps(DEFAULT),))
+
+
 class ReadingFeature:
     def __init__(self, db, rooms, *, user, admin, authenticate, access, reply, clock, digest, class_sort=None):
         self.db, self.rooms = db, rooms
         self.user, self.admin, self.authenticate, self.access = user, admin, authenticate, access
         self.reply, self.clock, self.digest = reply, clock, digest
         self.class_sort = class_sort or (lambda name: name)
-        db.db.executescript(SCHEMA)
-        db.run("INSERT OR IGNORE INTO reading_settings VALUES(1,?)", (json.dumps(DEFAULT),))
         from offline_reading import OfflineReading
         self.offline = OfflineReading(self)
 

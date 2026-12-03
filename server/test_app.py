@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
 import io
@@ -7,7 +8,9 @@ import tempfile
 import unittest
 import csv
 import sqlite3
+import threading
 import wave
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -164,6 +167,46 @@ class ICeClassServerTest(ServerTestCase):
         self.assertEqual(response.status, 401, data)
         self.assertIn("已连续输错 1 次，还可尝试 9 次", data["error"])
 
+    async def test_login_limits_sources_across_accounts_and_accounts_across_sources(self) -> None:
+        await self.bootstrap_and_login()
+        with patch('login_security.SOURCE_FAILURE_LIMIT', 3), patch('login_security.ACCOUNT_FAILURE_LIMIT', 3):
+            for index in range(3):
+                response = await self.client.post('/api/auth/login', headers={'X-Real-IP': '192.0.2.1'},
+                    json={'username': f'fixture{index}', 'password': 'IncorrectPassword'})
+                self.assertEqual(response.status, 429 if index == 2 else 401)
+                await response.read()
+            correct = {'username': 'ICe', 'password': 'AdminPassword123'}
+            response = await self.client.post('/api/auth/login', headers={'X-Real-IP': '192.0.2.1'}, json=correct)
+            self.assertEqual(response.status, 429)
+            self.assertIn('Retry-After', response.headers)
+            await response.read()
+            for index in range(3):
+                response = await self.client.post('/api/auth/login', headers={'X-Real-IP': f'192.0.2.{index + 2}'},
+                    json={**correct, 'password': 'IncorrectPassword'})
+                self.assertEqual(response.status, 429 if index == 2 else 401)
+                await response.read()
+            response = await self.client.post('/api/auth/login', headers={'X-Real-IP': '192.0.2.6'}, json=correct)
+            self.assertEqual(response.status, 429)
+            await response.read()
+
+    async def test_unknown_staff_login_still_verifies_off_the_event_loop(self) -> None:
+        await self.bootstrap_and_login()
+        calls = []
+        verify_password = service.verify_password
+
+        def observe(password, encoded):
+            calls.append((threading.get_ident(), encoded))
+            return verify_password(password, encoded)
+
+        with patch.object(service, 'verify_password', observe):
+            for username in ('ICe', 'fixture-unknown'):
+                response, _ = await self.json_request('POST', '/api/auth/login',
+                    {'username': username, 'password': 'IncorrectPassword'})
+                self.assertEqual(response.status, 401)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(thread != threading.get_ident() for thread, _ in calls))
+        self.assertEqual(calls[1][1], service.DUMMY_PASSWORD_HASH)
+
     async def test_complete_teacher_and_device_flow(self) -> None:
         await self.bootstrap_and_login()
 
@@ -283,12 +326,73 @@ class ICeClassServerTest(ServerTestCase):
         policy = response.headers.get("Content-Security-Policy", "")
         self.assertIn("media-src 'self' blob:", policy)
 
+    async def test_reading_uses_a_fresh_nonce_for_activities_and_styles(self) -> None:
+        nonces = set()
+        for _ in range(2):
+            response = await self.client.get('/reading/')
+            self.assertEqual(response.status, 200)
+            policy = response.headers['Content-Security-Policy']
+            self.assertIn("script-src 'nonce-", policy)
+            nonce = policy.split("script-src 'nonce-", 1)[1].split("'", 1)[0]
+            self.assertRegex(nonce, r'^[A-Za-z0-9_-]{24}$')
+            self.assertNotIn("'unsafe-inline'", policy)
+            self.assertIn(f"style-src 'nonce-{nonce}'", policy)
+            self.assertEqual(response.headers['X-Frame-Options'], 'SAMEORIGIN')
+            page = await response.text()
+            self.assertIn(f'<script nonce="{nonce}" src="/reading/activities.js">', page)
+            self.assertIn(f'<link nonce="{nonce}" rel="stylesheet" href="/reading/page.css">', page)
+            nonces.add(nonce)
+        self.assertEqual(len(nonces), 2)
+
     async def test_static_page_allows_private_photo_blob_preview(self) -> None:
         response = await self.client.get("/")
         self.assertEqual(response.status, 200)
         policy = response.headers.get("Content-Security-Policy", "")
         images = next(part.strip().split()[1:] for part in policy.split(';') if part.strip().startswith('img-src '))
         self.assertEqual(set(images), {"'self'", 'data:', 'blob:'})
+
+    async def test_public_static_compression_and_cache_do_not_affect_private_responses(self) -> None:
+        response = await self.client.get('/ui.css?v=fixture', headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers['Content-Encoding'], 'gzip')
+        self.assertEqual(response.headers['Vary'], 'Accept-Encoding')
+        self.assertEqual(response.headers['Cache-Control'], 'public, max-age=3600')
+        compressed_etag = response.headers['ETag']
+        self.assertTrue(compressed_etag.startswith('W/'))
+        self.assertNotIn('Accept-Ranges', response.headers)
+        css = await response.read()
+        self.assertEqual(css, (service.WEB_ROOT / 'ui.css').read_bytes())
+
+        response = await self.client.get('/ui.css', headers={'Accept-Encoding': 'gzip;q=0'})
+        self.assertNotIn('Content-Encoding', response.headers)
+        self.assertEqual(response.headers['Cache-Control'], 'public, no-cache')
+        etag = response.headers['ETag']
+        self.assertEqual(compressed_etag, 'W/' + etag)
+        await response.read()
+        response = await self.client.get('/ui.css', headers={'Accept-Encoding': 'identity', 'If-None-Match': etag})
+        self.assertEqual(response.status, 304)
+
+        for method, conditional, status in (
+                ('GET', f'If-None-Match: {compressed_etag}\r\n', b'304'), ('HEAD', '', b'200')):
+            reader, writer = await asyncio.open_connection(self.client.host, self.client.port)
+            try:
+                writer.write((f'{method} /ui.css HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n'
+                              f'{conditional}Connection: close\r\n\r\n').encode('ascii'))
+                await writer.drain()
+                headers, separator, body = (await asyncio.wait_for(reader.read(), 5)).partition(b'\r\n\r\n')
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            self.assertTrue(separator)
+            self.assertTrue(headers.startswith(b'HTTP/1.1 ' + status))
+            self.assertIn(b'Vary: Accept-Encoding', headers)
+            self.assertEqual(body, b'')
+
+        for path in ('/', '/api/session'):
+            response = await self.client.get(path, headers={'Accept-Encoding': 'gzip'})
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(response.headers.get('Content-Encoding'), 'gzip' if path == '/' else None)
+            await response.read()
 
     async def test_existing_database_is_upgraded_without_losing_history(self) -> None:
         legacy_path = Path(self.temp.name) / "legacy.db"
@@ -315,8 +419,19 @@ class ICeClassServerTest(ServerTestCase):
         connection.commit()
         connection.close()
 
+        ensure_feature_schema = service.Store._ensure_feature_schema
+
+        def add_invalid_reference(store):
+            ensure_feature_schema(store)
+            store.run("INSERT INTO teaching_classes VALUES('missing-user','class-1')")
+
+        with patch.object(service.Store, '_ensure_feature_schema', add_invalid_reference):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, '外键检查失败'), closing(service.Store(legacy_path)):
+                pass
+
         upgraded = service.Store(legacy_path)
         try:
+            self.assertEqual(upgraded.db.execute('PRAGMA user_version').fetchone()[0], service.CORE_SCHEMA_VERSION)
             existing = upgraded.one("SELECT text, quiet_override, content_type FROM shouts WHERE id=?", ("shout-1",))
             self.assertEqual(existing, {"text": "原有历史", "quiet_override": 0, "content_type": "text"})
             self.assertEqual(upgraded.one("SELECT password_hash FROM users WHERE id='user-1'")["password_hash"], "unused")
@@ -335,6 +450,35 @@ class ICeClassServerTest(ServerTestCase):
             )
         finally:
             upgraded.close()
+
+    async def test_schema_upgrade_failure_rolls_back_and_future_versions_are_preserved(self) -> None:
+        path = Path(self.temp.name) / 'migration.db'
+        with patch.object(service.Store, '_ensure_feature_schema', side_effect=RuntimeError('fixture migration failure')):
+            with self.assertRaisesRegex(RuntimeError, 'fixture migration failure'):
+                service.Store(path)
+        connection = sqlite3.connect(path, isolation_level=None)
+        try:
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 0)
+            self.assertIsNone(connection.execute("SELECT 1 FROM sqlite_master WHERE name='users'").fetchone())
+        finally:
+            connection.close()
+        with closing(service.Store(path)) as upgraded:
+            upgraded.run('PRAGMA user_version=0')
+
+        future_version = service.CORE_SCHEMA_VERSION + 1
+        transaction = service.Store.transaction
+        with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            writer.execute(f'PRAGMA user_version={future_version}')
+
+            def acquire_after_writer_commits(store):
+                writer.execute('COMMIT')
+                return transaction(store)
+
+            with patch.object(service.Store, 'transaction', acquire_after_writer_commits):
+                with self.assertRaisesRegex(RuntimeError, '数据库的结构版本'), closing(service.Store(path)):
+                    pass
+            self.assertEqual(writer.execute('PRAGMA user_version').fetchone()[0], future_version)
 
     async def test_staff_roles_scope_and_rule_permissions(self) -> None:
         await self.bootstrap_and_login()

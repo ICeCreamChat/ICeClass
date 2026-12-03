@@ -34,6 +34,7 @@ public sealed class StudentVoiceWindow : Window
     private readonly TextBlock _message = ClassroomStyle.Caption("正在打开教室首页…");
     private readonly Button _retry = ClassroomStyle.Button("重新打开", true);
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly TaskCompletionSource<bool> _localStartup = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenSource _pageLifetime = new();
     private ReadingBrowser _browser;
     private Task? _loadTask;
@@ -130,6 +131,7 @@ public sealed class StudentVoiceWindow : Window
         };
         Closed += (_, _) => {
             _closed = true; StopRecorder(); _ready?.TrySetCanceled(); _leaveResponse?.TrySetResult(true);
+            _localStartup.TrySetResult(false);
             _closeDialog?.Close(true); _lifetime.Cancel(); _pageLifetime.Cancel(); _browser.DisposeBrowser();
             _pageLifetime.Dispose(); _lifetime.Dispose();
         };
@@ -148,6 +150,9 @@ public sealed class StudentVoiceWindow : Window
         return browser;
     }
     private Task LoadAsync() => _loadTask is {IsCompleted:false} ? _loadTask : _loadTask = LoadCoreAsync();
+    internal async Task<bool> WaitForLocalStartupAsync(CancellationToken token) =>
+        await _localStartup.Task.WaitAsync(token) && !_closed;
+
     private async Task LoadCoreAsync()
     {
         if (_closed || _loaded && !_failed) return;
@@ -159,7 +164,8 @@ public sealed class StudentVoiceWindow : Window
             if (_failed) ResetBrowser();
             if (!_initialized) {
                 var assets = await ReadingLocalAssets.EnsureAsync(cancellation.Token);
-                if (!File.Exists(Path.Combine(assets, "homework", "classroom", "index.html")))
+                var home = Path.Combine(assets, "homework", "classroom");
+                if (!File.Exists(Path.Combine(home, "index.html")) || !File.Exists(Path.Combine(home, "home.js")))
                     throw new IOException("客户端缺少教室首页资源，请重新安装最新版本。");
                 var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
                     _config.Endpoint.TrimEnd('/') + "\n" + _config.DeviceId + "\n" + _config.ClassId)))[..24];
@@ -178,6 +184,7 @@ public sealed class StudentVoiceWindow : Window
                 core.ProcessFailed += (_, _) => {
                     _failed = true; _loaded = false; _homeworkBusy = false;
                     _ready?.TrySetResult(false); _leaveResponse?.TrySetResult(false);
+                    _localStartup.TrySetResult(false);
                     var interruptedRecording = _waveIn is not null;
                     StopRecorder();
                     if (interruptedRecording) ResetVoice("页面中断，录音未发送，请重新开始。");
@@ -190,11 +197,14 @@ public sealed class StudentVoiceWindow : Window
             if (!await _ready.Task.WaitAsync(cancellation.Token)) return;
             _notice.IsVisible = false; _browser.IsVisible = true; _browser.SetPageVisible(IsVisible && WindowState != WindowState.Minimized);
             _browser.FocusPage();
+            _localStartup.TrySetResult(true);
         }
         catch (OperationCanceledException) when (_closed || _pageLifetime.IsCancellationRequested) { }
         catch (Exception error) {
             _failed = true; AppLog.Error("Open classroom home failed", error);
             ShowError(ClassroomWebViewRuntime.Recovery(error) ?? "暂时无法打开教室首页，请重新打开。早读和浮岛仍可从托盘使用。");
+            // The native tray and notification services stay usable when both browser runtimes are unavailable.
+            _localStartup.TrySetResult(ClassroomWebViewRuntime.IsUnavailable(error));
         }
         finally { _ready = null; }
     }

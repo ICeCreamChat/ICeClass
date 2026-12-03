@@ -70,7 +70,8 @@ class UpdatePayloadTests(unittest.TestCase):
         (self.voice / "Tts/extra.zip").write_bytes(b"extra originally embedded archive")
         self.prepare()
         plan = self.read_plan()
-        self.assertEqual(set(plan), {"version", "files"})
+        self.assertEqual(set(plan), {"schema", "product", "version", "files"})
+        self.assertEqual((plan["schema"], plan["product"]), (1, "classroom"))
         self.assertEqual(plan["version"], "9.8.7")
         self.assertEqual(plan["files"][0], {"path": "ICeClass.exe", "size": self.executable.stat().st_size,
                                           "sha256": checksum(self.executable.read_bytes()), "deltas": []})

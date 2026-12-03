@@ -1,27 +1,42 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 
 namespace ICeClass.Receiver;
+
+internal sealed record AgentFileVersion(ulong FileIndex, uint Volume, long Length, long Modified, FileAttributes Attributes);
 
 /// <summary>One observed local document, recycled by the existing STA adapter.</summary>
 internal static class ClassroomAgentFiles
 {
-    internal static bool CanRecycle(string path)
+    internal static bool CanRecycle(string path, AgentFileVersion file) => (file.Attributes & (FileAttributes.ReadOnly | FileAttributes.System)) == 0
+        && new DriveInfo(Path.GetPathRoot(path)!).DriveType == DriveType.Fixed;
+
+    internal static AgentFileVersion? Observe(string full)
     {
-        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal) || !File.Exists(path)) return false;
-        var attributes = File.GetAttributes(path);
-        return (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.ReadOnly | FileAttributes.System)) == 0
-            && new DriveInfo(Path.GetPathRoot(path)!).DriveType == DriveType.Fixed;
+        // Open for metadata only. A single name cannot grant access to another
+        // location through a hard link, and the ID survives renames of the file.
+        const uint openExisting = 3, openReparsePoint = 0x00200000;
+        using var handle = CreateFile(full, 0, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero, openExisting, openReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info) || info.Links != 1 || (info.IndexHigh == 0 && info.IndexLow == 0) ||
+            (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Directory)) != 0) return null;
+        return new(((ulong)info.IndexHigh << 32) | info.IndexLow, info.Volume,
+            ((long)info.SizeHigh << 32) | info.SizeLow, ((long)info.WriteHigh << 32) | info.WriteLow, info.Attributes);
     }
 
     internal static JsonObject Recycle(JsonElement args, IReadOnlyList<AgentApplication> applications, CancellationToken token)
     {
         var path = ClassroomAgentService.Text(args, "path", 32767);
-        if (!CanRecycle(path)) throw new InvalidOperationException("此文件不能移入本机回收站，未删除。仅支持可回收的本地普通文档。");
-        var info = new FileInfo(path);
-        if (info.Length != args.GetProperty("length").GetInt64() || info.LastWriteTimeUtc.Ticks != args.GetProperty("modifiedTicks").GetInt64())
-            throw new InvalidOperationException("文件在查找后已被修改，请重新查找再操作。");
+        var expected = args.GetProperty("observed").Deserialize<AgentFileVersion>();
+        void CheckFile()
+        {
+            token.ThrowIfCancellationRequested();
+            if (!ClassroomAgentPolicy.SafeLocalPath(path, false, out var full) || Observe(full) is not { } current ||
+                current != expected || !CanRecycle(full, current))
+                throw new InvalidOperationException("文件已变化或不能回收，请重新查找；尚未删除。");
+        }
+        CheckFile();
         // Only an exact saved document may be closed. Unsaved work and other
         // documents in the same editor stay open.
         try { using var available = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None); }
@@ -31,9 +46,6 @@ internal static class ClassroomAgentFiles
                 throw new InvalidOperationException("文件正在使用，无法核实并安全关闭这份文稿；尚未删除。");
             try { using var available = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None); }
             catch (IOException) { throw new InvalidOperationException("文件仍被其他程序占用，尚未删除。"); }
-            info.Refresh();
-            if (!info.Exists || info.Length != args.GetProperty("length").GetInt64() || info.LastWriteTimeUtc.Ticks != args.GetProperty("modifiedTicks").GetInt64())
-                throw new InvalidOperationException("关闭文稿后文件状态发生变化，请重新查找；尚未删除。");
         }
         token.ThrowIfCancellationRequested();
         IFileOperation? operation = null;
@@ -48,6 +60,7 @@ internal static class ClassroomAgentFiles
             const uint flags = recycleOnDelete | earlyFailure | addUndoRecord | noConnectedElements | noErrorUi | noConfirmation | silent;
             Marshal.ThrowExceptionForHR(operation.SetOperationFlags(flags));
             var iid = typeof(IShellItem).GUID;
+            CheckFile();
             Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out item));
             Marshal.ThrowExceptionForHR(operation.DeleteItem(item, IntPtr.Zero));
             token.ThrowIfCancellationRequested();
@@ -66,6 +79,22 @@ internal static class ClassroomAgentFiles
             if (operation is not null) Marshal.FinalReleaseComObject(operation);
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileHandleInfo
+    {
+        public FileAttributes Attributes;
+        public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, FileShare sharing, nint security,
+        uint disposition, uint flags, nint template);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileHandleInfo info);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
     private static extern int SHCreateItemFromParsingName(string path, IntPtr binding, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IShellItem item);

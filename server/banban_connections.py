@@ -186,14 +186,18 @@ def public_config(cfg):
     return {key: cfg[key] for key in ('enabled', 'baseUrl', 'model')} | {'configured': bool(cfg['apiKey'])}
 
 
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS banban_connections(
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK(source IN ('school','personal')),
+    enabled INTEGER NOT NULL DEFAULT 1, base_url TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '');
+'''
+
+
 class AccountConnections:
     def __init__(self, db, school_config):
         self.db, self.school_config = db, school_config
-        db.run('''CREATE TABLE IF NOT EXISTS banban_connections(
-            user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-            source TEXT NOT NULL CHECK(source IN ('school','personal')),
-            enabled INTEGER NOT NULL DEFAULT 1, base_url TEXT NOT NULL DEFAULT '',
-            model TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '')''')
 
     def own(self, user):
         row = self.db.one('SELECT * FROM banban_connections WHERE user_id=?', (user['id'],))

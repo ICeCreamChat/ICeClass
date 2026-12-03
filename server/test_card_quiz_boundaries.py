@@ -19,8 +19,7 @@ class CardQuizBoundaryTests(CardQuizHttpCase):
 
     @staticmethod
     def native_json(value):
-        # On Windows exercise exactly JsonNode.ToJsonString(), as used by the
-        # native outbox. Other hosts can still exercise the shared JS and HTTP.
+        # Use the native outbox's JsonNode serialization when available.
         shell = shutil.which('pwsh')
         if not shell:
             return json.dumps(value, ensure_ascii=True, separators=(',', ':'))
@@ -119,7 +118,9 @@ class CardQuizBoundaryTests(CardQuizHttpCase):
         journal = self.journal([{'id': best['id'], 'action': best['action'], 'command': best}], base=body['session'])
         receipt = self.original_receipt(journal, best['id'])
         receipt_wire = self.native_json(receipt).encode('utf-8')
-        self.assertGreater(len(receipt_wire), 14 * 1024)
+        # Python's fallback escapes fewer characters than JsonNode.
+        if shutil.which('pwsh'):
+            self.assertGreater(len(receipt_wire), 14 * 1024)
         self.assertLessEqual(len(receipt_wire), 16 * 1024)
         self.assertEqual(json.loads(receipt['fingerprint']), best)
         # Send the actual JsonNode serialization through HTTP, not just a byte probe.

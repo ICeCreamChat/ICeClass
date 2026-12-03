@@ -13,7 +13,7 @@
     const [type,count] = template.split(':');
     return {type,options:Array(Number(count)).fill('')};
   }
-  const esc = v => String(v ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const esc = window.ICeClassEscapeHtml;
   let requestId = 0, data, controller, deck, pair, pairRequest, operation = false, frozen = false, disposed = false;
   let relayTimer, relayRunning = false, relayFailures = 0, syncTimer, editorAdding = false, editorContext, distributionRound = '';
   let hostVisible = true, suspension, pendingPause, visibilityRevision = 0;

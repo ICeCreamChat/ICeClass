@@ -314,7 +314,7 @@ test('扫码自动开镜头遭拒后只显示一次许可提示，可以原处�
   }});
   try {
     await page.getByText(/并允许访问相机/).waitFor();
-    await page.waitForTimeout(1500);
+    await page.waitForResponse(response => new URL(response.url()).pathname === '/api/card-quiz/pairs/pair-1');
     assert.equal(await page.evaluate(()=>window.cameraAttempts),1);
     await page.getByRole('button',{name:'开启相机'}).click();
     await page.getByText(/相机权限未开启/).waitFor();
@@ -869,8 +869,10 @@ test('手机编辑保留开始输入时的版本，并发变更后须清空重�
   const{page,context,fixture}=await open({roundStatus:'closed'});
   try{
     await page.locator('#question-settings summary').click();
-    await page.locator('#edit-value').fill('B');fixture.state.seq=4;
-    await page.waitForTimeout(1400);await page.locator('#question-edit').click();
+    await page.locator('#edit-value').fill('B');
+    Object.assign(fixture.state,{seq:4,received:1});
+    await page.waitForFunction(()=>document.getElementById('received').textContent==='1');
+    await page.locator('#question-edit').click();
     await page.waitForFunction(()=>document.querySelector('#feedback').textContent.includes('草稿已保留'));
     assert.equal(fixture.commands.length,0);assert.equal(await page.locator('#edit-value').inputValue(),'B');
     await page.locator('#edit-reset').click();await page.locator('#edit-value').fill('A');await page.locator('#question-edit').click();
@@ -884,7 +886,9 @@ for(const field of ['text','tags','answer'])test('手机合法清空'+field+'仍
   try{
     await page.locator('#question-settings summary').click();
     await page.locator('#edit-field').selectOption(field);await page.locator('#edit-value').fill('B');await page.locator('#edit-value').fill('');
-    fixture.state.seq=4;await page.waitForTimeout(1400);await page.locator('#question-edit').click();
+    Object.assign(fixture.state,{seq:4,received:1});
+    await page.waitForFunction(()=>document.getElementById('received').textContent==='1');
+    await page.locator('#question-edit').click();
     await page.waitForFunction(()=>document.querySelector('#feedback').textContent.includes('草稿已保留'));
     assert.equal(fixture.commands.length,0);assert.equal(await page.locator('#edit-value').inputValue(),'');
     await page.locator('#edit-reset').click();await page.locator('#question-edit').click();

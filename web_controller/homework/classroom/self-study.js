@@ -86,10 +86,24 @@
       }
       pause.disabled=!data.inPeriod||data.paused;
     }catch(e){if(current===version&&dialog.open){error.textContent=e.message;error.hidden=false;}}
-    finally{busy=false;refresh.disabled=false;}
+    finally{
+      busy=false;refresh.disabled=false;
+      if(current!==version&&dialog.open&&!document.hidden)void load();
+    }
   }
-  entry.addEventListener('click',()=>{version++;dialog.showModal();dialog.querySelector('#classroom-self-study-title').focus();void load();clearInterval(timer);timer=setInterval(()=>{if(!document.hidden)void load();},5000);});
-  dialog.addEventListener('close',()=>{version++;clearInterval(timer);});
+  function stopPolling(){clearInterval(timer);timer=undefined;}
+  function syncPolling(){
+    if(!dialog.open||document.hidden){stopPolling();return;}
+    if(timer!==undefined)return;
+    void load();timer=setInterval(()=>void load(),5000);
+  }
+  entry.addEventListener('click',()=>{
+    stopPolling();version++;dialog.showModal();dialog.querySelector('#classroom-self-study-title').focus();syncPolling();
+  });
+  dialog.addEventListener('close',()=>{if(!dialog.open){version++;stopPolling();}});
+  document.addEventListener('visibilitychange',syncPolling);
+  window.addEventListener('pagehide',stopPolling);
+  window.addEventListener('pageshow',syncPolling);
   dialog.addEventListener('click',e=>{
     if(e.target.closest('[data-ss-close]'))dialog.close();
     else if(e.target.closest('[data-ss-refresh]'))void load();

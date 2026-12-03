@@ -1,18 +1,21 @@
-﻿param([switch]$SkipBuild)
+﻿param([switch]$SkipBuild, [string]$DistributionDirectory = '', [switch]$ProgramOnly)
 $ErrorActionPreference = 'Stop'
 $desktopRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $desktopRoot
+$desktopDistribution = if ($DistributionDirectory) { [IO.Path]::GetFullPath($DistributionDirectory) } else { Join-Path $desktopRoot 'dist' }
+$desktopOutput = Join-Path $desktopDistribution 'desktop'
 $desktopDotnet = 'dotnet'
 if (Test-Path '.tools\dotnet\dotnet.exe') { $desktopDotnet = (Resolve-Path '.tools\dotnet\dotnet.exe').Path }
 if (Test-Path '.tools\desktop-sdk\runtime\dotnet.exe') { $desktopDotnet = (Resolve-Path '.tools\desktop-sdk\runtime\dotnet.exe').Path }
 if ($env:ICECLASS_DOTNET) { $desktopDotnet = $env:ICECLASS_DOTNET }
 if (-not $SkipBuild) {
-    & $desktopDotnet publish 'Desktop\ICeClass.Desktop.csproj' -c Release -r win-x64 --self-contained true -o 'dist\desktop' -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false -p:DebugType=None -p:DebugSymbols=false --nologo
+    & $desktopDotnet publish 'Desktop\ICeClass.Desktop.csproj' -c Release -r win-x64 --self-contained true -o $desktopOutput -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false -p:DebugType=None -p:DebugSymbols=false --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Windows 教师端构建失败。' }
 }
-$desktopExecutable = Join-Path $desktopRoot 'dist\desktop\ICeClass.Desktop.exe'
+$desktopExecutable = Join-Path $desktopOutput 'ICeClass.Desktop.exe'
 if (-not (Test-Path -LiteralPath $desktopExecutable)) { throw '找不到Windows 教师端 EXE。' }
-$desktopPackage = Join-Path $desktopRoot 'dist\desktop-delivery\ICeClass 班伴 教师端'
+if ($ProgramOnly) { return }
+$desktopPackage = Join-Path $desktopDistribution 'desktop-delivery\ICeClass 班伴 教师端'
 New-Item -ItemType Directory -Force -Path $desktopPackage | Out-Null
 Copy-Item -LiteralPath $desktopExecutable -Destination $desktopPackage -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-desktop.ps1') -Destination (Join-Path $desktopPackage 'install.ps1') -Force
@@ -43,8 +46,9 @@ ICeClass 班伴 · 教师端 · Windows 10/11 64 位
 Set-Content -LiteralPath (Join-Path $desktopPackage '使用说明.txt') -Value $desktopInstructions -Encoding utf8
 $desktopProject = [xml](Get-Content -LiteralPath 'Desktop\ICeClass.Desktop.csproj' -Raw -Encoding UTF8)
 $desktopVersion = [string]$desktopProject.Project.PropertyGroup.Version
-New-Item -ItemType Directory -Force -Path 'dist\release' | Out-Null
-$desktopZip = Join-Path $desktopRoot "dist\release\ICeClass-$desktopVersion-desktop-windows-x64.zip"
+$desktopRelease = Join-Path $desktopDistribution 'release'
+New-Item -ItemType Directory -Force -Path $desktopRelease | Out-Null
+$desktopZip = Join-Path $desktopRelease "ICeClass-$desktopVersion-desktop-windows-x64.zip"
 Compress-Archive -LiteralPath $desktopPackage -DestinationPath $desktopZip -Force
 Write-Host "Windows 教师端：$desktopExecutable"
 Write-Host "安装文件夹：$desktopPackage"

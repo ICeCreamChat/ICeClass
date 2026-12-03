@@ -60,9 +60,12 @@ internal sealed class CardQuizHost : IDisposable
         });
     }
 
+    internal async Task<bool> WaitForLocalReadyAsync(CancellationToken token) =>
+        await _paperLoaded.Task.WaitAsync(token) && !_closed && !_failed;
+
     internal async Task<JsonObject> RunPaperActionAsync(string operationId, JsonElement args, Func<CardQuizWheelSelection?> currentSelection, CancellationToken token)
     {
-        if (!await _paperLoaded.Task.WaitAsync(token) || _closed || _failed || _service.IsRevoked)
+        if (!await WaitForLocalReadyAsync(token) || _service.IsRevoked)
             throw new InvalidOperationException("纸卡课堂尚未就绪或绑定已失效，请在白板上重新打开课堂。");
         if (_paperReceipt is not null) throw new InvalidOperationException("白板正在处理另一项纸卡操作。");
         var action = args.GetProperty("action").GetString();

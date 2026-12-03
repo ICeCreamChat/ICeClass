@@ -61,6 +61,7 @@ internal static class UpdateActivityChecks
         Field(home, "_sending", false);
         using var voice = new BanbanVoiceService();
         var voiceWindow = (BanbanVoiceWindow)RuntimeHelpers.GetUninitializedObject(typeof(BanbanVoiceWindow));
+        Field(voiceWindow, "_pet", RuntimeHelpers.GetUninitializedObject(typeof(BanbanPetWindow)));
         Field(voiceWindow, "_voice", voice); Field(app, "_banbanVoiceWindow", voiceWindow);
         Assert(Allowed(), "continuous wake standby remains compatible with break-time downloads");
         Field(voice, "_active", true); Assert(!Allowed(), "a conversation pauses downloads between spoken turns");

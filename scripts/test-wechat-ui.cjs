@@ -231,13 +231,23 @@ test('a paper question conflict retains the draft and blocks repeated save until
 
 test('question photo selection never sends a file without permission and upload confirmation', async () => {
   const model = require('../miniprogram/teacher/lib/question-data');
-  for (const stop of ['privacy', 'picker', 'confirm', 'leave-during-read', 'success']) {
+  for (const stop of ['privacy', 'picker', 'confirm', 'leave-during-read', 'switch-school-during-read', 'success']) {
     let reads = 0, picked = 0, uploaded = 0, finishRead;
+    let school = 'first', uploadKey;
+    const previews = [];
     const { page } = loadPage('questions', {
-      api: { request: async (url, options) => {
-        assert.equal(url, '/api/card-quiz/images');
-        assert.equal(options.data.dataUrl, 'data:image/png;base64,YQ==');
-        uploaded++; return { id: 'new-image' };
+      api: { getUser: () => ({ id: 'same-teacher', school: { code: school } }), request: async (url, options) => {
+        if (url === '/api/card-quiz/images') {
+          assert.equal(options.data.dataUrl, 'data:image/png;base64,YQ==');
+          assert.ok(options.data.draftKey);
+          uploaded++; uploadKey = options.data.draftKey;
+          return { draftKey: uploadKey };
+        }
+        assert.equal(url, '/api/card-quiz/questions');
+        assert.equal(options.data.draftKey, uploadKey);
+        assert.equal(options.data.value.imageId, null);
+        assert.equal(options.data.value.text, '原题目');
+        return { id: 'new-question', imageId: 'promoted-image' };
       } },
       ui: { confirm: async () => stop !== 'confirm' },
       wx: {
@@ -249,26 +259,77 @@ test('question photo selection never sends a file without permission and upload 
         },
         getFileSystemManager: () => ({ readFile(options) {
           reads++;
-          if (stop === 'leave-during-read') finishRead = options.success;
+          if (stop.endsWith('-during-read')) finishRead = options.success;
           else options.success({ data: 'YQ==' });
-        } })
+        } }),
+        previewImage: options => previews.push(...options.urls)
       }
     });
     const draft = model.draft();
     draft.text = '原题目'; draft.imageId = 'old-image';
     page.setData({ editor: draft, dirty: true });
+    page.load = async () => {};
     const pending = page.image();
     await new Promise(setImmediate);
     if (stop === 'privacy') { assert.equal(page.data.privacyNeeded, true); page.cancelDevicePrivacy(); }
-    if (stop === 'leave-during-read') { page.onHide(); finishRead({ data: 'YQ==' }); }
     await pending;
     assert.equal(picked, stop === 'privacy' ? 0 : 1, stop);
-    assert.equal(reads, ['leave-during-read', 'success'].includes(stop) ? 1 : 0, stop);
+    assert.equal(reads + uploaded, 0, stop);
+    assert.equal(page.data.editor.imageId, 'old-image');
+    const selected = stop === 'success' || stop.endsWith('-during-read');
+    assert.equal(Boolean(page.data.editor.hasDraftImage), selected, stop);
+    if (selected) {
+      await page.previewImage();
+      assert.deepEqual(previews, ['/test/file.png']);
+      const save = page.saveQuestion();
+      if (stop.endsWith('-during-read')) {
+        if (stop === 'leave-during-read') page.onHide();
+        else school = 'second';
+        finishRead({ data: 'YQ==' });
+      }
+      await save;
+    }
+    assert.equal(reads, selected ? 1 : 0, stop);
     assert.equal(uploaded, stop === 'success' ? 1 : 0, stop);
-    assert.equal(page.data.editor.text, '原题目');
-    assert.equal(page.data.editor.imageId, stop === 'success' ? 'new-image' : 'old-image');
+    if (stop === 'success') assert.equal(page.data.editor, null);
+    else assert.equal(page.data.editor.text, '原题目');
     assert.equal(page.data.busy, false);
   }
+});
+
+test('question photo retries the same upload, keeps edit conflicts and releases only the staged replacement', async () => {
+  const requests = [];
+  const { page } = loadPage('questions', {
+    api: { request: async (url, {data}) => {
+      requests.push({url,...data});
+      if (requests.length === 1) throw Object.assign(new Error('连接中断'), {ambiguous:true});
+      if (url.endsWith('/questions/q1')) throw Object.assign(new Error('题目版本冲突'), {status:409});
+      return {draftKey:data.draftKey};
+    } },
+    wx: {
+      getPrivacySetting: options => options.success({needAuthorization:false}),
+      chooseMessageFile: options => options.success({tempFiles:[{path:'/test/replace.png',name:'replace.png',size:10}]}),
+      getFileSystemManager: () => ({readFile:options=>options.success({data:'YQ=='})})
+    }
+  });
+  const model = require('../miniprogram/teacher/lib/question-data');
+  page.setData({editor:model.draft({id:'q1',revision:2,text:'改题',imageId:'published-image',options:['',''],type:'single',subjectId:'math'})});
+  await page.image();
+  await page.saveQuestion();
+  assert.equal(page.data.uncertain,false);
+  assert.match(page.data.error,/请重新保存/);
+  await page.saveQuestion();
+  assert.equal(page.data.conflict,true);
+  assert.equal(page.data.editor.imageId,'published-image');
+  const [{draftKey},retry,save]=requests;
+  assert.equal(retry.draftKey,draftKey);
+  assert.equal(save.draftKey,draftKey);
+  assert.equal(save.revision,2);
+  assert.equal(save.value.imageId,null);
+  await page.closeEditor();
+  assert.equal(requests.length,4);
+  assert.deepEqual(requests[3],{url:'/api/card-quiz/images',draftKey,abandon:true});
+  assert.equal(page.data.editor,null);
 });
 
 test('an ambiguous new question save preserves its draft and blocks a duplicate creation', async () => {

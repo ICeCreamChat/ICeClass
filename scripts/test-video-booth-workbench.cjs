@@ -15,7 +15,7 @@ function initialConfig() {
 async function environment(t, { width = 1200, height = 780, managed = true, forcedColors = 'none' } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, reducedMotion: 'reduce', forcedColors });
   t.after(() => context.close());
-  let config = initialConfig(), configError = false, publicOffer = null, publicAnswer = null;
+  let config = initialConfig(), configError = false, publicAnswer = null;
   const requests = [], sockets = new Map(), errors = [];
   await context.route('**/*', async route => {
     const url = new URL(route.request().url());
@@ -23,7 +23,7 @@ async function environment(t, { width = 1200, height = 780, managed = true, forc
     requests.push(url.pathname);
     if (url.pathname === '/api/desktop') return route.fulfill({ status: configError ? 503 : 200, json: configError ? { error: '连接配置暂不可用' } : config });
     if (url.pathname === '/api/phone') return route.fulfill({ json: config });
-    if (url.pathname === '/api/public-phone/offer') { publicOffer = route.request().postDataJSON().offer; config.publicPhone.ready = true; return route.fulfill({ json: config }); }
+    if (url.pathname === '/api/public-phone/offer') { config.publicPhone.ready = true; return route.fulfill({ json: config }); }
     if (url.pathname === '/api/public-phone/answer') return publicAnswer ? route.fulfill({ json: publicAnswer }) : route.fulfill({ status: 204 });
     if (url.pathname === '/api/desktop-ice') return route.fulfill({ json: { iceServers: [] } });
     if (url.pathname === '/api/setup') return route.fulfill({ json: { phoneUrl: 'http://127.0.0.1/phone', certificateName: '视频展台' } });
@@ -77,7 +77,7 @@ async function environment(t, { width = 1200, height = 780, managed = true, forc
   t.after(() => assert.deepEqual(errors, [], 'uncaught browser errors'));
   await page.goto(`http://127.0.0.1/desktop?key=test${managed ? '&managed=1' : ''}`);
   await page.waitForFunction(() => window.booth?.ready, null, { timeout: 5000 }).catch(async error => { throw new Error(`Page readiness: ${errors.join('; ')}; ${await page.locator('#status').textContent()}; ${error.message}`); });
-  return { context, page, requests, sockets, setConfig(value) { config = value; }, getConfig() { return config; }, failConfig(value) { configError = value; }, getOffer() { return publicOffer; }, setAnswer(value) { publicAnswer = value; } };
+  return { context, page, requests, sockets, setConfig(value) { config = value; }, getConfig() { return config; }, failConfig(value) { configError = value; }, setAnswer(value) { publicAnswer = value; } };
 }
 async function start(page) { await page.locator('#startCamera').click(); await page.waitForFunction(() => !document.getElementById('requestReview').disabled); }
 async function request(page) {
@@ -124,11 +124,10 @@ test('two seconds without decoded frames invalidates once and rejects old comple
   await page.evaluate(() => { window.__synthRunning = false; });
   await page.waitForFunction(() => document.getElementById('status').textContent.includes('画面已中断'));
   const count = await page.evaluate(() => window.__messages.filter(message => message.type === 'review_invalidated').length);
-  await page.waitForTimeout(700);
-  assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'review_invalidated').length), count);
   await rejectOld(page, generation);
   await page.evaluate(() => { window.__synthRunning = true; });
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
+  assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'review_invalidated').length), count);
   assert.equal(await page.locator('#reviewPanel').isVisible(), false);
 });
 test('permissions, no devices, track end and canceled pending camera remain recoverable', async t => {
@@ -165,12 +164,11 @@ test('phone selection releases local camera, preparation and polling replace QR 
 });
 test('actual WebRTC phone stream, front/back switch invalidation and phone manual start', async t => {
   const env = await environment(t), { page, context } = env;
-  env.setConfig({ ...env.getConfig(), equipment: { certificateReady: true } });
   await page.locator('#choosePhone').click();
+  await page.locator('#preparePhone').click();
+  env.setConfig({ ...env.getConfig(), equipment: { certificateReady: true } });
   await page.evaluate(() => window.booth.setNativeStatus('手机连接已准备，请扫码。'));
-  await page.waitForTimeout(100);
-  // An explicit preparation arms a first-time connection even when configuration arrived later.
-  if (await page.locator('#preparePhone').isEnabled()) { await page.locator('#preparePhone').click(); await page.evaluate(() => window.booth.setNativeStatus('手机连接已准备，请扫码。')); }
+  await page.locator('#cameraFigure').waitFor();
   const phone = await context.newPage(); await phone.goto('http://127.0.0.1/phone?room=synthetic-room&join=synthetic-join');
   await phone.waitForFunction(() => window.phoneBooth?.diagnostics().ready);
   assert.equal(await phone.evaluate(() => window.__cameraCalls), 0);
@@ -189,11 +187,13 @@ test('independent preview explains managed AI rather than fabricating results', 
 });
 test('public receiver keeps same stream across replaceTrack and invalidates frozen review', async t => {
   const env = await environment(t), { page } = env;
-  env.setConfig({ ...env.getConfig(), publicPhone: { enabled: true, generation: 'public-first', ready: false } });
   await page.locator('#choosePhone').click(); await page.locator('#preparePhone').click();
-  await page.evaluate(() => window.booth.setNativeStatus('手机连接已准备，请扫码。'));
-  for (let attempt = 0; !env.getOffer() && attempt < 100; attempt++) await page.waitForTimeout(50);
-  assert.ok(env.getOffer(), 'public receiver created an actual WebRTC offer');
+  const published = page.waitForResponse(response => response.ok() && response.request().method() === 'POST' &&
+    new URL(response.url()).pathname === '/api/public-phone/offer', { timeout: 5000 });
+  env.setConfig({ ...env.getConfig(), publicPhone: { enabled: true, generation: 'public-first', ready: false } });
+  const [response] = await Promise.all([published, page.evaluate(() => window.booth.setNativeStatus('手机连接已准备，请扫码。'))]);
+  const { offer } = response.request().postDataJSON();
+  assert.ok(offer, 'public receiver created an actual WebRTC offer');
   const answer = await page.evaluate(async offer => {
     const peer = window.__publicSender = new RTCPeerConnection({ iceServers: [] });
     peer.ondatachannel = event => { window.__publicControl = event.channel; event.channel.onopen = () => event.channel.send(JSON.stringify({ type: 'state', payload: { streaming: true } })); };
@@ -203,7 +203,7 @@ test('public receiver keeps same stream across replaceTrack and invalidates froz
     await peer.setLocalDescription(await peer.createAnswer());
     if (peer.iceGatheringState !== 'complete') await new Promise(resolve => peer.addEventListener('icegatheringstatechange', () => { if (peer.iceGatheringState === 'complete') resolve(); }));
     return peer.localDescription.toJSON();
-  }, env.getOffer());
+  }, offer);
   env.setAnswer(answer);
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
   const streamId = await page.locator('#video').evaluate(video => video.srcObject.id);
@@ -448,9 +448,18 @@ test('high contrast, untrusted review text and error are readable', async t => {
 });
 test('phone entry pages and module graph load locally with new brand and no camera on open', async t => {
   const { context } = await environment(t, { width: 390, height: 844 });
-  for (const route of ['phone', 'portal.html', 'setup.html', 'connect.html', 'preparation-phone.html', 'phone-preparation-return.html']) {
+  const ready = {
+    phone: '#phoneConnection:text-is("等待电脑就绪")',
+    'portal.html': '#phoneConnection:text-is("暂时无法连接")',
+    'setup.html': '#certificateSetup',
+    'connect.html': '#retryConnect',
+    'preparation-phone.html': '#preparationRetry',
+    'phone-preparation-return.html': '#preparationRetry'
+  };
+  for (const [route, initialized] of Object.entries(ready)) {
     const page = await context.newPage(), errors = []; page.on('pageerror', error => errors.push(error.message));
-    await page.goto('http://127.0.0.1/' + route); await page.waitForTimeout(200);
+    await page.goto('http://127.0.0.1/' + route);
+    await page.locator(initialized).waitFor({ timeout: 5000 });
     assert.match(await page.title(), /视频展台/); assert.doesNotMatch(await page.locator('body').textContent(), /善忠/);
     assert.equal(await page.evaluate(() => window.__cameraCalls), 0); assert.deepEqual(errors, [], route);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), route);

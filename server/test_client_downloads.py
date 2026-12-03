@@ -42,6 +42,23 @@ class ClientDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 404)
         self.assertIn('管理员', (await response.json())['error'])
 
+    async def test_school_download_signature_files_are_public_and_whitelisted(self):
+        for kind, extension, data, content_type in (
+            ('manifest', 'json', b'{"schema":1}', 'application/json'),
+            ('signature', 'sig', b'c3ludGhldGlj\n', 'text/plain'),
+        ):
+            route = '/api/client/download/' + kind
+            filename = 'ICeClass-school-downloads.' + extension
+            self.assertEqual((await self.client.get(route)).status, 404)
+            (self.root / filename).write_bytes(data)
+            response = await self.client.get(route)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.read(), data)
+            self.assertEqual(response.headers['Content-Type'], content_type)
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(response.headers['Content-Disposition'], f'attachment; filename="{filename}"')
+            self.assertEqual((await self.client.get(f'/download/ICeClass-{kind}.zip')).status, 404)
+
     async def test_arbitrary_files_and_unknown_kinds_are_unavailable(self):
         (self.root / 'secret.zip').write_bytes(b'private')
         for kind in ('secret', 'server', '..%2fsecret'):
