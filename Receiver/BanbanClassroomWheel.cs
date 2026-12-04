@@ -7,6 +7,9 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Styling;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using Microsoft.Win32;
 using static ICeClass.Receiver.BanbanClassroomStyle;
 
 namespace ICeClass.Receiver;
@@ -28,8 +31,8 @@ internal sealed class BanbanClassroomWheel : Canvas
 {
     internal const double Diameter = 240;
     private const int VisibleBars = 4;
-    private const double BarWidth = 92, ChartWidth = 172;
-    private static ColumnDefinitions ChartColumns() => new($"49,{BarWidth},*");
+    private const double ChartWidth = 172, BarCountWidth = 31;
+    private static ColumnDefinitions ChartColumns() => new("49,92,31");
     private readonly Grid _disc = new() { Width = Diameter, Height = Diameter };
     private readonly Grid _face = new() { Margin = new Thickness(20), RowDefinitions = new RowDefinitions("44,*,44") };
     internal BanbanClassroomProgress Progress { get; } = new();
@@ -39,11 +42,12 @@ internal sealed class BanbanClassroomWheel : Canvas
     private readonly TextBlock _emptyCount = Label("", 34, true), _emptyResult = Label("", 16, true);
     private readonly StackPanel _cardDirections = Row();
     private readonly StackPanel _negativeDirection;
+    private readonly Viewbox _positiveCue;
     private readonly TextBlock _raiseHint = Label("选才举卡", 12);
     private readonly TextBlock _answered = Label("", 17, true);
     private readonly Button _chartDetails = MakeButton("查看作答分布");
     private readonly Viewbox _chartCue;
-    private readonly TextBlock _currentOption = Label("", 18, true);
+    private readonly TextBlock _currentOption = Label("", 16, true);
     private readonly TextBlock _number = Label("", 42, true), _total = Label("", 16), _directions = Label("", 15);
     private readonly StackPanel _count = Row();
     private readonly Border _optionBadge;
@@ -64,10 +68,8 @@ internal sealed class BanbanClassroomWheel : Canvas
     private readonly BanbanToolSector _footerPrimary, _footerCancel, _homeVoice;
     private readonly List<Button> _navigation = [];
     private readonly List<BanbanToolSector> _toolButtons = [];
-    private readonly List<(TextBlock Label, Border Fill, TextBlock Count)> _barRows = [];
+    private readonly List<(TextBlock Label, Border Rail, Border Fill, TextBlock Count)> _barRows = [];
     private readonly BanbanClassroomDetail _detail = new();
-    private readonly Border _surface;
-    private readonly IBrush _classroomTint, _pageTint;
     private readonly BanbanCardOverview _cardRing = new();
     private readonly BanbanClassroomSetup _setup = new();
     private CardQuizWheelState? _state;
@@ -75,7 +77,8 @@ internal sealed class BanbanClassroomWheel : Canvas
     private string _view = "", _loadError = "", _voice = "";
     private bool _focusPending, _voiceFromTools;
     private int _recordIndex;
-    private readonly IBrush _ink, _sub, _mark, _accentInk, _otherBar, _track, _paper, _error;
+    private readonly IBrush _ink = Ink, _sub = SecondaryInk, _mark = ActionBlue, _accentInk = ActionBlue,
+        _otherBar = OtherBar, _track = PaperEdge, _paper = Paper, _error = ErrorInk;
     internal bool SetupVisible => _setup.IsVisible;
     internal CardQuizWheelSelection? SetupSelection => _setup.CurrentSelection;
     internal bool DetailVisible => _detail.IsVisible || _cardRing.IsVisible;
@@ -94,21 +97,8 @@ internal sealed class BanbanClassroomWheel : Canvas
     internal BanbanClassroomWheel()
     {
         Width = Height = Diameter; IsVisible = false;
-        var contrast = DesktopStyle.HighContrastEnabled();
-        _ink = contrast ? Brushes.Black : DesktopStyle.Brush("#193C59");
-        _sub = contrast ? Brushes.Black : SecondaryInk;
-        _mark = contrast ? Brushes.Black : DesktopStyle.Brush("#0B6DCC");
-        _accentInk = contrast ? Brushes.Black : ActionBlue;
-        _otherBar = contrast ? Brushes.Black : DesktopStyle.Brush("#52768E");
-        _track = contrast ? DesktopStyle.Brush("#AAA") : DesktopStyle.Brush("#B6CBDD");
-        _paper = contrast ? Brushes.White : DesktopStyle.Brush("#DCF8FDFF");
-        _error = contrast ? Brushes.Black : DesktopStyle.Brush("#933D2D");
-        _classroomTint = ClassroomGlassHost.FloatingTint(contrast);
-        _pageTint = contrast ? Brushes.White : DesktopStyle.Brush("#E4F1F9");
-        _surface = DiscSurface(_classroomTint, contrast);
-        var railBrush = contrast ? _track : DesktopStyle.Brush("#CCDDE9");
         var rimHit = new Avalonia.Controls.Shapes.Ellipse { Margin = new Thickness(RimInset), Fill = Brushes.Transparent };
-        var shell = new Grid { Width = Diameter, Height = Diameter, Children = { rimHit, _surface, _disc } };
+        var shell = new Grid { Width = Diameter, Height = Diameter, Children = { rimHit, DiscSurface(), _disc } };
         Children.Add(shell);
         _disc.Children.Add(Progress);
         // String button content is rendered by a TextBlock in the shared control template.
@@ -118,12 +108,12 @@ internal sealed class BanbanClassroomWheel : Canvas
         var contentInset = RimInset + BanbanClassroomProgress.RingThickness + 2;
         var contentSize = Diameter - 2 * contentInset;
         _disc.Children.Add(new Grid { Clip = new EllipseGeometry(new Rect(contentInset, contentInset, contentSize, contentSize)), Children = { _face } });
-        _main = new("primary", contrast, _accentInk, BanbanToolSector.Band.Header) { Name = "ClassroomPrimary" };
+        _main = new("primary", BanbanToolSector.Band.Header) { Name = "ClassroomPrimary" };
         _main.Place(0, 1);
         _main.Click += (_, _) => Primary();
         _navigation.Add(_main);
         header.Children.Add(_main);
-        _skipEmpty = new("skip", contrast, _accentInk, BanbanToolSector.Band.Header);
+        _skipEmpty = new("skip", BanbanToolSector.Band.Header);
         _skipEmpty.SetFace("跳过本题", "跳过", "skip-forward");
         _skipEmpty.Place(0, 1);
         Add(header, _skipEmpty, () => Send("advance"));
@@ -138,11 +128,11 @@ internal sealed class BanbanClassroomWheel : Canvas
         _answered.TextWrapping = TextWrapping.NoWrap;
         ToolTip.SetTip(_answered, "已答人数 / 应答人数");
         ToolTip.SetTip(_emptyCount, "已答人数 / 应答人数");
-        _currentOption.Foreground = Brushes.White;
-        _currentOption.LineHeight = 22;
+        _currentOption.Foreground = PrimaryInk;
+        _currentOption.LineHeight = 21;
         AutomationProperties.SetLiveSetting(_currentOption, AutomationLiveSetting.Polite);
         _optionBadge = new Border { Child = _currentOption, Background = _accentInk, HorizontalAlignment = HorizontalAlignment.Center,
-            CornerRadius = new CornerRadius(7), Padding = new Thickness(6, 0) };
+            CornerRadius = new CornerRadius(7), Padding = new Thickness(7, 0) };
         _heading.MaxWidth = 184;
         _heading.HorizontalAlignment = HorizontalAlignment.Center;
         _count.Spacing = 5;
@@ -174,21 +164,21 @@ internal sealed class BanbanClassroomWheel : Canvas
         };
         BanbanToolSector FooterAction(string name, string caption, string glyph, Action action, bool primary = false)
         {
-            var sector = new BanbanToolSector(primary ? "primary" : name, contrast, _accentInk, BanbanToolSector.Band.Footer);
+            var sector = new BanbanToolSector(primary ? "primary" : name, BanbanToolSector.Band.Footer);
             sector.SetFace(name, caption, glyph);
             Add(_footer, sector, action);
             return sector;
         }
         BanbanToolSector LessonAction(string name, string caption, string glyph, Action action)
         {
-            var sector = new BanbanToolSector(name, contrast, _accentInk, BanbanToolSector.Band.Collection);
+            var sector = new BanbanToolSector(name, BanbanToolSector.Band.Collection);
             sector.SetFace(name, caption, glyph);
             Add(_lessonActions, sector, action);
             return sector;
         }
         BanbanToolSector MenuEntry(Canvas parent, BanbanToolSector.Band band)
         {
-            var sector = new BanbanToolSector("pet-menu", contrast, _accentInk, band);
+            var sector = new BanbanToolSector("pet-menu", band);
             sector.SetFace("更多操作", "更多", "ellipsis");
             Add(parent, sector, () => MenuRequested?.Invoke(sector));
             return sector;
@@ -198,7 +188,7 @@ internal sealed class BanbanClassroomWheel : Canvas
         _disc.Children.Add(_toolSurface);
         foreach (var id in new[] { "pause", "options", "source", "edit", "collect", "next", "seal", "voice", "exempt" })
         {
-            var sector = new BanbanToolSector(id, contrast, _accentInk);
+            var sector = new BanbanToolSector(id);
             Add(_tools, sector, () => { if (id == "voice") OpenView(id); else Send(id); });
             _toolButtons.Add(sector);
         }
@@ -206,10 +196,14 @@ internal sealed class BanbanClassroomWheel : Canvas
         _toolButtons.Add(_toolsMenu);
         var back = Add(_toolSurface, "返回课堂", () => BackFromSetup());
         BanbanClassroomStyle.RoundButton(back, 60);
-        back.Content = new StackPanel { Spacing = 2, Children = { Glyph("arrow-right", 20, _ink, 180), Label("返回", 15, true) } };
+        var backLabel = Label("返回", 15, true);
+        backLabel.FontWeight = FontWeight.SemiBold;
+        back.Content = new StackPanel { Spacing = 2, Children = { Glyph("arrow-left", 20, _accentInk), backLabel } };
         ToolTip.SetTip(back, "返回课堂");
         _cardDirections.Spacing = 4;
-        _cardDirections.Children.Add(CardDirection("A", "check", 0));
+        var positive = CardDirection("A", "check", 0);
+        _positiveCue = (Viewbox)positive.Children[1];
+        _cardDirections.Children.Add(positive);
         _negativeDirection = CardDirection("B", "plus", 45);
         _cardDirections.Children.Add(_negativeDirection);
         _cardDirections.Children.Add(_raiseHint);
@@ -226,10 +220,10 @@ internal sealed class BanbanClassroomWheel : Canvas
             letter.TextAlignment = TextAlignment.Left; amount.TextAlignment = TextAlignment.Right;
             letter.TextWrapping = amount.TextWrapping = TextWrapping.NoWrap;
             var fill = new Border { Height = 6, CornerRadius = new CornerRadius(3), HorizontalAlignment = HorizontalAlignment.Left };
-            var rail = new Border { Width = BarWidth, Height = 6, CornerRadius = new CornerRadius(3), Background = railBrush, Child = fill };
+            var rail = new Border { Height = 6, CornerRadius = new CornerRadius(3), Background = ChartTrack, Child = fill };
             var row = new Grid { ColumnDefinitions = ChartColumns(), Children = { letter, rail, amount } };
             Grid.SetColumn(rail, 1); Grid.SetColumn(amount, 2);
-            _bars.Children.Add(row); _barRows.Add((letter, fill, amount));
+            _bars.Children.Add(row); _barRows.Add((letter, rail, fill, amount));
         }
         var summary = new Grid();
         _chartDetails.Content = null;
@@ -245,7 +239,7 @@ internal sealed class BanbanClassroomWheel : Canvas
                 ActionRequested?.Invoke(new("record-chart", Key: _state?.Lesson.Key, QuestionIndex: _recordIndex));
             else Send("distribution");
         });
-        _chartCue = Glyph("maximize-2", 12, _accentInk);
+        _chartCue = Glyph("chart-no-axes-column", 14, _accentInk);
         var summaryHeading = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), HorizontalAlignment = HorizontalAlignment.Center };
         _chartCue.Margin = new Thickness(4, 0, 0, 0);
         Grid.SetColumn(_chartCue, 1);
@@ -259,9 +253,9 @@ internal sealed class BanbanClassroomWheel : Canvas
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         Grid.SetRow(_bodyScroll, 1); _face.Children.Add(_bodyScroll);
         _footerTools = FooterAction("课堂工具", "工具", "layout-grid", () => OpenView("tools"));
-        _lessonPrimary = new("primary", contrast, _accentInk, BanbanToolSector.Band.Collection);
-        _lessonSide = new("side", contrast, _accentInk, BanbanToolSector.Band.Collection);
-        _lessonTools = new("tools", contrast, _accentInk, BanbanToolSector.Band.Collection);
+        _lessonPrimary = new("primary", BanbanToolSector.Band.Collection);
+        _lessonSide = new("side", BanbanToolSector.Band.Collection);
+        _lessonTools = new("tools", BanbanToolSector.Band.Collection);
         Add(_lessonActions, _lessonPrimary, Primary);
         Add(_lessonActions, _lessonSide, () => Send("missing"));
         _settings = LessonAction("开课设置", "设置", "settings-2", OpenSetup);
@@ -281,7 +275,7 @@ internal sealed class BanbanClassroomWheel : Canvas
         _footerCancel = FooterAction("取消", "取消", "arrow-left", () => BackFromSetup());
         _previous = FooterAction("上一题", "上一题", "arrow-left", () => MoveRecord(-1));
         _footerPrimary = FooterAction("下一题", "下一题", "arrow-right", Primary, primary: true);
-        _finish = FooterAction("结课", "结课", "check", () => OpenView("confirm"));
+        _finish = FooterAction("结课", "结课", "square", () => OpenView("confirm"));
         _recordBack = FooterAction("返回汇总", "返回", "arrow-left", () => BackFromSetup());
         _disc.Children.Add(_footer);
         _disc.Children.Add(_ready);
@@ -307,6 +301,23 @@ internal sealed class BanbanClassroomWheel : Canvas
         Paint();
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (!OperatingSystem.IsWindows()) return;
+        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+        RefreshSystemColors();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        if (OperatingSystem.IsWindows()) SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e) =>
+        Dispatcher.UIThread.Post(RefreshSystemColors, DispatcherPriority.Background);
+
     private static TextBlock Label(string text, double size, bool bold = false)
     {
         var label = BanbanClassroomStyle.Text(text, size, bold);
@@ -325,7 +336,7 @@ internal sealed class BanbanClassroomWheel : Canvas
         face.Children.Add(Glyph("arrow-right", 10, _ink, -90));
         var cue = Row();
         cue.Spacing = 2;
-        cue.Children.Add(new Border { Width = 24, Height = 20, Child = face, CornerRadius = new CornerRadius(4),
+        cue.Children.Add(new Border { Width = 24, Height = 19, Child = face, CornerRadius = new CornerRadius(4),
             Background = _paper, BorderBrush = _track, BorderThickness = new Thickness(1) });
         cue.Children.Add(Glyph(symbol, 12, _ink, rotation));
         return cue;
@@ -503,7 +514,7 @@ internal sealed class BanbanClassroomWheel : Canvas
         _heading.Text = view switch { "error" => "记录待核对", "confirm" => "结束这堂课？",
             "voice" => "和班班说话", "done" => "已结课",
             "record" => $"第 {_recordIndex+1} 题",
-            "collect" or "paused" when multi => $"第{lesson!.Number}题", _ => lesson?.Heading ?? "班班课堂" };
+            "collect" or "paused" when multi => $"第 {lesson!.Number} 题", _ => lesson?.Heading ?? "班班课堂" };
         if (moreBars) _heading.Text += $" · {bars.Length} 组";
         var headingTip = view == "home" ? _heading.Text : null;
         if (!Equals(ToolTip.GetTip(_heading), headingTip)) ToolTip.SetTip(_heading, headingTip);
@@ -572,17 +583,26 @@ internal sealed class BanbanClassroomWheel : Canvas
         _bodyScroll.VerticalAlignment = _lessonActions.IsVisible ? VerticalAlignment.Center : VerticalAlignment.Stretch;
         if (_toolSurface.IsVisible) PaintTools(state!);
         _count.IsVisible = collecting || view == "done";
-        _number.FontSize = collecting ? (multi ? 28 : 32) : 38;
-        _number.LineHeight = collecting ? (multi ? 32 : 36) : 40;
+        _number.FontSize = collecting ? (multi ? 27 : 32) : 38;
+        _number.LineHeight = collecting ? (multi ? 30 : 36) : 40;
+        _total.FontSize = collecting && multi ? 14 : 16;
         _number.Text = (view == "done" ? lesson!.QuestionCount : lesson?.Received ?? 0).ToString();
         _total.Text = view == "done" ? "道题" : participants.HasValue ? "人已收" : $"/ {lesson?.Expected ?? 0} 人";
         AutomationProperties.SetName(_number,view == "done" ? $"{_number.Text} 道题" : participants.HasValue ?
             $"{(multi ? "本项已收" : "已收")} {_number.Text} 人，本节已参与 {participants} 人" : $"已收 {_number.Text}，应收 {lesson?.Expected ?? 0} 人");
         _optionBadge.IsVisible = collecting && multi;
-        if (_optionBadge.IsVisible) _currentOption.Text = $"收 {lesson!.Option} 项";
+        var optionStage = "";
+        if (_optionBadge.IsVisible)
+        {
+            var index = lesson!.Option is { Length: 1 } option ? "ABCD".IndexOf(option[0]) + 1 : 0;
+            var hasStage = index > 0 && index <= lesson.OptionCount;
+            _currentOption.Text = $"收 {lesson.Option} 项" + (hasStage ? $" · {index}/{lesson.OptionCount}" : "");
+            if (hasStage) optionStage = $"第 {index} 项，共 {lesson.OptionCount} 项。";
+        }
         var presentAgain = multi && lesson!.Option != "A" && lesson.Received == 0;
         _cardDirections.IsVisible = view == "collect" && (multi || lesson?.Kind == "boolean") && !presentAgain;
         var raiseToSelect = multi && lesson?.NoCardPolicy == "abstain";
+        _positiveCue.IsVisible = !raiseToSelect;
         _negativeDirection.IsVisible = !raiseToSelect;
         _raiseHint.IsVisible = raiseToSelect;
         var cardMeaning = raiseToSelect ? "选才举卡，A 朝上。改为不选时举 B。" :
@@ -591,8 +611,6 @@ internal sealed class BanbanClassroomWheel : Canvas
         ToolTip.SetTip(_cardDirections, cardMeaning);
         _directions.Text = view == "paused" ? "已暂停 · 已保存" : presentAgain ? "放下再举" : lesson?.Phone == true ? "手机收答" : "";
         _directions.IsVisible = collecting && !_cardDirections.IsVisible && _directions.Text.Length > 0;
-        var optionStage = _optionBadge.IsVisible && participants.HasValue && lesson!.OptionCount > 0
-            ? $"共 {lesson.OptionCount} 项。" : "";
         AutomationProperties.SetHelpText(_currentOption, _optionBadge.IsVisible ? optionStage + cardMeaning.TrimEnd('。') + "。换项时放下再举卡。" : "");
         _bars.IsVisible = _barScale.IsVisible = _answered.IsVisible = showChart;
         _chartDetails.IsVisible = _chartCue.IsVisible = view == "result" || view == "record" && moreBars;
@@ -616,18 +634,28 @@ internal sealed class BanbanClassroomWheel : Canvas
         if (_bars.IsVisible)
         {
             var most = bars.Length > 0 ? bars.Max(bar => bar.Count) : 0;
+            var labelWidth = bars.Take(VisibleBars).All(bar => bar.Label.Length == 1) ? 24 : 49;
+            var railWidth = ChartWidth - BarCountWidth - labelWidth;
+            static void SetColumns(Grid grid, double labelWidth, double railWidth)
+            {
+                grid.ColumnDefinitions[0].Width = new GridLength(labelWidth);
+                grid.ColumnDefinitions[1].Width = new GridLength(railWidth);
+            }
+            SetColumns(_barScale, labelWidth, railWidth);
             AutomationProperties.SetName(_bars, (record?.Kind ?? lesson!.Kind) == "multiple" ? "各作答组合的人数" : "各选项的人数");
             for (int i = 0; i < _barRows.Count; i++)
             {
-                var row = _bars.Children[i];
+                var row = (Grid)_bars.Children[i];
                 row.IsVisible = i < bars.Length;
                 if (!row.IsVisible) continue;
-                var (letter, fill, count) = _barRows[i];
+                SetColumns(row, labelWidth, railWidth);
+                var (letter, rail, fill, count) = _barRows[i];
                 var bar = bars[i];
                 var leading = most > 0 && bar.Count == most;
                 letter.Text = bar.Label;
                 count.Text = bar.Count.ToString();
-                fill.Width = BarWidth * Math.Clamp((double)bar.Count / answered, 0, 1);
+                rail.Width = railWidth;
+                fill.Width = railWidth * Math.Clamp((double)bar.Count / answered, 0, 1);
                 fill.Background = leading ? _mark : _otherBar;
                 letter.Foreground = count.Foreground = leading ? _accentInk : _sub;
                 letter.FontWeight = count.FontWeight = leading ? FontWeight.Bold : FontWeight.Normal;
@@ -687,7 +715,7 @@ internal sealed class BanbanClassroomWheel : Canvas
             case "record": _footerPrimary.SetFace("下一题", "下一题", "arrow-right"); break;
             case "result":
                 _footerPrimary.SetFace(lesson.Label, lesson.Label, lesson.Primary switch {
-                    "collect" => "rotate-ccw", "finish" => "check", _ => "arrow-right" });
+                    "collect" => "rotate-ccw", "finish" => "square", _ => "arrow-right" });
                 break;
         }
         int count = _footer.Children.Count(b => b.IsVisible), index = 0;
@@ -762,7 +790,6 @@ internal sealed class BanbanClassroomWheel : Canvas
     private void ChangeSurface()
     {
         _disc.IsVisible = !DetailVisible && !SetupVisible && !_messageReader.IsVisible;
-        _surface.Background = _disc.IsVisible ? _classroomTint : _pageTint;
         SurfaceChanged?.Invoke();
     }
     private void RestoreFocus()

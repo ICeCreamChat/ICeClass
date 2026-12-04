@@ -198,6 +198,15 @@ class RecognitionTests(CardQuizHttpCase):
         self.assertNotIn(self.body['dataUrl'].split(',')[1], persisted)
         self.assertNotIn(items[0]['text'], persisted)
 
+    async def test_art_screenshot_uses_the_paper_subject_and_keeps_specific_tags(self):
+        await self.personal()
+        item = {**drafts()[0], 'text': '下列哪个是京剧行当？', 'options': ['楚辞', '旦'],
+                'tags': ['艺术', '京剧行当']}
+        self.envelope = envelope(complete([item]))
+        result = await self.recognize({**self.body, 'subjectId': 'art'})
+        self.assertEqual(result['drafts'], [{**item, 'tags': ['京剧行当']}])
+        self.assertIn('所选学科：艺术', self.calls[0][2]['messages'][1]['content'][0]['text'])
+
     async def test_confirming_a_draft_twice_keeps_one_question_and_one_crop(self):
         key = {'requestKey': 'reviewed-draft-1'}
         upload = {**key, 'dataUrl': self.body['dataUrl']}

@@ -103,6 +103,13 @@ try {
             Set-Content -LiteralPath (Join-Path $package 'online-service.json') -Encoding utf8NoBOM
         Assert-PublicFiles $package
         if (Test-Path -LiteralPath (Join-Path $package 'VideoBooth.exe')) { throw '新插件包不得包含旧展台入口。' }
+        $fileHashes = [ordered]@{}
+        foreach ($file in Get-ChildItem -LiteralPath $package -Recurse -File -Force | Sort-Object FullName) {
+            $relative = [IO.Path]::GetRelativePath($package, $file.FullName).Replace('\', '/')
+            $fileHashes[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        }
+        $indexPath = Join-Path $package '.iceclass-file-hashes.json'
+        $fileHashes | ConvertTo-Json -Compress | Set-Content -LiteralPath $indexPath -Encoding utf8NoBOM
         $zipPath = Join-Path $OutputRoot "ICeClass-VideoBooth-$rid.zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($package, $zipPath, [IO.Compression.CompressionLevel]::Optimal, $false)
         $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)

@@ -8,8 +8,8 @@ const root=path.resolve(__dirname,'..','web_controller');
 let browser;
 before(async()=>{browser=await chromium.launch({channel:'msedge',headless:true});});
 after(async()=>{await browser?.close();});
-async function open(t,{native=true,width=1280,forcedColors='none'}={}){
-  const context=await browser.newContext({viewport:{width,height:780},reducedMotion:'reduce',forcedColors});t.after(()=>context.close());
+async function open(t,{native=true,width=1280,height=780,forcedColors='none',installed=false}={}){
+  const context=await browser.newContext({viewport:{width,height},reducedMotion:'reduce',forcedColors});t.after(()=>context.close());
   const page=await context.newPage();const errors=[];page.on('pageerror',error=>errors.push(error.message));t.after(()=>assert.deepEqual(errors,[]));
   await context.route('**/*',route=>{
     const url=new URL(route.request().url());assert.equal(url.origin,'http://127.0.0.1');
@@ -17,10 +17,11 @@ async function open(t,{native=true,width=1280,forcedColors='none'}={}){
     const file=path.resolve(root,'.'+decodeURIComponent(url.pathname));assert.ok(file.startsWith(root+path.sep));
     return fs.existsSync(file)?route.fulfill({path:file}):route.fulfill({status:404});
   });
-  if(native)await context.addInitScript(()=>{
+  if(native)await context.addInitScript(installed=>{
     window.ICeClassNativeHome=true;const listeners=[];window.__workshopCalls=[];window.__cardQuizCalls=0;
     window.__emit=data=>listeners.forEach(listener=>listener({data}));
-    window.__plugin={installed:false,enabled:false,running:false,starting:false,busy:false,ready:false,name:'视频展台',message:'导入本机插件包，开始课堂展示。'};
+    window.__plugin={installed,enabled:installed,version:installed?'1.0.1':null,running:false,starting:false,busy:false,ready:false,
+      name:'视频展台',message:installed?'已启用，可以打开视频展台。':'导入本机插件包，开始课堂展示。'};
     window.chrome||={};window.chrome.webview={addEventListener(type,listener){if(type==='message')listeners.push(listener);},postMessage(message){
       if(message.type==='classroom-ready')return queueMicrotask(()=>window.__emit({type:'home-state',state:{className:'虚构验收班',deviceCaption:'隔离测试',connected:true,connectionText:'已连接',capabilities:{reading:true,plan:true,banban:true,workshop:true,cardQuiz:true},voice:{recording:false,sending:false}}}));
       if(!message.id)return;
@@ -33,50 +34,150 @@ async function open(t,{native=true,width=1280,forcedColors='none'}={}){
         if(op==='open')Object.assign(window.__plugin,{running:true,ready:true,message:'视频展台已打开。'});
         if(op==='stop')Object.assign(window.__plugin,{running:false,ready:false,message:'展示已停止。'});
         if(op==='disable')Object.assign(window.__plugin,{enabled:false,running:false,ready:false,message:'已禁用，展示已停止。'});
-        if(op==='uninstall')Object.assign(window.__plugin,{installed:false,enabled:false,running:false,ready:false,message:'已卸载，展台配对和连接资料已保留。'});
+        if(op==='uninstall')Object.assign(window.__plugin,{installed:false,enabled:false,version:null,running:false,ready:false,message:'已卸载，展台配对和连接资料已保留。'});
         return queueMicrotask(()=>window.__emit({type:'response',id:message.id,value:window.__plugin}));
       }
       queueMicrotask(()=>window.__emit({type:'response',id:message.id,value:{classId:'fixture',className:'虚构验收班',records:[],value:{terms:[],students:[]}}}));
     }};
-  });
+  },installed);
   await page.goto('http://127.0.0.1/homework/classroom/index.html');
   // The browser embed opens management only; exercise the no-bridge handler explicitly.
   if(native)await page.locator('[data-action="workshop"]').click();
   else await page.locator('[data-action="workshop"]').dispatchEvent('click');
   return page;
 }
-for(const width of [1280,720,390])test(`Workshop local lifecycle and keyboard at ${width}px`,async t=>{
-  const page=await open(t,{width});
-  const cardQuiz=page.getByRole('button',{name:'打开纸卡答题',exact:true});await cardQuiz.focus();await page.keyboard.press('Enter');
+for(const width of [1280,720,523,390,320])test(`Illustrated workshop entries and keyboard at ${width}px`,async t=>{
+  const page=await open(t,{width,installed:true});
+  const booth=page.getByRole('button',{name:'打开视频展台',exact:true});
+  const cardQuiz=page.getByRole('button',{name:'打开纸卡答题',exact:true});
+  const artwork=await page.locator('.workshop-entry img').evaluateAll(async images=>{
+    await Promise.all(images.map(image=>image.decode()));
+    return images.map(image=>[image.naturalWidth,image.naturalHeight,image.alt]);
+  });
+  assert.deepEqual(artwork,[[480,320,''],[480,320,'']]);
+  await page.locator('#workshop-entry-hint').waitFor({state:'hidden'});
+  assert.equal(await page.locator('#workshop-status').textContent(),'');
+  assert.equal((await booth.innerText()).trim(),'视频展台');
+  assert.equal((await cardQuiz.innerText()).trim(),'纸卡答题');
+  assert.equal(await page.locator('#workshop-version').count(),0);
+  const boothRect=await booth.boundingBox();
+  const quizRect=await cardQuiz.boundingBox();
+  const boothImage=await booth.locator('img').boundingBox();
+  const quizImage=await cardQuiz.locator('img').boundingBox();
+  const boothTitle=await booth.locator('.workshop-entry-title').boundingBox();
+  const quizTitle=await cardQuiz.locator('.workshop-entry-title').boundingBox();
+  const divider=await page.locator('.workshop-entries').evaluate(entries=>{
+    const style=getComputedStyle(entries,'::before');
+    return {display:style.display,width:style.borderInlineStartWidth,pointerEvents:style.pointerEvents};
+  });
+  assert.equal(boothRect.width,quizRect.width);
+  assert.equal(boothImage.width,quizImage.width);
+  assert.ok([boothRect,quizRect].every(rect=>rect.x>=0&&rect.x+rect.width<=width&&rect.height>=44));
+  if(width===320){
+    assert.equal(divider.display,'none');
+    assert.equal(boothRect.x,quizRect.x);
+    assert.ok(quizRect.y>=boothRect.y+boothRect.height);
+    assert.ok(boothTitle.x>boothImage.x+boothImage.width);
+    assert.equal(boothTitle.x,quizTitle.x);
+  }else{
+    assert.deepEqual(divider,{display:'block',width:'1px',pointerEvents:'none'});
+    assert.equal(boothRect.y,quizRect.y);
+    assert.equal(boothRect.height,quizRect.height);
+    assert.ok(quizRect.x>=boothRect.x+boothRect.width);
+    assert.equal(boothTitle.y,quizTitle.y);
+    assert.equal(boothTitle.x,boothImage.x);
+    assert.ok(boothTitle.y+boothTitle.height<=boothImage.y);
+  }
+  assert.ok(await page.locator('#detail-dialog').evaluate(dialog=>dialog.scrollWidth<=dialog.clientWidth));
+  await page.getByRole('button',{name:'关闭弹窗'}).focus();
+  await page.keyboard.press('Tab');
+  assert.equal(await booth.evaluate(button=>document.activeElement===button&&getComputedStyle(button).outlineStyle==='solid'),true);
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open']);
+  assert.equal(await booth.evaluate(button=>document.activeElement===button),true);
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
   assert.equal(await page.evaluate(()=>window.__cardQuizCalls),1);
-  const install=page.getByRole('button',{name:'安装插件',exact:true});await install.focus();await page.keyboard.press('Enter');
-  await page.getByRole('button',{name:'启用视频展台',exact:true}).waitFor();
-  assert.equal(await page.locator('[data-workshop="open"]').count(),0,'fresh package is not enabled');
+  await cardQuiz.locator('img').click();
+  assert.equal(await page.evaluate(()=>window.__cardQuizCalls),2);
+  await cardQuiz.locator('.workshop-entry-title').click();
+  assert.equal(await page.evaluate(()=>window.__cardQuizCalls),3);
+  await booth.locator('img').click();
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open','open']);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false);
+});
+test('Manual install, enable, stop, disable and uninstall keep their existing operations',async t=>{
+  const page=await open(t,{width:390});
+  const install=page.getByRole('button',{name:'安装视频展台',exact:true});
+  const hint=page.locator('#workshop-entry-hint');
+  await hint.filter({hasText:'安装'}).waitFor();
+  await install.focus();
+  await page.keyboard.press('Enter');
+  await hint.filter({hasText:'启用'}).waitFor();
   await page.getByRole('button',{name:'启用视频展台',exact:true}).click();
   await page.getByRole('button',{name:'打开视频展台',exact:true}).click();
-  await page.getByRole('button',{name:'停止并关闭展台',exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'停止并关闭展台',exact:true}).count(),0);
+  await page.keyboard.press('Escape');
+  await page.locator('[data-action="settings"]').click();
+  const management=page.locator('summary').filter({hasText:'视频展台管理'});
+  assert.equal(await page.locator('#workshop-panel').evaluate(details=>details.open),false);
+  await management.focus();
+  await page.keyboard.press('Enter');
+  await page.getByRole('button',{name:'停止并关闭展台',exact:true}).click();
+  assert.match(await page.locator('#workshop-version').textContent(),/1\.0\.0/);
   await page.getByRole('button',{name:'禁用并停止',exact:true}).click();
   await page.getByRole('button',{name:'卸载并停止',exact:true}).click();
-  await page.getByRole('button',{name:'安装插件',exact:true}).waitFor();
+  await install.waitFor();
   assert.match(await page.locator('#workshop-status').textContent(),/资料已保留/);
-  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','install','enable','open','disable','uninstall']);
-  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-  const actions=await page.locator('#workshop-actions button').evaluateAll(buttons=>buttons.map(button=>{const r=button.getBoundingClientRect();return {left:r.left,right:r.right,height:r.height};}));
-  assert.ok(actions.every(rect=>rect.left>=0&&rect.right<=width&&rect.height>=44));
-  await page.keyboard.press('Escape');assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false);
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','install','enable','open','status','stop','disable','uninstall']);
 });
-test('Browser clearly explains native installation',async t=>{
-  const page=await open(t,{native:false});assert.match(await page.locator('#workshop-status').textContent(),/Windows 教室端/);
+test('Browser clearly explains native installation in a narrow window',async t=>{
+  const page=await open(t,{native:false,width:320});
+  assert.deepEqual(await page.locator('.workshop-entry-hint').allTextContents(),['需使用 Windows 教室端','需使用 Windows 教室端']);
+  assert.ok(await page.locator('#detail-dialog').evaluate(dialog=>dialog.scrollWidth<=dialog.clientWidth));
   assert.equal(await page.locator('#workshop-actions button').count(),0);
   assert.equal(await page.getByRole('button',{name:'打开纸卡答题',exact:true}).count(),0);
+});
+test('A short workshop window can scroll to plugin feedback',async t=>{
+  const page=await open(t,{width:320,height:260,installed:true});
+  await page.evaluate(()=>window.__emit({type:'workshop-state',state:{...window.__plugin,
+    needsAttention:true,message:'视频展台连接中断，请检查摄像头连接及权限，再重新打开视频展台。'}}));
+  const content=page.locator('#detail-dialog .detail-content');
+  const status=page.locator('#workshop-status');
+  assert.match(await status.textContent(),/连接中断/);
+  assert.ok(await content.evaluate(panel=>panel.scrollHeight>panel.clientHeight));
+  await status.scrollIntoViewIfNeeded();
+  const panel=await content.boundingBox();
+  const feedback=await status.boundingBox();
+  assert.ok(feedback.y>=panel.y&&feedback.y+feedback.height<=panel.y+panel.height);
 });
 test('Error, high contrast and untrusted text remain readable',async t=>{
   const page=await open(t,{forcedColors:'active'});
   await page.evaluate(()=>window.__workshopError='插件包架构不适用于本机，请选择 win-x64 视频展台包。');
-  await page.getByRole('button',{name:'安装插件',exact:true}).click();
+  await page.getByRole('button',{name:'安装视频展台',exact:true}).click();
   await page.locator('#workshop-status').filter({hasText:'架构不适用'}).waitFor();
-  assert.equal(await page.getByRole('button',{name:'安装插件',exact:true}).isEnabled(),true);
-  await page.evaluate(()=>window.__emit({type:'workshop-state',state:{...window.__plugin,message:'<img src=x onerror=alert(1)>'}}));
+  assert.equal(await page.getByRole('button',{name:'安装视频展台',exact:true}).isEnabled(),true);
+  await page.evaluate(()=>window.__emit({type:'workshop-state',state:{...window.__plugin,needsAttention:true,
+    message:'<img src=x onerror=alert(1)>'}}));
   assert.equal(await page.locator('#workshop-status img').count(),0);
   assert.match(await page.locator('#workshop-status').textContent(),/<img/);
+});
+test('The booth card shows startup and allows retry after an asynchronous issue',async t=>{
+  const page=await open(t,{installed:true});
+  const booth=page.locator('#workshop-primary');
+  await page.evaluate(()=>window.__emit({type:'workshop-state',state:{...window.__plugin,
+    starting:true,message:'正在打开视频展台…'}}));
+  const hint=page.locator('#workshop-entry-hint');
+  assert.equal(await hint.isVisible(),true);
+  assert.equal(await hint.textContent(),'打开中…');
+  assert.equal(await booth.isEnabled(),false);
+  await booth.focus();
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status']);
+  await page.evaluate(()=>window.__emit({type:'workshop-state',state:{...window.__plugin,
+    needsAttention:true,message:'视频展台连接中断，请重新打开。'}}));
+  assert.match(await page.locator('#workshop-status').textContent(),/连接中断/);
+  assert.equal(await hint.isVisible(),false);
+  assert.equal(await booth.isEnabled(),true);
 });

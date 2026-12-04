@@ -26,11 +26,9 @@ internal sealed class BanbanClassroomReady : Canvas
     {
         Width = Height = BanbanClassroomWheel.Diameter;
         IsVisible = false;
-        var contrast = DesktopStyle.HighContrastEnabled();
-        var accent = contrast ? Brushes.Black : DesktopStyle.Brush("#005DBF");
         BanbanToolSector Action(string id, string name, string label, string icon)
         {
-            var sector = new BanbanToolSector(id, contrast, accent, BanbanToolSector.Band.Setup) { IsVisible = true };
+            var sector = new BanbanToolSector(id, BanbanToolSector.Band.Setup) { IsVisible = true };
             sector.SetFace(name, label, icon);
             sector.Click += (_, _) => Activated?.Invoke(id, sector);
             Children.Add(sector);
@@ -39,16 +37,18 @@ internal sealed class BanbanClassroomReady : Canvas
         _choices = _kinds.Select(k => Action("kind-" + k.Kind, k.Label, k.Label, k.Icon)).ToArray();
         _question = Action("edit", "查看题目", "看题", "book-open");
         _more = Action("more", "更多操作", "更多", "ellipsis");
-        Finish = Action("finish", "结课", "结课", "check");
+        Finish = Action("finish", "结课", "结课", "square");
         Tools = Action("tools", "课堂工具", "工具", "layout-grid");
-        RoundButton(Start, 102);
+        RoundButton(Start, 102, primary: true);
         Start.TabIndex = 0;
-        Start.Background = contrast ? Brushes.Black : DesktopStyle.Blue;
-        Start.BorderBrush = accent;
-        _number.Foreground = _label.Foreground = Brushes.White;
-        foreach (var text in new[] { _number, _label }) text.TextAlignment = TextAlignment.Center;
+        _number.Foreground = _label.Foreground = PrimaryInk;
+        foreach (var text in new[] { _number, _label })
+        {
+            text.TextAlignment = TextAlignment.Center;
+            text.FontWeight = FontWeight.SemiBold;
+        }
         Start.Content = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Children = {
-            _number, ClassroomStyle.ResourceIcon("ICeClass.Local/card-quiz/icons/play.svg", 18, Brushes.White), _label } };
+            _number, Glyph("play", 18, PrimaryInk), _label } };
         Start.Click += (_, _) => Activated?.Invoke("start", Start);
         SetLeft(Start, 69); SetTop(Start, 69); Children.Add(Start);
     }

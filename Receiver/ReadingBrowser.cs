@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using Microsoft.Web.WebView2.Core;
@@ -21,6 +22,7 @@ internal class ReadingBrowser : NativeControlHost
     public event Action<bool>? FocusOutside;
     public bool HandleEscapeKey { get; set; } = true;
     public bool HandleFullscreenKey { get; set; } = true;
+    internal SolidColorBrush? PageBackground { get; init; }
     public ReadingBrowser() { Focusable = true; GotFocus += (_, _) => FocusPage(); }
 
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
@@ -46,7 +48,12 @@ internal class ReadingBrowser : NativeControlHost
         if (_disposed || token.IsCancellationRequested) { controller.Close(); token.ThrowIfCancellationRequested(); throw new OperationCanceledException(); }
         _controller = controller;
         if (_contentScale != 1) controller.ZoomFactor = _contentScale;
-        controller.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 244, 249, 255);
+        if (PageBackground is { } background)
+        {
+            SetPageBackground(background.Color);
+            background.PropertyChanged += OnPageBackgroundChanged;
+        }
+        else controller.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 244, 249, 255);
         controller.AcceleratorKeyPressed += (_, args) =>
         {
             if (args.KeyEventKind is not (CoreWebView2KeyEventKind.KeyDown or CoreWebView2KeyEventKind.SystemKeyDown)) return;
@@ -62,6 +69,18 @@ internal class ReadingBrowser : NativeControlHost
         };
         ResizeBrowser(handle);
         QueueResizeBrowser(handle);
+    }
+
+    private void OnPageBackgroundChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == SolidColorBrush.ColorProperty && sender is SolidColorBrush background)
+            SetPageBackground(background.Color);
+    }
+
+    private void SetPageBackground(Color color)
+    {
+        if (_controller is not null)
+            _controller.DefaultBackgroundColor = System.Drawing.Color.FromArgb(color.A, color.R, color.G, color.B);
     }
 
     private void QueueResizeBrowser(IntPtr handle)
@@ -94,6 +113,7 @@ internal class ReadingBrowser : NativeControlHost
     {
         if (_disposed) return;
         _disposed = true;
+        if (PageBackground is { } background) background.PropertyChanged -= OnPageBackgroundChanged;
         _handleReady.TrySetCanceled();
         _controller?.Close(); _controller = null;
     }

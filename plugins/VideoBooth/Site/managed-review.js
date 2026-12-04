@@ -1,5 +1,5 @@
 const verdicts = { correct: '作答正确', incorrect: '有需修正的地方', incomplete: '还差一步', uncertain: '暂无法判断' };
-const states = { preparing: '正在准备点评…', analysing: '正在点评…', awaiting_selection: '请框选本次题目', error: '点评失败，请继续展示后重试。' };
+const states = { awaiting_selection: '请框选本次题目', error: '点评失败，请继续展示后重试。' };
 
 // Copy from the single existing video element. Never capture a window or acquire another stream.
 export function captureFrame(video, { rotation = 0, mirrored = false, lastFrameAt, now = performance.now(), createCanvas = () => document.createElement('canvas') }) {
@@ -34,8 +34,14 @@ export class ManagedReview {
       throw new Error('本次点评已失效，请重新点击AI 点评。');
   }
   clear() { this.active = false; this.frame = null; this.render({ frame: null, title: '', message: '', knowledgePoints: [], busy: false, active: false }); }
-  request() { if (this.active) return; this.advance(); this.active = true; this.render({ frame: this.frame, title: '', message: states.preparing, knowledgePoints: [], busy: true, active: true }); this.send('review_requested', { generation: this.generation }); }
-  freeze(frame, payload) { this.requireCurrent(payload); this.frame = { ...frame, generation: this.generation }; this.render({ frame: this.frame, title: '', message: states.analysing, knowledgePoints: [], busy: true, active: true }); return this.frame; }
+  request(heldAnswer) {
+    if (this.active) return;
+    this.advance();
+    this.active = true;
+    this.render({ frame: this.frame, state: 'preparing', title: '', message: '', knowledgePoints: [], busy: true, active: true });
+    this.send('review_requested', heldAnswer ? { generation: this.generation, heldAnswer } : { generation: this.generation });
+  }
+  freeze(frame, payload) { this.requireCurrent(payload); this.frame = { ...frame, generation: this.generation }; this.render({ frame: this.frame, state: 'analysing', title: '', message: '', knowledgePoints: [], busy: true, active: true }); return this.frame; }
   invalidate(reason) { this.advance(); this.clear(); this.send('review_invalidated', { reason, generation: this.generation }); }
   resume() { this.advance(); this.clear(); this.send('resume_requested', { generation: this.generation }); }
   hostResume(payload) { this.requireCurrent(payload, false); if (this.active) { this.advance(); this.clear(); } }
@@ -56,6 +62,6 @@ export class ManagedReview {
       if (!Array.isArray(knowledgePoints) || knowledgePoints.length > 2 || (payload.verdict !== 'uncertain' && knowledgePoints.length < 1)
           || knowledgePoints.some(point => typeof point !== 'string' || !point.trim() || [...point].length > 24)) throw new Error('点评知识点无效。');
     }
-    this.render({ frame: this.frame, title, message, knowledgePoints, busy: payload.state !== 'complete' && payload.state !== 'error', active: true });
+    this.render({ frame: this.frame, state: payload.state, verdict: title ? payload.verdict : undefined, title, message, knowledgePoints, busy: payload.state !== 'complete' && payload.state !== 'error', active: true });
   }
 }

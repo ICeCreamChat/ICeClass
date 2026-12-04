@@ -20,8 +20,6 @@ internal sealed class BanbanClassroomDetail : Canvas
     private readonly Button _hub = MakeButton("返回");
     private readonly TextBlock _title = Text("", 14, true), _value = Text("", 23, true), _hint = Text("", 12, muted: true);
     private readonly TextBlock _readerTitle = Text("", 15, true);
-    private readonly bool _contrast = DesktopStyle.HighContrastEnabled();
-    private readonly IBrush _accent;
     private readonly List<BanbanToolSector> _buttons = [];
     private readonly Dictionary<string, string> _lastAction = [];
     private CardQuizDiscPage? _page;
@@ -33,7 +31,6 @@ internal sealed class BanbanClassroomDetail : Canvas
     internal BanbanClassroomDetail()
     {
         Width = Height = BanbanClassroomWheel.Diameter;
-        _accent = _contrast ? Brushes.Black : DesktopStyle.Brush("#005DBF");
         IsVisible = false;
         RoundButton(_hub, 102);
         var center = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
@@ -44,11 +41,14 @@ internal sealed class BanbanClassroomDetail : Canvas
             label.TextWrapping = TextWrapping.NoWrap;
         }
         _title.LineHeight = 18; _value.LineHeight = 28; _hint.LineHeight = 16;
-        _value.Foreground = _accent;
+        _value.Foreground = ActionBlue;
         AutomationProperties.SetLiveSetting(_value, AutomationLiveSetting.Polite);
         center.Children.Add(_title); center.Children.Add(_value); center.Children.Add(_hint);
+        var backLabel = Text("返回", 13, true);
+        backLabel.FontSize = 13;
+        backLabel.FontWeight = FontWeight.SemiBold;
         var back = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3,
-            HorizontalAlignment = HorizontalAlignment.Center, Children = { Glyph("arrow-right", 13, _accent, 180), Text("返回", 13, true) } };
+            HorizontalAlignment = HorizontalAlignment.Center, Children = { Glyph("arrow-left", 13, ActionBlue), backLabel } };
         center.Children.Add(back);
         _hub.Content = center;
         _hub.Click += (_, _) => { if (_page is { } page) BackRequested?.Invoke(page.Key); };
@@ -84,9 +84,20 @@ internal sealed class BanbanClassroomDetail : Canvas
         _hub.IsVisible = !Reading;
         _readerTitle.IsVisible = Reading;
         _readerTitle.Text = _title.Text = page.Title;
-        _value.Text = page.Value; _value.IsVisible = !string.IsNullOrEmpty(page.Value);
-        _value.FontSize = page.Value?.Length > 7 ? 14 : page.Value?.Length > 4 ? 18 : 23;
-        _hint.Text = page.Hint; _hint.IsVisible = !string.IsNullOrEmpty(page.Hint);
+        var answerPicker = !Reading && page.Items.Any(item => item.Id == "unset");
+        _title.FontSize = answerPicker ? 12 : 15;
+        var value = page.Value;
+        var hint = page.Hint;
+        if (answerPicker)
+        {
+            if (!string.IsNullOrEmpty(page.Value)) _title.Text = $"{page.Value} · {page.Title}";
+            value = hint;
+            hint = null;
+        }
+        _value.Text = value; _value.IsVisible = !string.IsNullOrEmpty(value);
+        _value.FontSize = answerPicker || value?.Length > 7 ? 14 : value?.Length > 4 ? 18 : 23;
+        _value.LineHeight = answerPicker ? 20 : 28;
+        _hint.Text = hint; _hint.IsVisible = !string.IsNullOrEmpty(hint);
         var description = string.Join(" · ", new[] {page.Title, page.Value, page.Hint}.Where(s => !string.IsNullOrEmpty(s)));
         AutomationProperties.SetHelpText(_hub, description);
         ToolTip.SetTip(_hub, description);
@@ -101,7 +112,7 @@ internal sealed class BanbanClassroomDetail : Canvas
             for (int i = 0; i < ids.Count; i++)
             {
                 var id = ids[i];
-                var sector = new BanbanToolSector(id, _contrast, _accent, band) { IsVisible = true };
+                var sector = new BanbanToolSector(id, band) { IsVisible = true };
                 sector.Place(i, ids.Count);
                 sector.Click += (_, _) =>
                 {
@@ -119,7 +130,7 @@ internal sealed class BanbanClassroomDetail : Canvas
         {
             if (sector.ActionId == "back") { sector.SetFace("返回", "返回", "arrow-left"); continue; }
             var item = page.Items.First(a => a.Id == sector.ActionId);
-            sector.SetChoice(item.Name, item.Label, item.Icon, item.Mark, item.Selected);
+            sector.SetChoice(item.Name, item.Id == "unset" ? "不设" : item.Label, item.Icon, item.Mark, item.Selected);
             sector.IsEnabled = item.Enabled;
         }
         // 返回待同步列表时先显示禁用的扇面，待读取完成再恢复原记录焦点。

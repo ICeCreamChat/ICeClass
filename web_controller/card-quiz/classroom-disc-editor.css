@@ -9,9 +9,14 @@
   min-width: 0;
 }
 
+.banban.in-disc #editor[data-editor-step] .disc-viewport:has(> #question-form:not(.disc-columns)) {
+  padding: 4px;
+}
+
 .banban.in-disc #editor[data-editor-step] #question-form:not(.disc-columns) {
   display: flex;
   flex-direction: column;
+  justify-content: center;
 }
 
 .banban.in-disc #editor[data-editor-step] #question-form.disc-columns {

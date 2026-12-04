@@ -16,7 +16,11 @@ const orientation = new VideoOrientation(video, (state, changed) => {
 function reportOrientation() { signal?.send('orientation', { state: orientation.state }); }
 
 function status(message, error) { $('phoneStatus').textContent = message; $('phoneStatus').classList.toggle('error', !!error); }
-function connection(message) { $('phoneConnection').textContent = message; }
+function connection(message, state = 'connecting') {
+  const badge = $('phoneConnection');
+  badge.dataset.state = state;
+  badge.textContent = message;
+}
 function render() {
   $('phoneEmpty').hidden = !!stream;
   video.parentElement.classList.toggle('has-video', !!stream);
@@ -24,9 +28,9 @@ function render() {
   $('startPhone').disabled = !config || fatal || busy || !!stream;
   $('startPhone').hidden = wanted || fatal || busy || !!stream;
   $('facingControls').hidden = !stream;
-  $('phoneEmptyTitle').textContent = fatal ? '暂时无法连接' : !wanted ? '摄像头尚未打开' : ready ? '正在打开摄像头' : '等待电脑连接';
-  $('phoneEmptyMessage').textContent = fatal ? '请查看下方提示。' : !wanted ? '点击下方“开始展示”重新连接。' : ready ? '出现摄像头权限提示时，点“允许”。' : '请保持此页面打开。';
-  $('startPhone').textContent = busy ? '正在打开摄像头…' : stream ? '正在展示' : wanted && !ready ? '等待电脑连接…' : '开始展示';
+  $('phoneEmptyTitle').textContent = fatal ? '暂时无法连接' : !wanted ? '摄像头未开启' : ready ? '正在打开摄像头' : '等待电脑连接';
+  $('phoneEmptyMessage').textContent = !fatal && wanted && !ready ? '保持此页打开' : '';
+  $('startPhoneCaption').textContent = busy ? '正在打开摄像头…' : stream ? '正在展示' : wanted && !ready ? '等待电脑连接…' : '开始展示';
   $('stopPhone').disabled = !wanted && !stream;
   for (const name of ['backCamera', 'frontCamera']) {
     const selected = (name === 'backCamera') === (facing === 'environment');
@@ -122,11 +126,11 @@ async function connect() {
         if (message.type === 'peer') {
           viewer = !!message.present;
           if (!viewer) { connection('等待电脑连接'); pause(true, '电脑已断开，恢复连接后会继续展示。'); }
-          else { connection('电脑已连接'); if (!wanted) status('点击“开始展示”，并允许浏览器访问摄像头。'); }
+          else { connection('电脑已连接', 'live'); if (!wanted) status('开始展示时，请允许访问摄像头。'); }
         } else if (message.type === 'ready') {
-          viewer = true; ready = true; connection('电脑已连接');
+          viewer = true; ready = true; connection('电脑已连接', 'live');
           reportOrientation();
-          if (wanted) await resume(); else { status('点击“开始展示”，并允许浏览器访问摄像头。'); report('手机已连接，在手机上点击“开始展示”。'); }
+          if (wanted) await resume(); else { status('开始展示时，请允许访问摄像头。'); report('手机已连接，在手机上点击“开始展示”。'); }
           render();
         } else if (message.type === 'pause') {
           const resumeLater = !!(message.payload && message.payload.resume);
@@ -146,20 +150,20 @@ async function connect() {
       lost() { viewer = false; connection('正在重新连接'); pause(true, config.online ? '连接中断，正在自动重连。请保持手机和电脑可以上网。' : '连接中断，正在自动重连。请检查 Wi-Fi 或热点。'); },
       validate() { return readJson(phoneApi); },
       error(error) {
-        if (/配对已经失效/.test(error.message)) { fatal = true; wanted = false; release(); connection('配对已失效'); }
+        if (/配对已经失效/.test(error.message)) { fatal = true; wanted = false; release(); connection('配对已失效', 'error'); }
         status(error.message, true);
       },
-      replaced() { fatal = true; wanted = false; viewer = false; release(); connection('已被其他手机接管'); status('另一台手机已连接此展台。如需重新使用本机，请重新扫描电脑二维码。', true); }
+      replaced() { fatal = true; wanted = false; viewer = false; release(); connection('已被其他手机接管', 'error'); status('另一台手机已连接此展台。如需重新使用本机，请重新扫描电脑二维码。', true); }
     });
     media = new MediaPeer(config, signal, {
       state(state) {
-        if (state === 'connected') { reportPhoneStep('live'); connection('正在展示'); status('画面正在传送到电脑。保持此页面在前台。'); }
+        if (state === 'connected') { reportPhoneStep('live'); connection('正在展示', 'live'); status('展示时保持此页在前台。'); }
         else if (state === 'failed' || state === 'disconnected') { reportPhoneStep('transport-error'); connection('正在恢复画面'); status('视频传输中断，正在恢复…'); }
       },
       retry() { offer(); }
     });
     render();
-  } catch (error) { reportPhoneStep(/UnavailableError|InsecureContextError/.test(error.name) ? 'unsupported' : 'connect-error', error); fatal = true; connection('暂时无法连接'); status(error.message, true); render(); }
+  } catch (error) { reportPhoneStep(/UnavailableError|InsecureContextError/.test(error.name) ? 'unsupported' : 'connect-error', error); fatal = true; connection('暂时无法连接', 'error'); status(error.message, true); render(); }
 }
 $('startPhone').onclick = async () => {
   wanted = true; render();

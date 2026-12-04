@@ -7,9 +7,10 @@
   <link rel="stylesheet" href="../assets/typography.css">
   <link rel="stylesheet" href="../assets/classroom-glass.css"><link rel="stylesheet" href="classroom.css"><link rel="stylesheet" href="classroom-disc.css"><link rel="stylesheet" href="classroom-disc-editor.css"><link rel="stylesheet" href="../assets/control-focus.css">
   <script src="../assets/html-escape.js?v=1" defer></script>
+  <script src="subjects.js?v=1" defer></script>
   <script src="vendor/cv.js" defer></script><script src="vendor/aruco.js" defer></script>
   <script src="vendor/qrcodegen.js" defer></script><script src="qr-code.js" defer></script><script src="model.js" defer></script>
-  <script src="journal.js" defer></script><script src="scanner.js" defer></script><script src="camera-preview.js" defer></script><script src="classroom-video.js" defer></script><script src="classroom-wheel.js" defer></script><script src="classroom-disc.js" defer></script><script src="classroom-disc-editor.js" defer></script><script src="classroom.js" defer></script>
+  <script src="journal.js" defer></script><script src="scanner.js" defer></script><script src="camera-preview.js" defer></script><script src="classroom-video.js" defer></script><script src="classroom-wheel.js" defer></script><script src="classroom-disc.js" defer></script><script src="classroom-disc-editor.js" defer></script><script src="classroom.js?v=2" defer></script>
 </head>
 <body class="classroom-liquid classroom-light-material">
   <main class="quiz-shell">
@@ -22,7 +23,7 @@
       <div id="setup-fields" class="setup-fields standalone">
         <label id="card-mode-field" hidden>发卡方式<select id="card-mode"><option value="scanned">通用卡 · 随发随扫</option><option value="assigned">个人卡 · 按名单发</option></select></label>
         <label>出题方式<select id="publication"><option value="">配合课件临时出题</option></select></label>
-        <label id="subject-field">学科<select id="subject"><option value="chinese">语文</option><option value="math">数学</option><option value="english">英语</option><option value="physics">物理</option><option value="chemistry">化学</option><option value="biology">生物</option><option value="politics">政治</option><option value="history">历史</option><option value="geography">地理</option></select></label>
+        <label id="subject-field">学科<select id="subject"></select></label>
         <label id="first-template-field">首题题型<select id="first-template"></select></label>
       </div>
       <div class="actions standalone"><button id="create-session" type="button" class="primary" disabled>开始课堂</button><button id="refresh" type="button">联网刷新</button></div>
@@ -46,7 +47,7 @@
           <div class="actions secondary-actions"><button class="standalone" id="source" type="button">使用手机</button><button data-panes="question distribution" id="edit" type="button">设置题目与答案</button><button data-panes="capture" id="exempt" type="button">核对卡号</button><button class="standalone" id="show-distribution" type="button" aria-expanded="false" aria-controls="distribution" disabled>展示分布</button><button data-panes="question distribution" id="reveal" type="button">揭晓答案</button></div>
           <div data-panes="next" class="actions next-actions" id="continue-actions"><label class="next-template" id="next-template-field">下一题题型<select id="next-template"></select></label><button id="next" type="button">下一题</button><button id="temporary" type="button">添加临时题</button></div>
         </aside>
-        <section data-panes="question distribution" class="surface lg-pane question-surface" aria-labelledby="question-heading"><h2 data-panes="question" id="question-heading" tabindex="-1"></h2><p class="muted" id="round-kind"></p><p data-panes="question" id="question-text" class="question-text"></p><div data-panes="question" id="question-image" class="question-image" hidden></div><ol data-panes="question" id="options" class="options" type="A"></ol><p id="answer-display" class="answer-display" hidden></p><div data-panes="distribution" id="distribution" class="distribution" aria-label="本轮匿名选项分布"></div></section>
+        <section data-panes="question distribution" class="surface lg-pane question-surface" aria-labelledby="question-heading"><h2 data-panes="question" id="question-heading" tabindex="-1"></h2><p class="muted" id="round-kind"></p><p data-panes="question" id="question-text" class="question-text"></p><div data-panes="question" id="question-image" class="question-image" hidden></div><ol data-panes="question" id="options" class="options" type="A"></ol><p id="answer-display" class="answer-display" hidden><span id="answer-prefix"></span><span id="answer-text"></span></p><div data-panes="distribution" id="distribution" class="distribution" aria-label="本轮匿名选项分布"></div></section>
       </div>
       <ol id="summary-questions" data-panes="summary" hidden aria-label="各题正式作答"></ol>
       <footer data-panes="summary" class="session-actions">

@@ -7,7 +7,7 @@ const SESSION_PAGE_SIZE = 10;
 Page({
   data: {
     classes: [], classNames: [], classIndex: 0, classId: '',
-    subjectNames: reports.SUBJECTS.map(s => s.name), subjectIndex: 0, subjectId: '',
+    subjectNames: reports.PAPER_SUBJECTS.map(s => s.name), subjectIndex: 0, subjectId: '',
     loading: false, detailLoading: false, exporting: false, loaded: false,
     error: '', sessionExpired: false, notice: '',
     sessionRows: [], sessionPage: 1, hasNextPage: false, sessionTotal: 0, sessionId: '',
@@ -97,7 +97,7 @@ Page({
   },
   onSubjectChange(event) {
     if (this.data.exporting) return;
-    const index = Number(event.detail.value), subject = reports.SUBJECTS[index];
+    const index = Number(event.detail.value), subject = reports.PAPER_SUBJECTS[index];
     if (!subject) return;
     reports.nextRead(this);
     this.clearResults();

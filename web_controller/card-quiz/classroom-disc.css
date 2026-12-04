@@ -66,6 +66,11 @@ body.banban.in-disc .disc-columns p {
   widows: 1;
 }
 
+body.banban.in-disc .disc-reader .disc-columns p:only-child {
+  min-height: 100%;
+  align-content: safe center;
+}
+
 body.banban.in-disc .disc-columns img {
   display: block;
   width: 100%;
@@ -98,8 +103,15 @@ body.banban.in-disc[data-quiz-disc="qr"] #pair-dialog #pair-qr:not([hidden]) {
   width: min(100vw, 100dvh);
   max-width: 100%;
   margin: 0;
+  padding: 4px;
+  border-radius: 8px;
+  background: #fff;
   /* The signed invitation SVG already contains its four-module quiet zone. */
   forced-color-adjust: none;
+}
+
+body.banban[data-pane="distribution"] #workspace:has(.distribution-empty) .capture-count.has-expected {
+  display: block;
 }
 
 body.banban.in-disc[data-quiz-disc="chart"] .quiz-shell {
@@ -111,24 +123,31 @@ body.banban.in-disc[data-quiz-disc="chart"] :is(#pane-header, #feedback, #round-
 }
 
 body.banban.in-disc[data-quiz-disc="chart"] #workspace {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0;
+  display: grid;
+  min-height: 100dvh;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-content: center;
+  align-items: baseline;
+  gap: 0 4px;
 }
 
 body.banban.in-disc[data-quiz-disc="chart"] .capture-count {
-  text-align: center;
-  line-height: 17px;
+  grid-area: 1 / 1;
+  line-height: 16px;
 }
 
 body.banban.in-disc[data-quiz-disc="chart"] .capture-count :is(strong, span) {
-  font-size: 14px;
+  font-size: 13px;
 }
 
 body.banban.in-disc[data-quiz-disc="chart"] .question-surface {
-  display: flex;
-  flex-direction: column;
+  display: contents;
+}
+
+body.banban.in-disc[data-quiz-disc="chart"] #workspace:has(#answer-display[hidden]) .capture-count,
+body.banban.in-disc[data-quiz-disc="chart"] #workspace:not(:has(.capture-count.has-expected)) #answer-display {
+  grid-column: 1 / -1;
+  text-align: center;
 }
 
 body.banban.in-disc[data-quiz-disc="record"] .disc-record {
@@ -158,17 +177,23 @@ body.banban.in-disc .disc-record-grade {
   color: var(--classroom-muted);
 }
 
-body.banban.in-disc[data-quiz-disc="chart"] .distribution { order: -1; }
+body.banban.in-disc[data-quiz-disc="chart"] .distribution {
+  grid-area: 2 / 1 / auto / -1;
+}
 
 body.banban.in-disc:is([data-quiz-disc="chart"], [data-quiz-disc="record"]) .distribution {
   align-content: center;
   gap: 1px 4px;
   margin: 0;
   font-size: 13px;
-  line-height: 15px;
+  line-height: 14px;
 }
 
+body.banban.in-disc[data-quiz-disc="record"] .distribution { row-gap: 0; }
+
 body.banban.in-disc:is([data-quiz-disc="chart"], [data-quiz-disc="record"]) .distribution-scale small { line-height: 12px; }
+
+body.banban.in-disc:is([data-quiz-disc="chart"], [data-quiz-disc="record"]) .option-result meter { height: 6px; }
 
 body.banban.in-disc:is([data-quiz-disc="chart"], [data-quiz-disc="record"]) .distribution:has(.distribution-empty) {
   min-height: 65px;
@@ -183,6 +208,10 @@ body.banban.in-disc:is([data-quiz-disc="chart"], [data-quiz-disc="record"]) :is(
 }
 
 body.banban.in-disc[data-quiz-disc="chart"] #answer-display {
+  grid-area: 1 / 2;
+  text-align: right;
   font-weight: 700;
   background: transparent;
 }
+
+body.banban.in-disc[data-quiz-disc="chart"] #answer-prefix { display: none; }

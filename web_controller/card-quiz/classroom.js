@@ -2,7 +2,8 @@
   'use strict';
   const $ = id => document.getElementById(id), Model = window.CardQuizModel, Journal = window.CardQuizJournal;
   const native = window.chrome?.webview, pending = new Map(), letters = 'ABCD';
-  const subjects = {chinese:'语文',math:'数学',english:'英语',physics:'物理',chemistry:'化学',biology:'生物',politics:'政治',history:'历史',geography:'地理'};
+  const {options: subjectOptions, names: subjects} = window.CardQuizSubjects;
+  $('subject').append(...subjectOptions.map(([id, name]) => new Option(name, id)));
   const slideTemplates = [
     ['single:4','单选 · A-D'], ['single:3','单选 · A-C'], ['single:2','单选 · A-B'],
     ['boolean:2','判断 · A 对 / B 错'],
@@ -16,7 +17,7 @@
   const esc = window.ICeClassEscapeHtml;
   let requestId = 0, data, controller, deck, pair, pairRequest, operation = false, frozen = false, disposed = false;
   let relayTimer, relayRunning = false, relayFailures = 0, syncTimer, editorAdding = false, editorContext, distributionRound = '';
-  let hostVisible = true, suspension, pendingPause, visibilityRevision = 0;
+  let hostVisible = true, suspension, pendingPause, visibilityRevision = 0, cameraHandoff = false;
   const companion = location.hash === '#banban';
   document.body.classList.toggle('banban',companion);
   let pane = '', paneQuestion = null, paneOption = null, recordIndex = null, checkedRound = null, historyRecord = null;
@@ -265,10 +266,10 @@
   const canCapture = () => hostVisible && !document.hidden && !suspension && !disposed && !data?.context?.revoked && !frozen;
   const liveVideo = new CardQuizClassroomVideo(native);
   let previewPeer = null, previewSetup = null, phoneLens = null, foldedPreview = '', nextPeerAt = 0, unsupportedScope = '';
-  let cancelBoardOpen;
+  let cancelBoardOpen, lastBoardDeviceId;
   function canChangeSource() {
     // The round is already saved while waiting for the physical camera.
-    return active() && canCapture() && (!operation || Boolean(cancelBoardOpen && scanner.starting && !scanner.running));
+    return active() && canCapture() && (!operation || Boolean(cancelBoardOpen && !scanner.running));
   }
   function stopBoardCamera() {
     scanner.stop();
@@ -577,9 +578,9 @@
     if (summary.participantCount === 0) return {label:'本轮未收到卡',note:''};
     if (!summary.expected) return {label:'全员免答',note:''};
     if (summary.abstained) return {label:`弃权 ${summary.abstained} 人`,note:''};
-    if (!summary.incomplete) return {label:'无人作答',note:`应答 ${summary.expected} 人`};
-    const note = [`未完成 ${summary.incomplete} 人`, summary.unanswered ? `未答 ${summary.unanswered} 人` : ''].filter(Boolean).join(' · ');
-    return {label:'暂无完整作答',note};
+    const note = [summary.incomplete ? `未完成 ${summary.incomplete} 人` : '',
+      summary.unanswered ? `未答 ${summary.unanswered} 人` : ''].filter(Boolean).join(' · ');
+    return {label:summary.incomplete ? '暂无完整作答' : '无人作答',note};
   }
   function tally(summary,received = summary.received) {
     return summary.participantCount === undefined ? `${received} / ${summary.expected} 人` : `${received} 人`;
@@ -637,7 +638,8 @@
     $('round-kind').textContent = r?.purpose === 'practice' ? '讲解后练习 · 不覆盖正式记录' : '正式作答';
     $('round-kind').hidden = !r || companion && r.purpose !== 'practice';
     $('received').textContent = summary.received;
-    $('expected').textContent = summary.participantCount !== undefined ? ' 人已举卡' : companion && r?.status === 'closed' ? ` / ${summary.expected}` :
+    $('received').parentElement.classList.toggle('has-expected', summary.expected > 0);
+    $('expected').textContent = companion && r?.status === 'closed' ? ` / ${summary.expected} 人` : summary.participantCount !== undefined ? ' 人已举卡' :
       ` / ${summary.expected} 人${q?.type === 'multiple' && r && !r.noCardPolicy ? '整题完成' : '已举卡'}`;
     const missing = summary.expected - (q?.type==='multiple' ? summary.optionReceived : summary.received);
     $('capture-progress').hidden = !r || r.status === 'closed';
@@ -690,7 +692,8 @@
     $('camera-status').hidden = !collecting || s.source !== 'board';
     $('camera').hidden = $('camera-status').hidden || !scanner.running;
     $('answer-display').hidden = !q?.revealed;
-    $('answer-display').textContent = q?.answer ? `标准答案 ${q.answer}` : '已在课件中讲解';
+    $('answer-prefix').textContent = q?.answer ? '标准' : '';
+    $('answer-text').textContent = q?.answer ? `答案 ${q.answer}` : '已在课件中讲解';
     const roundKey = `${s.id}/${q?.id}/${r?.id}`;
     const showDistribution = r?.status === 'closed' && distributionRound === roundKey;
     $('show-distribution').textContent = showDistribution ? '收起分布' : '展示分布';
@@ -721,7 +724,7 @@
       const formal = Model.officialRound(item), counts = formal && Model.roundSummary(s,formal);
       const label = {single:'单选',boolean:'判断',multiple:'多选'}[item.type];
       const empty = counts && emptyResult(counts);
-      const result = !counts ? '无正式收答' : empty ? [empty.label, empty.note].filter(Boolean).join(' · ') :
+      const result = !counts ? '无正式收答' : empty ? [counts.expected ? `已答 0 / ${counts.expected} 人` : '', empty.label, empty.note].filter(Boolean).join(' · ') :
         `已答 ${tally(counts)}${counts.abstained ? ` · 弃权 ${counts.abstained} 人` : ''}${counts.incomplete ? ` · 未完成 ${counts.incomplete} 人` : ''}`;
       const options = counts?.received ? Model.distributionBars(item.type,counts.distribution).map(({label,count}) => `${esc(label)} ${count} 人`).join(' · ') : '';
       const grade = counts?.received ? (counts.correct === null ? '未设标准答案' : `已答正确 ${counts.correct} / ${counts.received} 人`) : '';
@@ -1063,15 +1066,37 @@
     await openBoardCamera(visibleAt);
   }
   async function openBoardCamera(visibleAt) {
-    if (visibleAt === visibilityRevision && canCapture() && session().source === 'board' && round()?.status === 'collecting') {
+    if (visibleAt === visibilityRevision && canCapture() && session().source === 'board' && round()?.status === 'collecting' && !scanner.running) {
       const generation = session().generation;
-      let issue;
-      const cancelled=new Promise(resolve=>{ cancelBoardOpen=resolve; });
+      let issue, cancel, cancelledEarly = false;
+      const cancelled = new Promise(resolve => { cancel = () => { cancelledEarly = true; resolve(false); }; });
+      cancelBoardOpen = cancel;
+      const open = async () => {
+        let id, device;
+        try {
+          if (cameraHandoff) {
+            const inputs = (await navigator.mediaDevices?.enumerateDevices?.().catch(() => []) || []).filter(item => item.kind === 'videoinput');
+            device = inputs.find(item => lastBoardDeviceId && item.deviceId === lastBoardDeviceId) ||
+              (inputs.length === 1 ? inputs[0] : null);
+            if (cancelledEarly) return false;
+            id = crypto.randomUUID().replaceAll('-', '');
+            const access = await Promise.race([request('camera-start', {id,label: device?.deviceId ? device.label?.slice(0,256) || '' : ''}), cancelled]);
+            if (access === false || cancelledEarly) return false;
+            if (access.released) feedback('已暂停视频展台，可以继续收答。');
+          }
+          if (cancelledEarly || visibleAt !== visibilityRevision || !canCapture() || session()?.generation !== generation) return false;
+          const started = scanner.start(device?.deviceId);
+          render();
+          await started;
+          if (cameraHandoff && !cancelledEarly && scanner.running) lastBoardDeviceId = scanner.stream?.getVideoTracks()[0]?.getSettings?.()?.deviceId;
+          return !cancelledEarly;
+        } finally { if (id) native.postMessage({type:'camera-settled', id}); }
+      };
       try {
-        const started=scanner.start(); render();
-        if (await Promise.race([started.then(()=>true),cancelled]) === false) return;
+        render();
+        if (await Promise.race([open(), cancelled]) === false) return;
       } catch (error) { issue = error.message; }
-      finally { cancelBoardOpen=null; }
+      finally { if (cancelBoardOpen === cancel) cancelBoardOpen = null; }
       if (!scanner.running && visibleAt === visibilityRevision && canCapture() && session()?.generation === generation)
         await pauseForCameraError(issue || $('camera-status').textContent);
     }
@@ -1085,9 +1110,10 @@
     await dispatch(command('recover', {}, session(), operationId));
     feedback('已暂停本轮。可恢复收答或切换设备。');
   }
-  async function savePause(retryPause) {
+  async function savePause(retryPause, stillCurrent = () => true) {
     try {
       if (controller) await controller.queue;
+      if (!stillCurrent()) return true;
       if (frozen) {
         // Only an explicit exit retries its own pause. Other unconfirmed writes need a journal reload.
         if (!retryPause || !pendingPause || controller?.pending?.id !== pendingPause.id) return false;
@@ -1105,6 +1131,24 @@
       feedback(error.message + (canRetry ? '也可再次退出，重试保存本轮暂停。' : ''),'error');
       return false;
     }
+  }
+  async function releaseBoardCamera({id, label}) {
+    let released = false, error;
+    try {
+      const track = scanner.stream?.getVideoTracks().find(item => item.readyState === 'live');
+      const activeLabel = track?.label?.trim().toLowerCase();
+      const sid = session()?.id;
+      if ((track || pendingPause || suspension) && active() && session()?.source === 'board' &&
+          !(label && activeLabel && activeLabel !== label.toLowerCase())) {
+        stopBoardCamera();
+        const stillCurrent = () => session()?.id === sid && session()?.source === 'board';
+        suspension ??= savePause(true, stillCurrent).finally(() => { suspension = null; render(); });
+        if (!await suspension) throw new Error('纸卡收答未能保存暂停，请先查看班班圆环。');
+        released = true;
+        if (stillCurrent()) feedback('已为视频展台让出本机相机。题目和已收答案保留，可恢复收答。');
+      }
+    } catch (failure) { error = failure.message; }
+    native.postMessage({type:'camera-released', id, released, error});
   }
   function suspend(retryPause = false) {
     visibilityRevision++;
@@ -1548,19 +1592,22 @@
   document.querySelectorAll('[data-dismiss]').forEach(button=>button.onclick=() =>
     button.dataset.dismiss === 'pair-dialog' ? closePhoneInvite() : $(button.dataset.dismiss).close());
   document.addEventListener('visibilitychange',updateVisibility);
-  window.addEventListener('pagehide',()=>{disposed=true;releasePair();liveVideo.stop();closePreviewPeer();scanner.stop();clearTimeout(relayTimer);clearTimeout(syncTimer);});
+  window.addEventListener('pagehide',()=>{disposed=true;releasePair();liveVideo.stop();closePreviewPeer();stopBoardCamera();clearTimeout(relayTimer);clearTimeout(syncTimer);});
   if (native) native.addEventListener('message',event=>{
     const value = event.data; if (!value || typeof value !== 'object') return;
     if (value.type === 'response') { const task = pending.get(value.id); if (!task) return; clearTimeout(task.timeout); pending.delete(value.id); value.error ? task.reject(new Error(value.error)) : task.resolve(value.value); }
     else if (value.type === 'preview-consumed' || value.type === 'preview-buffer-unavailable') liveVideo.acknowledge(value);
     else if (value.type === 'suspend') void confirmSuspend(value.suspendId);
+    else if (value.type === 'release-camera' && cameraHandoff && typeof value.id === 'string' && typeof value.label === 'string')
+      void releaseBoardCamera(value);
     else if (value.type === 'paper-action' && companion && typeof value.id === 'string') void runPaperAction(value);
     else if (value.type === 'visibility') {
       document.body.classList.toggle('in-disc', companion && value.nativeDisc === true);
+      cameraHandoff = value.cameraHandoff === true;
       hostVisible = value.visible === true; updateVisibility();
     }
     else if (value.type === 'authorization' && value.revoked) {
-      scanner.stop();
+      stopBoardCamera();
       if (data?.context) data.context.revoked = true;
       if ($('pair-dialog').open) closePhoneInvite();
       render(); feedback(value.message || '设备授权已失效，采集已停止，本机记录保留待核对。','error');

@@ -13,11 +13,14 @@ internal sealed class CardQuizHost : IDisposable
     private const string Host = "cardquiz.iceclass.local";
     private const string Page = "https://" + Host + "/card-quiz/classroom.html#banban";
     private readonly CardQuizService _service;
+    private readonly ClassroomWorkshopService? _workshop;
     private readonly ReceiverConfig _config;
     internal ClassroomBrowser Browser { get; } = new() { Width = 1, Height = 1, Focusable = false,
-        IsHitTestVisible = false, HandleEscapeKey = false, HandleFullscreenKey = false };
+        IsHitTestVisible = false, HandleEscapeKey = false, HandleFullscreenKey = false,
+        PageBackground = BanbanClassroomStyle.DiscFill };
     private readonly CancellationTokenSource _lifetime = new();
     private TaskCompletionSource<bool>? _leave;
+    private (string Id, TaskCompletionSource<bool> Reply)? _cameraRelease;
     private readonly TaskCompletionSource<bool> _paperLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource<JsonObject>? _paperReceipt;
     private string? _paperOperationId;
@@ -39,10 +42,12 @@ internal sealed class CardQuizHost : IDisposable
     private static object? SetupMessage(CardQuizWheelSelection? selection) => selection is { } s
         ? new { publication = s.Publication, subject = s.Subject, template = s.Template, cardMode = s.CardMode } : null;
 
-    internal CardQuizHost(ReceiverConfig config)
+    internal CardQuizHost(ReceiverConfig config, ClassroomWorkshopService? workshop = null)
     {
         _config = new ReceiverConfig { Endpoint = ReceiverConfig.NormalizeEndpoint(config.Endpoint), DeviceId = config.DeviceId, ClassId = config.ClassId, ClassName = config.ClassName };
         _service = CardQuizService.For(config); _service.AuthorizationRevoked += OnAuthorizationRevoked;
+        _workshop = workshop;
+        if (_workshop is not null) _workshop.BoardCameraHost = this;
     }
 
     private static bool AllowedPage(string source) => Uri.TryCreate(source, UriKind.Absolute, out var uri) &&
@@ -129,7 +134,7 @@ internal sealed class CardQuizHost : IDisposable
         _visible = visible;
         if (!visible) SetPreviewKey(null);
         Browser.SetPageVisible(visible && _ready);
-        if (_ready) Post(new { type = "visibility", visible, nativeDisc = true });
+        if (_ready) Post(new { type = "visibility", visible, nativeDisc = true, cameraHandoff = _workshop is not null });
     }
     private async Task ReceiveAsync(CoreWebView2 core, CoreWebView2WebMessageReceivedEventArgs args)
     {
@@ -198,6 +203,17 @@ internal sealed class CardQuizHost : IDisposable
                         if (message["suspendId"]?.GetValue<int>() == _suspendId)
                             _leave?.TrySetResult(message["saved"]?.GetValue<bool>() == true);
                         break;
+                    case "camera-released":
+                        if (_cameraRelease is { } release && message["id"]?.GetValue<string>() == release.Id)
+                        {
+                            if (message["error"]?.GetValue<string>() is { Length: > 0 and <= 200 } error)
+                                release.Reply.TrySetException(new InvalidOperationException(error));
+                            else release.Reply.TrySetResult(message["released"]?.GetValue<bool>() == true);
+                        }
+                        break;
+                    case "camera-settled":
+                        if (message["id"]?.GetValue<string>() is { } cameraId) _workshop?.FinishCameraOpen(this, cameraId);
+                        break;
                     case "companion-state":
                         var state = message["state"]?.Deserialize<CardQuizWheelState>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                         if (state?.Lesson is not null)
@@ -229,6 +245,19 @@ internal sealed class CardQuizHost : IDisposable
                 // A cancel sent just before the window closes still needs to reach the school.
                 case "cancel-pair": result = await _service.CancelPairAsync(body["sessionId"]!.GetValue<string>(), body["pairId"]!.GetValue<string>(), CancellationToken.None); break;
                 case "relay": result = await _service.RelayAsync(body, _lifetime.Token); break;
+                case "camera-start":
+                    if (!_visible || _service.IsRevoked) throw new InvalidOperationException("请在已授权的白板课堂开启相机。");
+                    if (_workshop is null) { result = new { released = false }; break; }
+                    var cameraRequest = body["id"]?.GetValue<string>();
+                    if (!Guid.TryParseExact(cameraRequest, "N", out _)) throw new InvalidDataException("纸卡相机操作无效。");
+                    var label = ClassroomWorkshopService.ReadCameraLabel(body["label"]?.GetValue<string>());
+                    await _workshop.AuthorizeCameraOpenAsync(this, cameraRequest!,
+                        () => _workshop.ReleaseBoothCameraAsync(label, _lifetime.Token), released =>
+                        {
+                            Post(new { type = "response", id, value = new { released } });
+                            return Task.CompletedTask;
+                        }, _lifetime.Token);
+                    return;
                 default: throw new InvalidDataException("纸卡操作不支持。");
             }
             if (!_closed) Post(new { type = "response", id, value = result });
@@ -279,7 +308,27 @@ internal sealed class CardQuizHost : IDisposable
         _failed = true; _ready = false; _leave?.TrySetResult(false);
         _paperLoaded.TrySetResult(false);
         _paperReceipt?.TrySetResult(new() { ["verified"] = false, ["detail"] = "白板纸卡页面中断，请先核对本机记录。" });
+        _cameraRelease?.Reply.TrySetResult(false);
+        _lifetime.Cancel();
         SetPreviewKey(null); Browser.DisposeBrowser(); FailedToLoad?.Invoke(message);
+    }
+
+    internal async Task<bool> ReleaseCameraAsync(string label, CancellationToken token)
+    {
+        if (!_ready || _closed || _failed) return false;
+        var id = Guid.NewGuid().ToString("N");
+        var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _cameraRelease = (id, reply);
+        try
+        {
+            Post(new { type = "release-camera", id, label });
+            return await reply.Task.WaitAsync(TimeSpan.FromSeconds(8), token);
+        }
+        catch (TimeoutException)
+        {
+            throw new InvalidOperationException("纸卡相机未确认释放，请查看班班圆环后重试。");
+        }
+        finally { _cameraRelease = null; }
     }
     internal async Task<bool> PrepareToCloseAsync()
     {
@@ -304,6 +353,8 @@ internal sealed class CardQuizHost : IDisposable
     {
         if (_closed) return;
         _closed = true; IsBusy = false; _service.AuthorizationRevoked -= OnAuthorizationRevoked;
+        if (ReferenceEquals(_workshop?.BoardCameraHost, this)) _workshop!.BoardCameraHost = null;
+        _cameraRelease?.Reply.TrySetResult(false);
         _paperLoaded.TrySetResult(false);
         _paperReceipt?.TrySetResult(new() { ["verified"] = false, ["detail"] = "白板纸卡页面已关闭，请先核对本机记录。" });
         _leave?.TrySetResult(false); _lifetime.Cancel(); SetPreviewKey(null); Browser.DisposeBrowser(); _lifetime.Dispose();

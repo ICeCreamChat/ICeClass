@@ -57,7 +57,7 @@ internal sealed class ClassroomMathReview : IDisposable
             }
             switch (action)
             {
-                case "review_requested": await StartAsync(generation); break;
+                case "review_requested": await StartAsync(generation, payload); break;
                 case "resume_requested": await ContinueAsync(generation); break;
                 case "review_invalidated": Invalidate(); break;
                 case "question_requested":
@@ -96,16 +96,55 @@ internal sealed class ClassroomMathReview : IDisposable
         return policy;
     }
 
-    private static AgentApplication[] WpsApplications(ClassroomAgentPolicy policy) => policy.AuthorizedApplications()
-        .Where(app => app.Kind.StartsWith("wps-", StringComparison.Ordinal)).ToArray();
+    private static AgentApplication[] PresentationApplications(ClassroomAgentPolicy policy) => policy.AuthorizedApplications()
+        .Where(ClassroomAgentWindows.IsMathPresentationApplication).ToArray();
 
     private Task VerifyWindowAsync(Review review, string targetId, CancellationToken token)
     {
         var policy = RequireWindowSharing(review, token);
-        return _windows.OperateAsync("describe_capture_target", JsonSerializer.SerializeToElement(new { targetId }), WpsApplications(policy), token);
+        return _windows.OperateAsync("describe_capture_target", JsonSerializer.SerializeToElement(new { targetId }), PresentationApplications(policy), token);
     }
 
-    internal async Task StartAsync(long pluginGeneration)
+    private async Task<ClassroomMathImage> CaptureAnswerAsync(Review review, bool held, CancellationToken token)
+    {
+        RequireWindowSharing(review, token);
+        object request = held ? new { generation = review.PluginGeneration, acceptHeldFrame = true } : new { generation = review.PluginGeneration };
+        var captured = await _workshop.CommandAsync("freeze_frame", request, token);
+        if (!captured.Payload.TryGetProperty("generation", out var frameGeneration) ||
+            !frameGeneration.TryGetInt64(out var sourceGeneration) || sourceGeneration != review.PluginGeneration)
+            throw new InvalidDataException("作答画面已变化，请继续展示后重新点评。");
+        var answer = ClassroomMathImage.FromPayload(captured.Payload);
+        if (!held && Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - answer.CapturedAt) > 2000)
+            throw new InvalidOperationException("视频画面不够新鲜，请恢复画面后继续展示再点评。");
+        return answer;
+    }
+
+    private async Task<ClassroomMathImage> CaptureQuestionAsync(Review review, string targetId, CancellationToken token)
+    {
+        var policy = RequireWindowSharing(review, token);
+        var payload = await _windows.MathCaptureAsync(targetId, PresentationApplications(policy), token);
+        return ClassroomMathImage.FromPayload(JsonSerializer.SerializeToElement(payload));
+    }
+
+    private async Task PrepareAsync(Review review, bool requireHeldSupport, CancellationToken token)
+    {
+        RequireWindowSharing(review, token);
+        var session = await Request(review, "/api/session", null, token, 10);
+        if (!Current(review)) return;
+        review.Csrf = session.GetProperty("user").GetProperty("csrfToken").GetString() ?? throw new InvalidOperationException("教室身份未就绪，请检查连接。");
+        RequireWindowSharing(review, token);
+        review.PrepareRequested = true;
+        var path = requireHeldSupport ? "/api/banban/math-reviews?heldAnswer=1" : "/api/banban/math-reviews";
+        var prepared = await Request(review, path, new { requestKey = review.RequestKey }, token, 15);
+        review.ReviewId = prepared.GetProperty("reviewId").GetString();
+        if (!Guid.TryParseExact(review.ReviewId, "N", out _)) throw new InvalidDataException("点评会话编号无效，请重新开始。");
+        if (requireHeldSupport && (!prepared.TryGetProperty("acceptsHeldAnswer", out var accepts) || accepts.ValueKind != JsonValueKind.True))
+            throw new InvalidOperationException("当前学校服务暂不支持长时间定格点评，请更新学校服务后重试。");
+        token.ThrowIfCancellationRequested();
+        review.Lifetime.CancelAfter(TimeSpan.FromMinutes(5));
+    }
+
+    internal async Task StartAsync(long pluginGeneration, JsonElement? request = null)
     {
         if (_disposed || pluginGeneration is <= 0 or > 9007199254740991 || pluginGeneration < _pluginGeneration) return;
         _pluginGeneration = pluginGeneration;
@@ -120,58 +159,67 @@ internal sealed class ClassroomMathReview : IDisposable
         var token = review.Lifetime.Token;
         try
         {
+            var held = ClassroomMathHeldAnswer.FromRequest(request);
+            held?.RequireRecentSelection(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             await State(review, new { state = "preparing", message = "正在确定本次题目…" });
             var policy = RequireWindowSharing(review, token);
             review.ConsentRevision = policy.ConsentRevision;
-            var apps = WpsApplications(policy);
-            if (apps.Length == 0) throw new InvalidOperationException("请先在班班电脑设置中允许本机的 WPS 演示，再开始点评。");
+            var apps = PresentationApplications(policy);
+            if (apps.Length == 0) throw new InvalidOperationException("请在班班电脑设置中允许正在使用的 WPS 演示或 PowerPoint，再开始点评。");
             var observed = await _windows.MathWindowsAsync(apps, token);
             var candidates = observed["windows"]!.AsArray().Select(window => new ClassroomQuestionWindow(window!["id"]!.GetValue<string>(), window["title"]!.GetValue<string>())).ToArray();
-            if (candidates.Length == 0) throw new InvalidOperationException("未找到可用的 WPS 放映，请先开始放映，再点评当前题目。");
+            if (candidates.Length == 0) throw new InvalidOperationException("请在本机开始已授权的 WPS 演示或 PowerPoint 放映，再点评当前题目。");
             var targetId = _targetId;
-            if (!candidates.Any(window => window.Id == targetId)) targetId = targetId is null && candidates.Length == 1 ? candidates[0].Id
-                : await ClassroomMathDialogs.ChooseWindowAsync(candidates, token);
+            if (!candidates.Any(window => window.Id == targetId))
+            {
+                if (targetId is null && candidates.Length == 1) targetId = candidates[0].Id;
+                else
+                {
+                    targetId = await ClassroomMathDialogs.ChooseWindowAsync(candidates, token);
+                    // Confirming a window is the teacher's final selection of the current question.
+                    if (held is { } selected) held = selected with { SelectedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+                }
+            }
             if (!Current(review)) return;
             if (targetId is null) { await ContinueAsync(); return; }
             if (!candidates.Any(window => window.Id == targetId))
-                throw new InvalidOperationException("所选的 WPS 放映已变化，请重新开始点评。");
+                throw new InvalidOperationException("所选的放映窗口已变化，请重新开始点评。");
             RequireWindowSharing(review, token);
             _targetId = targetId;
 
-            var session = await Request(review, "/api/session", null, token, 10);
-            if (!Current(review)) return;
-            review.Csrf = session.GetProperty("user").GetProperty("csrfToken").GetString() ?? throw new InvalidOperationException("教室身份未就绪，请检查连接。");
-            RequireWindowSharing(review, token);
-            review.PrepareRequested = true;
-            var prepared = await Request(review, "/api/banban/math-reviews", new { requestKey = review.RequestKey }, token, 15);
-            review.ReviewId = prepared.GetProperty("reviewId").GetString();
-            if (!Guid.TryParseExact(review.ReviewId, "N", out _)) throw new InvalidDataException("点评会话编号无效，请重新开始。");
-            review.Lifetime.CancelAfter(TimeSpan.FromMinutes(5));
-            if (!Current(review)) return;
-
-            await VerifyWindowAsync(review, targetId, token);
-            RequireWindowSharing(review, token);
-            var captured = await _workshop.CommandAsync("freeze_frame", new { generation = review.PluginGeneration }, token);
-            if (!captured.Payload.TryGetProperty("generation", out var frameGeneration) ||
-                !frameGeneration.TryGetInt64(out var sourceGeneration) || sourceGeneration != review.PluginGeneration)
-                throw new InvalidDataException("作答画面已变化，请继续展示后重新点评。");
-            var answer = ClassroomMathImage.FromPayload(captured.Payload);
-            if (Math.Abs((decimal)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - answer.CapturedAt) > 2000)
-                throw new InvalidOperationException("视频画面不够新鲜，请恢复画面后继续展示再点评。");
-            // Select first, freeze second, then read the already-observed HWND without changing focus.
-            var capturePolicy = RequireWindowSharing(review, token);
-            var questionPayload = await _windows.MathCaptureAsync(targetId, WpsApplications(capturePolicy), token);
-            var question = ClassroomMathImage.FromPayload(JsonSerializer.SerializeToElement(questionPayload));
-            ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            ClassroomMathImage question, answer;
+            long? heldAnswerSelectedAt = null;
+            if (held is { } heldAnswer)
+            {
+                // The answer is already fixed. Read the question before any school-service round trips.
+                heldAnswer.RequireRecentSelection(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                question = await CaptureQuestionAsync(review, targetId, token);
+                heldAnswer.RequireRecentSelection(question.CapturedAt);
+                answer = await CaptureAnswerAsync(review, true, token);
+                ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), held);
+                if (question.CapturedAt - answer.CapturedAt > ClassroomMathHeldAnswer.SelectionWindowMs)
+                    heldAnswerSelectedAt = heldAnswer.SelectedAt;
+                await PrepareAsync(review, heldAnswerSelectedAt.HasValue, token);
+            }
+            else
+            {
+                await PrepareAsync(review, false, token);
+                if (!Current(review)) return;
+                await VerifyWindowAsync(review, targetId, token);
+                answer = await CaptureAnswerAsync(review, false, token);
+                question = await CaptureQuestionAsync(review, targetId, token);
+                ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), null);
+            }
             if (!Current(review)) return;
             await State(review, new { state = "analysing", message = "正在阅读题目与作答…" });
             await VerifyWindowAsync(review, targetId, token);
             if (!Current(review)) return;
-            var analysed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/analyse",
-                new { question = question.Payload(), answer = answer.Payload() }, token, 65, () =>
+            var images = new Dictionary<string, object> { ["question"] = question.Payload(), ["answer"] = answer.Payload() };
+            if (heldAnswerSelectedAt is { } selectedAt) images["heldAnswerSelectedAt"] = selectedAt;
+            var analysed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/analyse", images, token, 65, () =>
                 {
                     RequireWindowSharing(review, token);
-                    ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), held);
                     _question = question;
                 });
             if (!Current(review)) return;

@@ -7,22 +7,22 @@
 .schedule-date .date-weekday { color: #36566f; font-size: 16px; }
 .daily-course { --muted: #36566f; min-width: 0; }
 .timetable-capsule { min-width: 0; }
-.timetable-capsule > .glass-content { padding: 10px 12px 4px; }
+.timetable-capsule > .glass-content { padding: 10px 10px 4px; }
 .course-area > .shout-capsule { height: auto; min-height: 82px; }
 .schedule-scroll { height: 68px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; touch-action: pan-x pan-y pinch-zoom; border-radius: 8px; }
 .schedule-scroll::-webkit-scrollbar { display: none; }
 .schedule-scroll.is-scrollable { cursor: grab; user-select: none; }
 .schedule-scroll.is-dragging { cursor: grabbing; }
 .schedule-scroll:focus-visible { outline: 1px solid var(--focus); outline-offset: 2px; box-shadow: 0 0 0 4px #005ed61c; }
-.period-groups { display: flex; gap: 12px; width: max-content; min-width: 100%; min-height: 62px; }
-.period-block { flex: 1 0 auto; position: relative; display: grid; grid-template-columns: 34px auto; align-items: center; gap: 8px; }
-.period-block + .period-block::before { content: ""; position: absolute; inset: 4px auto 4px -6px; width: 1px; background: #7199b52e; }
+.period-groups { display: flex; gap: 8px; width: max-content; min-width: 100%; min-height: 62px; }
+.period-block { flex: 1 0 auto; position: relative; display: grid; grid-template-columns: 32px auto; align-items: center; gap: 4px; }
+.period-block + .period-block::before { content: ""; position: absolute; inset: 4px auto 4px -4px; width: 1px; background: #7199b52e; }
 .period-header { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; }
 .period-header h2 { display: flex; align-items: center; justify-content: center; height: 40px; font-size: 16px; font-weight: 600; line-height: 1.5; color: var(--muted); }
 .period-header .period-icon { width: 32px; height: 40px; border-radius: 9px; }
 .period-header img { display: block; width: 27px; height: 36px; object-fit: contain; filter: drop-shadow(0 1px 0 #fff8); }
 .period-lessons { display: grid; grid-template-columns: repeat(var(--lesson-columns, 1), max-content); justify-content: space-around; gap: 2px 8px; margin: 0; padding: 0; list-style: none; }
-.day-lesson { min-width: 0; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 2px 5px; border-radius: 8px; min-height: 30px; }
+.day-lesson { min-width: 0; display: flex; align-items: center; justify-content: center; gap: 4px; padding-block: 2px; border-radius: 8px; min-height: 30px; }
 .lesson-subject { flex: none; text-align: center; white-space: nowrap; }
 .lesson-subject strong { display: block; font-size: 17px; line-height: 1.5; font-weight: 600; }
 .day-lesson small { flex: none; color: var(--muted); font-size: 16px; line-height: 1.5; font-variant-numeric: tabular-nums; white-space: nowrap; }

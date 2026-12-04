@@ -24,11 +24,10 @@ internal sealed class BanbanCameraLens : Grid
     internal const int PixelBytes = PixelWidth * PixelHeight * 4;
     private byte[]? _pixels;
     internal const double ToolbarHeight = 44;
-    private const double SourceButtonWidth = 60;
+    private const double SourceButtonWidth = 70;
     internal static readonly Size PreviewSize = new(VideoSize.Width, VideoSize.Height + ToolbarHeight);
     internal static readonly Size DockSize = new(48, 48);
     private const double Corner = 12;
-    private readonly bool _contrast = DesktopStyle.HighContrastEnabled();
     private readonly Grid _aperture = new();
     private readonly Grid _toolbar = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
     private readonly StackPanel _choices = new()
@@ -43,7 +42,6 @@ internal sealed class BanbanCameraLens : Grid
     private readonly Button _source, _fold, _dock, _phone, _board;
     private readonly ContentControl _sourceFace = new() { IsHitTestVisible = false };
     private readonly Viewbox _phoneCheck, _boardCheck;
-    private readonly IBrush _accent, _secondary;
     private CardQuizCameraPreview? _state;
     internal Size Footprint => _state is null ? default : _state.Folded ? DockSize : PreviewSize;
     internal event Action<CardQuizWheelCommand>? ActionRequested;
@@ -51,22 +49,20 @@ internal sealed class BanbanCameraLens : Grid
     internal BanbanCameraLens()
     {
         IsVisible = false;
-        _accent = _contrast ? Brushes.Black : ActionBlue;
-        _secondary = _contrast ? Brushes.Black : SecondaryInk;
-        var surface = _contrast ? Brushes.White : ToolFill;
-        var rim = _contrast ? Brushes.Black : ToolEdge;
         _aperture.RowDefinitions = new RowDefinitions
         {
             new(VideoSize.Height, GridUnitType.Pixel), new(1, GridUnitType.Star)
         };
-        _aperture.Background = _contrast ? Brushes.Black : DesktopStyle.Brush("#24394A");
+        _aperture.Background = CameraMat;
+        var waitingText = Text("等待画面", 15);
+        waitingText.Foreground = CameraInk;
         _waiting = new Border
         {
-            Background = surface, IsHitTestVisible = false,
+            Background = CameraMat, IsHitTestVisible = false,
             Child = new StackPanel
             {
                 VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
-                Spacing = 6, Children = { Icon("camera", 26, _accent), Text("等待画面", 15, muted: true) }
+                Spacing = 6, Children = { Glyph("camera", 26, CameraInk), waitingText }
             }
         };
         AutomationProperties.SetName(_frame, "相机实时取景");
@@ -75,25 +71,27 @@ internal sealed class BanbanCameraLens : Grid
 
         var bar = new Border
         {
-            Background = surface, Padding = new Thickness(4, 0),
+            Background = ToolFill, Padding = new Thickness(4, 0),
             Child = new Viewbox { StretchDirection = StretchDirection.DownOnly, Child = _toolbar }
         };
         Grid.SetRow(bar, 1);
         _aperture.Children.Add(bar);
-        _source = LensButton("相机来源", IconPair(_sourceFace, Glyph("chevron-down", 12, _secondary)),
-            SourceButtonWidth, () => ShowChoices(true), fill: _contrast ? Brushes.White : ToolHover);
+        var divider = new Border { Height = 1, Background = ToolEdge, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false };
+        Grid.SetRow(divider, 1);
+        _aperture.Children.Add(divider);
+        _source = LensButton("相机来源", _sourceFace, SourceButtonWidth, () => ShowChoices(true), fill: ToolHover);
         _source.HorizontalAlignment = HorizontalAlignment.Left;
         _toolbar.Children.Add(_source);
 
-        _phoneCheck = Glyph("check", 14, _accent);
-        _boardCheck = Glyph("check", 14, _accent);
-        _phone = LensButton("暂停本轮，改用手机扫码", IconPair(Icon("phone", 20, _secondary), _phoneCheck),
+        _phoneCheck = Glyph("check", 11, ActionBlue);
+        _boardCheck = Glyph("check", 11, ActionBlue);
+        _phone = LensButton("暂停本轮，改用手机扫码", SourceFace(true, _phoneCheck),
             SourceButtonWidth, () => SelectSource(true));
-        _board = LensButton("暂停本轮，改用电脑扫码", IconPair(Icon("monitor", 20, _secondary), _boardCheck),
+        _board = LensButton("暂停本轮，改用电脑扫码", SourceFace(false, _boardCheck),
             SourceButtonWidth, () => SelectSource(false));
         _choices.Children.Add(_phone);
         _choices.Children.Add(_board);
-        _choices.Children.Add(LensButton("返回取景", Glyph("arrow-right", 18, _secondary, 180), 44, () => ShowChoices(false)));
+        _choices.Children.Add(LensButton("返回取景", Glyph("arrow-left", 18, SecondaryInk), 44, () => ShowChoices(false)));
         _choices.PropertyChanged += (_, e) =>
         {
             if (e.Property == IsKeyboardFocusWithinProperty && _choices.IsVisible && !_choices.IsKeyboardFocusWithin)
@@ -101,54 +99,52 @@ internal sealed class BanbanCameraLens : Grid
         };
         _toolbar.Children.Add(_choices);
 
-        _fold = LensButton("收起取景，继续扫码", Glyph("minimize-2", 18, _secondary), 44, () => Request("fold"));
-        var stop = LensButton("关闭当前相机", Glyph("video-off", 18, _secondary), 44, () => Request("stop"));
+        _fold = LensButton("收起取景，继续扫码", Glyph("minimize-2", 18, SecondaryInk), 44, () => Request("fold"));
+        var stop = LensButton("关闭当前相机", Glyph("video-off", 18, SecondaryInk), 44, () => Request("stop"));
         Grid.SetColumn(_fold, 1);
         Grid.SetColumn(stop, 2);
         _toolbar.Children.Add(_fold);
         _toolbar.Children.Add(stop);
         var outline = new Border
         {
-            CornerRadius = new CornerRadius(Corner), BorderThickness = new Thickness(1), BorderBrush = rim,
+            CornerRadius = new CornerRadius(Corner), BorderThickness = new Thickness(1), BorderBrush = ToolEdge,
             IsHitTestVisible = false
         };
         Grid.SetRowSpan(outline, 2);
         _aperture.Children.Add(outline);
         Children.Add(_aperture);
-        _dock = LensButton("展开取景，正在扫码", Icon("scan-line", 22, _accent), DockSize.Width, () => Request("open"), dock: true);
+        _dock = LensButton("展开取景，正在扫码", Glyph("scan-line", 22, ActionBlue), DockSize.Width, () => Request("open"), dock: true);
         _dock.Clip = new RectangleGeometry(new Rect(DockSize), DockSize.Height / 2, DockSize.Height / 2);
         Children.Add(new Viewbox { StretchDirection = StretchDirection.DownOnly, Child = _dock });
         _staleFrame.Tick += (_, _) => ClearFrame();
         DetachedFromVisualTree += (_, _) => ClearFrame();
     }
 
-    private Viewbox Icon(string glyph,double size,IBrush color)
+    private static StackPanel SourceFace(bool phone, Viewbox indicator)
     {
-        if (glyph == "phone")
+        var caption = Text(phone ? "手机" : "本机", 13, true);
+        caption.FontSize = 13;
+        caption.LineHeight = 16;
+        caption.FontWeight = FontWeight.SemiBold;
+        caption.VerticalAlignment = VerticalAlignment.Center;
+        var device = phone ? new Viewbox { Width = 14, Height = 14, IsHitTestVisible = false,
+            Child = new Border { Width = 14, Height = 21, CornerRadius = new(3), BorderThickness = new(1.8), BorderBrush = ActionBlue,
+                Child = new Border { Width = 4, Height = 1.6, Margin = new(0, 0, 0, 2), CornerRadius = new(1), Background = ActionBlue,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom } } }
+            : Glyph("monitor", 14, ActionBlue);
+        return new StackPanel
         {
-            var phone = new Border { Width = 14,Height = 21,CornerRadius = new(3),BorderThickness = new(1.8),BorderBrush = color,
-                Child = new Border { Width = 4,Height = 1.6,Margin = new(0,0,0,2),CornerRadius = new(1),Background = color,
-                    HorizontalAlignment = HorizontalAlignment.Center,VerticalAlignment = VerticalAlignment.Bottom } };
-            return new Viewbox { Width = size,Height = size,Child = phone,IsHitTestVisible = false };
-        }
-        return glyph is "camera" or "scan-line"
-            ? ClassroomStyle.ResourceIcon($"ICeClass.Local/card-quiz/icons/{glyph}.svg",size,color) : Glyph(glyph,size,color);
+            Orientation = Orientation.Horizontal, Spacing = 2, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            Children = { device, caption, indicator }
+        };
     }
-
-    private static StackPanel IconPair(Control device, Viewbox indicator) => new()
-    {
-        Orientation = Orientation.Horizontal, Spacing = 3, IsHitTestVisible = false,
-        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-        Children = { device, indicator }
-    };
 
     private Button LensButton(string name, Control face, double width, Action action, bool dock = false, IBrush? fill = null)
     {
-        var normal = fill ?? (dock ? (_contrast ? Brushes.White : ToolFill) : Brushes.Transparent);
-        var edge = _contrast && (fill != null || dock) ? Brushes.Black : dock ? ToolEdge : Brushes.Transparent;
-        var tint = _contrast ? Brushes.White : ToolHover;
-        var pressed = _contrast ? Brushes.White : ToolPressed;
-        var hover = fill == null ? tint : pressed;
+        var normal = fill ?? (dock ? ToolFill : Brushes.Transparent);
+        var edge = fill != null || dock ? ToolEdge : Brushes.Transparent;
+        var hover = fill == null ? ToolHover : ToolPressed;
         var height = dock ? DockSize.Height : ToolbarHeight;
         var faceHeight = dock ? height : 30;
         var skin = new Border
@@ -169,17 +165,19 @@ internal sealed class BanbanCameraLens : Grid
         button.Content = skin;
         button.Template = new FuncControlTemplate<Button>((b, _) => new ContentPresenter { Background = Brushes.Transparent,
             Content = b.Content, HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center });
+        void PaintSkin()
+        {
+            skin.BorderBrush = button.IsFocused ? FocusEdge(button) : button.IsPressed || button.IsPointerOver ? ActionBlue : edge;
+            skin.BoxShadow = button.IsFocused && !HighContrast ? BoxShadows.Parse("0 0 0 2 #1C005ED6") : default;
+            skin.Background = !button.IsEnabled ? ToolDisabled : button.IsPressed ? ToolPressed : button.IsPointerOver ? hover : normal;
+        }
         button.PropertyChanged += (_, e) =>
         {
-            if (e.Property != IsFocusedProperty && e.Property != IsPointerOverProperty && e.Property != Button.IsPressedProperty && e.Property != IsEnabledProperty) return;
-            var outlined = button.IsFocused || button.IsPressed || (_contrast && (button.IsPointerOver || !button.IsEnabled));
-            var outline = _accent;
-            if (button.IsFocused && !_contrast && button.TryFindResource("NativeFocusBrush", out var focus) && focus is IBrush brush)
-                outline = brush;
-            skin.BorderBrush = outlined ? outline : edge;
-            skin.Background = !button.IsEnabled ? tint : button.IsPressed ? pressed :
-                button.IsPointerOver || button.IsFocused ? hover : normal;
+            if (e.Property == IsFocusedProperty || e.Property == IsPointerOverProperty || e.Property == Button.IsPressedProperty || e.Property == IsEnabledProperty)
+                PaintSkin();
         };
+        button.AttachedToVisualTree += (_, _) => { PaletteChanged += PaintSkin; PaintSkin(); };
+        button.DetachedFromVisualTree += (_, _) => PaletteChanged -= PaintSkin;
         button.Click += (_, _) => action();
         ToolTip.SetTip(button, name);
         return button;
@@ -234,7 +232,7 @@ internal sealed class BanbanCameraLens : Grid
         if (sourceChanged)
         {
             var name = view.Phone ? "手机" : "电脑";
-            _sourceFace.Content = Icon(view.Phone ? "phone" : "monitor", 20, _accent);
+            _sourceFace.Content = SourceFace(view.Phone, Glyph("chevron-down", 11, SecondaryInk));
             var description = name + "取景，选择相机来源";
             AutomationProperties.SetName(_source, description);
             ToolTip.SetTip(_source, description);

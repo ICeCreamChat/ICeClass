@@ -2,7 +2,7 @@
   'use strict';
   const $=id=>document.getElementById(id), pending=new Map();
   const letters = 'ABCD';
-  const subjects={chinese:'语文',math:'数学',english:'英语',physics:'物理',chemistry:'化学',biology:'生物',politics:'政治',history:'历史',geography:'地理'};
+  const {names: subjects} = window.CardQuizSubjects;
   let user, pair, state, connected=false, pollTimer, polling=false, failures=0, disposed=false, controlBusy=false, uncertain=0, editQuestionId, editContext, cameraIntent=0, captureKey='';
   let cameraOpening=false;
   let followRounds=false, collectingMultiRound='', cardsBeforePause=null;

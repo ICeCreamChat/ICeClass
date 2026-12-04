@@ -52,39 +52,114 @@
     window.dispatchEvent(new CustomEvent('classroom-view-change',{detail:next}));
   }
   function showDetail(title,content){voicePanel=false;$('detail-title').textContent=title;$('detail-body').innerHTML=content;$('detail-dialog').showModal();}
-  let workshopState,workshopBusy=false;
-  function renderWorkshop(state){
+  const workshopAvailable=()=>native&&home?.capabilities?.workshop;
+  const boothActionLabels={open:'打开',enable:'启用',install:'安装'};
+  const workshopRequests=new Set();
+  let workshopState;
+  function renderWorkshop(state,feedback=''){
     workshopState=state;
-    if(!$('workshop-panel'))return;
+    const status=$('workshop-status');
+    if(!$('detail-dialog').open||!status)return;
+    const damaged=state.installed&&!state.version;
+    const busy=workshopRequests.size>0||state.busy;
+    const primary=$('workshop-primary');
+    if(primary){
+      const operation=!state.installed?'install':state.enabled?'open':'enable';
+      const action=state.starting?'正在打开':boothActionLabels[operation];
+      const hintText=state.starting?'打开中…':busy?'处理中…':damaged?'需重新安装':operation==='open'?'':action;
+      primary.dataset.workshop=operation;
+      primary.setAttribute('aria-disabled',String(Boolean(busy||state.starting||damaged)));
+      primary.setAttribute('aria-label',`${action}视频展台`);
+      const hint=$('workshop-entry-hint');
+      setText(hint,hintText);
+      hint.hidden=!hintText;
+      setText(status,feedback||(state.needsAttention||damaged?state.message:''));
+      return;
+    }
+    const actions=$('workshop-actions');
+    if(!actions)return;
+    const version=$('workshop-version');
+    version.hidden=!state.version;
+    setText(version,state.version?`版本 ${state.version}`:'');
+    setText(status,feedback||state.message);
     const focused=document.activeElement?.dataset?.workshop;
-    setText($('workshop-version'),state.version?`版本 ${state.version}`:'本机课堂插件');
-    setText($('workshop-status'),state.message);
-    $('workshop-actions').innerHTML=state.installed?
-      `${state.enabled?'<button class="button primary" data-workshop="open">打开视频展台</button>':'<button class="button primary" data-workshop="enable">启用视频展台</button>'}${state.running||state.starting?'<button class="button soft" data-workshop="stop">停止并关闭展台</button>':''}${state.enabled?'<button class="button soft" data-workshop="disable">禁用并停止</button>':''}<button class="button soft" data-workshop="uninstall">卸载并停止</button>`:
-      '<button class="button primary" data-workshop="install">安装插件</button>';
-    $('workshop-actions').querySelectorAll('button').forEach(button=>{button.disabled=(workshopBusy||state.busy)&&button.dataset.workshop!=='stop';});
-    if(focused&&$('detail-dialog').open){const next=$('workshop-actions').querySelector(`[data-workshop="${focused}"]:not([disabled])`)||$('workshop-actions').querySelector('button:not([disabled])');next?.focus({preventScroll:true});}
+    actions.innerHTML=state.installed?`
+      ${!state.enabled&&!damaged?'<button type="button" class="button primary" data-workshop="enable">启用视频展台</button>':''}
+      ${state.running||state.starting?'<button type="button" class="button soft" data-workshop="stop">停止并关闭展台</button>':''}
+      ${state.enabled?'<button type="button" class="button soft" data-workshop="disable">禁用并停止</button>':''}
+      <button type="button" class="button soft" data-workshop="uninstall">卸载并停止</button>`:
+      '<button type="button" class="button primary" data-workshop="install">安装视频展台</button>';
+    actions.querySelectorAll('button').forEach(button=>{
+      const disabled=button.dataset.workshop==='stop'?workshopRequests.has('stop'):busy;
+      button.setAttribute('aria-disabled',String(Boolean(disabled)));
+    });
+    if(focused){
+      const next=actions.querySelector(`[data-workshop="${focused}"]`)||actions.querySelector('button');
+      next?.focus({preventScroll:true});
+    }
+  }
+  async function refreshWorkshop(){
+    const status=$('workshop-status');
+    const hint=$('workshop-entry-hint');
+    if(workshopState)renderWorkshop(workshopState);
+    try{renderWorkshop(await request('workshop',{operation:'status'}));}
+    catch(error){
+      if(hint&&!workshopState)hint.hidden=true;
+      if(status?.isConnected)setText(status,error.message);
+    }
+  }
+  function workshopArtwork(illustration,title,hint){
+    return `<strong class="workshop-entry-title">${title}</strong>
+      <img src="./illustrations/${illustration}.webp" alt="" width="480" height="320" decoding="async">
+      ${hint}`;
   }
   async function openWorkshop(){
-    const videoAvailable=native&&home?.capabilities?.workshop;
+    const videoAvailable=workshopAvailable();
     const quizAvailable=native&&home?.capabilities?.cardQuiz;
+    const unavailable='<span class="workshop-entry-hint">需使用 Windows 教室端</span>';
+    const booth=workshopArtwork('video-booth','视频展台',videoAvailable?
+      '<span class="workshop-entry-hint" id="workshop-entry-hint">读取中…</span>':unavailable);
+    const quiz=workshopArtwork('paper-card-quiz','纸卡答题',quizAvailable?'':unavailable);
     showDetail('创意工坊',`
-      <section class="workshop-panel" id="workshop-panel" aria-labelledby="workshop-name">
-        <h3 id="workshop-name">视频展台</h3>
-        <p id="workshop-version">本机课堂插件</p>
-        <p class="workshop-status" id="workshop-status" role="status">${videoAvailable?'正在读取插件…':'请在支持视频展台的 Windows 教室端使用。'}</p>
+      <div class="workshop-entries">
+        ${videoAvailable?`<button type="button" class="workshop-entry" id="workshop-primary"
+          data-workshop="open" aria-label="打开视频展台" aria-describedby="workshop-status" aria-disabled="true">
+          ${booth}
+        </button>`:`<div class="workshop-entry">${booth}</div>`}
+        ${quizAvailable?`<button type="button" class="workshop-entry" data-action="card-quiz" aria-label="打开纸卡答题">${quiz}</button>`:
+          `<div class="workshop-entry">${quiz}</div>`}
+      </div>
+      <p class="workshop-status workshop-entry-status" id="workshop-status" role="status" aria-atomic="true"></p>`);
+    if(videoAvailable)await refreshWorkshop();
+  }
+  function openSettings(){
+    showDetail('教室设置',`
+      <div class="settings-row">
+        <span>教室外观</span>
+        <div class="material-switch" role="group" aria-label="教室外观">
+          <button type="button" data-material="glass" aria-pressed="${preference.material==='glass'}">液态玻璃</button>
+          <button type="button" data-material="white" aria-pressed="${preference.material==='white'}">原版白色</button>
+        </div>
+      </div>
+      <label class="settings-row">
+        <span>降低透明度<small>使用更实的底色，让文字更清晰。</small></span>
+        <input type="checkbox" id="clear-setting" name="reduce-transparency"${reducedTransparency()?' checked':''}>
+      </label>
+      ${workshopAvailable()?`
+      <details id="workshop-panel" class="workshop-settings">
+        <summary>视频展台管理</summary>
+        <p class="workshop-version" id="workshop-version" hidden></p>
+        <p class="workshop-status" id="workshop-status" role="status" aria-atomic="true">正在读取视频展台…</p>
         <div class="workshop-actions" id="workshop-actions"></div>
         <p class="workshop-note">AI 点评使用班班额度，仅保留本次会话。</p>
-      </section>
-      <section class="workshop-panel" aria-labelledby="workshop-quiz-name">
-        <h3 id="workshop-quiz-name">纸卡答题</h3>
-        <p>配合课件随堂收答，也可使用老师准备的题单。</p>
-        ${quizAvailable?'<div class="workshop-actions"><button type="button" class="button primary" data-action="card-quiz">打开纸卡答题</button></div>':'<p>请在支持纸卡答题的 Windows 教室端使用。</p>'}
-      </section>`);
-    if(videoAvailable){
-      try{renderWorkshop(await request('workshop',{operation:'status'}));}
-      catch(error){const status=$('workshop-status');if(status)setText(status,error.message);}
-    }
+      </details>`:''}
+      <div class="settings-actions">
+        <button type="button" class="button soft" data-action="binding">教室绑定与连接</button>
+        <button type="button" class="button soft" data-action="island">教室浮岛</button>
+      </div>`);
+    $('workshop-panel')?.addEventListener('toggle',event=>{
+      if(event.currentTarget.open)void refreshWorkshop();
+    });
   }
   function renderVoice(){
     const button=document.querySelector('[data-action="voice"]');setText(button,voice.recording?'正在留言':voice.sending?'正在发送…':'开始留言');button.disabled=voice.sending;
@@ -173,12 +248,18 @@
   window.addEventListener('homework-context',event=>{className=event.detail.className;termLabel=event.detail.term;heading();if(!native){$('connection-text').textContent='已连接平台';}});
   document.addEventListener('click',async event=>{
     const workshopButton=event.target.closest('button[data-workshop]');
-    if(workshopButton&&!workshopButton.disabled){
+    if(workshopButton){
+      if(!workshopState||workshopButton.getAttribute('aria-disabled')==='true')return;
       const operation=workshopButton.dataset.workshop;
-      workshopBusy=true;if(workshopState)renderWorkshop(workshopState);
-      try{renderWorkshop(await request('workshop',{operation}));}
-      catch(error){if($('workshop-status'))setText($('workshop-status'),error.message);}
-      finally{workshopBusy=false;if(workshopState){const message=$('workshop-status')?.textContent;renderWorkshop(workshopState);if(message)setText($('workshop-status'),message);}}
+      workshopRequests.add(operation);
+      renderWorkshop(workshopState);
+      let feedback='';
+      try{workshopState=await request('workshop',{operation});}
+      catch(error){feedback=error.message;}
+      finally{
+        workshopRequests.delete(operation);
+        renderWorkshop(workshopState,feedback);
+      }
       return;
     }
     const control=event.target.closest('[data-action],button[data-material]');if(!control||control.disabled)return;
@@ -190,7 +271,7 @@
       else if(action==='management')showView('management');
       else if(action==='close-detail')$('detail-dialog').close();
       else if(action==='workshop')await openWorkshop();
-      else if(action==='settings')showDetail('教室设置',`<div class="settings-row"><span>教室外观</span><div class="material-switch" role="group" aria-label="教室外观"><button data-material="glass" aria-pressed="${preference.material==='glass'}">液态玻璃</button><button data-material="white" aria-pressed="${preference.material==='white'}">原版白色</button></div></div><label class="settings-row"><span>降低透明度<small>使用更实的底色，让文字更清晰。</small></span><input type="checkbox" id="clear-setting" name="reduce-transparency"${reducedTransparency()?' checked':''}></label><div class="settings-actions"><button class="button soft" data-action="binding">教室绑定与连接</button><button class="button soft" data-action="island">教室浮岛</button></div>`);
+      else if(action==='settings')openSettings();
       else if(action==='voice'){
         showDetail('语音留言',`<div class="voice-message">
           <div class="detail-voice">${icon('mic')}</div>

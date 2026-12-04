@@ -554,6 +554,22 @@ async function assertScheduleFits(page) {
   }),true,'The date stays fixed beside a flat timetable with complete text and no page overflow');
 }
 
+test('Home: an ordinary day fits from the first morning class to the last evening class at 1280px',async t=>{
+  const {page}=await open(t,'/homework/classroom/index.html',{native:true,width:1280});
+  const island=fullDay();
+  await presentHome(page,{...island,lessons:island.lessons.map((lesson,index)=>({...lesson,current:false,next:index===0}))});
+  async function assertAllLessonsVisible(){
+    const viewport=page.locator('.schedule-scroll');
+    assert.equal(await viewport.evaluate(element=>element.scrollWidth-element.clientWidth),0);
+    await assertFollowed(page,'.period-block:first-child .day-lesson:first-child');
+    await assertFollowed(page,'.period-block:last-child .day-lesson:last-child');
+    await assertScheduleFits(page);
+  }
+  await assertAllLessonsVisible();
+  await page.evaluate(state=>window.__emitHome({type:'island-state',state}),island);
+  await assertAllLessonsVisible();
+});
+
 for(const width of [1365,1280,1024,901,720,390]) test(`Home: ${width}px full-day schedule preserves content and reveals the current lesson`, async t => {
   const {page}=await open(t,'/homework/classroom/index.html',{native:true,width,height:980});
   const island=fullDay();await presentHome(page,island);

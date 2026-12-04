@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
@@ -74,9 +75,9 @@ internal sealed class ClassroomPluginLaunchFiles(string entryPoint) : IDisposabl
 
     private static SafeFileHandle Open(string path, uint access, FileShare share, bool directory)
     {
-        const uint openExisting = 3, noTraverse = 0x00200000, openDirectory = 0x02000000;
+        const uint openExisting = 3, noTraverse = 0x00200000, openDirectory = 0x02000000, sequentialScan = 0x08000000;
         var handle = CreateFile(path, access, share, IntPtr.Zero,
-            openExisting, noTraverse | (directory ? openDirectory : 0), IntPtr.Zero);
+            openExisting, noTraverse | (directory ? openDirectory : access == GenericRead ? sequentialScan : 0), IntPtr.Zero);
         if (handle.IsInvalid)
         {
             var error = new Win32Exception(Marshal.GetLastWin32Error());
@@ -135,6 +136,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
     internal const string Unapproved = "本版教室端只能运行已校验的官方视频展台。请使用带官方展台的教室端安装包。";
     private const string ExecutableName = "ICeClass.VideoBooth.exe";
     private const string ArchiveCopyName = ".iceclass-approved.zip";
+    private const string FileHashIndexName = ".iceclass-file-hashes.json";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, MaxDepth = 8 };
     private readonly string _root = Path.GetFullPath(root);
@@ -173,6 +175,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             // Keep verified loadable files open without write/delete sharing while the process runs.
             lease.LockDirectory(_root);
             var remaining = new HashSet<string>(files.Keys, StringComparer.Ordinal);
+            var checks = new List<(FileStream File, byte[] Hash)>(files.Count);
             foreach (var path in EnumerateFiles(InstalledDirectory, lease.LockDirectory))
             {
                 token.ThrowIfCancellationRequested();
@@ -181,10 +184,18 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
                 if (!remaining.Remove(relative)) throw new InvalidDataException(Unapproved);
                 var expected = files[relative];
                 var handle = lease.OpenFile(path);
-                if (handle.Length != expected.Length || !(await SHA256.HashDataAsync(handle, token)).AsSpan().SequenceEqual(expected.Sha256))
-                    throw new InvalidDataException(Unapproved);
+                if (handle.Length != expected.Length) throw new InvalidDataException(Unapproved);
+                checks.Add((handle, expected.Sha256));
             }
             if (remaining.Count != 0) throw new InvalidDataException(Unapproved);
+            // Read the largest files first so one WebView2 binary doesn't delay the final worker.
+            await Parallel.ForEachAsync(checks.OrderByDescending(check => check.File.Length),
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 4), CancellationToken = token },
+                static (check, cancellation) =>
+                {
+                    if (!MatchesHash(check.File, check.Hash, cancellation)) throw new InvalidDataException(Unapproved);
+                    return ValueTask.CompletedTask;
+                });
             if (files.ContainsKey("browser/msedgewebview2.exe"))
             {
                 token.ThrowIfCancellationRequested();
@@ -195,16 +206,29 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         catch { lease.Dispose(); throw; }
     }
 
+    private static bool MatchesHash(Stream file, byte[] expected, CancellationToken token)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
+        try
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var read = file.Read(buffer);
+                if (read == 0) return hash.GetHashAndReset().AsSpan().SequenceEqual(expected);
+                hash.AppendData(buffer, 0, read);
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
     private static void AllowFixedBrowserRenderers(string path)
     {
         // Fixed-version WebView2 renderers on Windows 10 and 11 need these identities on the browser tree.
         var directory = new DirectoryInfo(path);
-        var acl = directory.GetAccessControl(AccessControlSections.Access);
-        const InheritanceFlags inheritance = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
         foreach (var sid in new[] { "S-1-15-2-1", "S-1-15-2-2" })
-            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid), FileSystemRights.ReadAndExecute,
-                inheritance, PropagationFlags.None, AccessControlType.Allow));
-        directory.SetAccessControl(acl);
+            GrantAppContainerAccess(directory, new SecurityIdentifier(sid), writable: false);
     }
 
     internal static void PrepareBoothData(string path, SecurityIdentifier sid)
@@ -285,6 +309,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         if (Directory.Exists(InstalledDirectory)) throw new InvalidOperationException("此插件已安装，请先卸载再安装新包。展台资料会保留。");
         using var archive = await OpenApprovedAsync(file, token);
         InspectApproved(archive);
+        var hashes = archive.GetEntry(FileHashIndexName) is { } index
+            ? await GetApprovedFilesAsync(archive, index, token) : null;
         Directory.CreateDirectory(_root);
         var staging = Path.Combine(_root, ".install-" + Guid.NewGuid().ToString("N"));
         try
@@ -313,7 +339,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             token.ThrowIfCancellationRequested();
             AssertTree(staging);
             Directory.Move(staging, InstalledDirectory);
-            try { SaveState(bundled); }
+            try { SaveState(bundled); _approvedFiles = hashes; }
             catch { AssertTree(InstalledDirectory); Directory.Delete(InstalledDirectory, true); throw; }
         }
         finally
@@ -391,15 +417,47 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         await using var file = Open(path);
         using var archive = await OpenApprovedAsync(file, token);
         InspectApproved(archive);
+        return _approvedFiles = await GetApprovedFilesAsync(archive, archive.GetEntry(FileHashIndexName), token);
+    }
+
+    private static async Task<Dictionary<string, (long Length, byte[] Sha256)>> GetApprovedFilesAsync(
+        ZipArchive archive, ZipArchiveEntry? index, CancellationToken token)
+    {
+        // The ZIP pin authenticates the index. Older approved builds have no index.
+        var hashes = index is null ? null : ReadFileHashIndex(index);
         var files = new Dictionary<string, (long Length, byte[] Sha256)>(StringComparer.Ordinal);
         foreach (var item in archive.Entries)
         {
             token.ThrowIfCancellationRequested();
             if (IsDirectory(item)) continue;
-            using var source = item.Open();
-            files.Add(item.FullName.Replace('\\', '/'), (item.Length, await SHA256.HashDataAsync(source, token)));
+            var name = item.FullName.Replace('\\', '/');
+            if (hashes is not null && name != FileHashIndexName)
+            {
+                if (!hashes.Remove(name, out var hash)) throw new InvalidDataException(Unapproved);
+                files.Add(name, (item.Length, hash));
+            }
+            else
+            {
+                using var source = item.Open();
+                files.Add(name, (item.Length, await SHA256.HashDataAsync(source, token)));
+            }
         }
-        return _approvedFiles = files;
+        if (hashes is { Count: > 0 }) throw new InvalidDataException(Unapproved);
+        return files;
+    }
+
+    private static Dictionary<string, byte[]> ReadFileHashIndex(ZipArchiveEntry index)
+    {
+        if (index.Length is <= 0 or > 1_048_576) throw new InvalidDataException(Unapproved);
+        using var source = index.Open();
+        using var document = JsonDocument.Parse(source, new JsonDocumentOptions { MaxDepth = 2 });
+        if (document.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException(Unapproved);
+        var hashes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (var entry in document.RootElement.EnumerateObject())
+            if (entry.Value.ValueKind != JsonValueKind.String || entry.Value.GetString() is not { Length: 64 } hash ||
+                !hash.All(char.IsAsciiHexDigit) || !hashes.TryAdd(entry.Name, Convert.FromHexString(hash)))
+                throw new InvalidDataException(Unapproved);
+        return hashes;
     }
 
     private static byte[] ReadManifestBytes(Stream source)

@@ -38,8 +38,7 @@ internal sealed class BanbanClassroomSetup : Border
     private readonly BanbanToolSector _submit, _back, _refresh, _statusDetails;
     private readonly BanbanToolSector _names, _previous, _next;
     private readonly Choice _publication, _subject, _template, _cards;
-    private readonly bool _contrast = DesktopStyle.HighContrastEnabled();
-    private readonly IBrush _accent;
+    private readonly IBrush _accent = ActionBlue;
     private CardQuizWheelSetup? _state;
     private Choice? _choosing;
     private Button? _readerSource;
@@ -57,7 +56,6 @@ internal sealed class BanbanClassroomSetup : Border
     {
         Name = "ClassroomSetup";
         IsVisible = false;
-        _accent = _contrast ? Brushes.Black : DesktopStyle.Brush("#005DBF");
         _publication = Field("出题方式", "monitor", 0, option => option.Value.Length == 0 ? "课件" : "题单");
         _cards = Field("发卡方式", "scan-line", 0, option => option.Value == "scanned" ? "通用卡" : "个人卡");
         _template = Field("首题题型", "list-checks", 1, Kind, Range);
@@ -99,6 +97,7 @@ internal sealed class BanbanClassroomSetup : Border
         Place(_home, new Grid { IsHitTestVisible = false, Children = { _status } }, 79, 81, 82, 78);
         RoundButton(_pickerBack, 96);
         var backLabel = BanbanClassroomStyle.Text("返回", 14, true);
+        backLabel.FontWeight = FontWeight.SemiBold;
         var backRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, HorizontalAlignment = HorizontalAlignment.Center,
             Children = { Glyph("arrow-right", 15, _accent, 180), backLabel } };
         _pickerTitle.TextAlignment = TextAlignment.Center;
@@ -131,7 +130,7 @@ internal sealed class BanbanClassroomSetup : Border
 
     private BanbanToolSector HomeSector(string id, int index)
     {
-        var button = new BanbanToolSector(id, _contrast, _accent, BanbanToolSector.Band.Setup) { IsVisible = true, TabIndex = index };
+        var button = new BanbanToolSector(id, BanbanToolSector.Band.Setup) { IsVisible = true, TabIndex = index };
         button.Place(index, 6);
         _home.Children.Add(button);
         return button;
@@ -154,7 +153,7 @@ internal sealed class BanbanClassroomSetup : Border
 
     private BanbanToolSector PickerAction(string name, string caption, string icon, Action action)
     {
-        var button = new BanbanToolSector(name, _contrast, _accent, BanbanToolSector.Band.Setup);
+        var button = new BanbanToolSector(name, BanbanToolSector.Band.Setup);
         button.SetFace(name, caption, icon);
         button.Click += (_, _) => action();
         return button;
@@ -241,7 +240,7 @@ internal sealed class BanbanClassroomSetup : Border
         var warning = _notice.Length > 0 && (_error || !setup.Refreshed);
         _statusTitle.Text = recovering ? "恢复课堂" : "开课设置";
         _statusText.Text = setup.Busy ? "正在处理…" : setup.Recovery?.Label ?? setup.Roster;
-        _statusText.Foreground = _error && !_contrast ? DesktopStyle.Brush("#933D2D") : _statusTitle.Foreground;
+        _statusText.Foreground = _error ? ErrorInk : _statusTitle.Foreground;
         _statusDetails.SetFace(_error ? "查看错误" : warning ? "查看提示" : recovering ? "查看上次课堂" : "查看名单详情",
             _error ? "错误" : warning ? "提示" : recovering ? "记录" : "名单", recovering ? "book-open" : "list-checks");
         _statusDetails.IsEnabled = !setup.Busy;
@@ -254,7 +253,7 @@ internal sealed class BanbanClassroomSetup : Border
         _hint.IsVisible = (_notice.Length > 0 || usingDeck) && !setup.Busy;
         _info.IsVisible = !setup.Busy && (warning || usingDeck);
         _hint.Text = _error ? "查看错误" : warning ? "查看提示" : setup.Refreshed ? "已刷新" : "看全名";
-        _hint.Foreground = _error && !_contrast ? DesktopStyle.Brush("#933D2D") : _accent;
+        _hint.Foreground = _error ? ErrorInk : _accent;
         AutomationProperties.SetName(_info, warning ? _hint.Text : "查看题单全名");
         AutomationProperties.SetHelpText(_info, Paragraphs(usingDeck ? _publication.Selected?.Label : null, _notice));
         _back.IsEnabled = !setup.Busy;
@@ -371,7 +370,7 @@ internal sealed class BanbanClassroomSetup : Border
         {
             var option = options[i];
             var active = choice.Selected == option;
-            var sector = new BanbanToolSector(active ? "primary" : "option", _contrast, _accent, BanbanToolSector.Band.Setup) { IsVisible = true };
+            var sector = new BanbanToolSector("option", BanbanToolSector.Band.Setup) { IsVisible = true };
             var caption = choice.Caption(option);
             if (choice == _publication && option.Value.Length > 0)
             {
@@ -379,7 +378,7 @@ internal sealed class BanbanClassroomSetup : Border
                 caption = suffix.Length == 0 ? option.Label : suffix;
             }
             var mark = showNames ? (first + i + 1).ToString() : choice == _template ? Range(option) : "";
-            sector.SetOption(option.Label, ShortName(caption), mark);
+            sector.SetOption(option.Label, ShortName(caption), mark, selected: active);
             sector.Click += (_, _) =>
             {
                 if (Busy || _choosing != choice || !_picker.IsVisible || sector.Parent != _radialOptions) return;
@@ -467,7 +466,7 @@ internal sealed class BanbanClassroomSetup : Border
             var name = option is null ? label : $"{label}，{option.Label}";
             if (option is not null && range?.Invoke(option) is { Length: > 0 and <= 3 } mark)
                 button.SetOption(name, caption(option), mark);
-            else button.SetFace(name, option is null ? label : caption(option), glyph);
+            else button.SetFace(name, option is null ? label : ShortName(caption(option)), glyph);
         }
     }
 }

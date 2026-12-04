@@ -78,7 +78,7 @@ internal sealed partial class BanbanPetWindow
             if (!reload) return;
             previous.Dispose(); _layout.Children.Remove(previous.Browser); UpdateCameraLens(null);
         }
-        var host = new CardQuizHost(_classroomBinding);
+        var host = new CardQuizHost(_classroomBinding, _workshop);
         ClassroomHost = host;
         host.CompanionStateChanged += state =>
         {

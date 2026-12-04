@@ -9,7 +9,7 @@ public static class SiteAssets
         "phone.html", "phone.js", "public-peer.js", "fflate.js", "setup.html", "setup.js", "connect.html", "connect.js",
         "portal.html", "portal.js", "preparation-phone.html", "preparation-phone.js", "preparation-client.js",
         "preparation-loader.js", "preparation-progress.js", "phone-preparation-return.html",
-        "phone-preparation-return.js", "phone-preparation-relay.js", "app-icon.png", "control-focus.css"
+        "phone-preparation-return.js", "phone-preparation-relay.js", "app-icon.png", "control-focus.css", "workbench-art.webp"
     };
     public static byte[]? Read(string file)
     {
@@ -23,6 +23,6 @@ public static class SiteAssets
     public static string ContentType(string file) => Path.GetExtension(file) switch
     {
         ".css" => "text/css; charset=utf-8", ".js" => "text/javascript; charset=utf-8",
-        ".png" => "image/png", _ => "text/html; charset=utf-8"
+        ".png" => "image/png", ".webp" => "image/webp", _ => "text/html; charset=utf-8"
     };
 }

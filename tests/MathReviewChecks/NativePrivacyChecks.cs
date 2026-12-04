@@ -6,6 +6,10 @@ internal static class NativePrivacyChecks
 {
     internal static void Run(Action<bool, string> check)
     {
+        check(ClassroomAgentWindows.IsPowerPointMathWindow("screenClass", "PowerPoint Slide Show - Test"),
+            "PowerPoint slideshow window class is eligible");
+        check(!ClassroomAgentWindows.IsPowerPointMathWindow("PPTFrameClass", "PowerPoint Slide Show - Test"),
+            "a PowerPoint editor title cannot make it a slideshow capture");
         var prefix = "WPS 幻灯片放映 - " + new string('A', 250);
         const uint visiblePopup = 0x90000000;
         const uint noActivateToolWindow = 0x08000080;
@@ -51,5 +55,6 @@ namespace ICeClass.Receiver
     internal sealed partial class ClassroomAgentWindows
     {
         internal static (string Id, string Title) ObserveSyntheticWindow(nint hwnd) => MathWindowIdentity(ReadTarget(hwnd));
+        internal static bool IsPowerPointMathWindow(string windowClass, string title) => IsMathSlideShow("powerpoint", windowClass, title);
     }
 }

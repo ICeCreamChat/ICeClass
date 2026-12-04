@@ -27,7 +27,8 @@ internal sealed class BanbanVoiceWindow : Window
     private bool _canClose, _started, _pageReady, _authorized, _suspended, _pendingConversation, _connectionFailed, _browserFailed;
     internal event Action<string>? VoiceStatusChanged;
 
-    internal BanbanVoiceWindow(ReceiverConfig binding, Action stopComputer, bool? enabled = null, string? petPreferencePath = null)
+    internal BanbanVoiceWindow(ReceiverConfig binding, Action stopComputer, bool? enabled = null, string? petPreferencePath = null,
+        ClassroomWorkshopService? workshop = null)
     {
         // The receiver updates its configuration object in place on re-binding.
         // Keep an immutable identity snapshot. The device token stays in native
@@ -39,7 +40,12 @@ internal sealed class BanbanVoiceWindow : Window
         _voicePreferencePath = petPreferencePath is null ? null :
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(petPreferencePath))!, "banban-voice.json");
         _voice = new BanbanVoiceService(enabled ?? BanbanVoicePreferences.Load(_voicePreferencePath));
-        _pet = new BanbanPetWindow(BringForward, StartConversation, () => _voice.CancelTask(), SetVoiceEnabled, petPreferencePath, _binding)
+        _pet = new BanbanPetWindow(BringForward, StartConversation, () => _voice.CancelTask(), SetVoiceEnabled, petPreferencePath, _binding,
+            workshop is null ? null : async (owner, placement, gestureToken) =>
+            {
+                using var opening = CancellationTokenSource.CreateLinkedTokenSource(gestureToken, _lifetime.Token);
+                await workshop.HandleAsync("open", owner, _binding, opening.Token, placement);
+            }, workshop)
             { SpeechOpening = () => _voice.SpeechMouthOpening };
         SystemEvents.SessionSwitch += SessionSwitch;
         SystemEvents.PowerModeChanged += PowerChanged;

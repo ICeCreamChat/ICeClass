@@ -142,8 +142,8 @@ foreach(var length in new[]{0,-1,3*1024*1024+1}) {
 using(var imageDoc=JsonDocument.Parse("{\"dataUrl\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQ0AAAAASUVORK5CYII=\",\"width\":1,\"height\":1,\"capturedAt\":1000}")) {
     var frame=ClassroomMathImage.FromPayload(imageDoc.RootElement);
     Check(frame.Width==1,"original frame dimensions");
-    try {ClassroomMathImage.ValidatePair(frame,frame with{CapturedAt=3001},3001);throw new Exception("accepted mixed-time images");}catch(InvalidOperationException){count++;}
-    ClassroomMathImage.ValidatePair(frame,frame with{CapturedAt=3000},3000);count++;
-    try {ClassroomMathImage.ValidatePair(frame,frame,long.MaxValue);throw new Exception("accepted stale frame");}catch(InvalidOperationException){count++;}
+    try {ClassroomMathImage.ValidatePair(frame,frame with{CapturedAt=3001},3001,held: null);throw new Exception("accepted mixed-time images");}catch(InvalidOperationException){count++;}
+    ClassroomMathImage.ValidatePair(frame,frame with{CapturedAt=3000},3000,held: null);count++;
+    try {ClassroomMathImage.ValidatePair(frame,frame,long.MaxValue,held: null);throw new Exception("accepted stale frame");}catch(InvalidOperationException){count++;}
 }
 Console.WriteLine($"PASS {count} workshop package/protocol/image checks");

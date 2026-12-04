@@ -16,8 +16,6 @@ namespace ICeClass.Receiver;
 /// <summary>The pet's context actions and size control share one light-dismiss popup.</summary>
 internal sealed class BanbanPetMenu : Flyout
 {
-    private readonly bool _contrast = DesktopStyle.HighContrastEnabled();
-    private readonly IBrush _ink;
     private readonly Canvas _ring = new();
     private readonly Dictionary<BanbanToolSector, Func<bool>> _conditionalActions = [];
     private readonly BanbanClassroomProgress _progress = new() { IsVisible = false };
@@ -35,10 +33,10 @@ internal sealed class BanbanPetMenu : Flyout
     internal BanbanPetMenu(Slider slider, TextBlock value, TextBlock error, Action resetSize, Action focusPet,
         BanbanClassroomProgress classroomProgress)
     {
-        _ink = _contrast ? Brushes.Black : DesktopStyle.Brush("#005DBF");
         _slider = slider;
         _focusPet = focusPet;
         _close = MakeButton("收起菜单");
+        RoundButton(_close, 60);
         SetCenter(false);
         _close.Click += (_, _) => CloseToOpener();
         _progress.Bind(BanbanClassroomProgress.FractionProperty, classroomProgress.GetObservable(BanbanClassroomProgress.FractionProperty));
@@ -60,7 +58,7 @@ internal sealed class BanbanPetMenu : Flyout
         var controls = new Grid { Width = 154, RowDefinitions = new RowDefinitions("42,40,22"),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, 43, 0, 0), Children = { value, slider, limits, error } };
-        var heading = Text("班班大小", 16, true);
+        var heading = Text("人物大小", 16, true);
         heading.HorizontalAlignment = HorizontalAlignment.Center;
         heading.Margin = new Thickness(0, 21, 0, 0);
         heading.VerticalAlignment = VerticalAlignment.Top;
@@ -69,7 +67,7 @@ internal sealed class BanbanPetMenu : Flyout
         _reset = Footer("恢复默认大小", "默认", "rotate-ccw", 1, resetSize);
         _sizePage = new Grid { IsVisible = false, Children = { heading, controls, footer } };
         var disc = new Grid { Width = BanbanClassroomWheel.Diameter, Height = BanbanClassroomWheel.Diameter,
-            Children = { DiscSurface(_contrast ? Brushes.White : DesktopStyle.Brush("#E4F1F9"), _contrast), _progress, _home, _sizePage } };
+            Children = { DiscSurface(), _progress, _home, _sizePage } };
         _viewport = new Viewbox { Width = disc.Width, Height = disc.Height, Child = disc };
         Content = _viewport;
         Placement = PlacementMode.AnchorAndGravity;
@@ -89,7 +87,7 @@ internal sealed class BanbanPetMenu : Flyout
 
         BanbanToolSector Footer(string name, string caption, string glyph, int index, Action run)
         {
-            var button = new BanbanToolSector(name, _contrast, _ink, BanbanToolSector.Band.Footer) { IsVisible = true };
+            var button = new BanbanToolSector(name, BanbanToolSector.Band.Footer) { IsVisible = true };
             button.SetFace(name, caption, glyph);
             button.Place(index, 2);
             button.Click += (_, _) => run();
@@ -112,16 +110,16 @@ internal sealed class BanbanPetMenu : Flyout
     }
 
     internal BanbanToolSector AddAction(string name, string caption, string glyph, Action run, bool primary = false,
-        bool opensSize = false, Func<bool>? visible = null)
+        bool opensSize = false, Func<bool>? visible = null, bool dismiss = true)
     {
-        var button = new BanbanToolSector(primary ? "primary" : name, _contrast, _ink, BanbanToolSector.Band.Shortcuts)
+        var button = new BanbanToolSector(primary ? "primary" : name, BanbanToolSector.Band.Shortcuts)
             { IsVisible = visible?.Invoke() ?? true };
         if (visible is not null) _conditionalActions.Add(button, visible);
         button.SetFace(name, caption, glyph);
         button.Click += (_, _) =>
         {
             if (opensSize) _returnTo = button;
-            else Hide();
+            else if (dismiss) Hide();
             run();
         };
         _ring.Children.Add(button);
@@ -148,15 +146,10 @@ internal sealed class BanbanPetMenu : Flyout
 
     private void SetCenter(bool classroom)
     {
-        RoundButton(_close, classroom ? 66 : 60);
         var caption = Text(classroom ? "返回" : "收起", 15, true);
-        if (classroom)
-        {
-            _close.Background = _contrast ? Brushes.Black : _ink;
-            caption.Foreground = Brushes.White;
-        }
+        caption.FontWeight = FontWeight.SemiBold;
         _close.Content = new StackPanel { Spacing = 2, Children = {
-            classroom ? Glyph("arrow-right", 20, Brushes.White, 180) : Glyph("plus", 19, _ink, 45), caption } };
+            classroom ? Glyph("arrow-left", 20, ActionBlue) : Glyph("plus", 19, ActionBlue, 45), caption } };
         AutomationProperties.SetName(_close, classroom ? "返回课堂" : "收起菜单");
         ToolTip.SetTip(_close, classroom ? "返回课堂" : "收起菜单");
     }

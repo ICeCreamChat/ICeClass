@@ -326,8 +326,16 @@ public sealed class StudentVoiceWindow : Window
     internal void SetWorkshopState(object state) => Post(new {type="workshop-state",state});
     internal void OpenWorkshop()
     {
+        Topmost = true;
+        Deactivated -= RestoreWorkshopLayer;
+        Deactivated += RestoreWorkshopLayer;
         Show(); WindowState = WindowState.Normal; Activate();
         if (_loaded) Post(new {type="open-workshop"}); else _openWorkshop = true;
+    }
+    private void RestoreWorkshopLayer(object? sender, EventArgs e)
+    {
+        Deactivated -= RestoreWorkshopLayer;
+        Topmost = false;
     }
     internal void SetIslandState(ClassroomHomeSnapshot state)
     {

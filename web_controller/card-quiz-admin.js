@@ -12,13 +12,13 @@
     method, signal, ...(data === undefined ? {} : {body:JSON.stringify(data)})
   });
   const clone = v => JSON.parse(JSON.stringify(v));
-  const subjects = [['chinese','语文'],['math','数学'],['english','英语'],['physics','物理'],['chemistry','化学'],['biology','生物'],['politics','政治'],['history','历史'],['geography','地理']];
-  const names = Object.fromEntries(subjects), statuses = {correct:'正确',wrong:'错误',incomplete:'未完成',unanswered:'未答',abstained:'弃权',exempt:'免答',ungraded:'未判定',practice:'练习'};
+  const statuses = {correct:'正确',wrong:'错误',incomplete:'未完成',unanswered:'未答',abstained:'弃权',exempt:'免答',ungraded:'未判定',practice:'练习'};
   const option = (values,current) => values.map(([value,label])=>`<option value="${esc(value)}"${value===current?' selected':''}>${esc(label)}</option>`).join('');
   const button = (action,text,primary=false,extra='') => `<button type="button" class="btn${primary?' primary':''}" data-cq-action="${action}"${busy?' disabled':''} ${extra}>${text}</button>`;
   const rate = value => value === null || value === undefined ? '未判定' : (value*100).toFixed(1) + '%';
   const date = at => new Date(at).toLocaleString('zh-CN',{hour12:false});
   let owner = '', cid = '', tab = 'cards', subject = '', generation = 0, busy = false, changed = false, conflict = false;
+  let subjects, names;
   let cards, cardsDraft, bank = [], decks = [], publications = [], report, detail, editor, message = '', failed = false;
   let reportCursors = [null];
   let accounts, accountsError = '', accountsConflict = false, credentials = [], accountSelection = new Set();
@@ -380,9 +380,11 @@
     const [questions, lists, published, freshCards, freshReport] = await Promise.all([
       api('/questions'), api('/decks'), classId?api(base+'/publications'):null,
       classId&&nextTab==='cards'?api(base+'/cards'):null,
-      classId&&nextTab==='reports'?api('/report?'+reportQuery(classId,nextSubject,cursors[cursors.length-1])):null
+      classId&&nextTab==='reports'?api('/report?'+reportQuery(classId,nextSubject,cursors[cursors.length-1])):null,
+      window.CardQuizSubjects || window.ICeClassAssets.script('/card-quiz/subjects.js?v=1')
     ]);
     if(current!==generation)return;
+    ({options: subjects, names} = window.CardQuizSubjects);
     if(classId!==cid){cards=cardsDraft=accounts=undefined;accountClassCode='';accountsConflict=false;accountsError='';}
     if(replace || classId!==cid){discard();detail=undefined;}
     cid=classId;tab=nextTab;subject=nextSubject;

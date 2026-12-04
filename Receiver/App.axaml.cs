@@ -81,7 +81,7 @@ public sealed partial class App : Application
             workshopPreview ? Path.Combine(AppContext.BaseDirectory, "PluginData", "VideoBooth", "data") : null);
         _mathReview = new ClassroomMathReview(_workshop, () => ReceiverConfig.TryLoad(out var current) ? current : null);
         _workshop.Changed += () => Dispatcher.UIThread.Post(() => _studentVoiceWindow?.SetWorkshopState(_workshop.Snapshot()));
-        _workshop.ActionRequested += (action, payload) => { if (action == "open_workshop") { ShowStudentVoice(); _studentVoiceWindow?.OpenWorkshop(); } };
+        _workshop.ActionRequested += (action, _) => { if (action == "open_workshop") { PresentStudentVoice(); _studentVoiceWindow?.OpenWorkshop(); } };
         _readingReminders = new ReadingReminderService();
         _island = new ClassroomIslandService(config => ClassroomControlService.OpenReadingAsync(config), ShowStudentVoice);
         _selfStudy = new SelfStudyMonitor(
@@ -307,7 +307,10 @@ public sealed partial class App : Application
         if (_banbanVoiceWindow is not null && !_banbanVoiceWindow.Matches(config)) { _banbanVoiceWindow.Shutdown(); _banbanVoiceWindow = null; }
         if (_banbanVoiceWindow is null)
         {
-            var window = new BanbanVoiceWindow(config, () => _receiver?.ComputerAgent.Stop(), petPreferencePath: Program.PaperPreferencePath);
+            var petPreference = Program.PaperPreferencePath;
+            if (petPreference is null && ReceiverConfig.IsPreview(config)) petPreference = Path.Combine(AppContext.BaseDirectory, "banban-pet.json");
+            var window = new BanbanVoiceWindow(config, () => _receiver?.ComputerAgent.Stop(),
+                petPreferencePath: petPreference, workshop: _workshop);
             window.SetInClass(_island?.InClass == true);
             _banbanVoiceWindow = window;
             window.Closed += (_, _) => { if (ReferenceEquals(_banbanVoiceWindow, window)) _banbanVoiceWindow = null; };
@@ -383,6 +386,11 @@ public sealed partial class App : Application
     private void ShowStudentVoice()
     {
         if (ReadingExperience.ReturnToHomeIfOpen()) return;
+        PresentStudentVoice();
+    }
+
+    private void PresentStudentVoice()
+    {
         if (_studentVoiceWindow is not null)
         {
             _studentVoiceWindow.Show(); _studentVoiceWindow.WindowState = WindowState.Normal;

@@ -131,6 +131,21 @@ function harness(name) {
   return f;
 }
 
+test('paper filters and question editors offer the expanded catalog without changing homework subjects', async () => {
+  const f = harness('paper');
+  const questions = require('../miniprogram/teacher/lib/question-data');
+  const subjects = f.page.data.subjectNames;
+  assert.deepEqual(Array.from(subjects).slice(1), questions.subjects.map(([, label]) => label));
+  assert.equal(subjects.length, 17);
+  assert.equal(harness('homework').page.data.subjectNames.length, 10);
+  await f.page.onShow();
+  f.route = () => ({ sessions: [{ id: 'art-lesson', classId: 'class-a', subjectId: 'art',
+    startedAt: 1, endedAt: 2, questionCount: 1, studentCount: 2 }] });
+  await f.page.onSubjectChange(event(subjects.indexOf('艺术')));
+  assert.equal(new URL(f.calls.at(-1).url, 'https://mock.invalid').searchParams.get('subjectId'), 'art');
+  assert.equal(f.page.data.sessionRows[0].subjectName, '艺术');
+});
+
 test('paper mapping preserves sealed official totals, zero accuracy and ungraded answers', () => {
   const raw = paperPayload();
   const mapped = reports.paperDetail(raw, String);

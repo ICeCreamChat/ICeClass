@@ -79,15 +79,20 @@ test('真实教师入口分配卡号，未保存离开保护，保存及单卡�
 });
 test('文字图片题保存、版本冲突保留草稿，题单按序发布和撤回',async t=>{
   const{page,fixture}=await setup(t);
+  fixture.questions[0].subjectId='art';
   const questionText=page.getByRole('textbox',{name:'题干',exact:true});
   const specialText = `<b>甲</b> "乙" '丙' & 丁`;
   const stem = '新建图文题 ' + specialText;
   await page.locator('[data-cq-tab=bank]').click();await page.locator('[data-cq-action=new-question]').click();
+  const subject=page.locator('[name=subjectId]');
+  assert.equal(await subject.locator('option').count(),16);
+  await subject.selectOption({label:'艺术'});
   await questionText.fill(stem);await page.locator('[name=count]').selectOption('2');await page.locator('[name=answer]').selectOption('B');await page.locator('[name=tags]').fill('集合，函数');
   await page.locator('[name=option-0]').fill(specialText);
   await page.locator('[name=image]').setInputFiles({name:'fixture.png',mimeType:'image/png',buffer:png});
   await page.locator('[data-cq-action=save-question]').click();await page.locator('[data-cq-action=new-question]').waitFor();
   assert.equal(fixture.questions[1].imageId,'image1');assert.equal(fixture.questions[1].answer,'B');assert.deepEqual(fixture.questions[1].tags,['集合','函数']);
+  assert.equal(fixture.questions[1].subjectId,'art');
   assert.ok(fixture.writes[0].body.draftKey);
   assert.equal(fixture.writes[0].body.draftKey,fixture.writes[1].body.draftKey);
   assert.equal(fixture.writes[1].body.value.imageId,null);
@@ -165,7 +170,7 @@ test('课堂翻页保留全班统计，往期课堂可打开并返回原页，�
   fixture.historyPage=url=>{
     reads.push(new URL(url));
     const summary={...fixture.detail.session,questionCount:1};
-    if(url.searchParams.get('subjectId')==='history')return {sessions:[{...summary,id:'history-lesson',subjectId:'history'}],nextCursor:null,total:1};
+    if(url.searchParams.get('subjectId')==='art')return {sessions:[{...summary,id:'art-lesson',subjectId:'art'}],nextCursor:null,total:1};
     if(url.searchParams.get('beforeId')==='recent')return {sessions:[summary],nextCursor:null,total:21};
     const sessions=Array.from({length:20},(_,i)=>({...summary,id:i===0?'recent':'recent-'+i,startedAt:summary.startedAt+i}));
     return {sessions,nextCursor:{beforeId:'recent',beforeStartedAt:summary.startedAt},total:21};
@@ -198,8 +203,9 @@ test('课堂翻页保留全班统计，往期课堂可打开并返回原页，�
   await page.locator('[data-cq-action=open-session][data-id=recent]').waitFor();
   await next.press('Enter');
   await older.waitFor();
-  await page.locator('#cq-subject').selectOption('history');
-  await page.locator('[data-cq-action=open-session][data-id=history-lesson]').waitFor();
+  await page.locator('#cq-subject').selectOption({label:'艺术'});
+  await page.locator('[data-cq-action=open-session][data-id=art-lesson]').waitFor();
+  assert.match(await page.locator('#cardQuizRoot').innerText(),/艺术 · /);
   assert.equal(reads.at(-1).searchParams.has('beforeId'),false);
   assert.equal(await next.count(),0);
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));

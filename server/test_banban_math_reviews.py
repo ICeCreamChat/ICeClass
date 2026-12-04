@@ -179,6 +179,59 @@ class MathReviewTest(ServerTestCase):
         response = await self.client.get('/api/banban/quota', headers=self.device_headers)
         self.assertEqual((await response.json())['used'], 0)
 
+    async def test_explicit_held_answer_keeps_original_capture_and_one_charge(self):
+        response, prepared = await self.post('?heldAnswer=1', {'requestKey': 'synthetic-held'})
+        self.assertEqual(response.status, 200, prepared)
+        self.assertIs(prepared['acceptsHeldAnswer'], True)
+        self.assertEqual(prepared['quota']['used'], 0)
+        body = self.images()
+        selected_at = body['question']['capturedAt'] - 100
+        answer_captured_at = selected_at - 5000
+        body['answer']['capturedAt'] = answer_captured_at
+        body['heldAnswerSelectedAt'] = selected_at
+
+        seen = []
+        async def infer(cfg, question, answer, selected):
+            seen.append((answer.captured_at, answer.data_url(), selected))
+            return self.complete() if selected else {'state': 'needs_question_selection', 'reason': '同页多题'}
+
+        path = '/' + prepared['reviewId']
+        with patch.object(self.reviews(), 'infer', side_effect=infer):
+            response, data = await self.post(path + '/analyse', body)
+            self.assertEqual(response.status, 200, data)
+            self.assertEqual(data['quota']['used'], 1)
+            response, replay = await self.post(path + '/analyse', body)
+            self.assertEqual(response.status, 200, replay)
+            self.assertEqual(replay, data)
+            response, _ = await self.post(path + '/analyse', {**body, 'heldAnswerSelectedAt': selected_at + 1})
+            self.assertEqual(response.status, 409)
+            response, result = await self.post(path + '/selection', {'x': 1, 'y': 2, 'width': 5, 'height': 6})
+            self.assertEqual(response.status, 200, result)
+            self.assertEqual(result['quota']['used'], 1)
+        self.assertEqual(seen, [(answer_captured_at, body['answer']['dataUrl'], selected) for selected in (False, True)])
+
+    async def test_held_path_rejects_stale_or_unbound_inputs_before_charge(self):
+        prepared = await self.prepare()
+        body = self.images()
+        selected_at = body['question']['capturedAt']
+        body['answer']['capturedAt'] = selected_at - 5000
+        invalid = [body]  # An old frame has no exemption in the legacy shape.
+        for timestamp in (None, True, selected_at + 1, selected_at - 2001, selected_at - 5001):
+            invalid.append({**body, 'heldAnswerSelectedAt': timestamp})
+        for delta in (-31_000, 31_000):
+            timestamp = selected_at + delta
+            invalid.append({'question': {**body['question'], 'capturedAt': timestamp},
+                            'answer': {**body['answer'], 'capturedAt': timestamp - 5000},
+                            'heldAnswerSelectedAt': timestamp})
+        with patch.object(self.reviews(), 'infer') as infer:
+            for submission in invalid:
+                response, data = await self.post('/' + prepared['reviewId'] + '/analyse', submission)
+                self.assertEqual(response.status, 400, data)
+            infer.assert_not_called()
+        self.assertEqual(self.reviews().records[prepared['reviewId']].state, 'prepared')
+        response = await self.client.get('/api/banban/quota', headers=self.device_headers)
+        self.assertEqual((await response.json())['used'], 0)
+
     async def test_all_handlers_require_device_identity_and_manual_declaration(self):
         prepared = await self.prepare()
         for suffix, body in [('', {'requestKey': 'new'}), ('/cancel', {'requestKey': 'new'}),

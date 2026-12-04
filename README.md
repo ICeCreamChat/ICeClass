@@ -10,9 +10,9 @@
 
 | 组件 | 源码版本 | 技术 |
 | --- | --- | --- |
-| Windows 教室端 | 2.5.35 | .NET 8 / Avalonia / WebView2 |
-| Windows 教师端 | 2.5.35 | .NET 8 / Avalonia / WebView2 |
-| 学校服务 | 2.5.35 | Python / aiohttp / SQLite / WebSocket |
+| Windows 教室端 | 2.5.36 | .NET 8 / Avalonia / WebView2 |
+| Windows 教师端 | 2.5.36 | .NET 8 / Avalonia / WebView2 |
+| 学校服务 | 2.5.36 | Python / aiohttp / SQLite / WebSocket |
 | 视频展台插件 | 1.0.0 | .NET 10 / Windows Forms / WebView2 |
 
 本仓库包含教室端创意工坊中的视频展台和纸卡答题。源码、Release 附件和学校服务器分别更新，公开下载入口以实际发布内容为准。
@@ -37,7 +37,7 @@
 
 ## 视频展台与 AI 点评
 
-视频展台是独立设计的 Windows 插件，提供完整工作台和置顶浮窗，支持电脑、USB 与手机摄像头。教室端在“创意工坊”导入本机 ZIP 包，安装后启用、打开；也可停止、禁用或卸载。
+视频展台是独立运行的 Windows 插件，提供完整工作台和置顶浮窗，支持电脑、USB 与手机摄像头。教室端在“创意工坊”点击展台插画打开，也可从入口安装或启用。停止、禁用和卸载位于“教室设置 → 视频展台管理”。
 
 面向高一数学公开课，WPS 显示题目，展台展示学生纸面作答。老师主动点击“AI 点评”，固定本次作答与 WPS 题图，直接向全班显示简短、鼓励为主的反馈和 1-2 个知识点；题目不确定时请老师框选。
 

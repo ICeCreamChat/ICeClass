@@ -60,6 +60,7 @@ async function open({width=1160,height=820,companion=false,journals=[],publicati
         return {syncedSeq};
       }
       case'relay':{const commands=fixture.commands.splice(0);return{commands,pairings:fixture.pairings,...await fixture.relay?.(body)};}
+      case'camera-start':return fixture.cameraAccess ? await fixture.cameraAccess(body) : {released:false};
       case'pair':
         if (fixture.beforePair) await fixture.beforePair();
         fixture.pairId=crypto.randomUUID();
@@ -78,6 +79,8 @@ async function open({width=1160,height=820,companion=false,journals=[],publicati
     window.chrome.webview={addEventListener(type,fn){if(type==='message')listeners.push(fn);},postMessage(message){
       if(message.type==='companion-state')window.__quizWheelState=message.state;
       if(message.type==='suspended')(window.__quizSuspendReplies??=[]).push(message);
+      if(message.type==='camera-released')(window.__quizCameraReplies??=[]).push(message);
+      if(message.action==='camera-start')window.__quizLastCameraRequest=message.body;
       if(message.type==='paper-receipt')(window.__quizPaperReceipts??=[]).push(message);
       if(message.action==='cancel-pair')(window.__quizCancelledPairs??=[]).push(message.body.pairId);
       if(message.action==='relay') window.__quizRelayCount=(window.__quizRelayCount??0)+1;
@@ -162,6 +165,62 @@ test('班班用原生设置开课，拒绝旧状态，在本机保存后分别�
   assert.match(finished.result.paper.sync, /待同步/);
   assert.ok(fixture.journals[0].session.endedAt);
   assert.equal(fixture.journals[0].events.at(-1).id, 'finish');
+});
+test('展台取得共享相机时保存纸卡题号、当前收答项和已收答案', async t => {
+  const {page, context, fixture} = await open({companion:true, scannerFixture:true, cardMode:null});
+  t.after(() => context.close());
+  await page.evaluate(() => {
+    window.__quizReceive({type:'visibility',visible:true,nativeDisc:true,cameraHandoff:true});
+    const scanner = window.testScanner;
+    const start = scanner.start.bind(scanner), stop = scanner.stop.bind(scanner);
+    scanner.start = async () => {
+      await start();
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 32;
+      canvas.getContext('2d').fillRect(0,0,32,32);
+      scanner.stream = canvas.captureStream();
+      Object.defineProperty(scanner.stream.getVideoTracks()[0],'label',{value:'共享 USB'});
+    };
+    scanner.stop = () => {
+      stop();
+      scanner.stream?.getTracks().forEach(track => track.stop());
+      scanner.stream = null;
+    };
+  });
+  let releaseAccess;
+  fixture.cameraAccess = () => new Promise(resolve => { releaseAccess = resolve; });
+  const selection = {publication:'',subject:'math',template:'multiple:4',cardMode:'assigned'};
+  const setup = await paperAction(page,'handoff-check','paper_status',{selection});
+  const started = await paperAction(page,'handoff-start','paper_start',{selection,stateKey:setup.result.paper.stateKey});
+  const collect = paperAction(page,'handoff-collect','paper_collect',{stateKey:started.result.paper.stateKey});
+  await page.waitForFunction(() => window.__quizLastCameraRequest);
+  assert.equal(await page.evaluate(() => window.testScanner.starts),0);
+  releaseAccess({released:true});
+  const collected = await collect;
+  assert.equal(collected.result?.paper.phase,'collect',collected.error);
+  fixture.cameraAccess = async () => ({released:false});
+  await sector(page,'multi');
+  await page.waitForFunction(() => window.__quizWheelState.lesson.option === 'B' && !window.__quizWheelState.lesson.busy && testScanner.running);
+  await page.evaluate(() => testScanner.options.onRead({cardNumber:1,option:'A'}));
+  const before = copy(Model.activeRound(fixture.journals[0].session));
+  async function release(id,label) {
+    await page.evaluate(({id,label}) => window.__quizReceive({type:'release-camera',id,label}),{id,label});
+    return (await page.waitForFunction(id => window.__quizCameraReplies?.find(reply => reply.id === id),id)).jsonValue();
+  }
+  assert.equal((await release('different-camera','另一台 USB')).released,false);
+  assert.equal(await page.evaluate(() => window.testScanner.running),true);
+  assert.equal((await release('shared-camera','共享 USB')).released,true);
+  const paused = Model.activeRound(fixture.journals[0].session);
+  assert.equal(paused.status,'paused');
+  assert.equal(paused.id,before.id);
+  assert.equal(paused.activeOption,'B');
+  assert.deepEqual(paused.answers,before.answers);
+  assert.equal(await page.evaluate(() => window.testScanner.running),false);
+  const status = await paperAction(page,'handoff-status','paper_status');
+  assert.equal((await paperAction(page,'handoff-resume','paper_collect',{stateKey:status.result.paper.stateKey})).result.paper.phase,'collect');
+  assert.deepEqual(Model.activeRound(fixture.journals[0].session).answers,before.answers);
+  assert.ok(fixture.messages.filter(message => message.type === 'camera-settled').length >= 3);
+  assert.deepEqual(fixture.errors,[]);
 });
 test('班班用课堂原命令选开课设置、改题、换项、核卡和重试同步', async t => {
   const {page, context, fixture} = await open({companion:true, scannerFixture:true, cardMode:null});
@@ -362,6 +421,9 @@ test('通用单选首题恢复和重收按开轮前的参与人数区分，免�
     await page.waitForFunction(()=>__quizWheelState.lesson.phase==='result' && !__quizWheelState.lesson.busy);
     const result=(await wheel(page)).lesson;
     assert.deepEqual([result.received,result.expected,result.participantCount,result.abstained,result.primary],[0,0,3,0,'advance']);
+    await sector(page,'distribution'); await detailPage(page,'distribution','reader');
+    assert.equal(await page.locator('.distribution-empty').innerText(),'全员免答');
+    assert.equal(await page.locator('.capture-count').isVisible(),false);
     assert.deepEqual(fixture.journals[0].session.questions[0].rounds.map(r=>r.participantCount),[2,3]);
     assert.deepEqual(fixture.errors,[]);
   } finally {await context.close();}
@@ -375,6 +437,10 @@ test('通用单选零卡封存后跳到第二题，首张卡仍无此前参与�
     await sector(page,'collect'); await page.waitForFunction(()=>__quizWheelState.lesson.phase==='result' && !__quizWheelState.lesson.busy);
     const empty=(await wheel(page)).lesson;
     assert.deepEqual([empty.received,empty.expected,empty.participantCount,empty.primary],[0,0,0,'collect']);
+    await sector(page,'distribution'); await detailPage(page,'distribution','reader');
+    assert.equal(await page.locator('.distribution-empty').innerText(),'本轮未收到卡');
+    assert.equal(await page.locator('.capture-count').isVisible(),false);
+    await detailAction(page,'back'); await waitPanel(page,'');
     await sector(page,'advance'); await page.waitForFunction(()=>__quizWheelState.lesson.phase==='ready' && !__quizWheelState.lesson.busy);
     await sector(page,'collect'); await page.waitForFunction(()=>testScanner.running && !__quizWheelState.lesson.busy);
     await page.evaluate(()=>testScanner.options.onRead({cardNumber:47,option:'A'}));
@@ -512,6 +578,8 @@ test('原班班开课扇区复用开课选项和本机保存，确认前不建�
     assert.match(state.setup.roster,/2 张/);assert.equal(state.setup.cardCount,2);
     assert.equal(await page.locator('#companion,#wheel-toggle').count(),0);
     assert.ok(state.setup.subjects.some(option=>option.value==='math'));
+    assert.equal(state.setup.subjects.length,16);
+    assert.deepEqual(state.setup.subjects.at(-1),{value:'integrated-practice',label:'综合实践活动'});
     await sector(page,'setup-refresh');
     await page.waitForFunction(()=>window.__quizWheelState.setup?.refreshed && window.__quizWheelState.setup.canCreate);
     await sector(page,'collect');assert.equal(fixture.journals.length,0);
@@ -520,12 +588,12 @@ test('原班班开课扇区复用开课选项和本机保存，确认前不建�
     await sector(page,'setup-start',{selection:{publication:'',subject:'invalid',template:'boolean:2'}});
     await page.waitForFunction(()=>window.__quizWheelState.feedback.includes('开课选项已变化'));
     assert.equal(fixture.journals.length,0);
-    const selection={publication:'',subject:'math',template:'boolean:2'};
+    const selection={publication:'',subject:'integrated-practice',template:'boolean:2'};
     await sector(page,'setup-start',{selection});await sector(page,'setup-start',{selection});
     await page.waitForFunction(()=>window.__quizWheelState.actions.find(a=>a.id==='collect').label==='开始收答' && window.__quizWheelState.actions.find(a=>a.id==='collect').enabled);
     assert.equal((await wheel(page)).setup,null);assert.equal(fixture.messages.some(message=>message.action==='compact'),false);
     assert.equal(fixture.journals.length,1);assert.equal(fixture.messages.filter(message=>message.action==='commit').length,1);
-    assert.equal(fixture.journals[0].session.subjectId,'math');assert.equal(fixture.journals[0].session.questions[0].type,'boolean');
+    assert.equal(fixture.journals[0].session.subjectId,'integrated-practice');assert.equal(fixture.journals[0].session.questions[0].type,'boolean');
     assert.equal(fixture.journals[0].session.questions[0].rounds.length,0);
     assert.equal(await page.evaluate(()=>testScanner.running),false);await noOverflow(page);assert.deepEqual(fixture.errors,[]);
   }finally{await context.close();}
@@ -1543,6 +1611,16 @@ test('紧凑圆盘通过原生消息扫码、保存题目、翻页揭晓和返�
     assert.doesNotMatch(JSON.stringify(qr),/482915|#pair=|https?:/);
     const code = await page.locator('#pair-qr svg').boundingBox();
     assert.ok(code && code.width === code.height && code.width >= 128 && code.y >= 0 && code.y + code.height <= 140);
+    await page.emulateMedia({forcedColors:'active'});
+    assert.ok(await page.locator('#pair-qr').evaluate(frame => {
+      const svg = frame.querySelector('svg'), ink = svg.querySelector('path').getBBox();
+      const {width,height} = svg.viewBox.baseVal;
+      const clear = svg.getBoundingClientRect(), edge = frame.getBoundingClientRect();
+      return ink.x >= 4 && ink.y >= 4 && ink.x + ink.width <= width - 4 && ink.y + ink.height <= height - 4 &&
+        clear.left - edge.left >= 4 && clear.top - edge.top >= 4 && edge.right - clear.right >= 4 && edge.bottom - clear.bottom >= 4 &&
+        getComputedStyle(frame).forcedColorAdjust === 'none';
+    }), '二维码保留四模块留白及完整白底');
+    await page.emulateMedia({forcedColors:'none'});
     await detailAction(page,'pair-info');
     assert.match(await page.locator('#pair-dialog .disc-reader').innerText(),/482915[\s\S]*扫码登录/);
     await detailAction(page,'back');
@@ -1556,9 +1634,20 @@ test('紧凑圆盘通过原生消息扫码、保存题目、翻页揭晓和返�
     await sector(page,'edit');
     const menu = await detailPage(page,'question','ring');
     await detailAction(page,'edit'); await detailPage(page,'editor','ring');
-    await detailAction(page,'answer-b'); await detailAction(page,'fields'); await detailAction(page,'stem');
+    await detailAction(page,'answer-b'); await detailAction(page,'fields'); await detailAction(page,'tags');
+    await detailPage(page,'editor','reader');
+    assert.ok(await page.locator('#edit-tags').evaluate(field => {
+      const {top,bottom} = field.getBoundingClientRect(), viewport = field.closest('.disc-viewport').getBoundingClientRect();
+      return document.activeElement === field && Math.abs(top + bottom - viewport.top - viewport.bottom) <= 1;
+    }), '单行输入获焦并垂直居中');
+    await detailAction(page,'back'); await detailAction(page,'stem');
     const editor = await detailPage(page,'editor','reader');
     assert.ok(editor.items.some(item => item.id === 'save' && item.enabled));
+    assert.ok(await page.locator('#edit-text').evaluate(field => {
+      const rect = field.getBoundingClientRect(), viewport = field.closest('.disc-viewport').getBoundingClientRect();
+      return document.activeElement === field && getComputedStyle(field).boxShadow !== 'none' &&
+        Math.min(rect.top - viewport.top, rect.left - viewport.left, viewport.bottom - rect.bottom, viewport.right - rect.right) >= 3;
+    }), '题干输入框四边都有共享焦点光晕的空间');
     const stem = Array.from({length:18}, (_, i) => '读第 ' + (i + 1) + ' 行。').join('\n') + '最后一字';
     await page.locator('#edit-text').fill(stem);
     await detailAction(page,'save'); await detailPage(page,'question','ring');
@@ -1591,6 +1680,11 @@ test('紧凑圆盘通过原生消息扫码、保存题目、翻页揭晓和返�
     await detailAction(page,'reveal');
     await page.waitForFunction(() => __quizWheelState.discPage.title === '答案' && !__quizWheelState.lesson.busy);
     assert.equal(await page.locator('.disc-reader:visible').innerText(),'标准答案 B');
+    assert.ok(await page.locator('.disc-reader:visible p').evaluate(node => {
+      const range = document.createRange(); range.selectNodeContents(node);
+      const {top,bottom} = range.getBoundingClientRect(), viewport = node.closest('.disc-viewport').getBoundingClientRect();
+      return Math.abs(top + bottom - viewport.top - viewport.bottom) <= 4;
+    }), '短阅读内容垂直居中');
     await detailAction(page,'back');
     assert.equal((await detailPage(page,'question','ring')).value,'答案 B');
     await detailAction(page,'back'); await waitPanel(page,'');
@@ -1924,7 +2018,7 @@ test('收答中的圆环拒绝换题与换机，封存后同窗选择下一题�
     assert.equal(await page.locator('.distribution-empty').innerText(),'弃权 2 人');
     assert.equal(await page.locator('.distribution-note').count(),0);
     assert.equal(await page.locator('.option-result').count(),0);
-    assert.equal(await page.locator('.capture-count').isVisible(),false);
+    assert.match(await page.locator('.capture-count').innerText(),/已答\s*0\s*\/\s*2 人/);
     assert.equal(fixture.journals.length,1);assert.equal(fixture.journals[0].session.questions.length,2);
     assert.doesNotMatch(JSON.stringify(await wheel(page)),/不应出现在|私密姓名/);assert.deepEqual(fixture.errors,[]);
   }finally{await context.close();}
@@ -1999,7 +2093,7 @@ test('多选十六种组合在封存、结课记录和逐题汇总中都能翻�
     await saved.dispatch({id:crypto.randomUUID(), sessionId:s.id, questionId:s.currentQuestionId,
       roundId:s.currentRoundId, generation:s.generation, sourceId:s.sourceId, action, payload});
   }
-  await apply('add_question',{type:'multiple',answer:'AB'}); await apply('start_round');
+  await apply('add_question',{type:'multiple',answer:'ABCD'}); await apply('start_round');
   for (const letter of options) {
     if (letter !== 'A') await apply('set_multi_option',{option:letter});
     for (const [i, vote] of votes.entries())
@@ -2009,7 +2103,7 @@ test('多选十六种组合在封存、结课记录和逐题汇总中都能翻�
   }
   await apply('set_exempt',{studentId:students[23].id,exempt:true}); await apply('end_round');
   const expected = [...popular, ...combinations.filter(c => c && !popular.includes(c)).sort(), '全不选'];
-  const {page,context,fixture} = await open({companion:true,scannerFixture:true,students,journals:[saved.journal],width:156,height:118,touch:true});
+  const {page,context,fixture} = await open({companion:true,scannerFixture:true,students,journals:[saved.journal],width:156,height:119,touch:true});
   async function checkPages(panel, chart) {
     const seq = fixture.journals[0].session.seq;
     for (let part = 0; part < 4; part++) {
@@ -2021,16 +2115,25 @@ test('多选十六种组合在封存、结课记录和逐题汇总中都能翻�
       assert.deepEqual(await chart.locator('meter').evaluateAll(items=>items.map(m=>[m.value,m.max])),
         labels.map(label=>[label==='A'?3:popular.includes(label)?2:1,22]));
       assert.equal(await chart.locator('.distribution-note').innerText(),'弃权 1 人');
-      assert.ok(await chart.locator('.option-result').evaluateAll(items => items.every(row => {
-        const {top, bottom} = row.getBoundingClientRect(), label=row.querySelector('strong');
-        return top >= 0 && bottom <= innerHeight && label.scrollWidth <= label.clientWidth+1;
-      })), '四行组合都能看到');
-      const clipped = await page.locator('.capture-count:visible, .distribution-note:visible, .disc-record-count:visible, .disc-record-grade:visible')
-        .evaluateAll(nodes => nodes.filter(node => {
-          const {top,bottom}=node.getBoundingClientRect();
-          return top < -1 || bottom > innerHeight+1;
-        }).map(node=>node.className));
-      assert.deepEqual(clipped, [], '已答、弃权及正式记录均在圆内可见');
+      if (panel === 'distribution') {
+        assert.match(await page.locator('.capture-count').innerText(),/已答\s*22\s*\/\s*23 人/);
+        assert.equal(await page.locator('#answer-display:visible').innerText(),'答案 ABCD');
+      }
+      const rows = await page.locator('.capture-count:visible, #answer-display:visible, .distribution-scale:visible, .option-result:visible, .distribution-note:visible, .disc-record-count:visible, .disc-record-grade:visible')
+        .evaluateAll(nodes => nodes.map(node => {
+          const bounds = node.getBoundingClientRect(), range = document.createRange();
+          range.selectNodeContents(node);
+          const clipped = [bounds, ...range.getClientRects()].filter(({width,height,top,right,bottom,left}) =>
+            width > 0 && height > 0 && (top < 0 || left < 0 || right > innerWidth || bottom > innerHeight)).map(rect => rect.toJSON());
+          return {...bounds.toJSON(), text:node.innerText, clipped};
+        }));
+      for (const [index, row] of rows.entries()) {
+        assert.deepEqual(row.clipped, [], `${panel} ${part+1}/4 裁切：${row.text}`);
+        for (const other of rows.slice(index+1)) {
+          assert.ok(row.right <= other.left || other.right <= row.left || row.bottom <= other.top || other.bottom <= row.top,
+            `${panel} ${part+1}/4 重叠：${row.text} / ${other.text}`);
+        }
+      }
       await noOverflow(page);
       if (part < 3) {
         await detailAction(page,'next');
@@ -2047,8 +2150,14 @@ test('多选十六种组合在封存、结课记录和逐题汇总中都能翻�
     const {lesson} = await wheel(page);
     assert.deepEqual([lesson.received,lesson.expected,lesson.abstained],[22,23,1]);
     assert.deepEqual(lesson.bars.map(b=>b.label),expected);
-    await sector(page,'distribution'); await checkPages('distribution',page.locator('#distribution'));
-    await page.keyboard.press('Escape'); await waitPanel(page,'');
+    await sector(page,'edit'); await detailAction(page,'reveal');
+    await page.waitForFunction(()=>__quizWheelState.discPage?.value==='答案 ABCD' && !__quizWheelState.lesson.busy);
+    await detailAction(page,'back'); await waitPanel(page,'');
+    for (const width of [156,152]) {
+      await page.setViewportSize({width,height:119});
+      await sector(page,'distribution'); await checkPages('distribution',page.locator('#distribution'));
+      await page.keyboard.press('Escape'); await waitPanel(page,'');
+    }
     await sector(page,'advance'); await page.waitForFunction(()=>__quizWheelState.lesson.phase==='ready' && !__quizWheelState.lesson.busy);
     await sector(page,'finish-confirmed'); await page.waitForFunction(()=>__quizWheelState.lesson.phase==='done' && !__quizWheelState.lesson.busy);
     assert.equal((await wheel(page)).lesson.records[1].bars,null);

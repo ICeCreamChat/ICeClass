@@ -35,7 +35,7 @@ internal static class ClassroomMathDialogs
     internal static Task<string?> ChooseWindowAsync(IReadOnlyList<ClassroomQuestionWindow> windows, CancellationToken token)
     {
         var result = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var window = Create("选择本次题目的 WPS 放映", 660, 460);
+        var window = Create("选择本次题目的放映窗口", 660, 460);
         var list = new StackPanel { Spacing = 12 };
         foreach (var candidate in windows)
         {
@@ -105,7 +105,7 @@ internal static class ClassroomMathDialogs
         var close = ClassroomStyle.Button("返回讲评", true); close.Click += (_, _) => window.Close();
         var layout = new Grid { Margin = new Thickness(24), RowDefinitions = new RowDefinitions("Auto,*,Auto") };
         layout.Children.Add(ClassroomStyle.SectionTitle("本次点评的题目"));
-        var picture = new Image { Source = bitmap, Stretch = Stretch.Uniform }; AutomationProperties.SetName(picture, "点击点评时固定的 WPS 题目截图");
+        var picture = new Image { Source = bitmap, Stretch = Stretch.Uniform }; AutomationProperties.SetName(picture, "本次点评已固定的放映题图");
         Grid.SetRow(picture, 1); layout.Children.Add(picture); Grid.SetRow(close, 2); layout.Children.Add(close); window.Content = layout;
         foreach (var child in layout.Children.Take(2)) child.Margin = new Thickness(0, 0, 0, 16);
         await Run(window, result, token);

@@ -422,6 +422,27 @@ test('本节补充计数只取非零的正式结果，弃权、免答及旧版�
   assert.deepEqual(await summary.locator('span').allTextContents(),['共 11 题','答对 4 题','答错 1 题']);
   assert.equal(await summary.locator('.student-other-counts').innerText(),'弃权 2 题 · 免答 1 题 · 未判定 1 题 · 未完成 1 题 · 未答 1 题');
 });
+test('跨课知识点按学科和标签累计弃权，保留有效作答的题数和正确率',async t=>{
+  const {page}=await setup(t,{student:true,authenticated:true,width:390,prepare(state){
+    const lesson=state.report.sessions[0];
+    const topic=abstained=>({tag:'集合',questionCount:abstained,samples:0,correct:0,wrong:0,abstained,wrongQuestionNumbers:[]});
+    lesson.knowledge=[topic(1)];
+    state.report.sessions.push({...lesson,id:'older',startedAt:lesson.startedAt-50000,knowledge:[topic(2)]},
+      {...lesson,id:'other-subject',subjectId:'physics',knowledge:[topic(9)]});
+    state.report.knowledge=[{subjectId:'math',tag:'集合',questionCount:3,answers:3,samples:2,correct:1,wrong:1,ungraded:1,abstained:0,accuracy:.5},
+      {subjectId:'math',tag:'函数',questionCount:1,answers:1,samples:1,correct:1,wrong:0,abstained:0,accuracy:1}];
+  }});
+  await page.locator('#student-report-feedback').filter({hasText:'已读取'}).waitFor();
+  await page.locator('[data-student-view=knowledge]').press('Enter');
+  const table=page.getByRole('region',{name:'本人知识点统计'});
+  await table.waitFor();
+  const headers=await table.getByRole('columnheader').allTextContents();
+  const cells=await table.locator('tbody tr').evaluateAll(rows=>rows.map(row=>Array.from(row.cells,cell=>cell.textContent)));
+  assert.equal(headers[headers.indexOf('未答')+1],'弃权');
+  assert.deepEqual(cells.map(row=>['题数','作答数','判定样本','弃权','免答','正确率'].map(label=>row[headers.indexOf(label)])),
+    [['3','3','2','3','0','50.0%'],['1','1','1','0','0','100.0%']]);
+  await noOverflow(page);
+});
 test('旧课堂的延迟应答和窗口刷新不会覆盖选中的课堂、练习或焦点',async t=>{
   const oldAnalysis=deferred(), readStarted=deferred(), oldRead=deferred();
   const {page,state}=await setup(t,{student:true,authenticated:true,prepare(state){

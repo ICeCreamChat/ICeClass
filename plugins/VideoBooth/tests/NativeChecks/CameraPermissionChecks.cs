@@ -37,7 +37,16 @@ internal static class CameraPermissionChecks
             await accepting.WaitAsync(TimeSpan.FromSeconds(10));
             reader = Task.Run(async () =>
             {
-                try { while (await IceClassProtocol.ReadAsync(host, readerLifetime.Token) is not null) { } }
+                try
+                {
+                    while (await IceClassProtocol.ReadAsync(host, readerLifetime.Token) is { } message)
+                    {
+                        if (message.GetProperty("type").GetString() != "camera_requested") continue;
+                        var id = message.GetProperty("payload").GetProperty("id").GetString();
+                        await host.WriteAsync(IceClassProtocol.Encode("camera_access", new { id, released = false }, Guid.NewGuid().ToString("N")), readerLifetime.Token);
+                        await host.FlushAsync(readerLifetime.Token);
+                    }
+                }
                 catch (Exception error) when (error is IOException or ObjectDisposedException or OperationCanceledException) { }
             });
             client = await connecting.WaitAsync(TimeSpan.FromSeconds(10));

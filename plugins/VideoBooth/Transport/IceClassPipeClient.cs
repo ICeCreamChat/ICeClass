@@ -1,5 +1,7 @@
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace ICeClass.VideoBooth.Transport;
 
@@ -13,6 +15,20 @@ public sealed class IceClassPipeClient : IDisposable
     private readonly HashSet<string> requestIds = new(StringComparer.Ordinal);
     public CancellationToken Disconnected => lifetime.Token;
     private IceClassPipeClient(NamedPipeClientStream pipe) => this.pipe = pipe;
+
+    internal void AllowHostForeground()
+    {
+        if (pipe.IsConnected && GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var processId))
+            _ = AllowSetForegroundWindow(processId);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint processId);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(uint processId);
 
     public static async Task<IceClassPipeClient> Connect(string pipeName)
     {

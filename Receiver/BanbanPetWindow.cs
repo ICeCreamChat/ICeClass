@@ -32,6 +32,9 @@ internal sealed partial class BanbanPetWindow : Window
     private readonly Border _dot, _pill;
     internal BanbanPetMenu PetMenu { get; }
     private readonly BanbanToolSector _pause;
+    private readonly BanbanToolSector? _videoBooth;
+    private readonly ClassroomWorkshopService? _workshop;
+    private VideoBoothPlacementWindow? _videoBoothPlacement;
     private readonly Slider _sizeSlider;
     private readonly TextBlock _sizeValue = BanbanClassroomStyle.Text("", 31, true);
     private readonly TextBlock _sizeError = BanbanClassroomStyle.Text("", 13);
@@ -56,9 +59,11 @@ internal sealed partial class BanbanPetWindow : Window
     internal Func<double>? SpeechOpening { set => _mascot.SpeechOpening = value; }
 
     internal BanbanPetWindow(Action openChat, Action startTalk, Action cancelTask, Action<bool> setEnabled, string? preferencePath = null,
-        ReceiverConfig? classroomBinding = null)
+        ReceiverConfig? classroomBinding = null, Func<Window, Task<PixelRect?>, CancellationToken, Task>? openVideoBooth = null,
+        ClassroomWorkshopService? workshop = null)
     {
         _classroomBinding = classroomBinding;
+        _workshop = workshop;
         _openChat = openChat; _startTalk = startTalk; _cancelTask = cancelTask; _setEnabled = setEnabled;
         _preferencePath = preferencePath ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver", "banban-pet.json");
         _preference = LoadPreference();
@@ -104,7 +109,7 @@ internal sealed partial class BanbanPetWindow : Window
         // Button raises Click inside its release handler. Only suppress the click from this gesture.
         _talk.AddHandler(PointerReleasedEvent, (_, e) =>
         {
-            if (e.Pointer.IsPrimary && e.InitialPressMouseButton == MouseButton.Left)
+            if (e.Pointer.IsPrimary && (e.Pointer.Type != PointerType.Mouse || e.InitialPressMouseButton == MouseButton.Left))
                 _dragged = _doubleClick = _longPressed = false;
         }, RoutingStrategies.Bubble, handledEventsToo: true);
         _talk.PointerCaptureLost += (_, e) =>
@@ -185,8 +190,13 @@ internal sealed partial class BanbanPetWindow : Window
         if (_classroomBinding is not null)
             PetMenu.AddAction("课堂功能", "课堂", "book-open", () => SetClassroomExpanded(true), primary: true,
                 visible: () => !ClassroomExpanded);
+        if (openVideoBooth is not null)
+        {
+            _videoBooth = PetMenu.AddAction("打开视频展台", "展台", "camera", async () => await OpenVideoBoothAsync(openVideoBooth), dismiss: false);
+            AutomationProperties.SetHelpText(_videoBooth, "先在屏幕上框选展台窗口的位置和大小。");
+        }
         PetMenu.AddAction("打开对话", "对话", "message-circle", _openChat, primary: _classroomBinding is null);
-        PetMenu.AddAction("停止操作", "停止", "square", _cancelTask);
+        PetMenu.AddAction("停止班班语音", "停语音", "square", _cancelTask);
         _pause = PetMenu.AddAction("启用语音", "开麦", "mic", () => _setEnabled(!_enabled));
         PetMenu.AddAction("大小", "大小", "maximize-2", () => OpenPetMenu(size: true), opensSize: true);
         PetMenu.AddAction("移回桌面右下角", "归位", "rotate-ccw", ResetPosition);
@@ -223,7 +233,7 @@ internal sealed partial class BanbanPetWindow : Window
         PropertyChanged += (_, e) =>
         {
             if (e.Property != IsVisibleProperty) return;
-            if (!IsVisible) { _departureFrames.Stop(); _mascot.Present(_state, _enabled, false, _docked, _right); }
+            if (!IsVisible) { _videoBoothPlacement?.Close(); _departureFrames.Stop(); _mascot.Present(_state, _enabled, false, _docked, _right); }
             RefreshWaveform();
         };
         Opened += (_, _) => { Place(); Refresh(); };
@@ -240,6 +250,117 @@ internal sealed partial class BanbanPetWindow : Window
         _idleTimer.Stop();
         AlignPetMenu();
         PetMenu.ShowPage(this, size, ClassroomExpanded, opener);
+    }
+
+    private async Task OpenVideoBoothAsync(Func<Window, Task<PixelRect?>, CancellationToken, Task> openVideoBooth)
+    {
+        if (_shutdown || _suspended || _videoBooth is not { IsEnabled: true } entry ||
+            ((ClassroomExpanded ? Screens.ScreenFromPoint(WheelCenterOnScreen()) : Screens.ScreenFromWindow(this)) ??
+                Screens.Primary) is not { } screen) return;
+        using var gesture = new CancellationTokenSource();
+        var restoreFocus = true;
+
+        void PlacementClosed(object? sender, EventArgs args)
+        {
+            _videoBoothPlacement = null;
+            gesture.Cancel();
+        }
+
+        void ClosePlacement()
+        {
+            if (_videoBoothPlacement is not { } active) return;
+            _videoBoothPlacement = null;
+            active.Closed -= PlacementClosed;
+            active.Close();
+        }
+
+        entry.IsEnabled = false;
+        try
+        {
+            PetMenu.Hide();
+            if (_workshop?.GetVideoBoothPlacementError() is { } reason)
+            {
+                await ShowVideoBoothErrorAsync(reason);
+                return;
+            }
+            var placement = new VideoBoothPlacementWindow(screen);
+            _videoBoothPlacement = placement;
+            placement.Closed += PlacementClosed;
+            placement.Show(this);
+            placement.Activate();
+            var gestureToken = gesture.Token;
+            async Task<PixelRect?> SelectedBounds()
+            {
+                var selected = await placement.Result;
+                if (selected is null || gestureToken.IsCancellationRequested || _shutdown || _suspended || !IsVisible) return null;
+                entry.SetFace("正在打开视频展台", "打开中", "camera");
+                AutomationProperties.SetItemStatus(entry, "正在打开视频展台");
+                return selected;
+            }
+
+            var selection = SelectedBounds();
+            await openVideoBooth(this, selection, gestureToken);
+            gestureToken.ThrowIfCancellationRequested();
+            if (await selection is { } bounds && ClassroomExpanded && IsVisible)
+                MakeRoomForVideoBooth(bounds, screen.WorkingArea, screen.Scaling);
+            restoreFocus = false;
+        }
+        catch (OperationCanceledException) when (gesture.IsCancellationRequested || _shutdown || _suspended || !IsVisible) { }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            if (_shutdown || _suspended || !IsVisible) return;
+            ClosePlacement();
+            PetMenu.Hide();
+            await ShowVideoBoothErrorAsync(error.Message);
+        }
+        finally
+        {
+            ClosePlacement();
+            entry.SetFace("打开视频展台", "展台", "camera");
+            AutomationProperties.SetItemStatus(entry, "");
+            entry.IsEnabled = true;
+            if (restoreFocus && !_shutdown && !_suspended && IsVisible)
+            {
+                if (PetMenu.IsOpen) entry.Focus();
+                else _talk.Focus();
+            }
+        }
+    }
+
+    private async Task ShowVideoBoothErrorAsync(string message)
+    {
+        var dismiss = ClassroomStyle.Button("知道了", true);
+        dismiss.MinHeight = 44;
+        dismiss.IsCancel = true;
+        var dialog = new Window { Title = "视频展台", Width = 400, SizeToContent = SizeToContent.Height,
+            CanResize = false, ShowInTaskbar = false, Topmost = true, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel { Margin = new Thickness(20), Spacing = 16, Children = {
+                ClassroomStyle.Caption(message), dismiss } } };
+        ClassroomStyle.Apply(dialog);
+        dismiss.Click += (_, _) => dialog.Close();
+        dialog.Opened += (_, _) => dismiss.Focus();
+        await dialog.ShowDialog(this);
+    }
+
+    private void MakeRoomForVideoBooth(PixelRect booth, PixelRect work, double scale)
+    {
+        var width = (int)Math.Ceiling(Width * scale);
+        var height = (int)Math.Ceiling(Height * scale);
+        if (!new PixelRect(Position.X, Position.Y, width, height).Intersects(booth)) return;
+        var size = new Size(Width, Height);
+        var gap = (int)Math.Ceiling(8 * scale);
+        PixelPoint[] near =
+        [
+            new(booth.X - width - gap, Position.Y), new(booth.Right + gap, Position.Y),
+            new(Position.X, booth.Y - height - gap), new(Position.X, booth.Bottom + gap),
+        ];
+        foreach (var point in near.Select(p => Constrain(p, work, size, scale))
+                     .OrderBy(p => Math.Abs(p.X - Position.X) + Math.Abs(p.Y - Position.Y)))
+        {
+            if (new PixelRect(point.X, point.Y, width, height).Intersects(booth)) continue;
+            Position = point;
+            break;
+        }
     }
 
     private void AlignPetMenu()
@@ -501,7 +622,7 @@ internal sealed partial class BanbanPetWindow : Window
     {
         if (!e.Pointer.IsPrimary) return;
         var properties = e.GetCurrentPoint(_talk).Properties;
-        if (!properties.IsLeftButtonPressed)
+        if (e.Pointer.Type != PointerType.Touch && !properties.IsLeftButtonPressed)
         {
             if (properties.IsRightButtonPressed && !_pressed) _longPressed = _dragged = false;
             return;
@@ -515,7 +636,8 @@ internal sealed partial class BanbanPetWindow : Window
         if (!_pressed || !e.Pointer.IsPrimary) return;
         var point = this.PointToScreen(e.GetPosition(this));
         var dx = point.X - _pressPoint.X; var dy = point.Y - _pressPoint.Y;
-        if (!_dragged && Math.Abs(dx) + Math.Abs(dy) < 6 * RenderScaling) return;
+        var threshold = (e.Pointer.Type switch { PointerType.Touch => 14, PointerType.Pen => 10, _ => 6 }) * RenderScaling;
+        if (!_dragged && (double)dx * dx + (double)dy * dy < threshold * threshold) return;
         _holdTimer.Stop();
         _longPressed = false;
         if (ClassroomExpanded) { _dragged = true; Position = new PixelPoint(_pressPosition.X + dx, _pressPosition.Y + dy); return; }
@@ -632,6 +754,7 @@ internal sealed partial class BanbanPetWindow : Window
     }
     private void ScreensChanged(object? sender, EventArgs e)
     {
+        _videoBoothPlacement?.Close();
         if (!_positioned) return;
         if (ClassroomExpanded) { RefitClassroom(); return; }
         var screen = Screens.ScreenFromPoint(Position);

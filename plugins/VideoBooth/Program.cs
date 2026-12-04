@@ -1,3 +1,4 @@
+using System.Globalization;
 using ICeClass.VideoBooth.Transport;
 
 namespace ICeClass.VideoBooth;
@@ -10,7 +11,7 @@ internal static class Program
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        BoothServer? server = null;
+        Task<BoothServer>? server = null;
         IceClassPipeClient? client = null;
         DataDirectoryLease? lease = null;
         string? data = null;
@@ -25,9 +26,17 @@ internal static class Program
                 client.Send("state", new { message = "正在打开展台…" }).GetAwaiter().GetResult();
             }
             lease = DataDirectoryLease.Acquire(data);
-            server = Task.Run(() => BoothServer.Start(data)).GetAwaiter().GetResult();
+            server = Task.Run(() => BoothServer.Start(options.DataDirectory));
             if (client?.Disconnected.IsCancellationRequested == true) return;
-            Application.Run(new WorkbenchForm(server, client));
+            using var workbench = new WorkbenchForm(options.DataDirectory, server, client, options.FloatingBounds,
+                hostCamera: client is not null, prepareFloat: options.Prepare);
+            if (options.Prepare)
+            {
+                workbench.FormClosed += (_, _) => Application.ExitThread();
+                workbench.BeginInvoke((Action)(async () => await workbench.InitializeBrowser()));
+                Application.Run();
+            }
+            else Application.Run(workbench);
         }
         catch (Exception error)
         {
@@ -41,32 +50,61 @@ internal static class Program
         }
         finally
         {
-            if (server is not null) Task.Run(async () => await server.DisposeAsync()).GetAwaiter().GetResult();
+            if (server is not null) Task.Run(() => ReleaseServerAsync(server)).GetAwaiter().GetResult();
             client?.Dispose();
             lease?.Dispose();
         }
     }
+
+    private static async Task ReleaseServerAsync(Task<BoothServer> startup)
+    {
+        BoothServer server;
+        try { server = await startup; }
+        catch when (startup.IsFaulted || startup.IsCanceled) { return; }
+        await server.DisposeAsync();
+    }
 }
 
-internal sealed record StartupOptions(string DataDirectory, string? PipeName)
+internal sealed record StartupOptions(string DataDirectory, string? PipeName, Rectangle? FloatingBounds, bool Prepare)
 {
+    internal static Rectangle ValidateBounds(int x, int y, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || x > int.MaxValue - width || y > int.MaxValue - height)
+            throw new ArgumentException("展台浮窗范围无效。");
+        return new Rectangle(x, y, width, height);
+    }
+
     internal static StartupOptions Parse(string[] args)
     {
         string? directory = null, pipe = null;
+        Rectangle? bounds = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var preview = false;
+        var prepare = false;
         for (var i = 0; i < args.Length; i++)
         {
             var name = args[i];
             if (name == "--preview" && seen.Add(name)) { preview = true; continue; }
-            if (name is not ("--data" or "--iceclass-pipe") || !seen.Add(name) || i + 1 == args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            if (name == "--prepare" && seen.Add(name)) { prepare = true; continue; }
+            if (name is not ("--data" or "--iceclass-pipe" or "--float-bounds") || !seen.Add(name) || i + 1 == args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 throw new ArgumentException("展台启动参数无效。");
             var value = args[++i];
             if (name == "--data") directory = value;
-            else pipe = value;
+            else if (name == "--iceclass-pipe") pipe = value;
+            else
+            {
+                var coordinates = value.Split(',');
+                if (coordinates.Length != 4 || !int.TryParse(coordinates[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var x)
+                    || !int.TryParse(coordinates[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var y)
+                    || !int.TryParse(coordinates[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var width)
+                    || !int.TryParse(coordinates[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var height))
+                    throw new ArgumentException("展台浮窗范围无效。");
+                bounds = ValidateBounds(x, y, width, height);
+            }
         }
         if (preview && pipe is not null) throw new ArgumentException("独立预览不能同时连接宿主。");
+        if (prepare && (pipe is null || bounds.HasValue)) throw new ArgumentException("仅受管展台可在确定位置前准备窗口。");
         directory ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver", "VideoBooth", "data");
-        return new(Path.GetFullPath(directory), pipe);
+        return new(Path.GetFullPath(directory), pipe, bounds, prepare);
     }
 }

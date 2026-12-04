@@ -15,7 +15,7 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
     internal Process Process { get; } = process;
 
     internal static ClassroomPluginProcess Start(ClassroomPluginLaunchFiles files, string pipeName, string dataDirectory,
-        out NamedPipeServerStream pipe)
+        out NamedPipeServerStream pipe, bool prepare = false)
     {
         var dataIdentity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             Path.TrimEndingDirectorySeparator(dataDirectory).ToUpperInvariant())));
@@ -56,6 +56,7 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
             startup.Info.Size = (uint)Marshal.SizeOf<ExtendedStartupInfo>();
             var entry = files.EntryPoint;
             var command = new StringBuilder(QuotePath(entry) + " --iceclass-pipe " + pipeName + " --data " + QuotePath(dataDirectory));
+            if (prepare) command.Append(" --prepare");
             const uint flags = 0x08000000 | 0x00080000 | 0x00000400 | 0x00000004; // No console, extended startup info, Unicode environment, suspended
             if (!CreateProcess(entry, command, IntPtr.Zero, IntPtr.Zero, false, flags, environment,
                     Path.GetDirectoryName(entry)!, ref startup, out var info))

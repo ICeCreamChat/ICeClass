@@ -12,6 +12,9 @@ internal static class Program
     {
         try
         {
+            const string userDataFolder = "WEBVIEW2_USER_DATA_FOLDER";
+            if (Environment.GetEnvironmentVariable(userDataFolder) == "")
+                Environment.SetEnvironmentVariable(userDataFolder, null);
             var fix1 = args.Contains("--fix1");
             var cameraPermission = args.Contains("--camera-permission");
             if (!fix1 && !cameraPermission) ProtocolChecks();
@@ -62,6 +65,12 @@ internal static class Program
         Expect(options.DataDirectory.EndsWith(Path.Combine("ICeClass", "Receiver", "VideoBooth", "data"), StringComparison.Ordinal), "new independent default data directory");
         Expect(StartupOptions.Parse(["--data", ".", "--iceclass-pipe", "test"]).DataDirectory == Path.GetFullPath("."), "explicit data directory");
         Expect(StartupOptions.Parse(["--preview", "--data", "."]).PipeName is null, "preview opens independent interface without managed AI");
+        Expect(StartupOptions.Parse(["--iceclass-pipe", "test", "--float-bounds", "-640,120,560,360"]).FloatingBounds == new Rectangle(-640, 120, 560, 360),
+            "managed float accepts physical desktop coordinates on a secondary monitor");
+        Reject(() => StartupOptions.Parse(["--float-bounds", "10,invalid"]), "incomplete float rectangle is rejected");
+        Reject(() => StartupOptions.Parse(["--float-bounds", "10,10,0,380"]), "empty float rectangle is rejected");
+        Expect(StartupOptions.Parse(["--iceclass-pipe", "test", "--prepare"]).Prepare, "managed process can prepare without showing a window");
+        Reject(() => StartupOptions.Parse(["--prepare"]), "independent process cannot prepare an invisible window");
         Reject(() => StartupOptions.Parse(["--preview", "--iceclass-pipe", "test"]), "preview cannot imply a managed host");
         foreach (var invalid in new[] { new[] { "--data" }, new[] { "--headless" }, new[] { "--data", "a", "--data", "b" }, new[] { "--data", "--iceclass-pipe" } })
             Reject(() => StartupOptions.Parse(invalid), "invalid/legacy startup options rejected");

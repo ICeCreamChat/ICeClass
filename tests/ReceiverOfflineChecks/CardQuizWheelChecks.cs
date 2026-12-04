@@ -17,6 +17,8 @@ using Avalonia.Media.TextFormatting;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using ICeClass.Receiver;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Win32;
 using SkiaSharp;
 using Pointer = Avalonia.Input.Pointer;
 
@@ -167,17 +169,27 @@ internal static class CardQuizWheelChecks
                         var scope = ButtonFor(allCards);
                         var scopePoint = scope.TranslatePoint(new Rect(scope.Bounds.Size).Center, wheel)!.Value;
                         await Until(() => HitButton(scopePoint) == scope, "全班筛选按钮可触控");
+                        var back = ButtonFor("返回");
+                        var backPoint = back.TranslatePoint(new Rect(back.Bounds.Size).Center, wheel)!.Value;
+                        Check(scope.Bounds.Width >= 44 && scope.Bounds.Height >= 44 && back.Bounds.Width >= 44 && back.Bounds.Height >= 44 &&
+                            HitButton(backPoint) == back && HitButton(new Point((backPoint.X + scopePoint.X) / 2, backPoint.Y)) is null,
+                            "核卡返回与范围切换各有独立 44 DIP 触点和间隙");
                         Touch(scopePoint, scopePoint);
                         await Until(() => Field<CardQuizWheelState>(wheel, "_state").CardPanel is
                             { Overview:true, PendingOnly:false, ReadOnly:false } && Find(pendingCards)?.IsEnabled == true, "切换到全班总览");
                         return entry;
                     }
-                    bool UsesWheelBold(Button button)
+                    bool UsesWheelActionTypeface(Button button)
                     {
-                        var expected = new Typeface(new FontFamily("Microsoft YaHei"), weight: FontWeight.Bold).GlyphTypeface;
-                        var faces = button.GetVisualDescendants().OfType<TextBlock>().SelectMany(text => text.TextLayout.TextLines)
-                            .SelectMany(line => line.TextRuns).OfType<ShapedTextRun>().Select(run => run.ShapedBuffer.GlyphTypeface).ToArray();
-                        return faces.Length > 0 && faces.All(face => face.FamilyName == expected.FamilyName && face.Weight == FontWeight.Bold);
+                        if (button is BanbanToolSector && Field<TextBlock>(button, "_caption").FontWeight != FontWeight.SemiBold) return false;
+                        var labels = button.GetVisualDescendants().OfType<TextBlock>().Where(text => text.IsEffectivelyVisible).ToArray();
+                        return labels.Length > 0 && labels.All(label =>
+                        {
+                            var expected = new Typeface(new FontFamily("Microsoft YaHei"), weight: label.FontWeight).GlyphTypeface;
+                            var faces = label.TextLayout.TextLines.SelectMany(line => line.TextRuns).OfType<ShapedTextRun>()
+                                .Select(run => run.ShapedBuffer.GlyphTypeface).ToArray();
+                            return faces.Length > 0 && faces.All(face => face.FamilyName == expected.FamilyName && face.Weight == expected.Weight);
+                        });
                     }
                     Button? HitButton(Point pointOnWheel)
                     {
@@ -266,7 +278,7 @@ internal static class CardQuizWheelChecks
                             return false;
                         }
                         if (button is not BanbanToolSector || button.Clip is not { } shape) return Miss("缺少扇面");
-                        if (!LegendFits(button, textOnly) || !UsesWheelBold(button))
+                        if (!LegendFits(button, textOnly) || !UsesWheelActionTypeface(button))
                         {
                             var caption = Field<TextBlock>(button, "_caption");
                             var symbol = Field<Border>(button, "_symbol");
@@ -488,7 +500,7 @@ internal static class CardQuizWheelChecks
                         new Point(3,237), new Point(237,237) }.All(p => PopupHit(p) == transparent),
                         "右键原生弹层四角穿透课件，圆内接收点击");
                     var names = actions.Select(AutomationProperties.GetName);
-                    Check(names.SequenceEqual(["课堂功能","打开对话","停止操作","启用语音","大小","移回桌面右下角","隐藏班班"]) &&
+                    Check(names.SequenceEqual(["课堂功能","打开对话","停止班班语音","启用语音","大小","移回桌面右下角","隐藏班班"]) &&
                         actions.All(FaceFits) &&
                         !pet.ClassroomExpanded && pet.ClassroomHost is null, "右键沿圆周显示七个操作，打开菜单不启动课堂");
                     await Until(MenuRimHits, "人物独立右键菜单沿用开课盘外缘，109 DIP 命中扇面，111 DIP 不命中扇面");
@@ -719,7 +731,12 @@ internal static class CardQuizWheelChecks
                     Check(setup.IsVisible && OnlyPet() && pet.Height == BanbanClassroomWheel.Diameter && !wheel.ContainsInteractive(new Point(15,15)) &&
                         Math.Abs(Anchor().X-anchor.X)<=2 && Math.Abs(Anchor().Y-anchor.Y)<=2,"开课设置留在原圆盘，四角穿透且人物位置稳定");
                     var rosterLabel = Field<TextBlock>(setup,"_roster");
-                    var setupState = initial.Setup!;
+                    var originalSetup = initial.Setup!;
+                    var finalSubject = new CardQuizWheelOption("integrated-practice", "综合实践活动");
+                    CardQuizWheelOption[] expandedSubjects = [..originalSetup.Subjects,
+                        new("science", "科学"), new("information-technology", "信息科技"), new("technology-engineering", "技术与工程"),
+                        new("physical-education", "体育与健康"), new("art", "艺术"), new("labor", "劳动"), finalSubject];
+                    var setupState = originalSetup with { Subjects = expandedSubjects };
                     var plainSetup = initial with { Error = false, Feedback = "", Setup = setupState with { Notice = "" } };
                     wheel.Update(plainSetup);
                     var sourceName = "出题方式，" + setupState.Publications.First().Label;
@@ -742,9 +759,13 @@ internal static class CardQuizWheelChecks
                     ButtonFor(sourceName).RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Left });
                     Check(ButtonFor("学科，语文").IsFocused, "设置可用方向键沿圆切换");
                     Touch(OnRing(83, -3*Math.PI/7), OnRing(83, -3*Math.PI/7));
-                    await CheckSetupRing(setupState.Subjects.Select(o => o.Label).ToArray(), "九门学科可在一圈内直接点选", textOnly: true);
-                    Check(ButtonFor("语文").IsFocused && AutomationProperties.GetItemStatus(ButtonFor("语文")) == "已选" &&
-                        HitButton(OnRing(0,0)) == ButtonFor("返回"), "学科选择聚焦已选项，圆心整块可返回");
+                    Check(ButtonFor("下一页选项").IsEnabled && Find(finalSubject.Label) == null, "学科较多时同一圆盘内分页");
+                    var firstSubject = ButtonFor("语文");
+                    var subjectBack = ButtonFor("返回");
+                    await Until(() => firstSubject.IsFocused && AutomationProperties.GetItemStatus(firstSubject) == "已选" &&
+                        HitButton(OnRing(0,0)) == subjectBack, "学科选择聚焦已选项，圆心整块可返回",
+                        () => $"首项焦点 {firstSubject.IsFocused}，选中状态 {AutomationProperties.GetItemStatus(firstSubject)}，圆心命中 {HitButton(OnRing(0,0)) == subjectBack}");
+                    Check(true, "学科选择聚焦已选项，圆心整块可返回");
                     Snapshot("native-pet-setup-subjects.png");
                     Click(ButtonFor("数学")); Check(Find("学科，数学")?.IsFocused==true,"同窗选择学科并返回原字段");
                     Click(ButtonFor(typeName));
@@ -778,6 +799,22 @@ internal static class CardQuizWheelChecks
                             if (before == counter.Text) throw new InvalidOperationException("圆弧翻页没有前进");
                         }
                     }
+                    Click(ButtonFor("学科，数学"));
+                    ButtonFor("数学").RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.PageDown });
+                    Check(Find("数学") == null && ButtonFor("下一页选项").IsFocused, "扩充学科在圆盘内用键盘翻页");
+                    while (Find("下一页选项") is { } moreSubjects) Click(moreSubjects);
+                    Click(ButtonFor("查看本页完整名称"));
+                    Check((await ReadSetupPages()).Contains(finalSubject.Label), "末页学科可读完整名称");
+                    Click(ButtonFor("返回"));
+                    Click(ButtonFor(finalSubject.Label));
+                    var chosenSubject = ButtonFor("学科，" + finalSubject.Label);
+                    Check(chosenSubject.IsFocused, "选择末页学科后焦点回到原字段");
+                    Check(Field<TextBlock>(chosenSubject, "_caption").Text == "综合" &&
+                        Equals(ToolTip.GetTip(chosenSubject), "学科，" + finalSubject.Label), "长学科名适合扇面并保留全称");
+                    Click(chosenSubject);
+                    Check(ButtonFor(finalSubject.Label).IsFocused, "再次打开学科时定位到末页的已选项");
+                    while (Find("上一页选项") is { } earlierSubjects) Click(earlierSubjects);
+                    Click(ButtonFor("数学"));
                     var longDeck = new CardQuizWheelOption("long-deck", "高一数学跨学科课件配套纸卡课堂练习题单（第二单元综合练习与课堂复习） · 18 题 · 已缓存");
                     var decks = Enumerable.Range(1, 52).Select(n => new CardQuizWheelOption($"deck-{n}", $"高一数学第 {n} 课"));
                     var deckSetup = plainSetup with { Setup = plainSetup.Setup! with { Publications = [..setupState.Publications, ..decks, longDeck] } };
@@ -851,16 +888,52 @@ internal static class CardQuizWheelChecks
                     Click(ButtonFor("取消"));
                     Check(ButtonFor("结课").IsFocused && PrimaryButton() == Find("开始收答"), "备题盘正下方打开结课确认，取消后回到结课扇面");
                     var toolsEntry = ButtonFor("课堂工具");
-                    Check(new[] {PrimaryButton(),ButtonFor("单选"),ButtonFor("判断"),ButtonFor("多选"),ButtonFor("结课"),toolsEntry}.All(UsesWheelBold) &&
+                    Check(new[] {PrimaryButton(),ButtonFor("单选"),ButtonFor("判断"),ButtonFor("多选"),ButtonFor("结课"),toolsEntry}.All(UsesWheelActionTypeface) &&
                         toolsEntry.GetVisualDescendants().OfType<Viewbox>().Any(icon => icon.IsEffectivelyVisible) &&
                         toolsEntry.GetVisualDescendants().OfType<TextBlock>().Any(label => label.IsEffectivelyVisible && label.Text == "工具"),
-                        "主操作、题型和页脚使用微软雅黑粗体，工具入口同时显示图标与文字");
+                        "主操作、题型和页脚使用微软雅黑半粗体，工具入口同时显示图标与文字");
                     var unselected = ButtonFor("判断");
                     var hover = (IPseudoClasses)unselected.Classes;
                     hover.Add(":pointerover"); pet.UpdateLayout();
-                    Check(unselected is BanbanToolSector && FaceFits(unselected) && UsesWheelBold(unselected) &&
-                        ButtonFor("单选").Classes.Contains("selected"), "悬停未选题型时保留粗体和原选中项");
+                    Check(unselected is BanbanToolSector && FaceFits(unselected) && UsesWheelActionTypeface(unselected) &&
+                        ButtonFor("单选").Classes.Contains("selected"), "悬停未选题型时保留半粗体和原选中项");
                     hover.Remove(":pointerover");
+                    var optionSample = new BanbanToolSector("option");
+                    optionSample.SetOption("单选 A-D", "单选", "A-D");
+                    var groupSample = new BanbanToolSector("card");
+                    groupSample.SetCardGroup(61, [new CardQuizCardMark(61, "pending")]);
+                    var sectorLabel = Field<TextBlock>(unselected, "_caption");
+                    Check(ReferenceEquals(Field<TextBlock>(optionSample, "_caption").Foreground, sectorLabel.Foreground) &&
+                        ReferenceEquals(Field<TextBlock>(groupSample, "_caption").Foreground, sectorLabel.Foreground) &&
+                        Field<string>(ButtonFor("结课"), "_glyph") != Field<string>(unselected, "_glyph"),
+                        "普通选项、核卡号段与操作使用统一字色，判断与结课图标可区分");
+                    var originalContrast = BanbanClassroomStyle.HighContrast;
+                    var originalDiscColor = BanbanClassroomStyle.DiscFill.Color;
+                    var originalInk = ((ISolidColorBrush)BanbanClassroomStyle.ActionBlue).Color;
+                    var cardBrowser = pet.ClassroomHost!.Browser;
+                    var controller = (CoreWebView2Controller)typeof(ReadingBrowser).GetField("_controller", Private)!.GetValue(cardBrowser)!;
+                    bool BrowserBackgroundIs(Color color) =>
+                        controller.DefaultBackgroundColor.ToArgb() == System.Drawing.Color.FromArgb(color.A, color.R, color.G, color.B).ToArgb();
+                    Check(BrowserBackgroundIs(originalDiscColor), "圆内 WebView2 底色与圆盘一致");
+                    try
+                    {
+                        var windowColor = Color.Parse("#101823");
+                        var textColor = Color.Parse("#FFF1AE");
+                        BanbanClassroomStyle.ApplySystemColors(true, windowColor, textColor);
+                        Check(((ISolidColorBrush)sectorLabel.Foreground!).Color == textColor &&
+                            ((ISolidColorBrush)PrimaryButton().Background!).Color == textColor &&
+                            ((ISolidColorBrush)PrimaryButton().Foreground!).Color == windowColor &&
+                            BanbanClassroomStyle.DiscFill.Color == windowColor && BrowserBackgroundIs(windowColor),
+                            "现有圆盘、扇面和 WebView2 底色实时应用合成高对比度主题");
+                        typeof(BanbanClassroomWheel).GetMethod("OnUserPreferenceChanged", Private)!.Invoke(wheel,
+                            [null, new UserPreferenceChangedEventArgs(UserPreferenceCategory.Accessibility)]);
+                        await Until(() => BanbanClassroomStyle.HighContrast == originalContrast &&
+                            BanbanClassroomStyle.DiscFill.Color == originalDiscColor && ((ISolidColorBrush)sectorLabel.Foreground!).Color == originalInk &&
+                            BrowserBackgroundIs(originalDiscColor),
+                            "模拟辅助功能偏好消息重新读取系统配色并刷新现有扇面");
+                        Check(true, "模拟系统偏好变更后，已打开的圆盘恢复当前系统配色");
+                    }
+                    finally { BanbanClassroomStyle.RefreshSystemColors(); }
                     var readyToolsPoint = OnRing(82, 2 * Math.PI / 3);
                     Touch(readyToolsPoint, readyToolsPoint);
                     Snapshot("native-pet-tools.png");
@@ -901,8 +974,13 @@ internal static class CardQuizWheelChecks
                             target = wheel.BrowserDetailBounds;
                             actual = ScreenBounds(browser);
                             expected = new PixelRect(wheel.PointToScreen(target.TopLeft), wheel.PointToScreen(target.BottomRight));
+                            const double innerRim = BanbanClassroomWheel.Diameter / 2 - BanbanClassroomStyle.RimInset - 1;
+                            var center = new Point(BanbanClassroomWheel.Diameter / 2, BanbanClassroomWheel.Diameter / 2);
+                            var safeViewport = target is { Width: >= 152 and <= 156, Height: >= 119 } &&
+                                new[] { target.TopLeft, target.TopRight, target.BottomLeft, target.BottomRight }
+                                    .All(p => new Vector(p.X - center.X, p.Y - center.Y).Length <= innerRim - 3);
                             // Layout can round the origin and the size separately at fractional display scales.
-                            return wheel.BrowserDetailVisible && Math.Abs(actual.X - expected.X) <= 1 &&
+                            return wheel.BrowserDetailVisible && safeViewport && Math.Abs(actual.X - expected.X) <= 1 &&
                                 Math.Abs(actual.Y - expected.Y) <= 1 && Math.Abs(actual.Right - expected.Right) <= 1 &&
                                 Math.Abs(actual.Bottom - expected.Bottom) <= 1 && (!checkCorners ||
                                 new[] { actual.TopLeft, actual.TopRight, actual.BottomLeft, actual.BottomRight }
@@ -1003,7 +1081,8 @@ internal static class CardQuizWheelChecks
                     if (twoCardVideo!=null) await Wait("document.getElementById('received').textContent==='2'");
                     var lens = Field<BanbanCameraLens>(pet,"_cameraLens");
                     var lensFrame = Field<Image>(lens,"_frame");
-                    await Until(() => lens.IsEffectivelyVisible && lensFrame.Source != null, "原生取景收到相机图像");
+                    await Until(() => lens.IsEffectivelyVisible && lensFrame.Source is WriteableBitmap { PixelSize: { Width: 640, Height: 360 } },
+                        "原生取景收到共享视频帧", () => $"当前画面尺寸 {(lensFrame.Source as Bitmap)?.PixelSize}");
                     bool LensAboveWheel()
                     {
                         pet.UpdateLayout();
@@ -1063,9 +1142,10 @@ internal static class CardQuizWheelChecks
                     Check(toolbarButtons.All(b => b.Height >= 44 && b.Width >= 44) &&
                         toolbarBounds.All(r => r.Y >= videoBounds.Bottom && r.Y == toolbarBounds[0].Y && frameBounds.Contains(r)) &&
                         toolbarBounds[0].Right <= toolbarBounds[1].X && toolbarBounds[1].Right <= toolbarBounds[2].X &&
-                        toolbarButtons.All(b => b.GetVisualDescendants().OfType<Viewbox>().Any(v => v.IsEffectivelyVisible) &&
-                            !b.GetVisualDescendants().OfType<TextBlock>().Any(t => t.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(t.Text))),
-                        "来源、收起和关相机均为单行图标，各有独立触控区");
+                        toolbarButtons.All(b => b.GetVisualDescendants().OfType<Viewbox>().Any(v => v.IsEffectivelyVisible)) &&
+                        sourceButton.GetVisualDescendants().OfType<TextBlock>().Any(t => t.IsEffectivelyVisible && t.Text == "本机") &&
+                        toolbarButtons.Skip(1).All(b => !b.GetVisualDescendants().OfType<TextBlock>().Any(t => t.IsEffectivelyVisible)),
+                        "来源显示本机短标，收起与关相机保留图标，各有独立触控区");
                     Click(sourceButton);
                     pet.UpdateLayout();
                     var phoneChoice = LensButton("暂停本轮，改用手机扫码");
@@ -1216,7 +1296,8 @@ internal static class CardQuizWheelChecks
                             Check(rails.Length == parts && rails[index].StartAngle == progress.StartAngle &&
                                 rails[index].SweepAngle == progress.SweepAngle && progress.SweepAngle > 0 && progress.SweepAngle < 360d / parts &&
                                 !track.IsVisible && menuProgress.Segment.IsEffectivelyVisible && MenuMatchesRing() &&
-                                Field<TextBlock>(wheel,"_number").Text == received.ToString(),
+                                Field<TextBlock>(wheel,"_number").Text == received.ToString() &&
+                                Field<TextBlock>(wheel, "_currentOption").Text == $"收 {"ABCD"[index]} 项 · {index+1}/{parts}",
                                 $"通用多选 {parts} 项的两盘同时点亮 {index+1} 项，圆心显示本项已收 {received} 人");
                         }
                     }
@@ -1295,7 +1376,10 @@ internal static class CardQuizWheelChecks
                     await Until(() => Find("5 号卡，待收")?.IsFocused == true &&
                         Field<CardQuizWheelState>(wheel,"_state").Lesson is { Expected:60, Busy:false }, "再次回车恢复 5 号应答");
                     Click(ButtonFor("返回")); await Until(()=>Find("1-10 号卡")?.IsFocused==true,"点阵返回原号段");
-                    Click(ButtonFor("61 号卡"));
+                    var tailDots = Field<Avalonia.Controls.Primitives.UniformGrid>(ButtonFor("61 号卡"), "_cardDots");
+                    var tailDot = tailDots.TranslatePoint(new Rect(tailDots.Bounds.Size).Center, wheel)!.Value;
+                    Check(tailDots.Rows == 1 && tailDots.Columns == 1, "末尾 61 号在一行的中央展示");
+                    Touch(tailDot, tailDot);
                     await Until(()=>Find("61 号卡，待收")?.IsFocused==true && !wheel.BrowserDetailVisible,"大班从点阵定位末页扇面");
                     Check(NoCardFilter() && Find("下一页卡号") == null && HitButton(OnRing(82, 6 * Math.Tau / 7)) == ButtonFor("上一页卡号"),
                         "六张明细和唯一可用的翻页键在末页等分整圈");
@@ -1399,6 +1483,17 @@ internal static class CardQuizWheelChecks
                     Touch(chartPoint, chartPoint);
                     await Wait("document.body.dataset.pane==='distribution' && !document.getElementById('distribution').hidden");
                     await Until(() => wheel.BrowserDetailVisible && Find("返回") != null, "原生图表打开本题分布");
+                    await CheckReaderFooter(detailFace, pet.ClassroomHost!.Browser, "返回");
+                    var chartState = Field<CardQuizWheelState>(wheel, "_state");
+                    var chartPage = chartState.DiscPage!;
+                    // Use the paged reader's bridge payload while the real embedded chart HWND is visible.
+                    wheel.Update(chartState with { DiscPage = chartPage with { Items = [
+                        new("previous", "上页", "上一页组合", "arrow-left", Enabled: false),
+                        new("next", "下页", "下一页组合", "arrow-right") ] } });
+                    await WaitForBrowserBounds("三键分布页正文有至少 119 DIP 高，四角在圆内", checkCorners: true);
+                    await CheckReaderFooter(detailFace, pet.ClassroomHost!.Browser, "上页", "返回", "下页");
+                    Check(true, "三键分布页保留完整正文和翻页触控区");
+                    wheel.Update(chartState);
                     await CheckReaderFooter(detailFace, pet.ClassroomHost!.Browser, "返回");
                     Click(ButtonFor("返回"));
                     await Until(() => !wheel.DetailVisible && chartEntry.IsFocused, "分布返回图表入口");
@@ -1552,7 +1647,7 @@ internal static class CardQuizWheelChecks
                     await CardQuizWheelResizeChecks.Run(pet, wheel, twoCardVideo != null, store, petSettingsPath, ScreenBounds, Until, Check);
                     if(twoCardVideo!=null) await Until(()=>Field<CardQuizWheelState>(wheel,"_state").Lesson.Received==2,"A 项两人");
                     var currentOption = Field<TextBlock>(wheel, "_currentOption");
-                    Check(currentOption.IsEffectivelyVisible && currentOption.Text == "收 A 项" && currentOption.FontWeight == FontWeight.Bold &&
+                    Check(currentOption.IsEffectivelyVisible && currentOption.Text == "收 A 项 · 1/4" && currentOption.FontWeight == FontWeight.Bold &&
                         Field<TextBlock>(PrimaryButton(), "_caption").Text == "下一项" && (string?)ToolTip.GetTip(PrimaryButton()) == "下一项 B",
                         "收 A 项醒目，下一项只在悬停和读屏时提示目标 B");
                     var directions = Field<StackPanel>(wheel, "_cardDirections");
@@ -1577,21 +1672,21 @@ internal static class CardQuizWheelChecks
                         "通用卡多选收答同时看清本项、已收人数、举卡方向和本节人数");
                     wheel.Update(collectingState);
                     Click(PrimaryButton()); await Primary("下一项 C"); await Task.Delay(1600);
-                    Check(currentOption.Text == "收 B 项" && !directions.IsEffectivelyVisible &&
+                    Check(currentOption.Text == "收 B 项 · 2/4" && !directions.IsEffectivelyVisible &&
                         Field<TextBlock>(wheel, "_directions").Text == "放下再举", "切到 B 项显示新项和重新举卡提示");
                     Check(await Read("document.getElementById('camera').srcObject?.active===true") && Field<CardQuizWheelState>(wheel,"_state").Lesson.Received==0,
                         "一键切到 B 项，相机已开启，持续举着的旧卡均未计入");
                     await TouchPet(PointerType.Pen, hold:true);
                     await Until(() => pet.PetMenu.IsOpen && menuCenter.IsFocused, "用笔长按收 B 项中的班班");
                     Click(menuCenter);
-                    Check(talk.IsFocused && currentOption.Text=="收 B 项" && await Read("document.getElementById('camera').srcObject?.active===true"),
+                    Check(talk.IsFocused && currentOption.Text == "收 B 项 · 2/4" && await Read("document.getElementById('camera').srcObject?.active===true"),
                         "笔长按返回保留多选 B 项、相机和人物焦点");
                     var beforeDrag = Anchor();
                     await TouchPet(PointerType.Touch, hold:true, move:true);
                     pet.UpdateLayout();
                     var afterDrag = Anchor();
                     var stillScanning = await Read("document.getElementById('camera').srcObject?.active===true");
-                    Check(!pet.PetMenu.IsOpen && pet.ClassroomExpanded && afterDrag.Y < beforeDrag.Y && currentOption.Text=="收 B 项" && stillScanning,
+                    Check(!pet.PetMenu.IsOpen && pet.ClassroomExpanded && afterDrag.Y < beforeDrag.Y && currentOption.Text == "收 B 项 · 2/4" && stillScanning,
                         $"长按后拖动只移动人物，松手仍收 B 项（{beforeDrag} → {afterDrag}，菜单 {pet.PetMenu.IsOpen}，相机 {stillScanning}）");
                     Click(ButtonFor($"待收 {cardNumbers.Length} 人，查看卡号"));
                     await Until(()=>Find("1-10 号卡")!=null && Field<TextBlock>(cardRing,"_title").Text?.Contains("B 项待收")==true,"待收入口保留当前 B 项");
@@ -1606,7 +1701,7 @@ internal static class CardQuizWheelChecks
                     Click(ButtonFor("返回")); await Until(()=>!wheel.DetailVisible,"返回当前收答项");
                     pet.SetClassroomExpanded(false); await Wait("document.getElementById('round-status').textContent.includes('已暂停')");
                     pet.SetClassroomExpanded(true); await Primary("继续收答");
-                    Check(Field<TextBlock>(wheel,"_directions").Text?.Contains("已暂停") == true && currentOption.Text == "收 B 项" &&
+                    Check(Field<TextBlock>(wheel,"_directions").Text?.Contains("已暂停") == true && currentOption.Text == "收 B 项 · 2/4" &&
                         currentOption.IsEffectivelyVisible,"暂停后仍能看到已保存状态和当前 B 项");
                     Click(PrimaryButton()); await Primary("下一项 C"); await Task.Delay(1200);
                     Check(Field<CardQuizWheelState>(wheel,"_state").Lesson is {Option:"B",Received:0},"B 项收起后恢复仍要求重新举卡");
@@ -1629,9 +1724,9 @@ internal static class CardQuizWheelChecks
                     await Until(() => !wheel.DetailVisible && Field<CardQuizWheelState>(wheel,"_state").Lesson is { Option:"C", Busy:false } &&
                         Find("下一项 D") == PrimaryButton() && PrimaryButton().IsEnabled && PrimaryButton().IsFocused,
                         "选择 C 后自动回到收答主盘，焦点落在顶弧下一项 D");
-                    Check(currentOption.IsEffectivelyVisible && currentOption.Text == "收 C 项", "第三轮显示收 C 项");
+                    Check(currentOption.IsEffectivelyVisible && currentOption.Text == "收 C 项 · 3/4", "第三轮显示收 C 项");
                     PressEnter(PrimaryButton()); await Primary("结束收答");
-                    Check(currentOption.Text == "收 D 项", "最后一轮显示收 D 项");
+                    Check(currentOption.Text == "收 D 项 · 4/4", "最后一轮显示收 D 项");
                     Click(PrimaryButton()); await Primary(sealedPrimary);
                     var resultState = Field<CardQuizWheelState>(wheel,"_state");
                     if (twoCardVideo != null)

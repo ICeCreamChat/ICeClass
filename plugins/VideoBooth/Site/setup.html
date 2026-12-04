@@ -1,1 +1,31 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>视频展台 · 首次连接</title><link rel="stylesheet" href="/assets/styles.css"><link rel="stylesheet" href="/assets/control-focus.css"><script type="module" src="/assets/setup.js"></script></head><body class="setup"><main class="setup-shell"><h1>视频展台</h1><h2 id="setupHeading">正在连接摄像头</h2><div id="certificateSetup" hidden><p class="setup-intro">首次连接需要管理员安装并信任本机展台证书。</p><div class="setup-tabs" role="group" aria-label="手机系统"><button id="androidTab" type="button">Android</button><button id="appleTab" type="button">iPhone / iPad</button></div><section id="androidSteps"><ol class="setup-steps"><li><h2>下载证书</h2><a class="button secondary" href="/certificate.crt" download>下载展台证书</a></li><li><h2>安装证书</h2><p>打开手机设置，搜索“安装证书”或“CA 证书”，选择下载的 VideoBooth.crt。部分手机需要先设置锁屏密码。</p></li></ol></section><section id="appleSteps" hidden><ol class="setup-steps"><li><h2>下载描述文件</h2><a class="button secondary" href="/certificate.mobileconfig" download>下载展台描述文件</a></li><li><h2>安装并信任证书</h2><p>在“设置 - 通用 - VPN 与设备管理”安装展台描述文件；再到“通用 - 关于本机 - 证书信任设置”启用展台证书的完全信任。</p></li></ol></section><a id="openPhone" class="button primary wide" aria-disabled="true">已完成设置，连接摄像头</a><details class="setup-help"><summary>连接帮助</summary><p>手机与电脑需要连接同一 Wi-Fi 或热点。若学校网络隔离设备，请使用允许设备互相通信的网络。</p></details></div><p id="setupStatus" class="small-note" role="status">正在读取连接信息…</p></main></body></html>
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#e7f4fc"><title>视频展台 · 首次连接</title><link rel="stylesheet" href="/assets/styles.css"><link rel="stylesheet" href="/assets/control-focus.css"><script type="module" src="/assets/setup.js"></script></head>
+<body class="setup">
+<main class="setup-shell">
+  <h1>视频展台</h1>
+  <h2 id="setupHeading">正在连接摄像头</h2>
+  <div id="certificateSetup" hidden>
+    <div class="setup-meta"><span class="setup-admin">管理员操作</span><span id="setupCertificate" class="small-note"></span></div>
+    <div class="setup-tabs" role="group" aria-label="手机系统">
+      <button id="androidTab" type="button" aria-controls="androidSteps" aria-pressed="true" translate="no"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-2-3m12 3 2-3M4 17v-2a8 8 0 0 1 16 0v2zm5-4h.01m6 0h.01"/></svg>Android</button>
+      <button id="appleTab" type="button" aria-controls="appleSteps" aria-pressed="false" translate="no"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M10 18h4"/></svg>iPhone / iPad</button>
+    </div>
+    <section id="androidSteps" aria-label="Android 证书设置">
+      <ol class="setup-steps" role="list">
+        <li><span class="step-number" aria-hidden="true">1</span><div class="step-copy"><h3>下载证书</h3><a class="button secondary" href="/certificate.crt" download title="下载展台证书" aria-label="下载展台证书"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 17v4h14v-4"/></svg>下载</a></div></li>
+        <li><span class="step-number" aria-hidden="true">2</span><div class="step-copy"><h3>安装证书</h3><p>在「设置」搜索<strong>安装证书</strong>或<strong>CA 证书</strong>，选择 <span translate="no">VideoBooth.crt</span>。</p><p>部分手机需要先设置锁屏密码。</p></div></li>
+      </ol>
+    </section>
+    <section id="appleSteps" aria-label="iPhone 与 iPad 证书设置" hidden>
+      <ol class="setup-steps" role="list">
+        <li><span class="step-number" aria-hidden="true">1</span><div class="step-copy"><h3>下载描述文件</h3><a class="button secondary" href="/certificate.mobileconfig" download title="下载展台描述文件" aria-label="下载展台描述文件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 17v4h14v-4"/></svg>下载</a></div></li>
+        <li><span class="step-number" aria-hidden="true">2</span><div class="step-copy"><h3>安装描述文件</h3><p>设置 → 通用 → <strong>VPN 与设备管理</strong></p></div></li>
+        <li><span class="step-number" aria-hidden="true">3</span><div class="step-copy"><h3>信任证书</h3><p>通用 → 关于本机 → <strong>证书信任设置</strong>，开启展台证书的完全信任。</p></div></li>
+      </ol>
+    </section>
+    <a id="openPhone" class="button primary wide" title="设置完成后连接摄像头" aria-label="连接摄像头，确认已完成证书设置" aria-disabled="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg>连接摄像头</a>
+    <details class="setup-help"><summary>连接帮助</summary><p>手机与电脑须连接可互通的 Wi-Fi 或热点。装好证书后，下次扫码可直接打开取景页。</p></details>
+  </div>
+  <p id="setupStatus" class="small-note" role="status">正在读取连接信息…</p>
+</main>
+</body></html>

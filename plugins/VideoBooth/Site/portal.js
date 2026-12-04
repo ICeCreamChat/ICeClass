@@ -12,7 +12,11 @@ const orientation = new VideoOrientation(video, (state, changed) => {
 }, true);
 function reportOrientation() { if (control?.readyState === 'open') control.send(JSON.stringify({ type: 'orientation', payload: { state: orientation.state } })); }
 function status(message, error = false) { $('phoneStatus').textContent = message; $('phoneStatus').classList.toggle('error', error); }
-function connection(message) { $('phoneConnection').textContent = message; }
+function connection(message, state = 'connecting') {
+  const badge = $('phoneConnection');
+  badge.dataset.state = state;
+  badge.textContent = message;
+}
 function render() {
   $('phoneEmpty').hidden = !!stream; video.parentElement.classList.toggle('has-video', !!stream);
   orientation.mirror = facing === 'user'; orientation.refresh();
@@ -21,7 +25,7 @@ function render() {
   $('startPhone').disabled = busy || fatal;
   $('stopPhone').disabled = !stream && !wanted;
   $('phoneEmptyTitle').textContent = fatal ? '暂时无法连接' : !allowed ? '电脑正在使用其他摄像头' : '摄像头已停止';
-  $('phoneEmptyMessage').textContent = fatal ? '请查看下方提示。' : !allowed ? '电脑切回手机后会继续展示。' : '点击“开始展示”继续。';
+  $('phoneEmptyMessage').textContent = !fatal && !allowed ? '电脑切回手机后继续展示。' : '';
   for (const name of ['backCamera', 'frontCamera']) {
     const selected = (name === 'backCamera') === (facing === 'environment');
     $(name).classList.toggle('selected', selected); $(name).setAttribute('aria-pressed', String(selected)); $(name).disabled = busy;
@@ -66,7 +70,7 @@ function terminate() {
   fatal = true; wanted = false; allowed = false; busy = false;
   // Invalidate pending capture/wake-lock work and release devices before closing transport.
   void release(); disposePair();
-  connection('连接已中断'); status('请在电脑上点“停止”，再点“连接手机”并重新扫码。', true);
+  connection('连接已中断', 'error'); status('请在电脑上点“停止”，再点“连接手机”并重新扫码。', true);
 }
 async function capture(mode) {
   requireCamera();
@@ -111,7 +115,7 @@ async function preparePair(next, current) {
     if (!ownsPeer()) { event.channel.close(); return; }
     const channel = control = event.channel;
     const ownsControl = () => ownsPeer() && control === channel;
-    channel.onopen = () => { if (!ownsControl()) return; paired = true; clearTimeout(connectTimer); $('connectComputer').hidden = true; connection('电脑已连接'); reportOrientation(); sendState(stream ? 'live' : 'stopped', stream ? '手机正在展示。' : '手机尚未开始展示。'); };
+    channel.onopen = () => { if (!ownsControl()) return; paired = true; clearTimeout(connectTimer); $('connectComputer').hidden = true; connection('电脑已连接', 'live'); reportOrientation(); sendState(stream ? 'live' : 'stopped', stream ? '手机正在展示。' : '手机尚未开始展示。'); };
     channel.onclose = channel.onerror = () => { if (ownsControl()) terminate(); };
     channel.onmessage = async event => {
       if (!ownsControl()) return;
@@ -133,7 +137,7 @@ async function preparePair(next, current) {
   };
   preparing.onconnectionstatechange = () => {
     if (!ownsPeer()) return;
-    if (preparing.connectionState === 'connected') { connection('正在展示'); status('电脑已连接。手机仍可上网，展示时请保持此页面在前台。'); }
+    if (preparing.connectionState === 'connected') { connection('正在展示', 'live'); status('展示时保持此页在前台。'); }
     else if (['failed', 'disconnected', 'closed'].includes(preparing.connectionState)) terminate();
   };
   await preparing.setRemoteDescription(config.offer);
@@ -148,7 +152,7 @@ async function preparePair(next, current) {
   const signature = encode(new Uint8Array(await crypto.subtle.sign('HMAC', key, strToU8(payload))));
   if (!currentPair()) return;
   endpoint.searchParams.set('payload', payload); endpoint.searchParams.set('signature', signature);
-  $('connectComputer').disabled = false; $('connectComputer').textContent = '连接电脑';
+  $('connectComputer').disabled = false;
 }
 function decode(value) { return Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)); }
 function encode(bytes) { return btoa(String.fromCharCode(...bytes)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_'); }
@@ -194,4 +198,4 @@ try {
   // Keep the fragment for “open in browser” in WeChat; it is never sent in HTTP requests.
   $('browserHelp').hidden = !inWeChat(); $('browserHelp').textContent = '微信没有出画面时：' + browserOpenHint();
   requireCamera(); render(); status('点击“开始展示”，并允许访问摄像头。');
-} catch (error) { fatal = true; wanted = false; await release(); connection('暂时无法连接'); status(cameraError(error), true); $('connectComputer').hidden = true; }
+} catch (error) { fatal = true; wanted = false; await release(); connection('暂时无法连接', 'error'); status(cameraError(error), true); $('connectComputer').hidden = true; }

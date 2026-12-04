@@ -3,7 +3,8 @@
   const $ = id => document.getElementById(id);
   const {escape: esc, math} = window.StudentReportText;
   const formatted = (text, subjectId) => subjectId === 'math' ? math(text) : esc(text);
-  const subjects = {chinese:'语文',math:'数学',english:'英语',physics:'物理',chemistry:'化学',biology:'生物',politics:'政治',history:'历史',geography:'地理'};
+  const {options: subjectOptions, names: subjects} = window.CardQuizSubjects;
+  $('student-subject').append(...subjectOptions.map(([id, name]) => new Option(name, id)));
   const statuses = {correct:'正确',wrong:'错误',incomplete:'未完成',unanswered:'未答',abstained:'弃权',exempt:'免答',ungraded:'未判定',practice:'练习'};
   const types = {single:'单选',boolean:'判断',multiple:'多选'};
   const pageSize = 20;
@@ -282,7 +283,20 @@
     const lessons = session ? `<section class="student-session"><h2>本节知识点</h2><p class="student-note">${esc(lessonTitle(session))} · ${esc(date(session.startedAt))}</p><div id="student-lesson-knowledge">${lessonKnowledge(session)}</div></section>` : '';
     if (student?.numberCard) return lessons || '<p class="student-empty">本卡暂无本节知识点记录。</p>';
     if (!rows.length) return lessons + '<h3>跨课知识点汇总</h3><p class="student-empty">暂无带知识点标签的有效作答。</p>';
-    return lessons + `<h3>跨课知识点汇总</h3><p class="student-note">仅依据教师已确认的标签汇总，请结合判定样本数阅读正确率。</p><div class="student-table-wrap" role="region" aria-label="本人知识点统计" tabindex="0"><table class="student-table"><thead><tr>${['学科','知识点','题数','作答数','判定样本','正确','错误','未完成','未答','免答','未判定','练习','正确率'].map(text => `<th scope="col">${text}</th>`).join('')}</tr></thead><tbody>${rows.map(k => `<tr><td>${esc(subjects[k.subjectId] || k.subjectId)}</td><td class="student-text">${esc(k.tag)}</td><td>${k.questionCount || 0}</td><td>${k.answers || 0}</td>${['samples','correct','wrong','incomplete','unanswered','exempt','ungraded','practice'].map(key => `<td>${k[key] || 0}</td>`).join('')}<td>${rate(k.samples ? k.accuracy : null)}</td></tr>`).join('')}</tbody></table></div>`;
+    const columns = [['questionCount','题数'],['answers','作答数'],['samples','判定样本'],['correct','正确'],['wrong','错误'],
+      ['incomplete','未完成'],['unanswered','未答'],['abstained','弃权'],['exempt','免答'],['ungraded','未判定'],['practice','练习']];
+    const abstentions = new Map();
+    for (const lesson of report.sessions) {
+      for (const topic of lesson.knowledge || []) {
+        if (!topic.abstained) continue;
+        const key = JSON.stringify([lesson.subjectId, topic.tag]);
+        abstentions.set(key, (abstentions.get(key) || 0) + topic.abstained);
+      }
+    }
+    return lessons + `<h3>跨课知识点汇总</h3><p class="student-note">请结合判定样本数阅读正确率。弃权按各节课的正式记录累计。</p><div class="student-table-wrap" role="region" aria-label="本人知识点统计" tabindex="0"><table class="student-table"><thead><tr>${['学科','知识点',...columns.map(([,label]) => label),'正确率'].map(text => `<th scope="col">${text}</th>`).join('')}</tr></thead><tbody>${rows.map(k => {
+      const abstained = abstentions.get(JSON.stringify([k.subjectId, k.tag])) ?? k.abstained ?? 0;
+      return `<tr><td>${esc(subjects[k.subjectId] || k.subjectId)}</td><td class="student-text">${esc(k.tag)}</td>${columns.map(([key]) => `<td>${key === 'abstained' ? abstained : k[key] || 0}</td>`).join('')}<td>${rate(k.samples ? k.accuracy : null)}</td></tr>`;
+    }).join('')}</tbody></table></div>`;
   }
   $('student-knowledge-session').onchange = event => {
     if (report && session?.id !== event.target.value) selectLesson(event.target.value);

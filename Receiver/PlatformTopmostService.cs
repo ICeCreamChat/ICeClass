@@ -15,9 +15,12 @@ internal static class PlatformTopmostService
     public static void Reassert(Window window)
     {
         window.Topmost = true;
-        if (!OperatingSystem.IsWindows()) return;
-        var handle = window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-        if (handle == IntPtr.Zero) return;
+        Reassert(window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero);
+    }
+
+    internal static void Reassert(IntPtr handle)
+    {
+        if (!OperatingSystem.IsWindows() || handle == IntPtr.Zero) return;
         _ = SetWindowPos(handle, HwndTopmost, 0, 0, 0, 0,
             SwpNoSize | SwpNoMove | SwpNoActivate | SwpNoOwnerZOrder | SwpNoSendChanging);
     }

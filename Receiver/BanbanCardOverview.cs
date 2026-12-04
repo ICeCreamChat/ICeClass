@@ -20,15 +20,11 @@ internal sealed class BanbanCardOverview : Canvas
     private readonly Button _scope = MakeButton("查看全班卡号");
     private readonly TextBlock _scopeLabel = Text("", 13, true);
     private readonly Border _scopeIcon = new();
-    private readonly Border _hubFooter = new();
-    private readonly StackPanel _backRow = new() { Orientation = Orientation.Horizontal, Spacing = 3, HorizontalAlignment = HorizontalAlignment.Center };
     private readonly BanbanToolSector _previous, _next;
-    private readonly TextBlock _title = Text("", 14, true), _count = Text("", 26, true), _total = Text("", 13);
+    private readonly TextBlock _title = Text("", 14, true), _count = Text("", 23, true), _total = Text("", 13);
     private readonly TextBlock _pageLabel = Text("", 12, muted: true);
     private readonly StackPanel _key = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Spacing = 4 };
     private readonly List<(int Number, BanbanToolSector Button)> _cards = [];
-    private readonly bool _contrast = DesktopStyle.HighContrastEnabled();
-    private readonly IBrush _accent;
     private CardQuizCardPanel? _panel;
     private CardQuizLesson? _lesson;
     private int _groupPage;
@@ -39,53 +35,58 @@ internal sealed class BanbanCardOverview : Canvas
     {
         Width = Height = BanbanClassroomWheel.Diameter;
         IsVisible = false;
-        _accent = _contrast ? Brushes.Black : DesktopStyle.Brush("#005DBF");
-        RoundButton(_back, 108);
-        _title.LineHeight = 17;
-        _count.LineHeight = 27;
+        const double buttonSize = 46;
+        RoundButton(_back, buttonSize);
+        _title.LineHeight = 16;
+        _title.MaxWidth = 84;
+        _title.TextWrapping = TextWrapping.NoWrap;
+        _title.TextTrimming = TextTrimming.CharacterEllipsis;
+        _count.LineHeight = 23;
         _total.FontSize = 13;
         _total.LineHeight = 16;
-        _count.Foreground = _accent;
-        _total.VerticalAlignment = VerticalAlignment.Bottom; _total.Margin = new Thickness(0, 0, 0, 4);
+        _count.Foreground = ActionBlue;
+        _total.VerticalAlignment = VerticalAlignment.Bottom; _total.Margin = new Thickness(0, 0, 0, 2);
         var tally = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, HorizontalAlignment = HorizontalAlignment.Center,
-            Children = { _count, _total } };
+            Children = { _count, _total, _pageLabel } };
         _pageLabel.FontSize = 12;
         _pageLabel.LineHeight = 16;
-        _pageLabel.HorizontalAlignment = HorizontalAlignment.Center;
-        _pageLabel.VerticalAlignment = VerticalAlignment.Center;
+        _pageLabel.VerticalAlignment = VerticalAlignment.Bottom;
+        _pageLabel.Margin = new Thickness(3, 0, 0, 2);
         var backLabel = Text("返回", 13, true);
         backLabel.FontSize = 13;
         backLabel.LineHeight = 16;
-        var back = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, HorizontalAlignment = HorizontalAlignment.Center,
-            Children = { Glyph("arrow-right", 13, _accent, 180), backLabel } };
-        _backRow.Children.Add(back);
-        _backRow.Children.Add(_pageLabel);
-        _hubFooter.Child = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Children = { _key, _backRow } };
+        backLabel.FontWeight = FontWeight.SemiBold;
+        _back.Content = new StackPanel { Spacing = 1, Children = { Glyph("arrow-left", 15, ActionBlue), backLabel } };
         _title.TextAlignment = TextAlignment.Center;
-        _back.Content = new StackPanel { Width = _back.Width, Children = { _title, tally, _hubFooter } };
-        SetLeft(_back, (Width - _back.Width) / 2); SetTop(_back, (Height - _back.Height) / 2);
+        var summary = new StackPanel { Width = 96, IsHitTestVisible = false, Children = { _title, tally } };
+        SetLeft(summary, 72); SetTop(summary, 73);
+        var legend = new Grid { Width = 80, IsHitTestVisible = false, Children = { _key } };
+        SetLeft(legend, 80); SetTop(legend, 155);
+        SetLeft(_back, (Width - buttonSize) / 2); SetTop(_back, 111);
         _back.Click += (_, _) => ActionRequested?.Invoke("back", null);
-        // Both hit targets stay inside the empty hub (ring sectors start at radius 56).
-        RoundButton(_scope, 44);
+        // Both buttons stay inside the hub and have a gap between their hit targets.
+        RoundButton(_scope, buttonSize);
         _scope.IsVisible = false;
         _scopeLabel.FontSize = 13;
         _scopeLabel.LineHeight = 16;
-        _scopeLabel.Foreground = _accent;
+        _scopeLabel.FontWeight = FontWeight.SemiBold;
+        _scopeLabel.Foreground = ActionBlue;
         _scopeLabel.TextAlignment = TextAlignment.Center;
         _scope.Content = new StackPanel { Spacing = 1, Children = { _scopeIcon, _scopeLabel } };
-        SetLeft(_scope, Width / 2 + 1); SetTop(_scope, Height / 2 - 1);
+        SetLeft(_scope, 124); SetTop(_scope, 111);
         _scope.Click += (_, _) => {
             if (_scope.IsEffectivelyVisible && _scope.IsEnabled) ActionRequested?.Invoke("card-scope", null);
         };
         BanbanToolSector Page(string action, string label, string icon) {
-            var button = new BanbanToolSector(action, _contrast, _accent, BanbanToolSector.Band.Setup);
+            var button = new BanbanToolSector(action, BanbanToolSector.Band.Setup);
             button.SetFace(label + "卡号", action == "card-prev" ? "上页" : "下页", icon);
             button.Click += (_, _) => TurnPage(action == "card-prev" ? -1 : 1);
             return button;
         }
         _previous = Page("card-prev", "上一页", "arrow-left");
         _next = Page("card-next", "下一页", "arrow-right");
-        Children.Add(_ring); Children.Add(_previous); Children.Add(_next); Children.Add(_back); Children.Add(_scope);
+        Children.Add(_ring); Children.Add(_previous); Children.Add(_next);
+        Children.Add(summary); Children.Add(legend); Children.Add(_back); Children.Add(_scope);
         AutomationProperties.SetLiveSetting(tally, AutomationLiveSetting.Polite);
         KeyDown += (_, e) => {
             if (e.Handled) return;
@@ -164,7 +165,7 @@ internal sealed class BanbanCardOverview : Canvas
             var numbers = panel.Grouped ? groups.Select(g => Start(g[0].Number)).ToArray() : visibleNumbers;
             for (var i = 0; i < numbers.Length; i++)
             {
-                var sector = new BanbanToolSector("card", _contrast, _accent, BanbanToolSector.Band.Setup) { IsVisible = true };
+                var sector = new BanbanToolSector("card", BanbanToolSector.Band.Setup) { IsVisible = true };
                 var firstCard = panel.Grouped ? groups[i][0].Number : numbers[i];
                 sector.Click += (_, _) => {
                     var number = sector.ClickedCard ?? firstCard;
@@ -211,10 +212,7 @@ internal sealed class BanbanCardOverview : Canvas
         if (_scope.IsVisible != showScope)
         {
             _scope.IsVisible = showScope;
-            _hubFooter.MinHeight = showScope ? 44 : 0;
-            _hubFooter.Margin = showScope ? new Thickness(0, 0, 46, 0) : default;
-            _backRow.Orientation = showScope ? Orientation.Vertical : Orientation.Horizontal;
-            _backRow.Spacing = showScope ? 0 : 3;
+            SetLeft(_back, showScope ? 70 : (Width - _back.Width) / 2);
         }
         _scope.IsEnabled = showScope && !lesson.Busy;
         if (showScope)
@@ -223,7 +221,7 @@ internal sealed class BanbanCardOverview : Canvas
             if (_scopeLabel.Text != label)
             {
                 _scopeLabel.Text = label;
-                _scopeIcon.Child = Glyph(panel.PendingOnly ? "layout-grid" : "list-checks", 15, _accent);
+                _scopeIcon.Child = Glyph(panel.PendingOnly ? "layout-grid" : "list-checks", 15, ActionBlue);
                 var name = panel.PendingOnly ? "查看全班卡号" : "只看待收卡号";
                 AutomationProperties.SetName(_scope, name);
                 ToolTip.SetTip(_scope, name);
@@ -250,10 +248,10 @@ internal sealed class BanbanCardOverview : Canvas
             _key.Tag = (partial,abstained,exempt); _key.Children.Clear();
             void Legend(string state, string label)
             {
-                var text = Text(label, 12);
-                text.FontSize = 12;
-                text.LineHeight = 15;
-                _key.Children.Add(BanbanToolSector.CardMark(state, 7, _accent));
+                var text = Text(label, 11);
+                text.FontSize = 11;
+                text.LineHeight = 14;
+                _key.Children.Add(BanbanToolSector.CardMark(state, 7, ActionBlue));
                 _key.Children.Add(text);
             }
             if (partial) Legend("partial","未完");

@@ -42,11 +42,9 @@ internal sealed class BanbanTextReader : Canvas
         var bodyArea = new Grid { Height = LinesPerPage * LineHeight, Children = { _body } };
         AddBlock(bodyArea, BodyWidth, 38);
         AddBlock(_counter, 76, 153);
-        var contrast = DesktopStyle.HighContrastEnabled();
-        var accent = contrast ? Brushes.Black : DesktopStyle.Brush("#005DBF");
         BanbanToolSector Footer(string name, string caption, string icon, Action click)
         {
-            var button = new BanbanToolSector(name, contrast, accent, BanbanToolSector.Band.Footer);
+            var button = new BanbanToolSector(name, BanbanToolSector.Band.Footer);
             button.SetFace(name, caption, icon);
             button.Click += (_, _) => click();
             Children.Add(button);

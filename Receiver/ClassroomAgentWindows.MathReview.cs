@@ -15,16 +15,20 @@ internal sealed partial class ClassroomAgentWindows
     private ReceiverConfig? _mathBinding;
     private Guid _mathConsentRevision;
 
+    internal static bool IsMathPresentationApplication(AgentApplication app) =>
+        app.Kind == "powerpoint" || app.Kind.StartsWith("wps-", StringComparison.Ordinal);
+
     internal Task<JsonObject> MathWindowsAsync(IReadOnlyList<AgentApplication> apps, CancellationToken token) => Apartment(() =>
     {
         var (binding, policy) = ReadMathAuthorization();
-        var approved = policy.AuthorizedApplications().Where(app => app.Kind.StartsWith("wps-", StringComparison.Ordinal) && apps.Contains(app)).ToArray();
+        var approved = policy.AuthorizedApplications().Where(app => IsMathPresentationApplication(app) && apps.Contains(app)).ToArray();
         var observation = Inspect(approved, token);
         var candidates = new JsonArray();
         foreach (var window in observation["windows"]!.AsArray())
         {
             token.ThrowIfCancellationRequested();
-            if (window?["kind"]?.GetValue<string>() != "wps-presentation" || window["presentationMode"]?.GetValue<string>() != "slideshow") continue;
+            if (window?["kind"]?.GetValue<string>() is not ("wps-presentation" or "powerpoint") ||
+                window["presentationMode"]?.GetValue<string>() != "slideshow") continue;
             try
             {
                 var target = ValidateTarget(window["id"]!.GetValue<string>(), approved);
@@ -49,19 +53,16 @@ internal sealed partial class ClassroomAgentWindows
             var latest = ValidateMathTarget(id, apps);
             var latestBounds = WindowBounds(latest);
             if (latestBounds.right - latestBounds.left != width || latestBounds.bottom - latestBounds.top != height)
-                throw new InvalidOperationException("取图时 WPS 窗口发生变化，请继续展示后重新点评。");
+                throw new InvalidOperationException("取图时放映窗口发生变化，请继续展示后重新点评。");
         }
-        long capturedAt = 0;
-        var pixels = ReadWindowPixels(target, width, height, token, () =>
-        {
-            RecheckWindow();
-            capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        });
+        var pixels = ReadWindowPixels(target, width, height, token, RecheckWindow);
+        // Record when the window pixels were read, before PNG encoding.
+        var capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         RecheckWindow();
         var changed = false;
         for (var offset = 0; offset + 2 < pixels.Length; offset += 64)
             if (pixels[offset] != pixels[0] || pixels[offset + 1] != pixels[1] || pixels[offset + 2] != pixels[2]) { changed = true; break; }
-        if (!changed) throw new InvalidOperationException("WPS 未返回可读的题目画面，请检查放映窗口后重试。");
+        if (!changed) throw new InvalidOperationException("放映窗口未返回可读的题目画面，请检查放映后重试。");
         var source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr32, null, pixels, width * 4); source.Freeze();
         var scale = Math.Min(1d, 1920d / Math.Max(width, height));
         BitmapSource image = scale == 1 ? source : new TransformedBitmap(source, new ScaleTransform(scale, scale));
@@ -89,9 +90,9 @@ internal sealed partial class ClassroomAgentWindows
         if (_mathBinding is null || !ClassroomMathReview.SameBinding(_mathBinding, binding) || _mathConsentRevision != policy.ConsentRevision)
             throw new InvalidOperationException("教室绑定或本机授权已变化，请重新开始点评。");
         var target = ValidateTarget(id, apps);
-        if (!policy.AuthorizedApplications().Any(app => app.Kind.StartsWith("wps-", StringComparison.Ordinal) && app.MatchesPath(target.Path)) ||
+        if (!policy.AuthorizedApplications().Any(app => IsMathPresentationApplication(app) && app.MatchesPath(target.Path)) ||
             MathWindowIdentity(target).Id != id)
-            throw new InvalidOperationException("所选的 WPS 窗口或应用许可已变化，请重新选择放映窗口。");
+            throw new InvalidOperationException("所选窗口或应用许可已变化，请重新选择放映窗口。");
         return target;
     }
 
@@ -104,13 +105,13 @@ internal sealed partial class ClassroomAgentWindows
         if (thread == 0 || pid != target.Pid || GetClassName(target.Handle, windowClass, windowClass.Capacity) == 0 ||
             GetWindowText(target.Handle, caption, caption.Capacity) == caption.Capacity - 1 ||
             GetWindowThreadProcessId(target.Handle, out pid) != thread || pid != target.Pid)
-            throw new InvalidOperationException("无法核对所选 WPS 窗口，请重新选择放映窗口。");
+            throw new InvalidOperationException("无法核对所选窗口，请重新选择放映窗口。");
         var name = windowClass.ToString();
         var title = caption.ToString();
-        if (WindowKind(ClassroomAgentPolicy.Kind(target.Path), title) is "wps-writer" or "wps-sheet" || !IsMathSlideShow(name, title))
-            throw new InvalidOperationException("请先在 WPS 中开始放映，再点评当前题目。");
+        if (!IsMathSlideShow(ClassroomAgentPolicy.Kind(target.Path), name, title))
+            throw new InvalidOperationException("请先开始放映，再点评当前题目。");
         if (!GetWindowDisplayAffinity(target.Handle, out var affinity) || affinity != 0)
-            throw new InvalidOperationException("所选窗口的画面无法共享，请选择可共享的 WPS 放映窗口。");
+            throw new InvalidOperationException("所选窗口的画面无法共享，请选择可共享的放映窗口。");
         // Hash the full caption and exact path so a replacement cannot inherit the selection.
         var id = MathTargetPrefix + Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -120,9 +121,13 @@ internal sealed partial class ClassroomAgentWindows
         return (id, title);
     }
 
-    private static bool IsMathSlideShow(string windowClass, string title)
+    private static bool IsMathSlideShow(string kind, string windowClass, string title)
     {
-        if (windowClass.Equals("screenClass", StringComparison.OrdinalIgnoreCase)) return true;
+        var showWindowClass = windowClass.Equals("screenClass", StringComparison.OrdinalIgnoreCase);
+        // PowerPoint editors may contain slideshow words in the file name.
+        if (kind == "powerpoint") return showWindowClass;
+        if (WindowKind(kind, title) is "wps-writer" or "wps-sheet") return false;
+        if (showWindowClass) return true;
         if (title.EndsWith("WPS 演示", StringComparison.OrdinalIgnoreCase) || title.EndsWith("WPS Presentation", StringComparison.OrdinalIgnoreCase) ||
             title.EndsWith("WPS Office", StringComparison.OrdinalIgnoreCase)) return false;
         return title.StartsWith("WPS Presentation Slide Show", StringComparison.OrdinalIgnoreCase) ||

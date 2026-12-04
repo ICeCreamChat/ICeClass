@@ -1,27 +1,32 @@
 using System.Diagnostics;
 using System.IO.Compression;
-using System.IO.Pipes;
-using System.Net;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Security.Principal;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Windows.Automation;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Input;
+using Avalonia.Input.Raw;
+using Avalonia.Interactivity;
+using Avalonia.VisualTree;
 using Avalonia.Threading;
 using ICeClass.Receiver;
-using Microsoft.Win32.SafeHandles;
 
 // Real Windows processes, AppContainer, named pipe and loopback sockets over isolated fixture data.
-internal static class WorkshopLifecycleChecks
+internal static partial class WorkshopLifecycleChecks
 {
-    private const string Png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQ0AAAAASUVORK5CYII=";
-    private const string IdleChild = "ICeClass.WorkshopCheck.IdleChild";
-    internal static void Run(string? package = null) => AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect()
-        .AfterSetup(builder => Dispatcher.UIThread.Post(() => _ = package is null ? CheckAsync() : CheckPackageAsync(package)))
-        .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);
+    internal static void Run(string? package = null)
+    {
+        var ui = new Thread(() => AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect()
+            .AfterSetup(builder => Dispatcher.UIThread.Post(() => _ = package is null ? CheckAsync() : CheckPackageAsync(package)))
+            .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown));
+        ui.SetApartmentState(ApartmentState.STA);
+        ui.Start();
+        ui.Join();
+    }
 
     private static async Task CheckAsync()
     {
@@ -54,13 +59,12 @@ internal static class WorkshopLifecycleChecks
             {
                 using (var writer = new StreamWriter(zip.CreateEntry("plugin.json").Open()))
                     writer.Write(JsonSerializer.Serialize(new { schemaVersion = 1, id = ClassroomPluginPackage.PluginId, name = "视频展台", version = "1.0.0", hostApiVersion = 1, runtime = "win-x64", entryPoint = "ICeClass.VideoBooth.exe" }));
-                foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory, "*", SearchOption.AllDirectories))
+                var fixture = Path.Combine(AppContext.BaseDirectory, "WorkshopFixture");
+                foreach (var file in Directory.EnumerateFiles(fixture, "*", SearchOption.AllDirectories))
                 {
-                    var relative = Path.GetRelativePath(AppContext.BaseDirectory, file);
-                    if (relative.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || relative.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase) || relative.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase))
-                        zip.CreateEntryFromFile(file, relative.Replace('\\', '/'), CompressionLevel.Fastest);
+                    var relative = Path.GetRelativePath(fixture, file);
+                    zip.CreateEntryFromFile(file, relative.Replace('\\', '/'), CompressionLevel.Fastest);
                 }
-                zip.CreateEntryFromFile(Path.Combine(AppContext.BaseDirectory, "ICeClass.ReceiverOfflineChecks.exe"), "ICeClass.VideoBooth.exe", CompressionLevel.Fastest);
             }
             ClassroomPluginTrust trust;
             using (var file = File.OpenRead(archivePath)) trust = new("1.0.0", file.Length, Convert.ToHexString(SHA256.HashData(file)));
@@ -78,8 +82,49 @@ internal static class WorkshopLifecycleChecks
             }
             service = new ClassroomWorkshopService(package, data);
             service.SetBinding(binding);
-            bool Ready() => JsonSerializer.SerializeToElement(service.Snapshot()).GetProperty("ready").GetBoolean();
+            JsonElement Status() => JsonSerializer.SerializeToElement(service.Snapshot());
+            bool Ready() => Status().GetProperty("ready").GetBoolean();
             Task<object> Operation(string operation) => service.HandleAsync(operation, owner, binding, CancellationToken.None);
+
+            const string localOffer = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=recvonly\r\n" +
+                "a=candidate:1 1 udp 1 127.0.0.1 9000 typ host\r\n";
+            Assert(VideoBoothCamera.LocalOffer(localOffer) == localOffer, "host camera accepts a receive-only local video offer");
+            foreach (var invalidOffer in new[] {
+                localOffer.Replace("127.0.0.1", "192.0.2.1"),
+                localOffer.Replace("c=IN IP4 0.0.0.0", "c=IN IP4 192.0.2.1"),
+                localOffer.Replace("a=recvonly", "a=sendrecv"),
+                localOffer + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            })
+            {
+                try { VideoBoothCamera.LocalOffer(invalidOffer); throw new Exception("Accepted an unsupported camera offer."); }
+                catch (InvalidDataException) { }
+            }
+            Assert(true, "host camera rejects remote, two-way and audio offers");
+
+            var board = new object();
+            var booth = new object();
+            var boardGranted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var boothGranted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cameraDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var openingBoard = service.AuthorizeCameraOpenAsync(board, "board", () => Task.FromResult(false),
+                _ => { boardGranted.SetResult(); return Task.CompletedTask; }, cameraDeadline.Token);
+            await boardGranted.Task.WaitAsync(cameraDeadline.Token);
+            var cancelledStarted = false;
+            var cancelledBooth = service.AuthorizeCameraOpenAsync(booth, "cancelled",
+                () => { cancelledStarted = true; return Task.FromResult(false); },
+                _ => throw new InvalidOperationException("A cancelled camera open was granted."), cameraDeadline.Token);
+            service.FinishCameraOpen(booth, "cancelled");
+            await cancelledBooth;
+            Assert(!cancelledStarted, "cancelling a queued camera start does not interrupt paper capture");
+            var openingBooth = service.AuthorizeCameraOpenAsync(booth, "booth", () => Task.FromResult(true),
+                released => { if (released) boothGranted.SetResult(); return Task.CompletedTask; }, cameraDeadline.Token);
+            service.FinishCameraOpen(board, "old");
+            Assert(!boothGranted.Task.IsCompleted, "a stale completion cannot release another camera start");
+            service.FinishCameraOpen(board, "board");
+            await boothGranted.Task.WaitAsync(cameraDeadline.Token);
+            service.FinishCameraOpen(booth, "booth");
+            await Task.WhenAll(openingBoard, openingBooth);
+            Assert(boothGranted.Task.IsCompletedSuccessfully, "the next camera waits for the exact open to settle and receives the release result");
 
             var extra = Path.Combine(installed, "unapproved-fixture.txt");
             File.WriteAllText(extra, "synthetic data");
@@ -97,6 +142,31 @@ internal static class WorkshopLifecycleChecks
                 { Assert(!service.IsRunning, "host refuses first-time ACL propagation through a hard-linked fixture file"); }
             }
             finally { File.Delete(alias); }
+
+            File.WriteAllText(scenarioPath, "exit-before-connect");
+            try { await Operation("open"); throw new Exception("opened a fixture that exited before connecting"); }
+            catch (InvalidOperationException error) when (error.Message.Contains($"0x{EarlyExitCode:X8}", StringComparison.Ordinal))
+            { Assert(!service.IsRunning && !Ready(), "a child exit before connection reports its exit code and clears the run"); }
+
+            File.WriteAllText(scenarioPath, "cancel-float");
+            using (var cancelFloat = new CancellationTokenSource())
+            {
+                var openingFloat = service.HandleAsync("open", owner, binding, cancelFloat.Token,
+                    Task.FromResult<PixelRect?>(new PixelRect(20, 20, 480, 360)));
+                string Message() => Status().GetProperty("message").GetString()!;
+                await Wait(() => openingFloat.IsCompleted || Message().StartsWith(FloatHelloState, StringComparison.Ordinal), 15);
+                if (openingFloat.IsCompleted) await openingFloat;
+                Assert(!openingFloat.IsCompleted && service.IsRunning && !Ready(), "a floating open waits for ready after accepting hello");
+                using var floatingChild = Process.GetProcessById(int.Parse(Message()[FloatHelloState.Length..]));
+                cancelFloat.Cancel();
+                try { await openingFloat.WaitAsync(TimeSpan.FromSeconds(8)); throw new Exception("a cancelled floating open returned successfully"); }
+                catch (OperationCanceledException)
+                {
+                    using var entry = File.Open(Path.Combine(installed, "ICeClass.VideoBooth.exe"), FileMode.Open, FileAccess.Read, FileShare.None);
+                    Assert(floatingChild.HasExited && !service.IsRunning && !Ready() && !Status().GetProperty("busy").GetBoolean(),
+                        "cancelling a floating open stops its child and releases the operation and launch files");
+                }
+            }
 
             Directory.CreateDirectory(Path.Combine(data, "existing-profile"));
             File.WriteAllText(Path.Combine(data, "existing-profile", "settings.txt"), "old fixture settings");
@@ -179,29 +249,191 @@ internal static class WorkshopLifecycleChecks
     {
         var root = Path.Combine(Path.GetTempPath(), "ICeClass-workshop-package-" + Guid.NewGuid().ToString("N"));
         ClassroomWorkshopService? service = null;
+        BanbanPetWindow? pet = null;
+        CardQuizHost? quiz = null;
+        Window? quizWindow = null;
+        const string webViewArguments = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+        var previousArguments = Environment.GetEnvironmentVariable(webViewArguments);
         try
         {
-            var package = new ClassroomPluginPackage(Path.Combine(root, "Plugins"), "win-x64", ClassroomPluginTrust.ReadEmbedded());
+            Environment.SetEnvironmentVariable(webViewArguments,
+                "--disable-features=WebRtcHideLocalIpsWithMdns --use-fake-device-for-media-stream --use-fake-ui-for-media-stream");
+            var trust = ClassroomPluginTrust.ReadEmbedded() ?? throw new InvalidOperationException("A signed VideoBooth receipt must be embedded.");
+            var package = new ClassroomPluginPackage(Path.Combine(root, "Plugins"), trust.Runtime ?? "win-x64", trust);
             using (var candidate = ClassroomPluginPackage.Open(archivePath)) await package.InstallAsync(candidate, CancellationToken.None);
             if (package.Read() is not { Enabled: false }) throw new Exception("fresh package was enabled");
             Console.WriteLine("PASS real package validates and starts disabled");
             package.SetEnabled(true);
             var data = Path.Combine(root, "BoothData");
             service = new ClassroomWorkshopService(package, data);
-            var binding = new ReceiverConfig { Endpoint = "http://127.0.0.1:1", DeviceId = "synthetic-device", ClassId = "synthetic-class", DeviceToken = "synthetic-token" };
+            var binding = new ReceiverConfig { Endpoint = "http://127.0.0.1:1", DeviceId = Guid.NewGuid().ToString(),
+                ClassId = Guid.NewGuid().ToString(), ClassName = "展台交接测试", DeviceToken = "synthetic-token" };
             service.SetBinding(binding);
-            async Task OpenAndWait()
+            CardQuizService.For(binding).Store.SaveCache("context", new JsonObject { ["classId"] = binding.ClassId,
+                ["deviceId"] = binding.DeviceId, ["className"] = binding.ClassName, ["students"] = new JsonArray(), ["publications"] = new JsonArray() });
+            CardQuizWheelState? paper = null;
+            quiz = new CardQuizHost(binding, service);
+            quiz.CompanionStateChanged += update => paper = update;
+            quizWindow = new Window { Content = quiz.Browser, Opacity = 0, ShowActivated = false, ShowInTaskbar = false };
+            quizWindow.Show();
+            quiz.SetVisible(true);
+            await quiz.InitializeAsync();
+            async Task WaitForPaper(Func<CardQuizWheelState, bool> check, string message)
             {
-                await service.HandleAsync("open", new Window(), binding, CancellationToken.None);
-                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                while (!JsonSerializer.SerializeToElement(service.Snapshot()).GetProperty("ready").GetBoolean())
+                var waiting = Stopwatch.StartNew();
+                while (paper is null || !check(paper))
                 {
-                    if (!service.IsRunning) throw new Exception("real plugin exited before ready");
-                    await Task.Delay(50, deadline.Token);
+                    if (waiting.Elapsed > TimeSpan.FromSeconds(20)) throw new InvalidOperationException(message + " " + paper?.Feedback);
+                    await Task.Delay(50);
                 }
             }
-            await OpenAndWait();
-            Console.WriteLine("PASS real plugin hello and WebView2 ready authenticate over the host pipe");
+            await WaitForPaper(state => state.Lesson is { Phase: "home", Enabled: true }, "Paper card classroom did not open.");
+            quiz.ActivateCompanionAction(new("setup-start", paper!.Setup!.Selection, Key: paper.Lesson.Key));
+            await WaitForPaper(state => state.Lesson is { Phase: "ready", Enabled: true }, "Paper card lesson did not start.");
+            quiz.ActivateCompanionAction(new("collect", Key: paper.Lesson.Key));
+            await WaitForPaper(state => state is { CameraRunning: true, Lesson.Phase: "collect" }, "Paper card camera did not start.");
+            var question = paper.Lesson.Number;
+
+            var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelledOpening = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            PixelRect? selected = null;
+            JsonElement Status() => JsonSerializer.SerializeToElement(service.Snapshot());
+            pet = new BanbanPetWindow(() => { }, () => { }, () => { }, _ => { }, Path.Combine(root, "pet.json"), binding,
+                async (owner, placement, token) =>
+                {
+                    try
+                    {
+                        await service.HandleAsync("open", owner, binding, token, placement);
+                        selected = await placement;
+                        opened.TrySetResult();
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { cancelledOpening.TrySetResult(); throw; }
+                    catch (Exception error) { opened.TrySetException(error); throw; }
+                }, service);
+            pet.ShowPet(false);
+            var desktop = (IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!;
+            VideoBoothPlacementWindow OpenPlacement()
+            {
+                pet.PetMenu.ShowPage(pet, size: false, classroom: false, opener: null);
+                pet.PetMenu.Actions.Single(action => action.ActionId == "打开视频展台").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                return desktop.Windows.OfType<VideoBoothPlacementWindow>().Single();
+            }
+            var cancelled = OpenPlacement();
+            cancelled.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
+            await cancelledOpening.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            if (await cancelled.Result is not null || service.IsRunning)
+                throw new InvalidOperationException("Canceling placement opened the booth.");
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+
+            var overlay = OpenPlacement();
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            var surface = overlay.GetVisualDescendants().OfType<Control>().Single(control => control.Name == "VideoBoothPlacementSurface");
+            var screen = overlay.Screens.ScreenFromWindow(overlay)!;
+            if (overlay.Position != screen.Bounds.Position ||
+                Math.Abs(surface.Bounds.Height * screen.Scaling - screen.Bounds.Height) > 1)
+                throw new InvalidOperationException("The placement mask does not cover the entire selected display.");
+            if (Status().GetProperty("ready").GetBoolean() || pet.PetMenu.IsOpen)
+                throw new InvalidOperationException("The ring should open only the selection mask before the user drags.");
+            var press = new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed);
+            var release = new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased);
+            var finger = new Pointer(90, PointerType.Touch, true);
+            void Press(Point where) => surface.RaiseEvent(new PointerPressedEventArgs(surface, finger, overlay, where, 1, press, KeyModifiers.None));
+            void Move(Point where) => surface.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, surface, finger,
+                overlay, where, 2, press, KeyModifiers.None));
+            void Release(Point where) => surface.RaiseEvent(new PointerReleasedEventArgs(surface, finger, overlay, where, 3, release, KeyModifiers.None, MouseButton.Left));
+            var first = new Point(surface.Bounds.Width * .75, surface.Bounds.Height * .8);
+            Press(first);
+            Release(first + new Vector(24, 30));
+            if (overlay.Result.IsCompleted || Status().GetProperty("ready").GetBoolean())
+                throw new InvalidOperationException("A small drag left the selection mask.");
+            var last = new Point(surface.Bounds.Width * .12, surface.Bounds.Height * .15);
+            var expected = new PixelRect(surface.PointToScreen(last), surface.PointToScreen(first));
+            Press(first);
+            Move(last);
+            await Task.Delay(750); // Model the duration of the touch gesture for the startup measurement.
+            if (overlay.Result.IsCompleted || Status().GetProperty("ready").GetBoolean() || finger.Captured != surface || !paper.CameraRunning)
+                throw new InvalidOperationException("The selection committed or paper capture paused before touch release.");
+            var placeholderClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            overlay.Closed += (_, _) => placeholderClosed.TrySetResult();
+            var placementTime = Stopwatch.StartNew();
+            Release(last);
+            if (!overlay.IsVisible || overlay.GetVisualDescendants().OfType<Control>().Any(control => control.Name == surface.Name))
+                throw new InvalidOperationException("The selection did not become a loading surface while the booth started.");
+            await opened.Task.WaitAsync(TimeSpan.FromSeconds(80));
+            await placeholderClosed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (selected != expected || await overlay.Result != expected || overlay.IsVisible)
+                throw new InvalidOperationException("A reverse touch drag did not place the booth at the selected physical bounds.");
+            if (!Status().GetProperty("ready").GetBoolean())
+                throw new InvalidOperationException("The touch placement did not open a ready booth window.");
+            var readyMilliseconds = placementTime.ElapsedMilliseconds;
+            var expectedExe = Path.Combine(root, "Plugins", ClassroomPluginPackage.PluginId, "ICeClass.VideoBooth.exe");
+            var boothHandle = await Task.Run(async () =>
+            {
+                var deadline = placementTime.Elapsed + TimeSpan.FromSeconds(12);
+                while (placementTime.Elapsed < deadline)
+                {
+                    foreach (var process in Process.GetProcessesByName("ICeClass.VideoBooth"))
+                    {
+                        using (process)
+                        {
+                            if (!string.Equals(process.MainModule?.FileName, expectedExe, StringComparison.OrdinalIgnoreCase)) continue;
+                            var handle = process.MainWindowHandle;
+                            if (handle == IntPtr.Zero) continue;
+                            var window = AutomationElement.FromHandle(handle);
+                            if (FindButton(window, "打开摄像头")?.Current.IsEnabled != true) continue;
+                            const int frameStyles = 0x00C40000, topmostStyle = 0x8;
+                            if (!GetWindowRect(handle, out var bounds)) throw new InvalidOperationException("Cannot read the placed booth window.");
+                            var actual = (bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+                            var wanted = (expected.X, expected.Y, expected.Right, expected.Bottom);
+                            var style = GetWindowLong(handle, -16);
+                            var extendedStyle = GetWindowLong(handle, -20);
+                            var borderless = (style & frameStyles) == 0;
+                            var topmost = (extendedStyle & topmostStyle) != 0;
+                            if (actual != wanted || !borderless || !topmost)
+                                throw new InvalidOperationException($"Booth window expected {wanted}, got {actual}, styles=0x{style:X}/0x{extendedStyle:X}, borderless={borderless}, topmost={topmost}.");
+                            return handle;
+                        }
+                    }
+                    await Task.Delay(50);
+                }
+                throw new InvalidOperationException("The placed booth did not show the camera start button.");
+            });
+            static AutomationElement? FindButton(AutomationElement? window, string name) => window?.FindFirst(TreeScope.Descendants,
+                new AndCondition(new PropertyCondition(AutomationElement.NameProperty, name),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)));
+            Task WaitForButton(string name, bool invoke = false) => Task.Run(async () =>
+            {
+                var waiting = Stopwatch.StartNew();
+                while (waiting.Elapsed < TimeSpan.FromSeconds(15))
+                {
+                    var button = FindButton(AutomationElement.FromHandle(boothHandle), name);
+                    if (button?.Current.IsEnabled == true)
+                    {
+                        if (!invoke) return;
+                        if (button.TryGetCurrentPattern(InvokePattern.Pattern, out var action)) ((InvokePattern)action).Invoke();
+                        else if (button.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var popup)) ((ExpandCollapsePattern)popup).Expand();
+                        else throw new InvalidOperationException("The booth button has no supported action: " + name);
+                        return;
+                    }
+                    await Task.Delay(50);
+                }
+                throw new InvalidOperationException("Unavailable booth button: " + name);
+            });
+            await WaitForButton("选择摄像头", invoke: true);
+            await WaitForButton("刷新摄像头列表", invoke: true);
+            // The old automatic request could arrive late while gathering ICE.
+            await Task.Delay(2200);
+            if (paper is not { CameraRunning: true, Lesson.Phase: "collect" } || paper.Lesson.Number != question ||
+                await Task.Run(() => FindButton(AutomationElement.FromHandle(boothHandle), "定格画面")?.Current.IsEnabled == true))
+                throw new InvalidOperationException("Placement or device refresh opened the camera and interrupted the paper round.");
+            Console.WriteLine($"PASS the signed float opened at the selected bounds in {readyMilliseconds} ms; placement and refresh kept paper capture running");
+            var manualStart = Stopwatch.StartNew();
+            await WaitForButton("开始展示", invoke: true);
+            await WaitForPaper(state => state is { CameraRunning: false, Lesson.Phase: "paused" } && state.Lesson.Number == question,
+                "Manual booth start did not hand off the paper camera in the same round.");
+            await WaitForButton("显示展台工具栏", invoke: true);
+            await WaitForButton("定格画面");
+            Console.WriteLine($"PASS only manual start paused the paper camera and displayed synthetic frames in {manualStart.ElapsedMilliseconds} ms");
             var leasePath = Path.Combine(data, ".booth.lock");
             try
             {
@@ -223,155 +455,44 @@ internal static class WorkshopLifecycleChecks
             using (File.Open(leasePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
             var portsPath = Path.Combine(data, "ports.json");
             var ports = File.ReadAllText(portsPath);
-            await OpenAndWait();
+            var nextBounds = new TaskCompletionSource<PixelRect?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var nextOpen = service.HandleAsync("open", pet, binding, CancellationToken.None, nextBounds.Task);
+            await Task.Delay(750);
+            if (Status().GetProperty("ready").GetBoolean()) throw new Exception("the booth accepted input before the new selection");
+            var reopening = Stopwatch.StartNew();
+            nextBounds.SetResult(expected);
+            var reopened = JsonSerializer.SerializeToElement(await nextOpen);
+            if (!reopened.GetProperty("ready").GetBoolean()) throw new Exception("the reopened float did not report ready");
+            reopening.Stop();
             if (File.ReadAllText(portsPath) != ports) throw new Exception("the isolated plugin did not reuse existing offline ports");
             await service.StopAsync();
-            Console.WriteLine("PASS previous booth data and browser profile allow a clean reopen");
+            Console.WriteLine($"PASS previous booth data and browser profile allow a clean float reopen in {reopening.ElapsedMilliseconds} ms");
             Console.WriteLine("PASS real plugin package lifecycle; isolated fixture: " + root);
         }
         catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
         finally
         {
+            quiz?.Dispose();
+            quizWindow?.Close();
+            CardQuizService.Stop();
+            pet?.Shutdown();
             if (service is not null) try { await service.DisposeAsync(); } catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+            Environment.SetEnvironmentVariable(webViewArguments, previousArguments);
             ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(Environment.ExitCode);
         }
     }
 
-    internal static async Task FakePluginAsync(string pipeName)
-    {
-        if (pipeName == IdleChild) { await Task.Delay(TimeSpan.FromSeconds(50)); return; }
-        // The managed launch passes the isolated fixture's writable data directory.
-        var data = Path.GetFullPath(Environment.GetCommandLineArgs()[^1]);
-        var root = Path.GetDirectoryName(data)!;
-        if (!Path.GetFileName(root).StartsWith("ICeClass-workshop-lifecycle-", StringComparison.Ordinal))
-            throw new InvalidOperationException("Unexpected fixture folder");
-        var scenario = File.ReadAllText(Path.Combine(data, "scenario.txt"));
-        if (!IsProcessInJob(Process.GetCurrentProcess().Handle, IntPtr.Zero, out var inJob) || !inJob ||
-            Environment.GetEnvironmentVariable("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER") is not null ||
-            Environment.GetEnvironmentVariable("DOTNET_STARTUP_HOOKS") is not null)
-            throw new InvalidOperationException("Fixture launch did not enforce Windows job or environment checks");
-        CheckAppContainerToken();
-        File.WriteAllText(Path.Combine(data, "launch-check.txt"), "appcontainer-job");
-        using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(50));
-        try
-        {
-            await pipe.ConnectAsync(lifetime.Token);
-            Task Send(string type, string id, object payload) => ClassroomPluginProtocol.WriteAsync(pipe, type, id, payload, lifetime.Token);
-            await Send("hello", Guid.NewGuid().ToString("N"), new { pluginId = ClassroomPluginPackage.PluginId, processId = Environment.ProcessId + (scenario == "wrong-hello" ? 1 : 0) });
-            if (scenario == "slow-ready") await Task.Delay(16000, lifetime.Token);
-            if (scenario == "normal")
-            {
-                var result = Path.Combine(data, "isolation-check.txt");
-                try
-                {
-                    var config = Path.Combine(root, "ReceiverData", "config.json");
-                    AssertDenied(() => File.OpenRead(config));
-                    AssertDenied(() => File.Open(config, FileMode.Open, FileAccess.Write));
-                    AssertDenied(() => File.Open(Path.Combine(Environment.CurrentDirectory, "unexpected.txt"), FileMode.CreateNew));
-                    if (File.ReadAllText(Path.Combine(data, "existing-profile", "settings.txt")) != "old fixture settings")
-                        throw new InvalidOperationException("The fixture could not reuse pre-isolation data");
-                    var temp = Path.GetFullPath(Path.GetTempPath());
-                    var localProfile = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                    if (!temp.StartsWith(data + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
-                        !temp.StartsWith(localProfile + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException($"The fixture did not receive a scoped temporary directory. Temp={temp} Profile={localProfile}");
-                    File.WriteAllText(Path.Combine(temp, "temp-write.txt"), "fixture only");
-                    await VerifyLoopbackAsync(lifetime.Token);
-                    File.WriteAllText(result, "scoped-file-access-and-loopback");
-                }
-                catch (Exception error) { File.WriteAllText(result, error.ToString()); throw; }
-            }
-            if (scenario == "stubborn-exit")
-            {
-                var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
-                foreach (var value in new[] { "--iceclass-pipe", IdleChild, "--data", data })
-                    start.ArgumentList.Add(value);
-                using var child = Process.Start(start) ?? throw new Exception("Could not launch harmless idle fixture");
-                File.WriteAllText(Path.Combine(data, "child-id.txt"), child.Id.ToString());
-            }
-            await Send("ready", Guid.NewGuid().ToString("N"), new { });
-            while (true)
-            {
-                var command = await ClassroomPluginProtocol.ReadAsync(pipe, lifetime.Token);
-                if (scenario == "disconnect") return;
-                if (command.Type == "freeze_frame")
-                {
-                    if (scenario == "late-frame") await Task.Delay(300, lifetime.Token);
-                    await Send("frame", command.RequestId, new { dataUrl = Png, width = 1, height = 1, capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
-                }
-                else
-                {
-                    await Send("ack", command.RequestId, new { });
-                    if (command.Type != "exit") continue;
-                    if (scenario == "stubborn-exit")
-                        await Task.Delay(Timeout.InfiniteTimeSpan, lifetime.Token);
-                    return;
-                }
-            }
-        }
-        catch (Exception error) when (error is IOException or OperationCanceledException) { }
-    }
-
-    private static void AssertDenied(Func<FileStream> open)
-    {
-        try { using var file = open(); }
-        catch (UnauthorizedAccessException) { return; }
-        throw new InvalidOperationException("AppContainer had access to a protected fixture file");
-    }
-
-    private static async Task VerifyLoopbackAsync(CancellationToken token)
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        try
-        {
-            var endpoint = (IPEndPoint)listener.LocalEndpoint;
-            using var client = new TcpClient();
-            await client.ConnectAsync(endpoint.Address, endpoint.Port, token);
-            using var accepted = await listener.AcceptTcpClientAsync(token);
-        }
-        finally { listener.Stop(); }
-
-        using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
-        var packet = new byte[] { 42 };
-        await udp.SendAsync(packet, (IPEndPoint)udp.Client.LocalEndPoint!, token);
-        var received = await udp.ReceiveAsync(token);
-        if (!packet.AsSpan().SequenceEqual(received.Buffer)) throw new InvalidOperationException("UDP loopback data mismatched");
-    }
-
-    private static void CheckAppContainerToken()
-    {
-        using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
-        var token = identity.AccessToken;
-        const int capacity = 256;
-        var buffer = Marshal.AllocHGlobal(capacity);
-        try
-        {
-            void Query(int informationClass, int size)
-            {
-                if (!GetTokenInformation(token, informationClass, buffer, size, out _))
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-            }
-
-            Query(29, sizeof(uint)); // TokenIsAppContainer
-            if (Marshal.ReadInt32(buffer) == 0) throw new InvalidOperationException("The child was not in an AppContainer");
-            Query(25, capacity); // TokenIntegrityLevel
-            var integrity = new SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
-            if (integrity != "S-1-16-4096") throw new InvalidOperationException("The AppContainer lacked low integrity");
-        }
-        finally { Marshal.FreeHGlobal(buffer); }
-    }
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass, IntPtr information, int size, out int requiredSize);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool IsProcessInJob(IntPtr process, IntPtr job, [MarshalAs(UnmanagedType.Bool)] out bool inJob);
-
     [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateHardLink(string newName, string existingName, IntPtr securityAttributes);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr window, out NativeBounds bounds);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW", ExactSpelling = true)]
+    private static extern int GetWindowLong(IntPtr window, int index);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeBounds { public int Left, Top, Right, Bottom; }
 }

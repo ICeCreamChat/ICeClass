@@ -23,16 +23,14 @@ internal sealed partial class BanbanPetWindow
 
     private void InitializeWheelResize()
     {
-        var contrast = DesktopStyle.HighContrastEnabled();
-        var ink = contrast ? Brushes.Black : BanbanClassroomStyle.ActionBlue;
         var face = new Border { Width = 24, Height = 24, CornerRadius = new CornerRadius(12),
-            BorderThickness = new Thickness(1), BorderBrush = contrast ? Brushes.Black : BanbanClassroomStyle.ToolEdge,
-            Background = contrast ? Brushes.White : BanbanClassroomStyle.ToolFill,
+            BorderThickness = new Thickness(1), BorderBrush = BanbanClassroomStyle.ToolEdge,
+            Background = BanbanClassroomStyle.ToolFill,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-            Child = BanbanClassroomStyle.Glyph("maximize-2", 13, ink) };
+            Child = BanbanClassroomStyle.Glyph("maximize-2", 13, BanbanClassroomStyle.ActionBlue) };
         _resizeGrip.Child = face;
-        _resizeGrip.GotFocus += (_, _) => face.BorderBrush = ink;
-        _resizeGrip.LostFocus += (_, _) => face.BorderBrush = contrast ? Brushes.Black : BanbanClassroomStyle.ToolEdge;
+        _resizeGrip.GotFocus += (_, _) => face.BorderBrush = BanbanClassroomStyle.ActionBlue;
+        _resizeGrip.LostFocus += (_, _) => face.BorderBrush = BanbanClassroomStyle.ToolEdge;
         AutomationProperties.SetName(_resizeGrip, "课堂圆盘大小");
         AutomationProperties.SetHelpText(_resizeGrip, "向外拖动放大，向内拖动缩小。方向键调整，Home 恢复 100%。");
         ToolTip.SetTip(_resizeGrip, "拖动调整圆盘大小");

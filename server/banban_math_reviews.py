@@ -25,6 +25,8 @@ KEY = web.AppKey('banban_math_reviews', object)
 TTL = 5 * 60 * 1000
 MAX_BODY = 6 * 1024 * 1024
 MAX_IMAGE = 2 * 1024 * 1024
+PAIR_WINDOW_MS = 2000
+HELD_SELECTION_SERVER_WINDOW_MS = 30_000
 ACTIVE = {'prepared', 'analysing', 'awaiting_selection', 'analysing_selection'}
 MANUAL = '需要已绑定教室端采集本机题图和冻结作答，并由老师现场触发或框选的短期点评协议。'
 
@@ -118,17 +120,24 @@ def decode_image(value):
 
 def decode_pair(body):
     try:
-        if not isinstance(body, dict) or set(body) != {'question', 'answer'}:
+        if not isinstance(body, dict) or set(body) not in ({'question', 'answer'}, {'question', 'answer', 'heldAnswerSelectedAt'}):
             raise ValueError()
         question, answer = decode_image(body['question']), decode_image(body['answer'])
-        if abs(question.captured_at - answer.captured_at) > 2000:
+        selected_at = body.get('heldAnswerSelectedAt')
+        if 'heldAnswerSelectedAt' in body:
+            if (type(selected_at) is not int or not 0 < answer.captured_at <= selected_at <= 2**53 - 1 or
+                    not 0 <= question.captured_at - selected_at <= PAIR_WINDOW_MS):
+                raise ReviewError(400, '未能及时读取定格作答对应的放映题目，请确认当前题目后重新点评。')
+        elif abs(question.captured_at - answer.captured_at) > PAIR_WINDOW_MS:
             raise ValueError()
         fingerprint = hashlib.sha256()
         for image in (question, answer):
             fingerprint.update(hashlib.sha256(image.png).digest())
             fingerprint.update(str(image.captured_at).encode('ascii'))
             fingerprint.update(b':')
-        return question, answer, fingerprint.digest()
+        if selected_at is not None:
+            fingerprint.update(str(selected_at).encode('ascii'))
+        return question, answer, fingerprint.digest(), selected_at
     except (ValueError, TypeError, OSError, SyntaxError, binascii.Error, UnidentifiedImageError, Image.DecompressionBombError):
         raise ReviewError(400, '题图或作答格式不正确，请使用尺寸不超过1920、大小不超过2 MiB的PNG，两图采集间隔须在2秒内。') from None
 
@@ -370,7 +379,10 @@ class MathReviews:
                 record = Review(uuid.uuid4().hex, owner, key, self.binding(owner), self.s.now_ms() + TTL)
                 self.records[record.id] = record
                 self.by_key[owner, key] = record
-            return self.s.json_response({'reviewId': record.id, 'expiresAt': record.expires_at, 'quota': quota})
+            response = {'reviewId': record.id, 'expiresAt': record.expires_at, 'quota': quota}
+            if request.query.get('heldAnswer') == '1':
+                response['acceptsHeldAnswer'] = True
+            return self.s.json_response(response)
 
     @teacher_manual(MANUAL)
     @endpoint
@@ -409,6 +421,7 @@ class MathReviews:
     @teacher_manual(MANUAL)
     @endpoint
     async def analyse(self, request):
+        received_at = self.s.now_ms()
         identity = self.authorize(request)
         if isinstance(identity, web.Response):
             return identity
@@ -417,7 +430,7 @@ class MathReviews:
         async with self.lock:
             record = self.lookup(ident, owner)
         try:
-            question, answer, fingerprint = await asyncio.to_thread(decode_pair, await self.body(request))
+            question, answer, fingerprint, held_selected_at = await asyncio.to_thread(decode_pair, await self.body(request))
         except (asyncio.CancelledError, ConnectionError):
             await self.cancel_receiving(record)
             raise invalid() from None
@@ -432,6 +445,10 @@ class MathReviews:
             # Check after decoding, inside the same atomic admission as consume.
             self.check_connection(request, record)
             if record.state == 'prepared':
+                # The device checks its own capture times more tightly. Allow
+                # limited clock skew in the newly accepted held-answer path.
+                if held_selected_at is not None and abs(received_at - held_selected_at) > HELD_SELECTION_SERVER_WINDOW_MS:
+                    raise ReviewError(400, '定格作答的选定时间不在有效范围内，请检查教室电脑时间后重试。')
                 cfg = self.config(user)
                 record.quota_month = self.f.quotas.consume(request, user)['month']
                 record.question, record.answer, record.fingerprint = question, answer, fingerprint

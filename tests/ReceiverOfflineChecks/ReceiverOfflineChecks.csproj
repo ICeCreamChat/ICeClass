@@ -7,6 +7,23 @@
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../../Receiver/Receiver.csproj" /></ItemGroup>
   <ItemGroup><Compile Include="../UpdateChecks/UpdateSigningFixture.cs" Link="UpdateSigningFixture.cs" /></ItemGroup>
+  <ItemGroup>
+    <Compile Remove="WorkshopFixture/**/*.cs" />
+    <Compile Include="WorkshopFixture/WorkshopProbe.cs" />
+    <ProjectReference Include="WorkshopFixture/WorkshopFixture.csproj" ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;UseAppHost" OutputItemType="WorkshopFixtureAssembly" />
+  </ItemGroup>
+  <Target Name="IncludeWorkshopFixture" BeforeTargets="GetCopyToOutputDirectoryItems;GetCopyToPublishDirectoryItems" DependsOnTargets="ResolveProjectReferences">
+    <ItemGroup>
+      <WorkshopFixtureDirectory Include="@(WorkshopFixtureAssembly->'%(RootDir)%(Directory)')" />
+      <WorkshopFixtureFiles Include="%(WorkshopFixtureDirectory.Identity)**/*" Condition="'@(WorkshopFixtureDirectory)' != ''" />
+      <ContentWithTargetPath Include="@(WorkshopFixtureFiles)">
+        <TargetPath>WorkshopFixture/%(WorkshopFixtureFiles.RecursiveDir)%(WorkshopFixtureFiles.Filename)%(WorkshopFixtureFiles.Extension)</TargetPath>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ContentWithTargetPath>
+    </ItemGroup>
+  </Target>
   <Target Name="UseWebViewCoreOnly" BeforeTargets="ResolveAssemblyReferences">
     <ItemGroup><Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf' Or '%(Filename)' == 'Microsoft.Web.WebView2.WinForms'" /></ItemGroup>
   </Target>

@@ -101,17 +101,18 @@
       this.heldCards=cards;
       if(this.running)this.stabilizer.waitForNewPresentation(cards);
     }
-    async start(){
+    async start(deviceId){
       if(this.running)return;
       if(this.starting)return this.starting;
       if(!globalThis.isSecureContext)throw new Error('摄像头需要 HTTPS 或本机安全页面，请检查访问网址。');
       if(!navigator.mediaDevices?.getUserMedia)throw new DOMException('当前环境无法访问摄像头。','NotSupportedError');
-      const opening=++this.opening,operation=this.open(opening);this.starting=operation;
+      const opening=++this.opening,operation=this.open(opening,deviceId);this.starting=operation;
       try{await operation;}finally{if(this.starting===operation)this.starting=null;}
     }
-    async open(opening){
+    async open(opening,deviceId){
       let stream;
-      try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}}});}
+      const camera=deviceId?{deviceId:{exact:deviceId}}:{facingMode:{ideal:'environment'}};
+      try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{...camera,width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}}});}
       catch(error){if(opening!==this.opening)return;throw error;}
       let released=false;
       const ended=()=>{if(opening===this.opening)this.cameraError('相机连接已结束，请重新开启相机。');};

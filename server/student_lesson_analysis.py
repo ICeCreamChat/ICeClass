@@ -7,9 +7,8 @@ from aiohttp import ClientError
 
 from banban_connections import completion_url
 from banban_quota import QuotaExceeded
-from card_quiz_models import dumps, fail, fingerprint, identifier, revision, string
+from card_quiz_models import SUBJECT_NAMES, dumps, fail, fingerprint, identifier, revision, string
 from card_quiz_sessions import observations
-from homework import SUBJECT_NAMES
 from student_reports import REASON
 from teacher_capabilities import teacher_manual
 

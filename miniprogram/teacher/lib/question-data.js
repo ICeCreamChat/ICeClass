@@ -1,5 +1,5 @@
 'use strict';
-const subjects = [['chinese', '语文'], ['math', '数学'], ['english', '英语'], ['physics', '物理'], ['chemistry', '化学'], ['biology', '生物'], ['politics', '政治'], ['history', '历史'], ['geography', '地理']];
+const subjects = require('./paper-subjects');
 const types = [['single', '单选题'], ['boolean', '判断题'], ['multiple', '多选题']];
 function draft(question) {
   const q = question || { subjectId: 'math', type: 'single', text: '', imageId: null, options: ['', '', '', ''], answer: null, tags: [] };

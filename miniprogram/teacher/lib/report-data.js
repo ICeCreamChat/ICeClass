@@ -9,6 +9,7 @@ const SUBJECTS = [
   { id: 'politics', name: '政治' }, { id: 'history', name: '历史' },
   { id: 'geography', name: '地理' }
 ];
+const PAPER_SUBJECTS = [SUBJECTS[0], ...require('./paper-subjects').map(([id, name]) => ({id, name}))];
 const STATUS = {
   correct: '正确', wrong: '错误', incomplete: '未完成', unanswered: '未答',
   abstained: '弃权', exempt: '免答', ungraded: '未判定', practice: '练习'
@@ -17,7 +18,7 @@ const MODES = { classic: '兔拔萝卜', carving: '诗词镌刻', particle: '粒
 const SYNC = { current: '已同步', pending: '待补传', review: '待核实', unconfirmed: '待同步确认' };
 const numeric = value => typeof value === 'number' && Number.isFinite(value);
 const numberText = value => numeric(value) ? String(value) : '未提供';
-const subjectName = id => (SUBJECTS.find(subject => subject.id === id) || {}).name || id;
+const subjectName = id => PAPER_SUBJECTS.find(subject => subject.id === id)?.name || id;
 const fractionText = (value, empty = '未判定') => numeric(value) ? (value * 100).toFixed(1) + '%' : empty;
 
 function metric(key, label, value) {
@@ -253,6 +254,6 @@ function shareFile(runtime, filePath, fileName) {
 }
 
 module.exports = {
-  SUBJECTS, numberText, fractionText, completeAnswer, answerText, paperMetrics, paperSessions, paperDetail,
+  SUBJECTS, PAPER_SUBJECTS, numberText, fractionText, completeAnswer, answerText, paperMetrics, paperSessions, paperDetail,
   homeworkReport, readingReport, duration, dateRangeError, paginate, nextRead, currentRead, classReadTarget, shareFile
 };

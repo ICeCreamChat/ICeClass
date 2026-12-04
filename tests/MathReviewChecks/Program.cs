@@ -66,9 +66,88 @@ await using (var fixture = new Fixture())
 
 await using (var fixture = new Fixture())
 {
+    var selectedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    var capturedAt = selectedAt - 5000;
+    fixture.Workshop.FrameCapturedAt = capturedAt;
+    var questionCapturedBeforeNetwork = false;
+    fixture.Workshop.OnCommand = (command, _) =>
+    {
+        if (command == "freeze_frame")
+            questionCapturedBeforeNetwork = ClassroomAgentWorker.Captured.SequenceEqual(["A"]) && fixture.Paths.IsEmpty;
+    };
+    fixture.Workshop.Fire("review_requested", new { generation = 7, heldAnswer = new { capturedAt, selectedAt } });
+    await Wait(() => fixture.Workshop.States.Any(state => state.GetProperty("state").GetString() is "complete" or "error"));
+    Check(fixture.Workshop.States.Last().GetProperty("state").GetString() == "complete", "explicitly held answer can be reviewed after five seconds");
+    Check(questionCapturedBeforeNetwork && fixture.RequestedHeldSupport, "current authorized question is captured before school-service preparation");
+    Check(fixture.AnalysisBody is { } analysed && analysed.GetProperty("answer").GetProperty("capturedAt").GetInt64() == capturedAt &&
+        analysed.GetProperty("heldAnswerSelectedAt").GetInt64() == selectedAt, "held answer retains capture provenance separately from the AI click");
+    Check(fixture.Workshop.Commands.Single(command => command.Type == "freeze_frame").Payload.GetProperty("acceptHeldFrame").GetBoolean(),
+        "held path explicitly requests its existing frozen frame");
+}
+
+await using (var fixture = new Fixture())
+{
+    ClassroomAgentWorker.Windows = [new("A", "原题A"), new("B", "原题B")];
+    ClassroomMathDialogs.Choices.Enqueue("B");
+    var selectedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 1000;
+    await fixture.StartHeldAsync(selectedAt - 5000, selectedAt);
+    Check(ClassroomAgentWorker.Captured.SequenceEqual(["B"]) && fixture.AnalysisBody is { } analysed &&
+        analysed.GetProperty("heldAnswerSelectedAt").GetInt64() > selectedAt,
+        "explicit choice of the question window starts its own two-second pairing window");
+}
+
+await using (var fixture = new Fixture { AcceptsHeldAnswer = false })
+{
+    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    await fixture.StartHeldAsync(now - 100, now);
+    Check(!fixture.RequestedHeldSupport && fixture.AnalysisBody is { } analysed && !analysed.TryGetProperty("heldAnswerSelectedAt", out _),
+        "a recent held frame still uses the original school-service request shape");
+    await fixture.Review.ContinueAsync();
+    now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    await fixture.StartHeldAsync(now - 5000, now);
+    Check(fixture.RequestedHeldSupport && fixture.Paths.Count(path => path.EndsWith("/analyse")) == 1 &&
+        fixture.Workshop.States.Last().GetProperty("message").GetString()!.Contains("更新学校服务", StringComparison.Ordinal),
+        "an older school service receives no unsupported analysis and the teacher gets upgrade guidance");
+}
+
+await using (var fixture = new Fixture())
+{
+    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    fixture.Workshop.FrameCapturedAt = now - 5000;
+    await fixture.StartAsync();
+    Check(ClassroomAgentWorker.Captured.Count == 0 && fixture.AnalysisBody is null, "an unmarked old frame still fails live freshness checks");
+    await fixture.Review.ContinueAsync();
+    now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    await fixture.StartHeldAsync(now - 5000, now, now);
+    Check(fixture.PreparedKeys.Count == 1 && fixture.AnalysisBody is null &&
+        fixture.Workshop.States.Last().GetProperty("message").GetString()!.Contains("定格作答已变化", StringComparison.Ordinal),
+        "a different frame cannot replace the explicitly held answer");
+    await fixture.Review.ContinueAsync();
+    now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    fixture.Workshop.FrameGeneration = 1;
+    await fixture.StartHeldAsync(now - 5000, now);
+    Check(fixture.PreparedKeys.Count == 1 && fixture.AnalysisBody is null &&
+        fixture.Workshop.States.Last().GetProperty("message").GetString()!.Contains("作答画面已变化", StringComparison.Ordinal),
+        "an old generation cannot supply a held frame");
+}
+
+await using (var fixture = new Fixture())
+{
+    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    await fixture.StartHeldAsync(now - 7000, now - 2001);
+    Check(ClassroomAgentWorker.Observed == 0 && fixture.Paths.IsEmpty, "a delayed held request cannot capture a later question");
+    ClassroomAgentWorker.QuestionOffset = 2100;
+    now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    await fixture.StartHeldAsync(now - 5000, now);
+    Check(fixture.Paths.IsEmpty && !fixture.Workshop.Commands.Any(command => command.Type == "freeze_frame") &&
+        fixture.Workshop.States.Last().GetProperty("state").GetString() == "error", "a late question capture never reaches school-service preparation");
+}
+
+await using (var fixture = new Fixture())
+{
     ClassroomAgentWorker.Windows = [];
     await fixture.StartAsync();
-    Check(!fixture.Paths.Any(), "missing WPS stops before preparing a paid review");
+    Check(fixture.Paths.IsEmpty, "missing authorized slideshow stops before preparing a paid review");
 }
 
 await using (var fixture = new Fixture { HoldAnalysis = true })
@@ -122,8 +201,14 @@ internal sealed class Fixture : IAsyncDisposable
     }
     private long _generation;
     internal Task StartAsync() => Review.StartAsync(++_generation);
-    internal bool WrongResultId, RequireSelection, HoldAnalysis;
-    internal JsonElement? SelectionBody;
+    internal Task StartHeldAsync(long capturedAt, long selectedAt, long? returnedAt = null)
+    {
+        Workshop.FrameCapturedAt = returnedAt ?? capturedAt;
+        return Review.StartAsync(++_generation, JsonSerializer.SerializeToElement(new { heldAnswer = new { capturedAt, selectedAt } }));
+    }
+    internal bool WrongResultId, RequireSelection, HoldAnalysis, RequestedHeldSupport;
+    internal bool AcceptsHeldAnswer = true;
+    internal JsonElement? SelectionBody, AnalysisBody;
     private string _id = "";
     internal Fixture()
     {
@@ -161,13 +246,17 @@ internal sealed class Fixture : IAsyncDisposable
                 if (path == "/api/banban/math-reviews")
                 {
                     PreparedKeys.Enqueue(body.GetProperty("requestKey").GetString()!); _id = Guid.NewGuid().ToString("N");
-                    response = new { reviewId = _id, expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds(), quota = new { used = 0 } };
+                    RequestedHeldSupport = context.Request.QueryString["heldAnswer"] == "1";
+                    var prepared = new { reviewId = _id, expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds(), quota = new { used = 0 } };
+                    response = RequestedHeldSupport && AcceptsHeldAnswer
+                        ? new { prepared.reviewId, prepared.expiresAt, prepared.quota, acceptsHeldAnswer = true } : prepared;
                 }
                 else if (path.EndsWith("/cancel")) { Cancellations.Enqueue(body.GetProperty("requestKey").GetString()!); response = new { cancelled = true }; }
                 else
                 {
                     var id = _id;
                     if (path.EndsWith("/selection")) SelectionBody = body.Clone();
+                    if (path.EndsWith("/analyse")) AnalysisBody = body.Clone();
                     if (HoldAnalysis && path.EndsWith("/analyse")) await ReleaseAnalysis.Task;
                     object result = RequireSelection && path.EndsWith("/analyse") ? new { state = "needs_question_selection", reason = "同页多题" }
                         : new { state = "complete", verdict = "correct", strength = "等价变形正确。", nextStep = "", knowledgePoints = new[] { "等价变形" }, observations = new[] { "两边同时减去相同数。" } };
@@ -236,6 +325,7 @@ namespace ICeClass.Receiver
         internal event Action? ReviewInvalidated;
         internal readonly List<(string Type, JsonElement Payload)> Commands = [];
         internal Action<string, JsonElement>? OnCommand;
+        internal long? FrameCapturedAt, FrameGeneration;
         internal IEnumerable<JsonElement> States => Commands.Where(command => command.Type == "review_state").Select(command => command.Payload);
         internal bool IsRunning => true;
         internal void Fire(string type, object payload) => ActionRequested?.Invoke(type, JsonSerializer.SerializeToElement(payload));
@@ -246,7 +336,8 @@ namespace ICeClass.Receiver
             Commands.Add((type, data));
             OnCommand?.Invoke(type, data);
             var frame = JsonSerializer.SerializeToNode(ClassroomAgentWorker.Image())!.AsObject();
-            if (data.TryGetProperty("generation", out var generation)) frame["generation"] = generation.GetInt64();
+            if (data.TryGetProperty("generation", out var generation)) frame["generation"] = FrameGeneration ?? generation.GetInt64();
+            if (FrameCapturedAt is { } capturedAt) frame["capturedAt"] = capturedAt;
             return Task.FromResult(new ClassroomPluginMessage(JsonSerializer.SerializeToElement(frame)));
         }
         internal void Suspend() => ReviewInvalidated?.Invoke();

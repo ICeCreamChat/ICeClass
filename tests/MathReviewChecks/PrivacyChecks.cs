@@ -36,6 +36,15 @@ internal static class PrivacyChecks
 
         await using (var fixture = new Fixture())
         {
+            var powerPoint = Path.Combine(fixture.SettingsRoot, "powerpnt.exe");
+            File.Copy(typeof(Fixture).Assembly.Location, powerPoint);
+            fixture.UpdatePolicy(policy => policy.Applications = [powerPoint]);
+            await fixture.StartAsync();
+            check(fixture.AnalysisBody is not null, "an exact PowerPoint application grant can run the native review path");
+        }
+
+        await using (var fixture = new Fixture())
+        {
             ClassroomAgentWorker.Windows = [new("A", "题目 A"), new("B", "题目 B")];
             ClassroomMathDialogs.Choosing = () => fixture.UpdatePolicy(policy => policy.AllowWindowCapture = false);
             await fixture.StartAsync();
@@ -70,6 +79,18 @@ internal static class PrivacyChecks
             };
             await fixture.StartAsync();
             check(ClassroomAgentWorker.Captured.Count == 0 && StoppedBeforeUpload(fixture), "a new consent revision during freeze requires a new review");
+        }
+
+        await using (var fixture = new Fixture())
+        {
+            fixture.Workshop.OnCommand = (command, _) =>
+            {
+                if (command == "freeze_frame") fixture.UpdatePolicy(policy => policy.AllowWindowCapture = false);
+            };
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            await fixture.StartHeldAsync(now - 5000, now);
+            check(ClassroomAgentWorker.Captured.Count == 1 && fixture.Paths.IsEmpty && ShowsError(fixture),
+                "consent revoked after held-path local capture blocks all upload and preparation");
         }
 
         await using (var fixture = new Fixture())
