@@ -266,11 +266,14 @@ if (require.main === module) {
     expired = true;
     await page.locator('#refreshHistory').press('Enter');
     await page.locator('#sessionExpired').waitFor();
-    const loaded = page.evaluate(() => new Promise(resolve => {
-      document.querySelector('script[src*="/banban.js?"]').addEventListener('load', () => setTimeout(resolve, 0), {once:true});
-    }));
+    const script = page.locator('script[src*="/banban.js?"]');
+    await script.evaluate(element => {
+      element.addEventListener('load', () => {
+        setTimeout(() => { element.dataset.testLoaded = 'true'; }, 0);
+      }, {once:true});
+    });
     await pending.fallback();
-    await loaded;
+    await script.and(page.locator('[data-test-loaded="true"]')).waitFor({state:'attached'});
     assert.equal(await page.locator('#bbLauncher').count(), 0);
     assert.equal(requests.some(call => call.path.startsWith('/api/banban/')), false);
   });
