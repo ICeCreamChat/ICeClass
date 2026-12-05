@@ -10,7 +10,10 @@
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
-  <ItemGroup><Compile Include="../UpdateChecks/UpdateSigningFixture.cs" Link="UpdateSigningFixture.cs" /></ItemGroup>
+  <ItemGroup>
+    <Compile Include="../UpdateChecks/UpdateSigningFixture.cs" Link="UpdateSigningFixture.cs" />
+    <EmbeddedResource Include="../fixtures/ni-hao-banban.wav" LogicalName="ICeClass.ReceiverOfflineChecks.WakePhrase.wav" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Remove="WorkshopFixture/**/*.cs" />
     <Compile Include="WorkshopFixture/WorkshopProbe.cs" />

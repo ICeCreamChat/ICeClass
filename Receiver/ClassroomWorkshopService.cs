@@ -8,6 +8,7 @@ using Avalonia.Layout;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using ICeClass.Updates;
+using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 
 namespace ICeClass.Receiver;
@@ -18,6 +19,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     private readonly ClassroomPluginPackage _package;
     private readonly string _boothData;
     private readonly string? _installedBrowserFolder;
+    internal CoreWebView2EnvironmentOptions? CameraEnvironmentOptions { private get; init; }
     private readonly SemaphoreSlim _operations = new(1, 1), _writes = new(1, 1);
     private readonly SemaphoreSlim _cameraStarts = new(1, 1);
     private readonly Dictionary<(object Owner, string Id), CancellationTokenSource> _cameraOpenings = new();
@@ -494,7 +496,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             if (active.Id is not { } id) return;
             FinishCameraOpen(pipe, id);
             await ReplyBoothCameraErrorAsync(pipe, id, message, token);
-        }));
+        }), CameraEnvironmentOptions);
         _localCapture = (pipe, null, camera);
         return camera;
     }

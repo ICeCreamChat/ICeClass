@@ -8,7 +8,7 @@ using Microsoft.Web.WebView2.Core;
 namespace ICeClass.Receiver;
 
 /// <summary>Captures a teacher-selected camera under the classroom app's Windows permissions.</summary>
-internal sealed class VideoBoothCamera(Action<string> disconnected) : IDisposable
+internal sealed class VideoBoothCamera(Action<string> disconnected, CoreWebView2EnvironmentOptions? environmentOptions = null) : IDisposable
 {
     private const string Origin = "https://boothcamera.iceclass.local";
     private const string Page = Origin + "/capture";
@@ -149,7 +149,7 @@ internal sealed class VideoBoothCamera(Action<string> disconnected) : IDisposabl
 
     private async Task<CoreWebView2> OpenCoreAsync(string profile, CancellationToken cancellation)
     {
-        var options = new CoreWebView2EnvironmentOptions("--disable-features=WebRtcHideLocalIpsWithMdns");
+        var options = environmentOptions ?? new CoreWebView2EnvironmentOptions("--disable-features=WebRtcHideLocalIpsWithMdns");
         var controller = await ClassroomWebViewRuntime.CreateControllerAsync(_parent, profile, cancellation, environmentOptions: options);
         if (_closed || cancellation.IsCancellationRequested)
         {

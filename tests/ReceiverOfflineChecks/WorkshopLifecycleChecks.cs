@@ -15,6 +15,7 @@ using Avalonia.VisualTree;
 using Avalonia.Threading;
 using ICeClass.Receiver;
 using ICeClass.WebViews;
+using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32.SafeHandles;
 
 // Real Windows processes, AppContainer, named pipe and loopback sockets over isolated fixture data.
@@ -254,12 +255,10 @@ internal static partial class WorkshopLifecycleChecks
         BanbanPetWindow? pet = null;
         CardQuizHost? quiz = null;
         Window? quizWindow = null;
-        const string webViewArguments = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
-        var previousArguments = Environment.GetEnvironmentVariable(webViewArguments);
         try
         {
-            Environment.SetEnvironmentVariable(webViewArguments,
-                "--disable-features=WebRtcHideLocalIpsWithMdns --use-fake-device-for-media-stream --use-fake-ui-for-media-stream");
+            // Supply synthetic devices explicitly in both hosts, including when the CI runner is elevated.
+            const string fakeCamera = "--use-fake-device-for-media-stream";
             var trust = ClassroomPluginTrust.ReadEmbedded() ?? throw new InvalidOperationException("A signed VideoBooth receipt must be embedded.");
             var package = new ClassroomPluginPackage(Path.Combine(root, "Plugins"), trust.Runtime ?? "win-x64", trust);
             using (var candidate = ClassroomPluginPackage.Open(archivePath)) await package.InstallAsync(candidate, CancellationToken.None);
@@ -267,7 +266,10 @@ internal static partial class WorkshopLifecycleChecks
             Console.WriteLine("PASS real package validates and starts disabled");
             package.SetEnabled(true);
             var data = Path.Combine(root, "BoothData");
-            service = new ClassroomWorkshopService(package, data, installedBrowserFolder: installedBrowserFolder);
+            service = new ClassroomWorkshopService(package, data, installedBrowserFolder: installedBrowserFolder)
+            {
+                CameraEnvironmentOptions = new CoreWebView2EnvironmentOptions($"--disable-features=WebRtcHideLocalIpsWithMdns {fakeCamera}")
+            };
             var binding = new ReceiverConfig { Endpoint = "http://127.0.0.1:1", DeviceId = Guid.NewGuid().ToString(),
                 ClassId = Guid.NewGuid().ToString(), ClassName = "展台交接测试", DeviceToken = "synthetic-token" };
             service.SetBinding(binding);
@@ -276,6 +278,7 @@ internal static partial class WorkshopLifecycleChecks
             CardQuizWheelState? paper = null;
             quiz = new CardQuizHost(binding, service);
             quiz.Browser.InstalledBrowserFolder = installedBrowserFolder;
+            quiz.Browser.EnvironmentOptions = new CoreWebView2EnvironmentOptions(fakeCamera);
             quiz.CompanionStateChanged += update => paper = update;
             quizWindow = new Window { Content = quiz.Browser, Opacity = 0, ShowActivated = false, ShowInTaskbar = false };
             quizWindow.Show();
@@ -492,7 +495,6 @@ internal static partial class WorkshopLifecycleChecks
             CardQuizService.Stop();
             pet?.Shutdown();
             if (service is not null) try { await service.DisposeAsync(); } catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
-            Environment.SetEnvironmentVariable(webViewArguments, previousArguments);
             ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(Environment.ExitCode);
         }
     }

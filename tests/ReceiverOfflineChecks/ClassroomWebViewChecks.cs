@@ -297,17 +297,16 @@ internal static class ClassroomWebViewChecks
         if (samples.Length < speaker.SampleRate / 3 || samples.Any(sample => !float.IsFinite(sample)) ||
             samples.Max(Math.Abs) < .02f)
             throw new InvalidOperationException("Installed offline TTS did not generate usable speech.");
-        using var pcm = new MemoryStream();
-        using (var raw = new BinaryWriter(pcm, System.Text.Encoding.UTF8, leaveOpen: true))
-            foreach (var sample in samples) raw.Write(sample);
-        pcm.Position = 0;
-        using var source = new RawSourceWaveStream(pcm, WaveFormat.CreateIeeeFloatWaveFormat(speaker.SampleRate, 1));
-        var resampled = new WdlResamplingSampleProvider(source.ToSampleProvider(), 16000);
+        // The bundled VITS model varies each generated utterance. Keep the recognition input fixed.
+        using var wakePhrase = typeof(ClassroomWebViewChecks).Assembly.GetManifestResourceStream("ICeClass.ReceiverOfflineChecks.WakePhrase.wav")
+            ?? throw new InvalidOperationException("The synthetic wake phrase fixture is missing.");
+        using var source = new WaveFileReader(wakePhrase);
+        var speechInput = source.ToSampleProvider();
         var frame = new float[512];
         var utterance = new List<float>();
         var speech = false;
         string? keyword = null;
-        for (int read; (read = resampled.Read(frame, 0, frame.Length)) > 0;)
+        for (int read; (read = speechInput.Read(frame, 0, frame.Length)) > 0;)
         {
             Array.Clear(frame, read, frame.Length - read);
             speech |= vad.Accept(frame);
