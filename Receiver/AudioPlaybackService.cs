@@ -1,4 +1,5 @@
 using System.Text;
+using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
 namespace ICeClass.Receiver;
@@ -91,9 +92,9 @@ public sealed class AudioPlaybackService : IDisposable
         catch (Exception firstException)
         {
             // Some Windows audio drivers cannot open WaveOutEvent's callback worker.
-            AppLog.Error("WaveOutEvent playback failed; trying WaveOut", firstException);
+            AppLog.Error("WaveOutEvent playback failed; trying WASAPI", firstException);
             reader.Position = 0;
-            await PlayWithOutputAsync(reader, () => new WaveOut(), token, cue);
+            await PlayWithOutputAsync(reader, () => new WasapiOut(AudioClientShareMode.Shared, false, 200), token, cue);
         }
     }
 

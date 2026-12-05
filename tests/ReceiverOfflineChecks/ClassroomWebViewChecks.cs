@@ -8,6 +8,8 @@ using Avalonia.VisualTree;
 using ICeClass.Receiver;
 using ICeClass.Updates;
 using Microsoft.Web.WebView2.Core;
+using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
 
 internal static class ClassroomWebViewChecks
 {
@@ -62,7 +64,7 @@ internal static class ClassroomWebViewChecks
         }
     }
 
-    private static void VerifyRuntime(CoreWebView2 core, string expected, string? installed)
+    internal static void VerifyRuntime(CoreWebView2 core, string expected, string? installed)
     {
         using var process = Process.GetProcessById((int)core.BrowserProcessId);
         var actual = process.MainModule!.FileName!;
@@ -81,34 +83,61 @@ internal static class ClassroomWebViewChecks
     private static async Task CheckHomeNavigation(CoreWebView2 core)
     {
         var source = core.Source;
-        var target = new Uri(new Uri(source), "runtime-check.html").AbsoluteUri;
-        // The home can finish its first navigation after sending the ready message.
-        ulong? targetNavigation = null;
-        var navigation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        core.NavigationStarting += (_, e) => { if (e.Uri == target) targetNavigation = e.NavigationId; };
-        core.NavigationCompleted += (_, e) =>
+        const string frameQuery = "?releaseCheck=frame";
+        const string popupQuery = "?releaseCheck=popup";
+        var topLevelTarget = new Uri(new Uri(source), "/reading/index.html").AbsoluteUri;
+        bool? topLevelCancelled = null;
+        bool? frameCancelled = null, popupHandled = null;
+        void TopLevel(object? _, CoreWebView2NavigationStartingEventArgs e)
         {
-            if (e.NavigationId == targetNavigation)
-                navigation.TrySetResult(!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled);
-        };
-        core.Navigate(target);
-        if (!await navigation.Task.WaitAsync(TimeSpan.FromSeconds(8)) || core.Source != source)
-            throw new InvalidOperationException("Home did not cancel navigation outside the allowed page.");
-        bool? frame = null, popup = null;
-        core.FrameNavigationStarting += (_, e) => { if (e.Uri == target) frame = e.Cancel; };
-        core.NewWindowRequested += (_, e) => { popup = e.Handled; e.Handled = true; };
-        await core.ExecuteScriptAsync("""
-            const frame = document.createElement('iframe');
-            frame.src = 'runtime-check.html'; document.body.append(frame);
-            window.open('runtime-check.html', '_blank');
-            """);
-        await Until(() => frame.HasValue && popup.HasValue, "Frame and popup guards");
-        if (frame != true || popup != true)
-            throw new InvalidOperationException("Home allowed a frame or popup.");
-        Console.WriteLine("Home rejected same-origin frame, popup and top-level navigation outside the allowed page.");
+            if (e.Uri == topLevelTarget) topLevelCancelled = e.Cancel;
+        }
+        void Frame(object? _, CoreWebView2NavigationStartingEventArgs e) { if (e.Uri == source + frameQuery) frameCancelled = e.Cancel; }
+        void Popup(object? _, CoreWebView2NewWindowRequestedEventArgs e) { if (e.Uri == source + popupQuery) popupHandled = e.Handled; }
+        core.NavigationStarting += TopLevel;
+        core.FrameNavigationStarting += Frame;
+        core.NewWindowRequested += Popup;
+        try
+        {
+            var scriptTimeout = TimeSpan.FromSeconds(8);
+            // Schedule the frame and popup after the script call returns so WebView2 can dispatch both events.
+            await core.ExecuteScriptAsync("""
+                setTimeout(() => {
+                    const frame = document.createElement('iframe');
+                    frame.src = location.pathname + '?releaseCheck=frame';
+                    document.body.append(frame);
+                    window.open(location.pathname + '?releaseCheck=popup', '_blank');
+                }, 0);
+                true;
+                """).WaitAsync(scriptTimeout);
+            await Until(() => frameCancelled.HasValue && popupHandled.HasValue, "Home frame and popup not observed");
+            if (frameCancelled != true || popupHandled != true)
+                throw new InvalidOperationException("Home allowed a frame or popup.");
+            Console.WriteLine("Home rejected a same-origin frame and popup.");
+            // Let the page's first request settle. While it is busy, beforeunload can stop the probe before the host sees it.
+            var readiness = Stopwatch.StartNew();
+            while (await core.ExecuteScriptAsync("document.readyState === 'complete' && !document.querySelector('[data-action=homework]').disabled")
+                       .WaitAsync(scriptTimeout) != "true")
+            {
+                if (readiness.Elapsed > TimeSpan.FromSeconds(30)) throw new TimeoutException("Home did not settle before the navigation check.");
+                await Task.Delay(50);
+                if (core.Source != source) throw new InvalidOperationException("Home closed during setup for the navigation check.");
+            }
+            core.Navigate(topLevelTarget);
+            await Until(() => topLevelCancelled.HasValue, "Home top-level navigation not observed");
+            if (topLevelCancelled != true || core.Source != source)
+                throw new InvalidOperationException("Home did not cancel navigation outside the allowed page.");
+            Console.WriteLine("Home rejected top-level navigation outside the allowed page.");
+        }
+        finally
+        {
+            core.NavigationStarting -= TopLevel;
+            core.FrameNavigationStarting -= Frame;
+            core.NewWindowRequested -= Popup;
+        }
     }
 
-    private static async Task CheckReadingFrame(ReceiverConfig config, string? installed)
+    private static async Task CheckReadingFrame(ReceiverConfig config, string expected, string? installed)
     {
         var reading = new ReadingCompanionWindow(config) { Opacity = 0, ShowActivated = false, ShowInTaskbar = false };
         try
@@ -117,6 +146,26 @@ internal static class ClassroomWebViewChecks
             browser.InstalledBrowserFolder = installed;
             reading.Show(); await reading.LoadAsync();
             if (!browser.IsVisible || browser.Core is not { } core) throw new InvalidOperationException("Reading home did not open.");
+            VerifyRuntime(core, expected, installed);
+            await core.ExecuteScriptAsync("""
+                window.releaseReadingClips = ['rocket-final', 'rabbit', 'rocket', 'rabbit-final'].map(name => {
+                    const video = document.createElement('video');
+                    video.muted = true;
+                    video.preload = 'auto';
+                    video.src = './早读陪伴素材/' + name + '.mp4';
+                    video.load();
+                    return video;
+                });
+                """);
+            var mediaDeadline = Stopwatch.StartNew();
+            while (await core.ExecuteScriptAsync("releaseReadingClips.every(video => video.readyState >= 2 && video.videoWidth > 0)") != "true")
+            {
+                if (mediaDeadline.Elapsed > TimeSpan.FromSeconds(20))
+                    throw new TimeoutException("The four packaged reading videos did not decode locally.");
+                await Task.Delay(50);
+            }
+            await core.ExecuteScriptAsync("delete window.releaseReadingClips;");
+            Console.WriteLine("All four packaged reading videos decoded in the local WebView2.");
             await core.ExecuteScriptAsync("document.getElementById('open-classic').click()");
             var deadline = Stopwatch.StartNew();
             while (await core.ExecuteScriptAsync("!!document.querySelector('#classic-frame-holder iframe')?.contentDocument?.documentElement.classList.contains('reading-game')") != "true")
@@ -154,6 +203,10 @@ internal static class ClassroomWebViewChecks
                 if (homeBrowser.Core is not { } homeCore || !homeCore.Source.EndsWith("/homework/classroom/index.html"))
                     throw new InvalidOperationException("Classroom home did not open.");
                 VerifyRuntime(homeCore, expected, installed);
+                if (await homeCore.ExecuteScriptAsync("""
+                    new URL(document.querySelector('.brand img').src).pathname.endsWith('/assets/classroom-icon.webp')
+                    """) != "true")
+                    throw new InvalidOperationException("The locally packaged classroom icon path is invalid.");
                 await CheckHomeNavigation(homeCore);
             }
             home.Close();
@@ -210,12 +263,63 @@ internal static class ClassroomWebViewChecks
                 throw new InvalidOperationException("Camera authorization was not requested separately on reopen.");
             Console.WriteLine($"Collected two cards. Camera authorizations before and after reopen: {firstRequests}, {cameraDecisions.Count}; none saved.");
             quiz.SetVisible(false);
-            await CheckReadingFrame(config, installed);
+            await CheckReadingFrame(config, expected, installed);
         }
         finally
         {
             if (home.IsVisible) home.Close();
             quiz.Dispose(); quizWindow.Close(); CardQuizService.Stop();
         }
+    }
+
+    internal static void CheckLocalVoice()
+    {
+        if (!VoiceResourceFiles.Resources.IsReadyAsync(CancellationToken.None).GetAwaiter().GetResult())
+            throw new InvalidOperationException("The installed offline voice files failed verification.");
+        if (AppContext.BaseDirectory.All(char.IsAscii))
+        {
+            foreach (var (group, version) in new[] { ("", "wenetspeech-kws-20240101"), ("Asr", "sensevoice-small-int8-2365baea"),
+                ("Vad", "silero-vad-v5-20261025"), ("Speaker", "campplus-zh-en-20261027") })
+            {
+                var prefix = group.Length == 0 ? "ICeClass.Voice." : $"ICeClass.Voice.{group}.";
+                var installed = Path.TrimEndingDirectorySeparator(Path.Combine(AppContext.BaseDirectory, "VoiceResources", group));
+                if (!string.Equals(BanbanVoiceModels.Resolve(prefix, version), installed, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"The installed offline models were copied to the user cache ({group}).");
+            }
+            Console.WriteLine("PASS installed wake, ASR, VAD and speaker models open in place.");
+        }
+        using var speaker = new BanbanNeuralSynthesizer();
+        using var recognizer = new BanbanSpeechRecognizer();
+        using var vad = new BanbanVoiceActivity();
+        using var wake = new BanbanWakeDetector();
+        using var focus = new BanbanSpeakerFocus();
+        var samples = speaker.Generate("你好班班");
+        if (samples.Length < speaker.SampleRate / 3 || samples.Any(sample => !float.IsFinite(sample)) ||
+            samples.Max(Math.Abs) < .02f)
+            throw new InvalidOperationException("Installed offline TTS did not generate usable speech.");
+        using var pcm = new MemoryStream();
+        using (var raw = new BinaryWriter(pcm, System.Text.Encoding.UTF8, leaveOpen: true))
+            foreach (var sample in samples) raw.Write(sample);
+        pcm.Position = 0;
+        using var source = new RawSourceWaveStream(pcm, WaveFormat.CreateIeeeFloatWaveFormat(speaker.SampleRate, 1));
+        var resampled = new WdlResamplingSampleProvider(source.ToSampleProvider(), 16000);
+        var frame = new float[512];
+        var utterance = new List<float>();
+        var speech = false;
+        string? keyword = null;
+        for (int read; (read = resampled.Read(frame, 0, frame.Length)) > 0;)
+        {
+            Array.Clear(frame, read, frame.Length - read);
+            speech |= vad.Accept(frame);
+            keyword = wake.Accept(frame) ?? keyword;
+            utterance.AddRange(frame.AsSpan(0, read).ToArray());
+        }
+        Array.Clear(frame);
+        for (var index = 0; index < 32; index++) keyword = wake.Accept(frame) ?? keyword;
+        var text = recognizer.Recognize(utterance.ToArray()).Text;
+        if (!speech || !BanbanVoiceService.Normalize(text).StartsWith("你好", StringComparison.Ordinal) ||
+            BanbanVoiceService.WakeRemainder(keyword ?? "") is null)
+            throw new InvalidOperationException($"Offline VAD, ASR or wake detection failed (VAD={speech}, ASR={text}, keyword={keyword}).");
+        Console.WriteLine($"PASS the installed offline TTS, VAD, ASR ({text}) and keyword spotting ({keyword})");
     }
 }

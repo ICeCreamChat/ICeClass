@@ -5,12 +5,17 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import zipfile
 
 
 ARCHIVE_KINDS = ('classroom', 'classroom-offline', 'teacher', 'teacher-offline')
 SCHOOL_MANIFEST = 'ICeClass-school-downloads.json'
 SCHOOL_SIGNATURE = 'ICeClass-school-downloads.sig'
+VOICE_MANIFESTS = ('manifest.json', 'Asr/manifest.json', 'Tts/manifest.json', 'Vad/manifest.json', 'Speaker/manifest.json')
+BOOTH_PATH = 'VoiceResources/VideoBooth.zip'
+BOOTH_RECEIPTS = ('VideoBooth.json', 'VideoBooth.sig')
+RUNTIME_PATH = 'VoiceResources/WebView2-x64.cab'
 
 
 def verified(path, metadata):
@@ -20,6 +25,42 @@ def verified(path, metadata):
         if hashlib.file_digest(stream, 'sha256').hexdigest() != metadata['sha256']:
             raise ValueError(f'Client payload checksum mismatch: {path.name}')
     return path
+
+
+def payload(root, metadata, legacy_program=None):
+    digest = metadata.get('sha256')
+    if not isinstance(digest, str) or re.fullmatch('[0-9a-f]{64}', digest) is None:
+        raise ValueError('Invalid client payload checksum')
+    path = root / 'payloads' / digest
+    if legacy_program and not path.exists() and not path.is_symlink():
+        path = root / legacy_program
+    return verified(path, metadata)
+
+
+def offline_voice_files(root, entries):
+    voice = {}
+    for name in VOICE_MANIFESTS:
+        path = 'VoiceResources/' + name
+        entry = entries.get(path)
+        if entry is None:
+            raise ValueError(f'Missing offline voice manifest: {name}')
+        source = payload(root, entry)
+        voice[path] = source
+        manifest = json.loads(source.read_text('utf-8-sig'))
+        files = manifest.get('parts') or manifest.get('files')
+        if not isinstance(files, list) or not files:
+            raise ValueError(f'Invalid offline voice manifest: {name}')
+        for file in files:
+            filename = file['name']
+            if not isinstance(filename, str) or re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', filename) is None:
+                raise ValueError(f'Invalid offline voice filename: {filename!r}')
+            asset = path.rsplit('/', 1)[0] + '/' + filename
+            metadata = entries.get(asset)
+            if (metadata is None or asset in voice or filename.endswith('.') or
+                    any(metadata[key] != file[key] for key in ('size', 'sha256'))):
+                raise ValueError(f'Offline voice resource does not match the update plan: {asset}')
+            voice[asset] = payload(root, metadata)
+    return voice
 
 
 def describe_archives(output: Path, version: str):
@@ -42,57 +83,72 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
     signed = not write_manifest and any(path.exists() or path.is_symlink() for path in (manifest_path, signature_path))
     if signed and not all(path.is_file() and not path.is_symlink() for path in (manifest_path, signature_path)):
         raise ValueError('Incomplete school download signature files')
-    plan = json.loads((receiver / 'update-plan.json').read_text('utf-8-sig'))
+    plan_path, plan_signature = (receiver / name for name in ('update-plan.json', 'update-plan.sig'))
+    plan = json.loads(plan_path.read_text('utf-8-sig'))
     entries = {entry['path']: entry for entry in plan['files']}
+    if len({entry['path'].casefold() for entry in plan['files']}) != len(plan['files']):
+        raise ValueError('Duplicate classroom update payload path')
     core = entries['ICeClass.exe']
     classroom_manifest = json.loads((receiver / 'manifest.json').read_text('utf-8-sig'))
     teacher_manifest = json.loads((teacher / 'manifest.json').read_text('utf-8-sig')) if teacher.exists() else None
     teacher_plan = json.loads((teacher / 'update-plan.json').read_text('utf-8-sig')) if teacher_manifest is not None else None
     if classroom_manifest['version'] != plan['version'] or (teacher_manifest is not None and teacher_manifest['version'] != teacher_plan['version']):
         raise ValueError('Client release versions do not match')
-    manifests = [core, classroom_manifest]
-    if teacher_manifest is not None:
-        manifests.append(teacher_manifest)
-    for manifest in manifests:
-        if len(manifest['sha256']) != 64 or any(c not in '0123456789abcdef' for c in manifest['sha256']):
-            raise ValueError('Invalid client checksum')
-    full = verified(receiver / 'ICeClass.exe', classroom_manifest)
-    lightweight = verified(receiver / 'payloads' / core['sha256'], core)
     install_manifest = receiver / 'program-manifest.json'
     install = json.loads(install_manifest.read_text('utf-8-sig')) if install_manifest.is_file() else {}
+    external_voice = all(classroom_manifest[key] == core[key] for key in ('size', 'sha256'))
+    if install.get('offlineVoice') is True and not external_voice:
+        raise ValueError('Offline classroom and updates must use the same EXE')
+    lightweight = payload(receiver, core)
+    full = lightweight if external_voice else payload(receiver, classroom_manifest, 'ICeClass.exe')
+    voice = offline_voice_files(receiver, entries) if external_voice else {}
+    has_plan_signature = plan_signature.exists() or plan_signature.is_symlink()
+    if external_voice and (has_plan_signature or write_manifest or signed):
+        if plan_path.is_symlink() or plan_signature.is_symlink() or not plan_signature.is_file():
+            raise ValueError('Missing classroom update-plan signature')
     runtime_metadata = install.get('webView2')
     booth_metadata = install.get('videoBooth')
-    booth_path = 'VoiceResources/VideoBooth.zip'
-    booth_item = entries.get(booth_path)
+    booth_item = entries.get(BOOTH_PATH)
     booth = None
     if booth_item is not None or booth_metadata is not None:
-        digest = booth_item.get('sha256') if booth_item is not None else None
-        if (not isinstance(booth_metadata, dict) or not isinstance(digest, str) or
-                len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest) or
+        if (not isinstance(booth_metadata, dict) or booth_item is None or
                 any(booth_item.get(key) != booth_metadata.get(key) for key in ('sha256', 'size'))):
             raise ValueError('VideoBooth update payload does not match the installation manifest')
-        booth = verified(receiver / 'payloads' / digest, booth_metadata)
+        booth = payload(receiver, booth_metadata)
+    receipts = tuple(receiver / name for name in BOOTH_RECEIPTS)
+    if (external_voice and has_plan_signature) or any(path.exists() or path.is_symlink() for path in receipts):
+        if booth is None or any(path.is_symlink() or not path.is_file() or not path.stat().st_size for path in receipts):
+            raise ValueError('Missing VideoBooth ZIP or signed receipt files')
+        receipt = json.loads(receipts[0].read_text('utf-8-sig'))
+        if (receipt.get('sha256', '').lower() != booth_metadata['sha256'] or
+                any(receipt.get(key) != booth_metadata.get(key) for key in ('size', 'version'))):
+            raise ValueError('VideoBooth receipt does not match the installation manifest')
+    else:
+        receipts = ()
     runtime = None
-    runtime_item = entries.get('VoiceResources/WebView2-x64.cab')
+    runtime_item = entries.get(RUNTIME_PATH)
     if runtime_item is not None:
-        digest = runtime_item['sha256']
-        if (runtime_metadata is None or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest)
+        if (runtime_metadata is None
                 or any(runtime_item[key] != runtime_metadata[key] for key in ('sha256', 'size'))):
             raise ValueError('WebView2 update payload does not match the installation manifest')
-        runtime = verified(receiver / 'payloads' / digest, runtime_metadata)
+        runtime = payload(receiver, runtime_metadata)
     elif runtime_metadata:
         runtime = verified(receiver / 'WebView2-x64.cab', runtime_metadata)
-    teacher_app = verified(teacher / 'ICeClass.Desktop.exe', teacher_manifest) if teacher_manifest is not None else None
+    if external_voice and has_plan_signature and (booth is None or runtime_item is None):
+        raise ValueError('The signed classroom release requires VideoBooth and the fixed WebView2 payload')
+    teacher_app = payload(teacher, teacher_manifest, 'ICeClass.Desktop.exe') if teacher_manifest is not None else None
     if (write_manifest or signed) and teacher_app is None:
         raise ValueError('The school download manifest requires all four client archives')
     models = []
     kinds = ARCHIVE_KINDS if teacher_app is not None else ARCHIVE_KINDS[:2]
     if teacher_app is not None:
         for name in ('model.int8.onnx', 'tokens.txt'):
-            item = entries['VoiceResources/Asr/' + name]
-            if len(item['sha256']) != 64 or any(c not in '0123456789abcdef' for c in item['sha256']):
-                raise ValueError('Invalid model checksum')
-            models.append((item, verified(receiver / 'payloads' / item['sha256'], item)))
+            path = 'VoiceResources/Asr/' + name
+            item = entries[path]
+            models.append((item, voice.get(path) or payload(receiver, item)))
+    sheets = root / 'docs' / '纸卡'
+    if not sheets.is_dir():
+        sheets = receiver / '纸卡'
     output.mkdir(parents=True, exist_ok=True)
     for kind in kinds:
         offline = kind.endswith('-offline')
@@ -112,11 +168,20 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
                     if offline and runtime:
                         archive.write(runtime, prefix + 'WebView2-x64.cab', compress_type=zipfile.ZIP_STORED)
                         program['webView2'] = runtime_metadata
+                    if external_voice:
+                        if offline:
+                            program['offlineVoice'] = True
+                            for path, source in voice.items():
+                                archive.write(source, prefix + path)
+                        if has_plan_signature:
+                            archive.write(plan_path, prefix + plan_path.name)
+                            archive.write(plan_signature, prefix + plan_signature.name)
                     if booth is not None:
-                        archive.write(booth, prefix + booth_path, compress_type=zipfile.ZIP_STORED)
+                        archive.write(booth, prefix + BOOTH_PATH, compress_type=zipfile.ZIP_STORED)
+                        for receipt_path in receipts:
+                            archive.write(receipt_path, prefix + receipt_path.name)
                         program['videoBooth'] = booth_metadata
                     archive.writestr(prefix + 'program-manifest.json', json.dumps(program, ensure_ascii=False))
-                    sheets = receiver / '纸卡'
                     if sheets.is_dir():
                         for name in ('通用纸卡-1-2.pdf', '通用纸卡-1-40.pdf', '通用纸卡-1-60.pdf'):
                             archive.write(sheets / name, 'ICeClass/纸卡/' + name)

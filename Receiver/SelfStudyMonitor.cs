@@ -201,7 +201,7 @@ internal sealed class SelfStudyMonitor : IDisposable
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    var folder = BanbanVoiceModels.Extract("ICeClass.Voice.Asr.", "sensevoice-small-int8-2365baea");
+                    var folder = BanbanVoiceModels.Resolve("ICeClass.Voice.Asr.", "sensevoice-small-int8-2365baea");
                     using var recognizer = new SenseVoiceRecognizer(folder);
                     token.ThrowIfCancellationRequested();
                     return Transcribe(candidate, recognizer.Recognize, token);

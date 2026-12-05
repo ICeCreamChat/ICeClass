@@ -232,6 +232,10 @@ jobs:
         working-directory: source
         run: dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release --no-launch-profile
 
+      - name: Check offline reading asset startup and cleanup
+        working-directory: source
+        run: dotnet run --project tests/ReceiverOfflineChecks/ReadingAssetStartupChecks.csproj -c Release --no-launch-profile -- output/reading-asset-checks
+
       - name: Check classroom file access and task stopping
         working-directory: source
         run: |
@@ -283,7 +287,7 @@ jobs:
         working-directory: source
         run: dotnet run --project tests/MathReviewChecks/MathReviewChecks.csproj -c Release --no-launch-profile
 
-      - name: Set up the video booth SDK
+      - name: Set up the tagged video booth SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           global-json-file: source/plugins/VideoBooth/global.json
@@ -299,15 +303,36 @@ jobs:
           if ((Get-Item -LiteralPath $cab).Length -ne $webview.size -or (Get-FileHash -LiteralPath $cab -Algorithm SHA256).Hash -ine $webview.sha256) {
             throw 'The fixed WebView2 cabinet failed the locked size or SHA-256 check.'
           }
-          $runtime = New-Item -ItemType Directory -Path (Join-Path $work.FullName 'webview2')
-          expand.exe $cab '-F:*' $runtime.FullName | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'Could not expand the fixed WebView2 cabinet.' }
-          $edge = @(Get-ChildItem -LiteralPath $runtime.FullName -Filter msedgewebview2.exe -File -Recurse)
-          if ($edge.Count -ne 1) { throw 'The cabinet must contain one fixed WebView2 runtime.' }
           $package = Join-Path $work.FullName 'booth'
-          ./scripts/package-video-booth-plugin.ps1 -PrepareOnly -Runtime win-x64 -BrowserX64 $edge[0].DirectoryName -OutputRoot $package
+          $boothProject = [xml](Get-Content -Raw -LiteralPath 'plugins/VideoBooth/ICeClass.VideoBooth.csproj')
+          $shared = $boothProject.Project.PropertyGroup.TargetFramework -eq 'net8.0-windows'
+          if ($shared) {
+            ./scripts/package-video-booth-plugin.ps1 -PrepareOnly -OutputRoot $package
+          } else {
+            # Manual builds of older tags still use their original self-contained browser layout.
+            $runtime = New-Item -ItemType Directory -Path (Join-Path $work.FullName 'webview2')
+            expand.exe $cab '-F:*' $runtime.FullName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not expand the fixed WebView2 cabinet.' }
+            $edge = @(Get-ChildItem -LiteralPath $runtime.FullName -Filter msedgewebview2.exe -File -Recurse)
+            if ($edge.Count -ne 1) { throw 'The cabinet must contain one fixed WebView2 runtime.' }
+            ./scripts/package-video-booth-plugin.ps1 -PrepareOnly -Runtime win-x64 -BrowserX64 $edge[0].DirectoryName -OutputRoot $package
+          }
           "cab=$cab" >> $env:GITHUB_OUTPUT
           "booth=$package" >> $env:GITHUB_OUTPUT
+          "shared=$($shared.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Check video booth workbench and USB permissions
+        if: steps.booth.outputs.shared == 'true'
+        working-directory: source
+        run: |
+          node --test scripts/test-video-booth-workbench.cjs scripts/test-classroom-ui.cjs scripts/test-workshop-ui.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $project = 'plugins/VideoBooth/tests/NativeChecks/ICeClass.VideoBooth.NativeChecks.csproj'
+          dotnet run --project $project -c Release --no-launch-profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project $project -c Release --no-build --no-launch-profile -- --ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project $project -c Release --no-build --no-launch-profile -- --camera-permission
 
       - name: Authenticate to Azure Artifact Signing
         if: ${{ vars.ICECLASS_RELEASE_AUTHENTICODE == 'true' && vars.ICECLASS_RELEASE_CERTIFICATE_STORE != 'true' }}
@@ -325,6 +350,7 @@ jobs:
           ICECLASS_RELEASE_PRIVATE_KEY_PEM: ${{ secrets.ICECLASS_RELEASE_PRIVATE_KEY_PEM }}
           ICECLASS_RELEASE_WEBVIEW2_CAB: ${{ steps.booth.outputs.cab }}
           ICECLASS_RELEASE_VIDEO_BOOTH_DIRECTORY: ${{ steps.booth.outputs.booth }}
+          ICECLASS_RELEASE_SHARED_WEBVIEW2: ${{ steps.booth.outputs.shared }}
         run: |
           if (-not (Test-Path -LiteralPath 'scripts/UpdateSigning/UpdateSigning.csproj')) {
             throw 'This version predates signed releases. Use its original release workflow.'
@@ -339,9 +365,15 @@ jobs:
             Remove-Item Env:ICECLASS_RELEASE_PRIVATE_KEY_PEM
             $booth = Join-Path $env:ICECLASS_RELEASE_VIDEO_BOOTH_DIRECTORY 'ICeClass-VideoBooth-win-x64.zip'
             $boothManifest = [IO.Path]::ChangeExtension($booth, '.json')
-            $boothSignature = [IO.Path]::ChangeExtension($booth, '.sig')
             . ./scripts/video-booth-release.ps1
-            Invoke-VideoBoothSigningTool -SigningArguments @('sign-video-booth', $boothManifest, $boothSignature, 'win-x64', $booth)
+            $architectures = if ($env:ICECLASS_RELEASE_SHARED_WEBVIEW2 -eq 'true') { @('win-x64', 'win-x86') } else { @('win-x64') }
+            foreach ($architecture in $architectures) {
+              $archive = Join-Path $env:ICECLASS_RELEASE_VIDEO_BOOTH_DIRECTORY "ICeClass-VideoBooth-$architecture.zip"
+              $receipt = [IO.Path]::ChangeExtension($archive, '.json')
+              $signature = [IO.Path]::ChangeExtension($archive, '.sig')
+              Invoke-VideoBoothSigningTool -SigningArguments @('sign-video-booth', $receipt, $signature, $architecture, $archive)
+              Invoke-VideoBoothSigningTool -SigningArguments @('verify-video-booth', $receipt, $signature, $architecture, $archive)
+            }
             $signWindows = $env:ICECLASS_RELEASE_AUTHENTICODE -eq 'true'
             ./scripts/package-release.ps1 -RequireSignedUpdates -RequireAuthenticode:$signWindows -WebView2Cab $env:ICECLASS_RELEASE_WEBVIEW2_CAB `
               -VideoBoothArchive $booth -VideoBoothManifest $boothManifest
@@ -365,6 +397,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
           GH_TOKEN: ${{ github.token }}
           ICECLASS_RELEASE_VIDEO_BOOTH_DIRECTORY: ${{ steps.booth.outputs.booth }}
+          ICECLASS_RELEASE_SHARED_WEBVIEW2: ${{ steps.booth.outputs.shared }}
         run: |
           # Keep the last release without the bundled update payload as the migration baseline.
           $baseline = 'ICeClass-2.5.30-classroom.zip'
@@ -383,9 +416,14 @@ jobs:
           dotnet build tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release --artifacts-path output/compat-build `
             -p:EmbedVoiceResources=false "-p:VideoBoothManifest=$boothManifest" "-p:VideoBoothSignature=$boothSignature"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify-classroom-release.py --directory dist/release --version "$env:RELEASE_VERSION" --previous "output/compat-baseline/$baseline" --checks output/compat-build/bin/ReceiverOfflineChecks/release/ICeClass.ReceiverOfflineChecks.dll --old-runtime $oldRuntime --output output/classroom-compatibility.json
+          $boothOptions = @()
+          if ($env:ICECLASS_RELEASE_SHARED_WEBVIEW2 -eq 'true') {
+            $boothOptions = @('--booth', [IO.Path]::ChangeExtension($boothManifest, '.zip'))
+          }
+          python scripts/verify-classroom-release.py --directory dist/release --version "$env:RELEASE_VERSION" --previous "output/compat-baseline/$baseline" --checks output/compat-build/bin/ReceiverOfflineChecks/release/ICeClass.ReceiverOfflineChecks.dll --old-runtime $oldRuntime --output output/classroom-compatibility.json @boothOptions
 
       - name: Verify the official video booth starts and stops
+        if: steps.booth.outputs.shared != 'true'
         working-directory: source
         env:
           ICECLASS_RELEASE_VIDEO_BOOTH_DIRECTORY: ${{ steps.booth.outputs.booth }}

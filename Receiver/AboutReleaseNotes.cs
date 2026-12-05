@@ -3,6 +3,12 @@ namespace ICeClass.Receiver;
 internal static class AboutReleaseNotes
 {
     internal const string Text = """
+        2.5.37
+        旧白板兼容与安装包瘦身
+        · 教室端、教师端和展台统一使用 .NET 8。两端主程序移除 WPF 和 Windows Forms 依赖，Windows 合集复用离线识别模型。
+        · 教室端和视频展台共享经校验的固定版 WebView2。旧白板缺少系统组件或系统版本过低时，仍可打开工坊和展台。
+        · 修复早读资源缓存换版和文件短暂占用时的客户端更新回退。安装和升级保留原有绑定、设置与课堂记录。
+
         2.5.36
         视频展台、创意工坊与纸卡答题
         · 从班班圆环打开「展台」，在屏幕上划出浮窗的位置和大小。松手后原处打开无边框浮窗，选择来源后可手动开启摄像头。

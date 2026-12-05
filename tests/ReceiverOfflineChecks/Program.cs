@@ -5,6 +5,8 @@ using ICeClass.Receiver;
 if (args.Length == 4 && args[0] == "--iceclass-pipe" && args[2] == "--data") { await WorkshopLifecycleChecks.FakePluginAsync(args[1]); return; }
 if (args is ["--workshop-checks"]) { WorkshopLifecycleChecks.Run(); return; }
 if (args is ["--workshop-package-checks", var workshopPackage]) { WorkshopLifecycleChecks.Run(workshopPackage); return; }
+if (args is ["--workshop-package-checks", var bundledWorkshopPackage, var boothRuntimeCandidate])
+{ WorkshopLifecycleChecks.Run(bundledWorkshopPackage, boothRuntimeCandidate); return; }
 if (args is ["--math-dialog-checks"]) { MathDialogChecks.Run(); return; }
 if (args is ["--connection-checks"]) { CloudConnectionChecks.Run(); return; }
 if (args is ["--ribbon-rendering-checks"]) { RibbonRenderingChecks.Run(); return; }
@@ -59,6 +61,7 @@ if (args is ["--classroom-home-checks"]) { await ClassroomHomeChecks.Run(); retu
 if (args is ["--classroom-ui-checks", var classroomUiOutput]) { ClassroomUiChecks.Run(classroomUiOutput); return; }
 if (args is ["--classroom-webview-checks", var expectedRuntime, var installedCandidate, var runtimeCheckVideo])
 { ClassroomWebViewChecks.Run(expectedRuntime, installedCandidate == "system" ? null : installedCandidate, runtimeCheckVideo); return; }
+if (args is ["--classroom-offline-voice-checks"]) { ClassroomWebViewChecks.CheckLocalVoice(); return; }
 if (args is ["--classroom-package-update", var releaseEndpoint, var previousVersion, var isolatedBinding])
 { await ClassroomWebViewChecks.UpgradeAsync(releaseEndpoint, previousVersion, isolatedBinding); return; }
 if (args is ["--acknowledgements-checks", var acknowledgementsOutput])

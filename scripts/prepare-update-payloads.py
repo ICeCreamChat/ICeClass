@@ -171,12 +171,17 @@ def _previous_files(directory: Path | None) -> dict[str, dict]:
     return files
 
 
-def _store_payload(source: Path, directory: Path, info: dict):
+def _store_payload(source: Path, directory: Path, info: dict, staging: Path):
     destination = _safe_child(directory, info["sha256"])
-    if not destination.exists():
-        shutil.copyfile(source, destination)
-    if _file_info(destination) != info:
+    if destination.exists():
+        if _file_info(destination) != info:
+            raise ValueError(f"Payload checksum or size mismatch: {source.name}")
+        return
+    temporary = staging / "payload"
+    shutil.copyfile(source, temporary)
+    if _file_info(temporary) != info:
         raise ValueError(f"Payload checksum or size mismatch: {source.name}")
+    temporary.replace(destination)
 
 
 def prepare_release(project_file: Path, executable: Path, release_directory: Path, *,
@@ -184,7 +189,7 @@ def prepare_release(project_file: Path, executable: Path, release_directory: Pat
                     previous_release_directory: Path | None = None,
                     webview2_cab: Path | None = None,
                     video_booth_zip: Path | None = None) -> dict:
-    """Always publish full file payloads; advertise only smaller, verified RAW patches."""
+    """Store the install and update programs by hash and advertise verified RAW patches."""
     versions = {element.text.strip() for element in ET.parse(project_file).getroot().iter()
                 if element.tag.rsplit("}", 1)[-1] == "Version" and element.text and element.text.strip()}
     if len(versions) != 1:
@@ -192,7 +197,10 @@ def prepare_release(project_file: Path, executable: Path, release_directory: Pat
     expected_executable = "ICeClass.exe" if voice_directory is not None else "ICeClass.Desktop.exe"
     if executable.name != expected_executable:
         raise ValueError(f"Invalid update executable: {executable.name}")
-    sources = {expected_executable: (executable.resolve(), _file_info(executable))}
+    executable_info = _file_info(executable)
+    if not executable_info["size"]:
+        raise ValueError("Update executables must not be empty")
+    sources = {expected_executable: (executable.resolve(), executable_info)}
     if video_booth_zip is not None and voice_directory is None:
         raise ValueError("VideoBooth is only a classroom update payload")
     if voice_directory is not None:
@@ -234,10 +242,12 @@ def prepare_release(project_file: Path, executable: Path, release_directory: Pat
     plan = {"schema": 1, "product": "classroom" if voice_directory is not None else "teacher",
             "version": versions.pop(), "files": []}
     engine = None
+    manifest_path = _safe_child(release_directory, "manifest.json")
+    plan_path = _safe_child(release_directory, "update-plan.json")
     with tempfile.TemporaryDirectory(prefix=".update-payloads-", dir=release_directory) as temporary:
         work = Path(temporary)
         for relative, (source, info) in sources.items():
-            _store_payload(source, payload_directory, info)
+            _store_payload(source, payload_directory, info, work)
             entry = {"path": relative, **info, "deltas": []}
             old = previous.get(relative.casefold())
             if old is not None and old["sha256"] != info["sha256"] and relative != "VoiceResources/WebView2-x64.cab":
@@ -254,14 +264,16 @@ def prepare_release(project_file: Path, executable: Path, release_directory: Pat
                     raise ValueError(f"Delta reconstruction checksum mismatch: {relative}")
                 delta_info = _file_info(delta)
                 if delta_info["size"] < info["size"]:
-                    _store_payload(delta, payload_directory, delta_info)
+                    _store_payload(delta, payload_directory, delta_info, work)
                     entry["deltas"].append({"sourceSha256": old["sha256"], **delta_info})
                 delta.unlink()
                 rebuilt.unlink()
             plan["files"].append(entry)
-        temporary_plan = work / "update-plan.json"
-        temporary_plan.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary_plan.replace(_safe_child(release_directory, "update-plan.json"))
+        manifest = {"version": plan["version"], **executable_info}
+        for path, data in ((manifest_path, manifest), (plan_path, plan)):
+            (work / path.name).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        for path in (manifest_path, plan_path):
+            (work / path.name).replace(path)
     return plan
 
 

@@ -6,6 +6,10 @@
     <ApplicationManifest>../../Receiver/app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../../Receiver/Receiver.csproj" /></ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
+    <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
   <ItemGroup><Compile Include="../UpdateChecks/UpdateSigningFixture.cs" Link="UpdateSigningFixture.cs" /></ItemGroup>
   <ItemGroup>
     <Compile Remove="WorkshopFixture/**/*.cs" />

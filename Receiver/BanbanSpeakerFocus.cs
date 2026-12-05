@@ -12,7 +12,7 @@ internal sealed class BanbanSpeakerFocus : IDisposable
 
     internal BanbanSpeakerFocus()
     {
-        var folder = BanbanVoiceModels.Extract("ICeClass.Voice.Speaker.", "campplus-zh-en-20261027");
+        var folder = BanbanVoiceModels.Resolve("ICeClass.Voice.Speaker.", "campplus-zh-en-20261027");
         _extractor = new(new SpeakerEmbeddingExtractorConfig {
             Model = Path.Combine(folder, "speaker.onnx"), NumThreads = 1, Provider = "cpu"
         });

@@ -14,14 +14,16 @@ using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using Avalonia.Threading;
 using ICeClass.Receiver;
+using ICeClass.WebViews;
+using Microsoft.Win32.SafeHandles;
 
 // Real Windows processes, AppContainer, named pipe and loopback sockets over isolated fixture data.
 internal static partial class WorkshopLifecycleChecks
 {
-    internal static void Run(string? package = null)
+    internal static void Run(string? package = null, string? installedBrowserFolder = null)
     {
         var ui = new Thread(() => AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect()
-            .AfterSetup(builder => Dispatcher.UIThread.Post(() => _ = package is null ? CheckAsync() : CheckPackageAsync(package)))
+            .AfterSetup(builder => Dispatcher.UIThread.Post(() => _ = package is null ? CheckAsync() : CheckPackageAsync(package, installedBrowserFolder)))
             .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown));
         ui.SetApartmentState(ApartmentState.STA);
         ui.Start();
@@ -245,7 +247,7 @@ internal static partial class WorkshopLifecycleChecks
         }
     }
 
-    private static async Task CheckPackageAsync(string archivePath)
+    private static async Task CheckPackageAsync(string archivePath, string? installedBrowserFolder)
     {
         var root = Path.Combine(Path.GetTempPath(), "ICeClass-workshop-package-" + Guid.NewGuid().ToString("N"));
         ClassroomWorkshopService? service = null;
@@ -265,7 +267,7 @@ internal static partial class WorkshopLifecycleChecks
             Console.WriteLine("PASS real package validates and starts disabled");
             package.SetEnabled(true);
             var data = Path.Combine(root, "BoothData");
-            service = new ClassroomWorkshopService(package, data);
+            service = new ClassroomWorkshopService(package, data, installedBrowserFolder: installedBrowserFolder);
             var binding = new ReceiverConfig { Endpoint = "http://127.0.0.1:1", DeviceId = Guid.NewGuid().ToString(),
                 ClassId = Guid.NewGuid().ToString(), ClassName = "展台交接测试", DeviceToken = "synthetic-token" };
             service.SetBinding(binding);
@@ -273,6 +275,7 @@ internal static partial class WorkshopLifecycleChecks
                 ["deviceId"] = binding.DeviceId, ["className"] = binding.ClassName, ["students"] = new JsonArray(), ["publications"] = new JsonArray() });
             CardQuizWheelState? paper = null;
             quiz = new CardQuizHost(binding, service);
+            quiz.Browser.InstalledBrowserFolder = installedBrowserFolder;
             quiz.CompanionStateChanged += update => paper = update;
             quizWindow = new Window { Content = quiz.Browser, Opacity = 0, ShowActivated = false, ShowInTaskbar = false };
             quizWindow.Show();
@@ -288,6 +291,8 @@ internal static partial class WorkshopLifecycleChecks
                 }
             }
             await WaitForPaper(state => state.Lesson is { Phase: "home", Enabled: true }, "Paper card classroom did not open.");
+            if (installedBrowserFolder is not null)
+                ClassroomWebViewChecks.VerifyRuntime(quiz.Browser.Core!, "bundled", installedBrowserFolder);
             quiz.ActivateCompanionAction(new("setup-start", paper!.Setup!.Selection, Key: paper.Lesson.Key));
             await WaitForPaper(state => state.Lesson is { Phase: "ready", Enabled: true }, "Paper card lesson did not start.");
             quiz.ActivateCompanionAction(new("collect", Key: paper.Lesson.Key));
@@ -398,6 +403,16 @@ internal static partial class WorkshopLifecycleChecks
                 }
                 throw new InvalidOperationException("The placed booth did not show the camera start button.");
             });
+            if (installedBrowserFolder is not null)
+            {
+                GetWindowThreadProcessId(boothHandle, out var boothPid);
+                var fixedFolder = Path.Combine(AppContext.BaseDirectory, "WebView2", ClassroomWebViewRuntime.BundledVersion);
+                if (boothPid == 0 || !UsesBrowserExecutable(boothPid, fixedFolder))
+                    throw new InvalidOperationException("The managed booth did not start a browser from the classroom's fixed runtime.");
+                if (Directory.Exists(Path.Combine(Path.GetDirectoryName(expectedExe)!, "browser")))
+                    throw new InvalidOperationException("The managed booth still has its own browser directory.");
+                Console.WriteLine("PASS the managed booth and classroom reused the same fixed WebView2: " + fixedFolder);
+            }
             static AutomationElement? FindButton(AutomationElement? window, string name) => window?.FindFirst(TreeScope.Descendants,
                 new AndCondition(new PropertyCondition(AutomationElement.NameProperty, name),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)));
@@ -480,6 +495,47 @@ internal static partial class WorkshopLifecycleChecks
             Environment.SetEnvironmentVariable(webViewArguments, previousArguments);
             ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(Environment.ExitCode);
         }
+    }
+
+    private static bool UsesBrowserExecutable(uint parentId, string folder)
+    {
+        const uint snapshotProcesses = 2;
+        using var snapshot = CreateToolhelp32Snapshot(snapshotProcesses, 0);
+        if (snapshot.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf<ProcessEntry>(), Image = "" };
+        if (!Process32First(snapshot, ref entry)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        do
+        {
+            if (entry.ParentId == parentId && ClassroomWebViewBrowser.IsBrowserProcess(entry.Id, folder)) return true;
+        }
+        while (Process32Next(snapshot, ref entry));
+        return false;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint processId);
+
+    [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32First(SafeFileHandle snapshot, ref ProcessEntry entry);
+
+    [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32Next(SafeFileHandle snapshot, ref ProcessEntry entry);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry
+    {
+        public uint Size, Usage, Id;
+        public UIntPtr Heap;
+        public uint Module, Threads, ParentId;
+        public int Priority;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string Image;
     }
 
     [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, SetLastError = true)]

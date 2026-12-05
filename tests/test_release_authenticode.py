@@ -1,5 +1,6 @@
 """Exercise the Windows release signature gate without access to a signing key."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 
@@ -19,7 +20,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 verify_script = runpy.run_path(str(ROOT / 'scripts/verify-release.py'))
 verify_authenticode = verify_script['verify_authenticode']
 MICROSOFT_PUBLISHER = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US'
-PROGRAMS = ('receiver/ICeClass.exe', 'receiver-core/ICeClass.exe', 'desktop/ICeClass.Desktop.exe')
+PROGRAMS = ('receiver/ICeClass.exe', 'desktop/ICeClass.Desktop.exe')
 
 
 @unittest.skipUnless(os.name == 'nt', 'Authenticode verification uses Windows and the Windows SDK')
@@ -72,8 +73,10 @@ class AuthenticodeReleaseTests(unittest.TestCase):
     def test_verifies_sdk_signature_and_rejects_wrong_publisher(self):
         # Use a publicly signed executable from the installed, locked SDK.
         self.assertTrue(self.signtool.is_file())
+        payload = self.root / hashlib.sha256(self.signtool.read_bytes()).hexdigest()
+        shutil.copyfile(self.signtool, payload)
         copied = self.root / 'Microsoft signed fixture.exe'
-        shutil.copyfile(self.signtool, copied)
+        os.link(payload, copied)
         with patch.dict(os.environ, ICECLASS_AUTHENTICODE_PUBLISHER=MICROSOFT_PUBLISHER):
             verify_authenticode(copied)
         self.environment['ICECLASS_AUTHENTICODE_PUBLISHER'] = 'CN=Different approved publisher'
@@ -103,12 +106,12 @@ class AuthenticodeReleaseTests(unittest.TestCase):
             target.parent.mkdir(parents=True)
             shutil.copyfile(executable, target)
 
-        # Use fixture build outputs and the real desktop build script, including its ZIP step.
-        (self.scripts / 'build-classroom.ps1').write_text('param($DistributionDirectory)\n', encoding='utf-8')
+        # Use fixture build outputs and the real desktop ProgramOnly build entry point.
+        (self.scripts / 'build-classroom.ps1').write_text('param($DistributionDirectory, $BuildScratchDirectory)\n', encoding='utf-8')
         dotnet = self.scripts / 'fixture-dotnet.ps1'
         dotnet.write_text("if ($args[0] -ne 'publish') { exit 1 }\nexit 0\n", encoding='utf-8')
         self.environment['ICECLASS_DOTNET'] = str(dotnet)
-        # Simulate the PE mutation and make delivery inspect all three inputs.
+        # Simulate the PE mutation and make delivery inspect both inputs.
         (self.scripts / 'release-authenticode.ps1').write_text(
             "param($Operation, [string[]]$Executable)\n"
             "if ($Operation -eq 'Check') { return }\n"
@@ -134,30 +137,36 @@ class AuthenticodeReleaseTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'Delivery saw all signed inputs', result.stderr)
         self.assertFalse(list((self.root / 'dist/release').glob('*.zip')))
+        self.assertFalse((self.root / 'dist/desktop-delivery').exists())
 
 
 class PackagedSignatureInputsTests(unittest.TestCase):
-    def test_verifies_distinct_classroom_payloads_and_requires_same_teacher_bytes(self):
+    def test_verifies_one_program_per_client_and_accepts_historical_distinct_receiver(self):
         version = '2.5.30'
         classroom, core, teacher = b'MZ full classroom', b'MZ classroom core', b'MZ teacher'
 
         def metadata(data):
             return {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
 
-        def write_server_zip(path, teacher_payload):
+        def write_server_zip(path, *, addressed, classroom_payload, teacher_payload):
             with zipfile.ZipFile(path, 'w') as server:
+                if addressed:
+                    server.writestr('ICeClass-server/receiver_release/program-manifest.json', json.dumps({'offlineVoice': True}))
                 for directory, name, full, update in (
-                    ('receiver_release', 'ICeClass.exe', classroom, core),
+                    ('receiver_release', 'ICeClass.exe', classroom, classroom_payload),
                     ('desktop_release', 'ICeClass.Desktop.exe', teacher, teacher_payload),
                 ):
                     prefix = f'ICeClass-server/{directory}/'
                     entries = [{'path': name, **metadata(update)}]
                     if directory == 'receiver_release':
                         entries += [{'path': f'VoiceResources/Asr/{name}'} for name in ('model.int8.onnx', 'tokens.txt')]
-                    server.writestr(prefix + name, full)
+                    full_name = 'payloads/' + metadata(full)['sha256'] if addressed else name
+                    server.writestr(prefix + full_name, full)
                     server.writestr(prefix + 'manifest.json', json.dumps({'version': version, **metadata(full)}))
-                    server.writestr(prefix + 'update-plan.json', json.dumps({'files': entries}))
-                    server.writestr(prefix + 'payloads/' + entries[0]['sha256'], update)
+                    server.writestr(prefix + 'update-plan.json', json.dumps({'version': version, 'files': entries}))
+                    update_name = 'payloads/' + entries[0]['sha256']
+                    if full_name != update_name:
+                        server.writestr(prefix + update_name, update)
 
         with tempfile.TemporaryDirectory(prefix='iceclass-authenticode-archives-') as directory:
             root = Path(directory)
@@ -168,17 +177,68 @@ class PackagedSignatureInputsTests(unittest.TestCase):
             args = SimpleNamespace(directory=root, version=version, require_signatures=False, require_authenticode=True)
             verify = verify_script['verify']
 
-            def check_inputs(*programs):
-                self.assertEqual([path.read_bytes() for path in programs], [classroom, core, teacher])
-                raise RuntimeError('Reached Authenticode check')
+            for addressed in (False, True):
+                with self.subTest(addressed=addressed):
+                    classroom_payload = classroom if addressed else core
+                    expected = [classroom, teacher] if addressed else [classroom, core, teacher]
 
-            write_server_zip(server, teacher)
-            with patch.dict(verify.__globals__, verify_authenticode=check_inputs):
-                with self.assertRaisesRegex(RuntimeError, 'Reached Authenticode check'):
-                    verify(args)
-                write_server_zip(server, b'MZ different signed-plan teacher payload')
-                with self.assertRaisesRegex(ValueError, 'Teacher update payload differs'):
-                    verify(args)
+                    def check_inputs(*programs):
+                        self.assertEqual([path.read_bytes() for path in programs], expected)
+                        self.assertTrue(all(path.suffix == '.exe' for path in programs))
+                        raise RuntimeError('Reached Authenticode check')
+
+                    write_server_zip(server, addressed=addressed, classroom_payload=classroom_payload, teacher_payload=teacher)
+                    with patch.dict(verify.__globals__, verify_authenticode=check_inputs):
+                        with self.assertRaisesRegex(RuntimeError, 'Reached Authenticode check'):
+                            verify(args)
+                        write_server_zip(server, addressed=addressed, classroom_payload=classroom_payload,
+                                         teacher_payload=b'MZ different signed-plan teacher payload')
+                        with self.assertRaisesRegex(ValueError, 'Teacher update payload differs'):
+                            verify(args)
+
+            write_server_zip(server, addressed=True, classroom_payload=core, teacher_payload=teacher)
+            with self.assertRaisesRegex(ValueError, 'Classroom update payload differs'):
+                verify(args)
+            write_server_zip(server, addressed=True, classroom_payload=classroom, teacher_payload=teacher)
+            with zipfile.ZipFile(server, 'a') as archive:
+                archive.writestr('ICeClass-server/receiver_release/ICeClass.exe', classroom)
+            with self.assertRaisesRegex(ValueError, 'duplicate loose executable'):
+                verify(args)
+
+    def test_classroom_archives_share_the_booth_verified_with_its_detached_receipt(self):
+        check = verify_script['verified_video_booth']
+        verify_file = verify_script['verify_archive_file']
+        verify_voice = verify_script['verify_classroom_voice']
+        booth_path = 'VoiceResources/VideoBooth.zip'
+        booth_bytes = b'video booth fixture'
+        model_path = 'VoiceResources/Asr/model.int8.onnx'
+        model = b'classroom model fixture'
+        booth = {'version': '1.2.3', 'size': len(booth_bytes), 'sha256': hashlib.sha256(booth_bytes).hexdigest()}
+        voice = {model_path: {'size': len(model), 'sha256': hashlib.sha256(model).hexdigest()}}
+        with tempfile.TemporaryDirectory(prefix='iceclass-booth-receipt-') as directory:
+            release = Path(directory)
+            receipt, signature = (release / name for name in ('VideoBooth.json', 'VideoBooth.sig'))
+            receipt.write_text(json.dumps({**booth, 'sha256': booth['sha256'].upper()}), encoding='utf-8')
+            signature.write_bytes(b'fixture detached signature')
+            payload = release / 'payloads' / booth['sha256']
+            payload.parent.mkdir()
+            payload.write_bytes(booth_bytes)
+            entries = {booth_path: booth}
+            signer = Mock()
+            with patch.dict(check.__globals__, run_signer=signer):
+                verified = check(release, entries, {'videoBooth': booth}, require_signature=True)
+            signer.assert_called_once_with('verify-video-booth', receipt, signature, 'win-x64', payload)
+
+            prefix = 'ICeClass/教室端/'
+            for offline in (False, True):
+                with self.subTest(offline=offline), zipfile.ZipFile(io.BytesIO(), 'w') as archive:
+                    archive.writestr(prefix + booth_path, booth_bytes)
+                    if offline:
+                        archive.writestr(prefix + model_path, model)
+                    verify_file(archive, prefix + booth_path, verified)
+                    verify_voice(archive, prefix, {'offlineVoice': offline}, voice, offline=offline)
+                    with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                        verify_file(archive, prefix + booth_path, {**verified, 'sha256': '0' * 64})
 
 
 if __name__ == '__main__':

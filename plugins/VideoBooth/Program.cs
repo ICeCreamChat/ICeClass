@@ -29,7 +29,7 @@ internal static class Program
             server = Task.Run(() => BoothServer.Start(options.DataDirectory));
             if (client?.Disconnected.IsCancellationRequested == true) return;
             using var workbench = new WorkbenchForm(options.DataDirectory, server, client, options.FloatingBounds,
-                hostCamera: client is not null, prepareFloat: options.Prepare);
+                hostCamera: client is not null, prepareFloat: options.Prepare, browserFolder: options.BrowserFolder);
             if (options.Prepare)
             {
                 workbench.FormClosed += (_, _) => Application.ExitThread();
@@ -65,7 +65,7 @@ internal static class Program
     }
 }
 
-internal sealed record StartupOptions(string DataDirectory, string? PipeName, Rectangle? FloatingBounds, bool Prepare)
+internal sealed record StartupOptions(string DataDirectory, string? PipeName, Rectangle? FloatingBounds, bool Prepare, string? BrowserFolder)
 {
     internal static Rectangle ValidateBounds(int x, int y, int width, int height)
     {
@@ -76,7 +76,7 @@ internal sealed record StartupOptions(string DataDirectory, string? PipeName, Re
 
     internal static StartupOptions Parse(string[] args)
     {
-        string? directory = null, pipe = null;
+        string? directory = null, pipe = null, browserFolder = null;
         Rectangle? bounds = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var preview = false;
@@ -86,11 +86,16 @@ internal sealed record StartupOptions(string DataDirectory, string? PipeName, Re
             var name = args[i];
             if (name == "--preview" && seen.Add(name)) { preview = true; continue; }
             if (name == "--prepare" && seen.Add(name)) { prepare = true; continue; }
-            if (name is not ("--data" or "--iceclass-pipe" or "--float-bounds") || !seen.Add(name) || i + 1 == args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            if (name is not ("--data" or "--iceclass-pipe" or "--float-bounds" or "--browser-folder") || !seen.Add(name) || i + 1 == args.Length || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 throw new ArgumentException("展台启动参数无效。");
             var value = args[++i];
             if (name == "--data") directory = value;
             else if (name == "--iceclass-pipe") pipe = value;
+            else if (name == "--browser-folder")
+            {
+                if (!Path.IsPathFullyQualified(value)) throw new ArgumentException("展台浏览器需要绝对路径。");
+                browserFolder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(value));
+            }
             else
             {
                 var coordinates = value.Split(',');
@@ -103,8 +108,10 @@ internal sealed record StartupOptions(string DataDirectory, string? PipeName, Re
             }
         }
         if (preview && pipe is not null) throw new ArgumentException("独立预览不能同时连接宿主。");
+        if (pipe is not null && browserFolder is null) throw new ArgumentException("教室端未指定展台 WebView2 运行组件，请使用配套教室端。");
+        if (pipe is null && browserFolder is not null) throw new ArgumentException("仅教室端可指定受管展台浏览器路径。");
         if (prepare && (pipe is null || bounds.HasValue)) throw new ArgumentException("仅受管展台可在确定位置前准备窗口。");
         directory ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver", "VideoBooth", "data");
-        return new(Path.GetFullPath(directory), pipe, bounds, prepare);
+        return new(Path.GetFullPath(directory), pipe, bounds, prepare, browserFolder);
     }
 }

@@ -34,9 +34,9 @@ class UpdatePayloadTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.project = self.root / "Receiver.csproj"
         self.project.write_text("<Project><PropertyGroup><Version>9.8.7</Version></PropertyGroup></Project>", encoding="utf-8")
-        self.executable = self.root / "core/ICeClass.exe"
+        self.executable = self.root / "receiver/ICeClass.exe"
         self.executable.parent.mkdir()
-        self.executable.write_bytes(b"MZ core application\x00" * 4096)
+        self.executable.write_bytes(b"MZ classroom application\x00" * 4096)
         self.voice = self.root / "Voice"
         for directory, filename in (("", "wake.onnx"), ("Asr", "model.onnx"),
                                     ("Tts", "voice-01.pack"), ("Vad", "vad.onnx"),
@@ -66,7 +66,7 @@ class UpdatePayloadTests(unittest.TestCase):
         edit(value)
         path.write_text(json.dumps(value), encoding="utf-8")
 
-    def test_receiver_plan_has_core_first_and_all_voice_files(self):
+    def test_receiver_reuses_the_program_for_legacy_downloads_and_the_update_plan(self):
         (self.voice / "Tts/extra.zip").write_bytes(b"extra originally embedded archive")
         self.prepare()
         plan = self.read_plan()
@@ -75,6 +75,10 @@ class UpdatePayloadTests(unittest.TestCase):
         self.assertEqual(plan["version"], "9.8.7")
         self.assertEqual(plan["files"][0], {"path": "ICeClass.exe", "size": self.executable.stat().st_size,
                                           "sha256": checksum(self.executable.read_bytes()), "deltas": []})
+        manifest = json.loads((self.release / "manifest.json").read_text("utf-8"))
+        self.assertEqual(manifest, {"version": plan["version"], **{key: plan["files"][0][key]
+                                                                 for key in ("sha256", "size")}})
+        self.assertFalse((self.release / "ICeClass.exe").exists())
         expected = {"ICeClass.exe"} | {"VoiceResources/" + path.relative_to(self.voice).as_posix()
                                       for path in self.voice.rglob("*") if path.is_file()}
         self.assertEqual({entry["path"] for entry in plan["files"]}, expected)
@@ -90,6 +94,26 @@ class UpdatePayloadTests(unittest.TestCase):
         payloads.prepare_release(self.project, desktop, self.release)
         self.assertEqual(self.read_plan()["files"], [{"path": "ICeClass.Desktop.exe", "size": 14,
                                                      "sha256": checksum(b"MZ teacher app"), "deltas": []}])
+        manifest = json.loads((self.release / "manifest.json").read_text("utf-8"))
+        self.assertEqual(manifest, {"version": "9.8.7", "size": 14, "sha256": checksum(desktop.read_bytes())})
+        stored, = (self.release / "payloads").iterdir()
+        self.assertEqual(stored.name, manifest["sha256"])
+        self.assertEqual(stored.read_bytes(), desktop.read_bytes())
+        self.assertFalse((self.release / desktop.name).exists())
+
+    def test_failed_payload_copy_can_be_retried(self):
+        def partial_copy(_source, destination):
+            destination.write_bytes(b"partial transfer")
+            raise OSError("fixture disk error")
+
+        with patch.object(payloads.shutil, "copyfile", side_effect=partial_copy):
+            with self.assertRaisesRegex(OSError, "fixture disk error"):
+                self.prepare()
+        self.assertEqual(list((self.release / "payloads").iterdir()), [])
+        self.assertFalse((self.release / "manifest.json").exists())
+        self.assertFalse((self.release / "update-plan.json").exists())
+        self.prepare()
+        self.assertTrue((self.release / "manifest.json").is_file())
 
     def test_classroom_update_delivers_same_webview2_cab_as_installer(self):
         self.release.mkdir()
@@ -297,7 +321,7 @@ class UpdatePayloadTests(unittest.TestCase):
 
     def test_private_siblings_never_enter_plan_or_payloads(self):
         secret = b"private device binding and cloud credentials"
-        for relative in (".env", "config.json", "credentials.dpapi", "data/iceclass.db", "core/config.json"):
+        for relative in (".env", "config.json", "credentials.dpapi", "data/iceclass.db", "receiver/config.json"):
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(secret)
@@ -306,7 +330,7 @@ class UpdatePayloadTests(unittest.TestCase):
         self.assertNotIn(checksum(secret), {path.name for path in (self.release / "payloads").iterdir()})
 
     @unittest.skipUnless(os.name == "nt", "Release packaging uses Windows PowerShell")
-    def test_package_release_keeps_full_download_and_adds_core_plan(self):
+    def test_package_release_stores_one_program_per_client_and_preserves_archive_layouts(self):
         # Run the real packaging and delivery scripts in a tiny isolated checkout.
         workspace = self.root / "workspace"
         for folder in ("scripts", "Receiver", "Desktop", "server", "web_controller", "cloud/migrations", "docs/superpowers/specs"):
@@ -324,8 +348,9 @@ class UpdatePayloadTests(unittest.TestCase):
         shutil.copyfile(self.project, workspace / "Desktop/ICeClass.Desktop.csproj")
         for name in ("schools.py", "database_backup.py"):
             shutil.copyfile(ROOT / "server" / name, workspace / "server" / name)
-        shutil.copytree(self.voice, workspace / "Receiver/Assets/Voice")
+        shutil.copytree(self.voice, workspace / "Receiver/Assets/Voice", ignore=shutil.ignore_patterns("model.onnx"))
         shutil.copytree(ROOT / "docs/纸卡", workspace / "docs/纸卡")
+        sheets = ("通用纸卡-1-2.pdf", "通用纸卡-1-40.pdf", "通用纸卡-1-60.pdf")
         asr = workspace / 'Receiver/Assets/Voice/Asr'
         asr_files = []
         for name in ('model.int8.onnx', 'tokens.txt'):
@@ -342,21 +367,40 @@ class UpdatePayloadTests(unittest.TestCase):
         for name in (".env", "AGENTS.md", "server/.env", "server/iceclass.db", "docs/腾讯云API运维.md"):
             (workspace / name).write_bytes(private)
         distribution = workspace / "dist"
-        for folder, filename, data in (("receiver", "ICeClass.exe", b"MZ full offline application"),
-                                       ("receiver-core", "ICeClass.exe", self.executable.read_bytes()),
-                                       ("desktop", "ICeClass.Desktop.exe", b"MZ teacher application")):
+        for folder in ("receiver", "desktop"):
             (distribution / folder).mkdir(parents=True)
-            (distribution / folder / filename).write_bytes(data)
             (distribution / folder / "config.json").write_bytes(private)
+        (distribution / "desktop/ICeClass.Desktop.exe").write_bytes(b"MZ teacher application")
+        # The delivery script validates the offline install through the receiver's catalog entry point.
+        source = workspace / "ReceiverFixture.cs"
+        source.write_text(r'''
+using System;
+using System.Reflection;
+[assembly: AssemblyFileVersion("9.8.7.0")]
+class Program {
+    static int Main(string[] arguments) {
+        if (arguments.Length != 3 || arguments[0] != "--classroom-install-catalog") return 1;
+        Console.WriteLine("{\"voice\":[]}");
+        return 0;
+    }
+}
+''', encoding="utf-8")
+        receiver = distribution / "receiver/ICeClass.exe"
+        compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        subprocess.run([str(compiler), "/nologo", "/target:exe", f"/out:{receiver}", str(source)],
+                       check=True, capture_output=True, timeout=30)
+        receiver_bytes = receiver.read_bytes()
         environment = os.environ.copy()
         environment["ICECLASS_PYTHON"] = sys.executable
+        environment.pop("ICECLASS_UPDATE_PRIVATE_KEY_FILE", None)
         # PowerShell 7's module path must not hide Windows PowerShell's built-in modules.
         environment.pop("PSMODULEPATH", None)
         result = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                                  str(workspace / "scripts/package-release.ps1"), "-SkipBuild", "-WebView2Cab", str(runtime)],
                                 capture_output=True, timeout=90, env=environment)
         self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors="replace"))
-        with zipfile.ZipFile(distribution / "release/ICeClass-9.8.7-server.zip") as archive:
+        server_zip = distribution / "release/ICeClass-9.8.7-server.zip"
+        with zipfile.ZipFile(server_zip) as archive:
             for name in ("schools.py", "database_backup.py"):
                 self.assertEqual(archive.read(f"ICeClass-server/server/{name}"), (ROOT / "server" / name).read_bytes())
             self.assertEqual(
@@ -365,51 +409,74 @@ class UpdatePayloadTests(unittest.TestCase):
                  "ICeClass-server/cloud/migrations/0002_reading.sql",
                  "ICeClass-server/cloud/migrations/0003_classroom.sql"],
             )
-            prefix = "ICeClass-server/receiver_release/"
-            self.assertEqual(archive.read(prefix + "ICeClass.exe"), b"MZ full offline application")
-            manifest = json.loads(archive.read(prefix + "manifest.json"))
-            self.assertEqual(manifest["sha256"], checksum(b"MZ full offline application"))
-            plan = json.loads(archive.read(prefix + "update-plan.json"))
-            self.assertEqual(plan["files"][0]["sha256"], checksum(self.executable.read_bytes()))
-            self.assertEqual(archive.read(prefix + "payloads/" + plan["files"][0]["sha256"]), self.executable.read_bytes())
-            desktop_plan = json.loads(archive.read("ICeClass-server/desktop_release/update-plan.json"))
-            self.assertEqual([entry["path"] for entry in desktop_plan["files"]], ["ICeClass.Desktop.exe"])
+            for directory, filename, program in (("receiver_release", "ICeClass.exe", receiver_bytes),
+                                                 ("desktop_release", "ICeClass.Desktop.exe", b"MZ teacher application")):
+                prefix = f"ICeClass-server/{directory}/"
+                digest = checksum(program)
+                self.assertNotIn(prefix + filename, archive.namelist())
+                manifest = json.loads(archive.read(prefix + "manifest.json"))
+                self.assertEqual(manifest, {"version": "9.8.7", "sha256": digest, "size": len(program)})
+                plan = json.loads(archive.read(prefix + "update-plan.json"))
+                self.assertEqual(plan["files"][0], {"path": filename, "sha256": digest, "size": len(program), "deltas": []})
+                payload = prefix + "payloads/" + digest
+                self.assertEqual(archive.namelist().count(payload), 1)
+                self.assertEqual(archive.read(payload), program)
+                if directory == "receiver_release":
+                    receiver_plan = plan
+                    install = json.loads(archive.read(prefix + "program-manifest.json"))
+                    self.assertEqual((install["size"], install["sha256"]), (len(program), digest))
+            for sheet in sheets:
+                path = "ICeClass-server/docs/纸卡/" + sheet
+                self.assertEqual(archive.namelist().count(path), 1)
+                self.assertNotIn("ICeClass-server/receiver_release/纸卡/" + sheet, archive.namelist())
+                self.assertEqual(archive.read(path), (workspace / "docs/纸卡" / sheet).read_bytes())
             for name in archive.namelist():
                 self.assertNotIn(private, archive.read(name))
         for archive_path in (distribution / "release").glob("*.zip"):
             with zipfile.ZipFile(archive_path) as archive:
                 if archive_path.name.endswith(("-classroom.zip", "-classroom-offline.zip", "-windows-x64.zip")) and "desktop" not in archive_path.name:
-                    for sheet in ("通用纸卡-1-2.pdf", "通用纸卡-1-40.pdf", "通用纸卡-1-60.pdf"):
-                        self.assertEqual(archive.read("ICeClass/纸卡/" + sheet), (ROOT / "docs/纸卡" / sheet).read_bytes())
+                    paper_path = "ICeClass/docs/纸卡/" if archive_path.name.endswith("-windows-x64.zip") else "ICeClass/纸卡/"
+                    for sheet in sheets:
+                        self.assertEqual(archive.read(paper_path + sheet), (workspace / "docs/纸卡" / sheet).read_bytes())
                 for name in archive.namelist():
                     self.assertNotIn(Path(name).name.lower(), {"config.json", ".env", "agents.md", "credentials.dpapi", "iceclass.db", "腾讯云api运维.md"})
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-classroom.zip') as archive:
-            self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), self.executable.read_bytes())
+            self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), receiver_bytes)
+            self.assertNotIn('ICeClass/教室端/VoiceResources/Asr/model.int8.onnx', archive.namelist())
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-classroom-offline.zip') as archive:
-            self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), b'MZ full offline application')
+            self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), receiver_bytes)
+            self.assertEqual(archive.read('ICeClass/教室端/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
+        with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-windows-x64.zip') as archive:
+            self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), receiver_bytes)
+            self.assertEqual(archive.read('ICeClass/Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher application')
+            self.assertNotIn('ICeClass/Windows教师端/VoiceResources/Asr/model.int8.onnx', archive.namelist())
+            self.assertEqual(archive.read('ICeClass/教室端/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-desktop-windows-x64-offline.zip') as archive:
+            self.assertEqual(archive.read('Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher application')
             self.assertEqual(archive.read('Windows教师端/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
+        with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-desktop-windows-x64.zip') as archive:
+            self.assertEqual(archive.read('Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher application')
 
         previous = self.root / "previous-server"
-        with zipfile.ZipFile(distribution / "release/ICeClass-9.8.7-server.zip") as archive:
+        with zipfile.ZipFile(server_zip) as archive:
             archive.extractall(previous)
-        (distribution / "receiver-core/ICeClass.exe").write_bytes(self.executable.read_bytes() + b"new release")
+        receiver.write_bytes(receiver_bytes + b"new release")
         result = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                                  str(workspace / "scripts/package-release.ps1"), "-SkipBuild",
                                  "-WebView2Cab", str(runtime),
                                  "-PreviousServerDirectory", str(previous / "ICeClass-server")],
                                 capture_output=True, timeout=90, env=environment)
         self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors="replace"))
-        with zipfile.ZipFile(distribution / "release/ICeClass-9.8.7-server.zip") as archive:
-            next_plan = json.loads(archive.read(prefix + "update-plan.json"))
-            self.assertEqual(next_plan["files"][0]["deltas"][0]["sourceSha256"], plan["files"][0]["sha256"])
-            self.assertEqual(next_plan["files"][1:], plan["files"][1:])
+        with zipfile.ZipFile(server_zip) as archive:
+            next_plan = json.loads(archive.read("ICeClass-server/receiver_release/update-plan.json"))
+            self.assertEqual(next_plan["files"][0]["deltas"][0]["sourceSha256"], receiver_plan["files"][0]["sha256"])
+            self.assertEqual(next_plan["files"][1:], receiver_plan["files"][1:])
 
 
 @unittest.skipUnless(os.name == "nt", "Classroom build uses Windows PowerShell")
 class BuildClassroomTests(unittest.TestCase):
     def setUp(self):
-        self.assertTrue((ROOT / "scripts/build-classroom.ps1").is_file(), "The isolated full/core build script is missing")
+        self.assertTrue((ROOT / "scripts/build-classroom.ps1").is_file(), "The isolated classroom build script is missing")
         self.temporary = tempfile.TemporaryDirectory(prefix="iceclass-build-test-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -424,8 +491,7 @@ if ($args[0] -eq '--version') { Write-Output '8.0.421'; exit 0 }
 $outputIndex = [Array]::IndexOf($args, '-o')
 $output = $args[$outputIndex + 1]
 New-Item -ItemType Directory -Path $output -Force | Out-Null
-$content = if ($args -contains '-p:EmbedVoiceResources=true') { 'MZ FULL' } else { 'MZ CORE' }
-[IO.File]::WriteAllText((Join-Path $output 'ICeClass.exe'), $content)
+[IO.File]::WriteAllText((Join-Path $output 'ICeClass.exe'), 'MZ CLASSROOM')
 [IO.File]::AppendAllText($env:ICECLASS_BUILD_TRACE, (ConvertTo-Json -InputObject @($args) -Compress) + "`n")
 exit 0
 ''', encoding="utf-8-sig")
@@ -440,22 +506,22 @@ exit 0
         return subprocess.run(["cmd.exe", "/d", "/c", str(self.root / "build.bat")],
                               env=self.environment, capture_output=True, timeout=40)
 
-    def test_build_bat_produces_full_and_core_using_separate_intermediates(self):
+    def test_build_bat_publishes_one_program_and_preserves_existing_binding(self):
         (self.root / "dist/receiver").mkdir(parents=True)
         sentinel = self.root / "dist/receiver/config.json"
         sentinel.write_text("existing local binding", encoding="utf-8")
         result = self.run_build()
         self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors="replace"))
-        self.assertEqual((self.root / "dist/receiver/ICeClass.exe").read_text(), "MZ FULL")
-        self.assertEqual((self.root / "dist/receiver-core/ICeClass.exe").read_text(), "MZ CORE")
+        self.assertEqual((self.root / "dist/receiver/ICeClass.exe").read_text(), "MZ CLASSROOM")
+        self.assertFalse((self.root / "dist/receiver-core").exists())
         self.assertEqual(sentinel.read_text(), "existing local binding")
         invocations = [json.loads(line) for line in self.trace.read_text("utf-8-sig").splitlines()]
-        self.assertEqual(len(invocations), 2)
-        artifacts = [Path(args[args.index("--artifacts-path") + 1]) for args in invocations]
-        self.assertNotEqual(artifacts[0], artifacts[1])
-        for directory in artifacts:
-            self.assertTrue(directory.is_relative_to(self.root))
-            self.assertFalse(directory.exists(), "Temporary build outputs should be safely cleaned")
+        invocation, = invocations
+        properties = {argument.removeprefix("-p:") for argument in invocation}
+        self.assertIn("EmbedVoiceResources=false", properties)
+        artifacts = Path(invocation[invocation.index("--artifacts-path") + 1])
+        self.assertTrue(artifacts.is_relative_to(self.root))
+        self.assertFalse(artifacts.exists(), "Temporary build outputs should be safely cleaned")
 
     def test_build_refuses_junction_for_temporary_cleanup(self):
         outside = self.root / "outside"

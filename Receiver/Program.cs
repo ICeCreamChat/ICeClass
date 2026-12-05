@@ -21,6 +21,8 @@ internal static class Program
     {
         ProcessFailures.Register(AppLog.ProcessFailure);
         if (args is ["--banban-computer-worker"]) { ClassroomAgentWorker.Run(); return; }
+        if (VoiceResourcePackage.TryRun(args)) return;
+        if (ClassroomBoothInstall.TryRun(args)) return;
         if (args is ["--install-classroom-webview2", var destination, var cabinet])
         {
             try { ClassroomWebViewPackage.EnsureAsync(destination, cabinet, CancellationToken.None).GetAwaiter().GetResult(); }

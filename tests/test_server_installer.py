@@ -17,6 +17,7 @@ from contextlib import closing
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "server/install-ubuntu.sh"
 UPDATER = ROOT / "scripts/update-ubuntu.sh"
+PAPER_SHEETS = ("通用纸卡-1-2.pdf", "通用纸卡-1-40.pdf", "通用纸卡-1-60.pdf")
 
 
 def find_bash():
@@ -66,7 +67,7 @@ class ServerInstallerTests(unittest.TestCase):
             ("desktop_release", "ICeClass.Desktop.exe"),
         ):
             full = b"MZ complete offline application\x00" + directory.encode()
-            core = b"MZ incremental core\x00" + directory.encode()
+            core = b"MZ incremental core\x00" + directory.encode() if directory == "receiver_release" else full
             digest = hashlib.sha256(core).hexdigest()
             patch = b"delta fixture\x00" + directory.encode()
             patch_digest = hashlib.sha256(patch).hexdigest()
@@ -106,6 +107,44 @@ class ServerInstallerTests(unittest.TestCase):
         plan_path.write_text(json.dumps(plan), encoding="utf-8")
         self.write("scripts/create-client-archives.py", (ROOT / "scripts/create-client-archives.py").read_bytes())
 
+    def use_content_addressed_programs(self):
+        for directory, filename in (("receiver_release", "ICeClass.exe"), ("desktop_release", "ICeClass.Desktop.exe")):
+            root = self.package / directory
+            manifest_path = root / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            plan = json.loads((root / "update-plan.json").read_bytes())
+            manifest.update({key: plan["files"][0][key] for key in ("sha256", "size")})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            (root / filename).unlink()
+
+        receiver = self.package / "receiver_release"
+        plan_path = receiver / "update-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+
+        def add_payload(path, content):
+            digest = hashlib.sha256(content).hexdigest()
+            self.write(f"receiver_release/payloads/{digest}", content)
+            plan["files"].append({"path": f"VoiceResources/{path}", "size": len(content), "sha256": digest, "deltas": []})
+
+        for folder, filename in (("", "wake.onnx"), ("Tts/", "part.pack"), ("Vad/", "vad.onnx"),
+                                 ("Speaker/", "speaker.onnx")):
+            add_payload(folder + filename, f"fixture {filename}".encode())
+        for folder in ("", "Asr/", "Tts/", "Vad/", "Speaker/"):
+            prefix = f"VoiceResources/{folder}"
+            assets = [{"name": entry["path"][len(prefix):], "size": entry["size"], "sha256": entry["sha256"]}
+                      for entry in plan["files"] if entry["path"].startswith(prefix) and "/" not in entry["path"][len(prefix):]]
+            add_payload(folder + "manifest.json", json.dumps({"files": assets}).encode())
+        cab = receiver / "WebView2-x64.cab"
+        add_payload(cab.name, cab.read_bytes())
+        cab.unlink()
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        program_path = receiver / "program-manifest.json"
+        program = json.loads(program_path.read_bytes())
+        program.update(json.loads((receiver / "manifest.json").read_bytes()), offlineVoice=True)
+        program_path.write_text(json.dumps(program), encoding="utf-8")
+        for name in PAPER_SHEETS:
+            self.write(f"docs/纸卡/{name}", name.encode("utf-8"))
+
     def write(self, relative, content):
         path = self.package / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -122,7 +161,7 @@ class ServerInstallerTests(unittest.TestCase):
         return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode("utf-8"),
                                            result.stderr.decode("utf-8"))
 
-    def stage(self):
+    def stage(self, *, expected=0):
         # Execute the actual staging phase, stopping before venv/network/service work.
         # Do not run the root-only installer or rewrite any of its copy commands.
         source = INSTALLER.read_text(encoding="utf-8")
@@ -140,7 +179,9 @@ mkdir -p "$APP_ROOT"
 chown() { :; }
 ''' + commands
         result = self.bash(harness, self.package.as_posix(), Path(sys.executable).as_posix())
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        if expected:
+            return result
         installed, = self.destination.glob("app.new.*")
         return installed
 
@@ -166,6 +207,7 @@ chown() { :; }
         self.assertFalse((installed / "cloud/migrations/notes.txt").exists())
 
     def test_installs_both_update_plans_full_downloads_and_payloads_unchanged(self):
+        self.use_content_addressed_programs()
         installed = self.stage()
         for directory in ("receiver_release", "desktop_release", "web_controller"):
             for path in (self.package / directory).rglob("*"):
@@ -173,26 +215,55 @@ chown() { :; }
                     self.assert_file_equal(installed, path.relative_to(self.package).as_posix())
         receiver = self.package / "receiver_release"
         prefix = "ICeClass/教室端/"
+        self.assertFalse((installed / "receiver_release/ICeClass.exe").exists())
+        self.assertFalse((installed / "desktop_release/ICeClass.Desktop.exe").exists())
+        for name in PAPER_SHEETS:
+            self.assert_file_equal(installed, f"docs/纸卡/{name}")
+        program = json.loads((receiver / "program-manifest.json").read_bytes())
         for kind in ("classroom", "classroom-offline", "teacher", "teacher-offline"):
             with zipfile.ZipFile(installed / f"client-downloads/ICeClass-{kind}.zip") as archive:
                 self.assertIsNone(archive.testzip())
+                if kind.startswith("classroom"):
+                    for name in PAPER_SHEETS:
+                        self.assertEqual(archive.read(f"ICeClass/纸卡/{name}"), name.encode("utf-8"))
                 if kind == "classroom":
                     core = archive.read(prefix + "ICeClass.exe")
                     self.assertEqual(core, b"MZ incremental core\x00receiver_release")
-                    program = json.loads(archive.read(prefix + "program-manifest.json"))
-                    self.assertEqual(program["version"], "2.5.2")
-                    self.assertEqual(program["size"], len(core))
-                    self.assertEqual(program["sha256"], hashlib.sha256(core).hexdigest())
-                    self.assertNotIn("webView2", program)
+                    lightweight = json.loads(archive.read(prefix + "program-manifest.json"))
+                    self.assertEqual(lightweight["version"], "2.5.2")
+                    self.assertEqual(lightweight["size"], len(core))
+                    self.assertEqual(lightweight["sha256"], hashlib.sha256(core).hexdigest())
+                    self.assertNotIn("webView2", lightweight)
+                    self.assertNotIn("offlineVoice", lightweight)
                     self.assertNotIn(prefix + "WebView2-x64.cab", archive.namelist())
                 elif kind == "classroom-offline":
-                    for name in ("ICeClass.exe", "WebView2-x64.cab"):
-                        self.assertEqual(archive.read(prefix + name), (receiver / name).read_bytes())
-                    self.assertEqual(json.loads(archive.read(prefix + "program-manifest.json")),
-                                     json.loads((receiver / "program-manifest.json").read_bytes()))
-                elif kind == "teacher-offline":
-                    self.assertEqual(archive.read("Windows教师端/VoiceResources/Asr/model.int8.onnx"),
-                                     b"verified model fixture")
+                    for name, metadata in (("ICeClass.exe", program), ("WebView2-x64.cab", program["webView2"])):
+                        self.assertEqual(archive.read(prefix + name), (receiver / "payloads" / metadata["sha256"]).read_bytes())
+                    self.assertEqual(json.loads(archive.read(prefix + "program-manifest.json")), program)
+                    self.assertEqual(archive.read(prefix + "VoiceResources/Asr/model.int8.onnx"), b"verified model fixture")
+                else:
+                    self.assertEqual(archive.read("Windows教师端/ICeClass.Desktop.exe"),
+                                     b"MZ complete offline application\x00desktop_release")
+                    if kind == "teacher-offline":
+                        self.assertEqual(archive.read("Windows教师端/VoiceResources/Asr/model.int8.onnx"),
+                                         b"verified model fixture")
+
+    def test_previous_release_retains_its_distinct_offline_receiver(self):
+        for name in PAPER_SHEETS:
+            self.write(f"receiver_release/纸卡/{name}", name.encode("utf-8"))
+        installed = self.stage()
+        with zipfile.ZipFile(installed / "client-downloads/ICeClass-classroom-offline.zip") as archive:
+            self.assertEqual(archive.read("ICeClass/教室端/ICeClass.exe"),
+                             (self.package / "receiver_release/ICeClass.exe").read_bytes())
+            for name in PAPER_SHEETS:
+                self.assertEqual(archive.read(f"ICeClass/纸卡/{name}"), name.encode("utf-8"))
+
+    def test_staging_rejects_a_missing_desktop_executable_payload(self):
+        self.use_content_addressed_programs()
+        release = self.package / "desktop_release"
+        manifest = json.loads((release / "manifest.json").read_bytes())
+        (release / "payloads" / manifest["sha256"]).unlink()
+        self.assertIn("Missing or invalid client payload", self.stage(expected=1).stderr)
 
     def test_optional_teacher_release_may_be_absent(self):
         shutil.rmtree(self.package / "desktop_release")
@@ -679,8 +750,16 @@ curl() {
         self.assert_previous_service_running()
 
     def test_successful_upgrade_publishes_previous_environment_and_a_verified_daily_backup(self):
+        self.use_content_addressed_programs()
         result = self.run_update("success")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        installed = self.root / "opt/app"
+        self.assertFalse((installed / "receiver_release/ICeClass.exe").exists())
+        self.assertFalse((installed / "desktop_release/ICeClass.Desktop.exe").exists())
+        with zipfile.ZipFile(installed / "client-downloads/ICeClass-classroom-offline.zip") as archive:
+            self.assertEqual(archive.read("ICeClass/教室端/ICeClass.exe"), b"MZ incremental core\x00receiver_release")
+            for name in PAPER_SHEETS:
+                self.assertEqual(archive.read(f"ICeClass/纸卡/{name}"), name.encode("utf-8"))
         self.assertFalse(self.upgrade_drop_in.exists())
         self.assertEqual((self.root / "etc/systemd/system/iceclass.service.d/custom.conf").read_bytes(),
                          b"# fixture customization\n")

@@ -40,7 +40,7 @@ from banban_math_reviews import install_math_reviews
 from banban_history import HISTORY_KEY as BANBAN_HISTORY_KEY
 from banban_web_asr import VOICE_SOCKET_PATH, WebVoiceRecognition, web_voice_origin
 from desktop_release import install_desktop_updates
-from update_payloads import install_update_payloads, install_desktop_update_activity
+from update_payloads import PayloadResponse, UpdatePayloads, install_update_payloads, install_desktop_update_activity
 from client_downloads import install_client_downloads
 from island import install_island
 from feedback import install_feedback
@@ -610,7 +610,7 @@ ROOMS_KEY = web.AppKey("rooms", Rooms)
 LOGGER_KEY = web.AppKey("logger", logging.Logger)
 CLEANUP_TASK_KEY = web.AppKey("cleanup_task", asyncio.Task)
 UPGRADE_PROBE_KEY = web.AppKey("upgrade_probe", bool)
-RECEIVER_RELEASE_ROOT_KEY = web.AppKey("receiver_release_root", Path)
+RECEIVER_UPDATES_KEY = web.AppKey("receiver_updates", UpdatePayloads)
 AUDIO_ROOT_KEY = web.AppKey("audio_root", Path)
 
 
@@ -646,34 +646,7 @@ def parse_release_version(value: Any) -> tuple[int, int, int, int] | None:
 
 
 def load_receiver_release(request: web.Request) -> tuple[dict[str, Any], Path] | None:
-    release_root = request.app[RECEIVER_RELEASE_ROOT_KEY]
-    manifest_path = release_root / "manifest.json"
-    executable_path = release_root / RECEIVER_EXECUTABLE_NAME
-    if not executable_path.is_file():
-        # Keep reading an older release while a deployment is being upgraded.
-        executable_path = next((release_root / name for name in ("ICeCreamShouter.exe", "CloudRemoteShouter.exe")
-                                if (release_root / name).is_file()), executable_path)
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(manifest, dict):
-            return None
-        version = manifest.get("version")
-        sha = manifest.get("sha256")
-        size = manifest.get("size")
-        if (
-            parse_release_version(version) is None
-            or not isinstance(sha, str)
-            or not re.fullmatch(r"[0-9a-fA-F]{64}", sha)
-            or not isinstance(size, int)
-            or isinstance(size, bool)
-            or size <= 0
-            or not executable_path.is_file()
-            or executable_path.stat().st_size != size
-        ):
-            return None
-        return {"version": version, "sha256": sha.lower(), "size": size}, executable_path
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
+    return request.app[RECEIVER_UPDATES_KEY].locate_executable()
 
 
 def is_classroom_request(request: web.Request) -> bool:
@@ -1969,7 +1942,7 @@ async def receiver_update(request: web.Request) -> web.Response:
     current_version = parse_release_version(request.query.get("currentVersion", ""))
     if current_version is None:
         return json_response({"error": "当前版本号格式不正确。"}, 400)
-    release = load_receiver_release(request)
+    release = await request.app[RECEIVER_UPDATES_KEY].load_executable()
     if release is None:
         return json_response({"available": False})
     manifest, _ = release
@@ -1986,15 +1959,16 @@ async def receiver_update(request: web.Request) -> web.Response:
 async def receiver_update_download(request: web.Request) -> web.StreamResponse:
     if not authenticate_device(request):
         return json_response({"error": "教室身份验证失败。"}, 401)
-    release = load_receiver_release(request)
+    release = await request.app[RECEIVER_UPDATES_KEY].load_executable()
     if release is None:
         return json_response({"error": "服务器暂未发布教室端更新。"}, 404)
-    _, executable_path = release
-    return web.FileResponse(
+    manifest, executable_path = release
+    filename = RECEIVER_EXECUTABLE_NAME if executable_path.name == manifest["sha256"] else executable_path.name
+    return PayloadResponse(
         executable_path,
         headers={
             "Content-Type": "application/octet-stream",
-            "Content-Disposition": f'attachment; filename="{executable_path.name}"',
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store",
         },
     )
@@ -2255,7 +2229,7 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     app[AUDIO_ROOT_KEY] = audio_root
     app[ROOMS_KEY] = Rooms(app[STORE_KEY], audio_root)
     app[LOGGER_KEY] = logging.getLogger("iceclass")
-    app[RECEIVER_RELEASE_ROOT_KEY] = receiver_release_root or RECEIVER_RELEASE_ROOT
+    receiver_root = receiver_release_root or RECEIVER_RELEASE_ROOT
     app[PLATFORM_KEY] = platform or SchoolPlatform(app, resolved_database, sys.modules[__name__], build)
     install_desktop_updates(app, desktop_release_root or ROOT / 'desktop_release', reply=json_response, parse_version=parse_release_version)
 
@@ -2270,11 +2244,13 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     app.router.add_post("/api/device/enroll", enroll_device)
     app.router.add_get("/api/receiver/update", receiver_update)
     app.router.add_get("/api/receiver/update/download", receiver_update_download)
-    install_update_payloads(app, app[RECEIVER_RELEASE_ROOT_KEY], executable=RECEIVER_EXECUTABLE_NAME,
-                            prefix="/api/receiver/update", reply=json_response,
-                            parse_version=parse_release_version, authenticate=authenticate_device)
+    app[RECEIVER_UPDATES_KEY] = install_update_payloads(
+        app, receiver_root, executable=RECEIVER_EXECUTABLE_NAME, prefix="/api/receiver/update",
+        reply=json_response, parse_version=parse_release_version, authenticate=authenticate_device,
+        legacy_aliases=("ICeCreamShouter.exe", "CloudRemoteShouter.exe"),
+    )
     install_desktop_update_activity(app, sys.modules[__name__])
-    install_client_downloads(app, app[RECEIVER_RELEASE_ROOT_KEY].parent / 'client-downloads', json_response)
+    install_client_downloads(app, receiver_root.parent / 'client-downloads', json_response)
     app.router.add_get("/api/classes", list_classes)
     app.router.add_post("/api/classes", create_class)
     app.router.add_post("/api/classes/batch", batch_create_classes)

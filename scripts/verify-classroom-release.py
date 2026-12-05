@@ -37,9 +37,16 @@ def unpack(archive, directory):
 
 
 def install(package, target, *, verify=False):
+    # The production installer provisions the plugin in the same scope as the next app startup.
+    # A loopback binding keeps that setup in this test installation, outside the user's profile.
+    target.mkdir()
+    (target / 'config.json').write_text(json.dumps({
+        'Endpoint': 'http://127.0.0.1:9', 'DeviceId': str(uuid.uuid4()), 'DeviceToken': 'isolated',
+        'ClassId': str(uuid.uuid4()), 'ClassName': '离线安装验收', 'StartWithWindows': False,
+    }), encoding='utf-8')
     command = POWERSHELL + ['-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'tests/test_classroom_package.ps1'),
                             '-Package', str(package), '-InstallDirectory', str(target)]
-    subprocess.run(command + (['-VerifyWebView2'] if verify else []), check=True, timeout=140, env=WINPS_ENV)
+    subprocess.run(command + (['-VerifyWebView2'] if verify else []), check=True, timeout=240, env=WINPS_ENV)
 
 
 def old_runtime(archive, folder):
@@ -154,8 +161,10 @@ def verify(args, work):
     previous = unpack(args.previous.resolve(), work / 'previous') / PACKAGE
     previous_version = json.loads((previous / 'program-manifest.json').read_text('utf-8-sig'))['version']
     runtime = json.loads((full / 'program-manifest.json').read_text('utf-8-sig'))['webView2']
-    fresh, upgraded = work / '安装 \U0001f680', work / '升级 \U0001f680'
+    fresh, upgraded = work / 'classroom-installed', work / '升级 \U0001f680'
     install(full, fresh, verify=True)
+    fresh_installed_bytes = sum(path.stat().st_size for path in fresh.rglob('*')
+                                if path.is_file() and path.name != 'config.json')
     install(previous, upgraded)
     for target in (fresh, upgraded):
         shutil.copytree(args.checks.resolve().parent, target, dirs_exist_ok=True,
@@ -175,6 +184,17 @@ def verify(args, work):
 
     try:
         probe(fresh, 'bundled')
+        if args.booth:
+            # The classroom primary features start from an isolated install with no school endpoint.
+            checks = fresh / args.checks.name
+            subprocess.run([args.dotnet, str(checks), '--classroom-offline-voice-checks'],
+                           check=True, timeout=120)
+            result = subprocess.run([args.dotnet, str(checks), '--workshop-package-checks',
+                                     str(args.booth.resolve()), str(candidate)],
+                                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=210)
+            print(result.stdout + result.stderr, end='', flush=True)
+            if result.returncode or 'PASS the managed booth and classroom reused the same fixed WebView2:' not in result.stdout:
+                raise RuntimeError('The managed booth did not demonstrate shared fixed WebView2 and local capture')
         # Neither a too-old system runtime nor a corrupt local cabinet may admit navigation.
         damaged = upgraded / 'VoiceResources/WebView2-x64.cab'
         damaged.parent.mkdir(exist_ok=True)
@@ -189,14 +209,21 @@ def verify(args, work):
         server = unpack(directory / f'ICeClass-{args.version}-server.zip', work / 'server') / 'ICeClass-server'
         asyncio.run(update(server, upgraded, upgraded / args.checks.name, args.dotnet, previous_version))
         probe(upgraded, 'bundled')
+        if args.booth:
+            subprocess.run([args.dotnet, str(upgraded / args.checks.name), '--classroom-offline-voice-checks'],
+                           check=True, timeout=120)
     finally:
         close_test_processes(work, 'ICeClass,msedgewebview2', wait_for_browser=True)
 
     report = {'version': args.version, 'previousVersion': previous_version, 'webView2Candidate': '109.0.1518.78',
+              'freshInstalledBytes': fresh_installed_bytes,
               'passed': ['full ZIP install and runtime reuse', 'native home, reading and two-card scan',
                          'recovery for an old runtime with a corrupt cabinet',
                          'authenticated HTTP resume, upgrade confirmation and local data preservation',
                          'repair of an incomplete runtime and native two-card scan after upgrading']}
+    if args.booth:
+        report['passed'].extend(['installed offline TTS, VAD, ASR and wake phrase on fresh install and Unicode upgrade path',
+                                 'signed managed booth capture with the same fixed WebView2 browser as the classroom'])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     print(f'PASS classroom release compatibility, {args.output}', flush=True)
@@ -210,7 +237,14 @@ if __name__ == '__main__':
     parser.add_argument('--checks', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--old-runtime', type=Path, required=True)
+    parser.add_argument('--booth', type=Path, help='Test the signed managed booth against the same too-old candidate')
+    parser.add_argument('--work-directory', type=Path, help='Keep an isolated installation in a new directory for inspection')
     parser.add_argument('--dotnet', default='dotnet')
     arguments = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='iceclass-release-compat-') as temp:
-        verify(arguments, Path(temp))
+    if arguments.work_directory:
+        work_directory = arguments.work_directory.resolve()
+        work_directory.mkdir()
+        verify(arguments, work_directory)
+    else:
+        with tempfile.TemporaryDirectory(prefix='iceclass-release-compat-') as temp:
+            verify(arguments, Path(temp))

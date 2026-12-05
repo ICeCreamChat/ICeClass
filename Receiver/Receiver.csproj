@@ -4,12 +4,12 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <UseWPF>false</UseWPF>
     <AssemblyName>ICeClass</AssemblyName>
     <RootNamespace>ICeClass.Receiver</RootNamespace>
     <DefineConstants>$(DefineConstants);ICECLASS_RECEIVER</DefineConstants>
-    <Version>2.5.36</Version>
-    <EmbedVoiceResources Condition="'$(EmbedVoiceResources)' == ''">true</EmbedVoiceResources>
+    <Version>2.5.37</Version>
+    <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
+    <EmbedVoiceResources Condition="'$(EmbedVoiceResources)' == ''">false</EmbedVoiceResources>
     <Product>ICeClass 班伴</Product>
     <Title>ICeClass 班伴 · 教室端</Title>
     <Description>班级伴学与管理平台</Description>
@@ -27,7 +27,6 @@
                       Condition="'$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)' != ''" />
     <EmbeddedResource Include="..\web_controller\acknowledgements-default.json" LogicalName="ICeClass.About.acknowledgements.json" />
     <EmbeddedResource Include="..\scripts\classroom-webview2.json" LogicalName="ICeClass.Classroom.WebView2.json" />
-    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <EmbeddedResource Include="Assets\Icons\*.svg" LogicalName="ICeClass.Classroom.Icons.%(Filename)%(Extension)" />
     <EmbeddedResource Include="..\web_controller\assets\banban\icons\chevron-down.svg" LogicalName="ICeClass.Classroom.Icons.chevron-down.svg" />
     <EmbeddedResource Include="..\web_controller\assets\banban\icons\minimize-2.svg" LogicalName="ICeClass.Classroom.Icons.minimize-2.svg" />
@@ -51,10 +50,9 @@
     <EmbeddedResource Include="..\web_controller\homework\classroom\**\*" LogicalName="ICeClass.Local/homework/classroom/%(RecursiveDir)%(Filename)%(Extension)" />
     <EmbeddedResource Include="..\web_controller\card-quiz\**\*" LogicalName="ICeClass.Local/card-quiz/%(RecursiveDir)%(Filename)%(Extension)" />
     <EmbeddedResource Update="..\web_controller\card-quiz\icons\*.svg" LogicalName="ICeClass.Local/card-quiz/icons/%(Filename)%(Extension)" />
-    <EmbeddedResource Include="..\web_controller\assets\*" LogicalName="ICeClass.Local/assets/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\web_controller\assets\*" Exclude="..\web_controller\assets\app-icon.png" LogicalName="ICeClass.Local/assets/%(Filename)%(Extension)" />
     <EmbeddedResource Include="..\web_controller\favicon.ico" LogicalName="ICeClass.Local/favicon.ico" />
     <EmbeddedResource Include="..\branding\app.ico" LogicalName="ICeClass.Branding.app.ico" />
-    <EmbeddedResource Include="..\branding\app-icon.png" LogicalName="ICeClass.Branding.app-icon.png" />
     <EmbeddedResource Include="..\LICENSE" LogicalName="ICeClass.Notices.LICENSE" />
     <EmbeddedResource Include="..\docs\licenses\THIRD_PARTY_NOTICES.md" LogicalName="ICeClass.Notices.THIRD_PARTY_NOTICES.md" />
     <EmbeddedResource Include="..\docs\licenses\WebView2-LICENSE.txt" LogicalName="ICeClass.Notices.WebView2-LICENSE.txt" />
@@ -63,8 +61,10 @@
     <PackageReference Include="Avalonia.Desktop" Version="11.2.5" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.2.5" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3650.58" />
+    <PackageReference Include="Microsoft.Win32.SystemEvents" Version="8.0.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
-    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
     <PackageReference Include="System.Speech" Version="8.0.0" />
     <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.0" />
   </ItemGroup>

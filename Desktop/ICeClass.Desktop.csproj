@@ -5,11 +5,12 @@
     <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ICeClass.Desktop</AssemblyName>
     <RootNamespace>ICeClass.Desktop</RootNamespace>
-    <Version>2.5.36</Version>
+    <Version>2.5.37</Version>
     <Product>ICeClass 班伴 · 教师端</Product>
     <Title>ICeClass 班伴 · 教师端</Title><Company>ICeCreamChat</Company>
     <Description>供教师与管理员使用的 Windows 工作台</Description>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
     <ApplicationManifest>..\Receiver\app.manifest</ApplicationManifest>
     <ApplicationIcon>..\branding\teacher\app.ico</ApplicationIcon>
   </PropertyGroup>

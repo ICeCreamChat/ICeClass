@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -19,6 +19,9 @@ from github_release import verify_archive_index
 
 SCHOOL_MANIFEST = 'ICeClass-school-downloads.json'
 SCHOOL_SIGNATURE = 'ICeClass-school-downloads.sig'
+CLASSROOM_EXE = 'ICeClass.exe'
+DESKTOP_EXE = 'ICeClass.Desktop.exe'
+BOOTH_PATH = 'VoiceResources/VideoBooth.zip'
 
 
 def run_signer(*arguments):
@@ -58,12 +61,58 @@ def verified_update_program(directory, plan, filename):
         raise ValueError(f'{directory.name}: expected one update entry for {filename}')
     entry = entries[0]
     digest = entry['sha256']
-    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
         raise ValueError(f'{directory.name}: invalid update digest for {filename}')
     payload = directory / 'payloads' / digest
     if payload.stat().st_size != entry['size'] or sha256(payload) != digest:
         raise ValueError(f'{directory.name}: update payload differs from its plan for {filename}')
     return entry, payload
+
+
+def verified_video_booth(release, entries, install, *, require_signature):
+    booth = install.get('videoBooth')
+    entry = entries.get(BOOTH_PATH)
+    if booth is None and entry is None and not require_signature:
+        return None
+    if (not isinstance(booth, dict) or entry is None
+            or any(booth.get(key) != entry[key] for key in ('sha256', 'size'))):
+        raise ValueError('VideoBooth does not match the classroom update plan')
+    digest = booth['sha256']
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('Invalid VideoBooth update digest')
+    payload = release / 'payloads' / digest
+    if payload.stat().st_size != booth['size'] or sha256(payload) != digest:
+        raise ValueError('VideoBooth update payload checksum or size mismatch')
+    if require_signature:
+        receipt = release / 'VideoBooth.json'
+        signature = release / 'VideoBooth.sig'
+        run_signer('verify-video-booth', receipt, signature, 'win-x64', payload)
+        signed = json.loads(receipt.read_text('utf-8-sig'))
+        if signed['sha256'].lower() != digest or any(signed[key] != booth[key] for key in ('version', 'size')):
+            raise ValueError('VideoBooth install metadata differs from the signed receipt')
+    return booth
+
+
+def verify_archive_file(archive, name, metadata):
+    if archive.namelist().count(name) != 1 or archive.getinfo(name).file_size != metadata['size']:
+        raise ValueError(f'{archive.filename}: missing or incorrect size for {name}')
+    with archive.open(name) as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != metadata['sha256']:
+            raise ValueError(f'{archive.filename}: checksum mismatch for {name}')
+
+
+def verify_classroom_voice(archive, directory, manifest, voice, *, offline):
+    if manifest.get('offlineVoice', False) is not offline:
+        raise ValueError(f'{archive.filename}: incorrect classroom offline voice mode')
+    prefix = directory + 'VoiceResources/'
+    actual = {name for name in archive.namelist()
+              if name.startswith(prefix) and not name.endswith('/') and name != directory + BOOTH_PATH}
+    expected = {directory + path for path in voice} if offline else set()
+    if actual != expected:
+        raise ValueError(f'{archive.filename}: unexpected or missing classroom voice resources')
+    if offline:
+        for path, metadata in voice.items():
+            verify_archive_file(archive, directory + path, metadata)
 
 
 async def boot_packaged_server(root, version):
@@ -115,7 +164,10 @@ def verify(args):
         path = root / f"ICeClass-{version}-{kind}.zip"
         with zipfile.ZipFile(path) as archive:
             assert archive.testzip() is None, path.name
-            for name in archive.namelist():
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise ValueError(f'{path.name}: contains duplicate ZIP entries')
+            for name in names:
                 parts = Path(name.replace("\\", "/")).parts
                 assert ".." not in parts and not Path(name).is_absolute(), name
                 assert Path(name).name.lower() not in {"config.json", ".env", "iceclass.db", "island-settings.json", "banban-settings.json", "credentials.dpapi", "agents.md", "腾讯云api运维.md"}, name
@@ -133,48 +185,83 @@ def verify(args):
             assert (server / 'server/version.py').is_file(), 'Signed package is missing the server version'
             verify_signature(server / 'receiver_release' / SCHOOL_MANIFEST)
             checks.append('pinned release key verifies the school download index')
+        receiver_release = server / 'receiver_release'
+        install_path = receiver_release / 'program-manifest.json'
+        classroom_install = json.loads(install_path.read_text('utf-8-sig')) if install_path.is_file() else {}
+        addressed = classroom_install.get('offlineVoice') is True or not (receiver_release / CLASSROOM_EXE).exists()
         hashes = {}
-        for directory, filename in [("receiver_release", "ICeClass.exe"), ("desktop_release", "ICeClass.Desktop.exe")]:
+        executables = {}
+        for directory, filename in [('receiver_release', CLASSROOM_EXE), ('desktop_release', DESKTOP_EXE)]:
+            release = server / directory
+            plan_path = release / 'update-plan.json'
             if args.require_signatures:
-                verify_signature(server / directory / 'update-plan.json')
+                verify_signature(plan_path)
                 checks.append(directory + ': pinned release key verifies the packaged update plan')
-            manifest = json.loads((server / directory / "manifest.json").read_text("utf-8-sig"))
-            executable = server / directory / filename
+            manifest = json.loads((release / "manifest.json").read_text("utf-8-sig"))
+            digest = manifest['sha256']
+            if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+                raise ValueError(f'{directory}: invalid executable digest')
+            executable = release / filename
+            if addressed:
+                if executable.exists():
+                    raise ValueError(f'{directory}: duplicate loose executable {filename}')
+                executable = release / 'payloads' / digest
             assert manifest["version"] == version, directory
             assert manifest["size"] == executable.stat().st_size, directory
-            digest = sha256(executable)
-            if manifest["sha256"] != digest:
+            if sha256(executable) != digest:
                 raise ValueError(f'{directory}: executable differs from its manifest')
             with executable.open('rb') as stream: assert stream.read(2) == b'MZ', filename
             hashes[filename] = digest
+            executables[filename] = executable
             checks.append(directory + ": version, size and executable checksum")
+            if lightweight and (addressed or filename == CLASSROOM_EXE or args.require_authenticode):
+                update_plan = json.loads(plan_path.read_text('utf-8-sig'))
+                entry, update_executable = verified_update_program(release, update_plan, filename)
+                if (addressed or filename == DESKTOP_EXE) and any(entry[key] != manifest[key] for key in ('sha256', 'size')):
+                    client = 'Classroom' if filename == CLASSROOM_EXE else 'Teacher'
+                    raise ValueError(f'{client} update payload differs from the packaged executable')
+                if addressed and update_plan['version'] != version:
+                    raise ValueError(f'{directory}: update plan version differs from the package')
+                if filename == CLASSROOM_EXE:
+                    plan, core, core_payload = update_plan, entry, update_executable
         voice_files = []
         runtime = None
         if lightweight:
-            receiver_release = server / 'receiver_release'
-            plan = json.loads((receiver_release / 'update-plan.json').read_text('utf-8-sig'))
-            core, core_payload = verified_update_program(receiver_release, plan, 'ICeClass.exe')
             voice_files = [item for item in plan['files'] if item['path'] in (
                 'VoiceResources/Asr/model.int8.onnx', 'VoiceResources/Asr/tokens.txt')]
             assert len(voice_files) == 2
             if tuple(map(int, version.split('.'))) >= (2, 5, 31):
-                runtime = json.loads((receiver_release / 'program-manifest.json').read_text('utf-8-sig'))['webView2']
+                runtime = classroom_install['webView2']
                 update = next(item for item in plan['files'] if item['path'] == 'VoiceResources/WebView2-x64.cab')
                 assert all(update[key] == runtime[key] for key in ('size', 'sha256')), 'WebView2 update metadata mismatch'
                 cabinet = receiver_release / 'payloads' / update['sha256']
                 assert cabinet.stat().st_size == runtime['size'] and sha256(cabinet) == runtime['sha256']
                 checks.append('classroom update includes the installation package WebView2 cabinet')
         if args.require_authenticode:
-            desktop_release = server / 'desktop_release'
-            desktop_exe = desktop_release / 'ICeClass.Desktop.exe'
-            desktop_plan = json.loads((desktop_release / 'update-plan.json').read_text('utf-8-sig'))
-            desktop_entry, _ = verified_update_program(desktop_release, desktop_plan, desktop_exe.name)
-            if desktop_entry['sha256'] != hashes[desktop_exe.name]:
-                raise ValueError('Teacher update payload differs from the packaged teacher executable')
-            core_exe = Path(temporary) / 'ICeClass.exe'
-            shutil.copyfile(core_payload, core_exe)
-            verify_authenticode(receiver_release / 'ICeClass.exe', core_exe, desktop_exe)
-            checks.append('full classroom, classroom update core and teacher EXEs have trusted SHA256 Authenticode, the approved publisher and RFC 3161 timestamps')
+            inputs = [(executables[CLASSROOM_EXE], CLASSROOM_EXE)]
+            if not addressed:
+                inputs.append((core_payload, 'ICeClass-core.exe'))
+            inputs.append((executables[DESKTOP_EXE], DESKTOP_EXE))
+            programs = []
+            for source, name in inputs:
+                # The Authenticode verifier requires .exe names. Link within the temporary tree.
+                if source.suffix.lower() != '.exe':
+                    named = Path(temporary) / name
+                    os.link(source, named)
+                    source = named
+                programs.append(source)
+            verify_authenticode(*programs)
+            checks.append('classroom and teacher EXEs have trusted SHA256 Authenticode, the approved publisher and RFC 3161 timestamps')
+        booth = None
+        classroom_voice = {}
+        if lightweight:
+            entries = {item['path']: item for item in plan['files']}
+            booth = verified_video_booth(receiver_release, entries, classroom_install,
+                                         require_signature=addressed and args.require_signatures)
+            if addressed:
+                archive_generator = runpy.run_path(str(Path(__file__).resolve().with_name('create-client-archives.py')))
+                offline = archive_generator['offline_voice_files'](receiver_release, entries)
+                classroom_voice = {path: entries[path] for path in offline}
         if tuple(map(int, version.split("."))) >= (2, 5, 1):
             for filename in ("install.ps1", "安装或升级.cmd", "program-manifest.json", "一步使用说明.txt"):
                 assert (server / "receiver_release" / filename).is_file(), "server classroom download missing " + filename
@@ -248,13 +335,12 @@ def verify(args):
                 names = [name for name in archive.namelist() if name.endswith("/" + filename)]
                 if len(names) != 1:
                     raise ValueError(f'{kind}: expected one {filename}')
-                expected = core['sha256'] if lightweight and kind == 'classroom' else hashes[filename]
+                expected = core['sha256'] if lightweight and not addressed and kind == 'classroom' else hashes[filename]
                 with archive.open(names[0]) as stream:
                     if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
                         raise ValueError(f'{kind}: {filename} differs from the verified executable')
                 directory = names[0].rsplit('/', 1)[0] + '/'
                 if filename == "ICeClass.exe" and tuple(map(int, version.split("."))) >= (2, 5, 1):
-                    directory = names[0].rsplit("/", 1)[0] + "/"
                     install = archive.read(directory + "install.ps1")
                     assert install.startswith(b"\xef\xbb\xbf"), "Windows PowerShell installer requires UTF-8 BOM"
                     assert b"powershell.exe" in archive.read(directory + "安装或升级.cmd")
@@ -270,6 +356,21 @@ def verify(args):
                         assert archive.getinfo(cabinet_name).file_size == manifest['webView2']['size']
                         with archive.open(cabinet_name) as stream:
                             assert hashlib.file_digest(stream, 'sha256').hexdigest() == manifest['webView2']['sha256']
+                    if lightweight:
+                        if manifest.get('videoBooth') != booth:
+                            raise ValueError(f'{kind}: VideoBooth metadata differs from the release')
+                        if booth is not None:
+                            verify_archive_file(archive, directory + BOOTH_PATH, booth)
+                            checks.append(kind + ': VideoBooth matches the verified server payload')
+                    if addressed:
+                        verify_classroom_voice(archive, directory, manifest, classroom_voice, offline=kind != 'classroom')
+                        if args.require_signatures:
+                            signed_names = ('update-plan.json', 'update-plan.sig')
+                            if kind == 'windows-x64':
+                                signed_names += ('VideoBooth.json', 'VideoBooth.sig')
+                            for name in signed_names:
+                                if archive.read(directory + name) != (receiver_release / name).read_bytes():
+                                    raise ValueError(f'{kind}: classroom installer has different {name}')
                     checks.append(kind + ": classroom installer encoding, entry point and verified program manifest")
                 if lightweight and filename == 'ICeClass.Desktop.exe':
                     assert 'install-voice-resources.ps1' in archive.read(directory + 'install.ps1').decode('utf-8-sig')
@@ -278,16 +379,20 @@ def verify(args):
                         manifest = json.loads(archive.read(directory + 'voice-resources.json').decode('utf-8-sig'))
                         assert sorted(manifest['files'], key=lambda f: f['path']) == sorted([
                             {key: item[key] for key in ('path', 'size', 'sha256')} for item in voice_files], key=lambda f: f['path'])
-                        for item in voice_files:
-                            name = directory + item['path']
-                            assert archive.getinfo(name).file_size == item['size']
-                            with archive.open(name) as stream:
-                                assert hashlib.file_digest(stream, 'sha256').hexdigest() == item['sha256']
+                        shared_classroom = addressed and kind == 'windows-x64'
+                        if manifest.get('sharedClassroom', False) is not shared_classroom:
+                            raise ValueError(f'{kind}: incorrect teacher voice resource source')
+                        if shared_classroom:
+                            if any(name.startswith(directory + 'VoiceResources/') for name in archive.namelist()):
+                                raise ValueError(f'{kind}: duplicate teacher voice resources')
+                        else:
+                            for item in voice_files:
+                                verify_archive_file(archive, directory + item['path'], item)
                         checks.append(kind + ': complete, verified teacher ASR resources and installer')
                     else:
                         assert not any('/VoiceResources/' in name for name in archive.namelist())
                         checks.append(kind + ': lightweight teacher package contains no models')
-            checks.append(kind + ": client executable matches server update manifest")
+            checks.append(f'{kind}: {filename} matches the verified server executable')
     report = {"version": version, "checks": checks, "artifacts": artifacts, "executables": hashes}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

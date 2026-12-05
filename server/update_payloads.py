@@ -94,6 +94,22 @@ def payload_digest(stream):
     return digest.hexdigest()
 
 
+def payload_identity(target, size):
+    info = target.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_size != size
+            or target.resolve(strict=True) != target):
+        raise ValueError('Missing or invalid payload')
+    return file_identity(info)
+
+
+def verify_payload(target, digest, identity, previous):
+    if identity != previous:
+        with target.open('rb') as stream:
+            actual = payload_digest(stream)
+        if actual != digest or file_identity(target.stat()) != identity:
+            raise ValueError('Payload integrity check failed')
+
+
 def read_bounded(path, limit):
     with path.open('rb') as stream:
         data = stream.read(limit + 1)
@@ -115,11 +131,14 @@ def signed_fields(root, manifest):
 
 
 class UpdatePayloads:
-    def __init__(self, root, executable, parse_version):
+    def __init__(self, root, executable, parse_version, *, legacy_aliases=(), legacy_max_size=None):
         self.root = Path(root).resolve()
         self.executable = executable
         self.parse_version = parse_version
+        self.legacy_names = (executable, *legacy_aliases)
+        self.legacy_max_size = legacy_max_size
         self.verified = {}
+        self.verified_executable = None
         self.lock = asyncio.Lock()
 
     async def load(self):
@@ -147,16 +166,8 @@ class UpdatePayloads:
             verified = {}
             for digest, size in sizes.items():
                 target = self.root / 'payloads' / digest
-                info = target.lstat()
-                if (not stat.S_ISREG(info.st_mode) or info.st_size != size
-                        or target.resolve(strict=True) != target):
-                    raise ValueError('Missing or invalid payload')
-                identity = file_identity(info)
-                if self.verified.get(digest) != identity:
-                    with target.open('rb') as stream:
-                        actual = payload_digest(stream)
-                    if actual != digest or file_identity(target.stat()) != identity:
-                        raise ValueError('Payload integrity check failed')
+                identity = payload_identity(target, size)
+                verify_payload(target, digest, identity, self.verified.get(digest))
                 verified[digest] = identity
             # Retain only hashes belonging to this complete, current plan.
             self.verified = verified
@@ -164,6 +175,42 @@ class UpdatePayloads:
         except (OSError, UnicodeError, ValueError, binascii.Error):
             self.verified = {}
             return None
+
+    def locate_executable(self, *, verify=False):
+        """Resolve the install EXE from its own manifest, independently of the update plan."""
+        try:
+            raw = read_bounded(self.root / 'manifest.json', MAX_MANIFEST_SIZE)
+            data = json.loads(raw.decode('utf-8-sig'))
+            if not isinstance(data, dict) or self.parse_version(data.get('version')) is None:
+                return None
+            size = data.get('size')
+            if type(size) is not int or size <= 0 or (self.legacy_max_size is not None and size > self.legacy_max_size):
+                return None
+            digest = digest_value(data.get('sha256'))
+            canonical = self.root / 'payloads' / digest
+            target = canonical
+            try:
+                identity = payload_identity(target, size)
+            except FileNotFoundError:
+                # Existing deployments may only have the install EXE under its original filename.
+                target = next((self.root / name for name in self.legacy_names
+                               if (self.root / name).is_file()), None)
+                if target is None:
+                    return None
+                identity = payload_identity(target, size)
+            if verify:
+                checked = (target, digest, identity)
+                if checked != self.verified_executable:
+                    previous = self.verified.get(digest) if target == canonical else None
+                    verify_payload(target, digest, identity, previous)
+                    self.verified_executable = checked
+            return {'version': data['version'], 'size': size, 'sha256': digest}, target
+        except (OSError, UnicodeError, ValueError):
+            return None
+
+    async def load_executable(self):
+        async with self.lock:
+            return await asyncio.to_thread(self.locate_executable, verify=True)
 
 
 class PayloadResponse(web.FileResponse):
@@ -175,8 +222,10 @@ class PayloadResponse(web.FileResponse):
         return await super().prepare(request.clone(headers=headers))
 
 
-def install_update_payloads(app, root, *, executable, prefix, reply, parse_version, authenticate=None):
-    payloads = UpdatePayloads(root, executable, parse_version)
+def install_update_payloads(app, root, *, executable, prefix, reply, parse_version, authenticate=None,
+                            legacy_aliases=(), legacy_max_size=None):
+    payloads = UpdatePayloads(root, executable, parse_version, legacy_aliases=legacy_aliases,
+                              legacy_max_size=legacy_max_size)
 
     async def plan(request):
         device = authenticate(request) if authenticate else None
@@ -239,6 +288,8 @@ def install_update_payloads(app, root, *, executable, prefix, reply, parse_versi
                 'X-Content-Type-Options': 'nosniff',
             })
         app.router.add_get('/api/voice/resources/{sha256}', voice_resource)
+
+    return payloads
 
 
 def install_desktop_update_activity(app, service):

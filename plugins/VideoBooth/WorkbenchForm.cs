@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ICeClass.VideoBooth.Transport;
+using ICeClass.WebViews;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -11,6 +12,7 @@ namespace ICeClass.VideoBooth;
 internal sealed class WorkbenchForm : Form
 {
     private readonly string dataDirectory;
+    private readonly string? browserFolder;
     private readonly Task<BoothServer> serverStartup;
     private readonly IceClassPipeClient? client;
     private readonly bool hostCamera;
@@ -34,9 +36,10 @@ internal sealed class WorkbenchForm : Form
         : this(server.DataDirectory, Task.FromResult(server), client, floatingBounds, hostCamera) { }
 
     internal WorkbenchForm(string dataDirectory, Task<BoothServer> serverStartup, IceClassPipeClient? client,
-        Rectangle? floatingBounds, bool hostCamera, bool prepareFloat = false)
+        Rectangle? floatingBounds, bool hostCamera, bool prepareFloat = false, string? browserFolder = null)
     {
         this.dataDirectory = dataDirectory;
+        this.browserFolder = browserFolder;
         this.serverStartup = serverStartup;
         this.client = client;
         this.hostCamera = hostCamera;
@@ -86,8 +89,31 @@ internal sealed class WorkbenchForm : Form
             Bounds = standardBounds;
         }
         if (client is not null)
-            _ = client.Run(message => InvokeAsync((Func<CancellationToken, ValueTask>)(async _ => await HandleCommand(message))),
+            _ = client.Run(DispatchCommand,
                 () => { if (IsHandleCreated && !IsDisposed) BeginInvoke(Close); });
+    }
+
+    private Task DispatchCommand(JsonElement message)
+    {
+        var token = lifetime.Token;
+        token.ThrowIfCancellationRequested();
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            BeginInvoke((Action)(async () =>
+            {
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    await HandleCommand(message);
+                    completed.SetResult();
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { completed.SetCanceled(token); }
+                catch (Exception error) { completed.SetException(error); }
+            }));
+        }
+        catch (InvalidOperationException) when (token.IsCancellationRequested) { return Task.FromCanceled(token); }
+        return completed.Task.WaitAsync(token);
     }
 
     // For a ring launch, leave the receiver's cancel control on top until the page can accept input.
@@ -114,16 +140,27 @@ internal sealed class WorkbenchForm : Form
         initializing = true;
         try
         {
-            var bundled = Path.Combine(AppContext.BaseDirectory, "browser");
-            var runtime = File.Exists(Path.Combine(bundled, "msedgewebview2.exe")) ? bundled : null;
+            var profile = Path.Combine(dataDirectory, "browser-profile");
+            var local = Path.Combine(AppContext.BaseDirectory, "browser");
+            var runtime = browserFolder ?? (ClassroomWebViewBrowser.IsCompatible(local, RuntimeInformation.ProcessArchitecture) ? local : null);
+            if (browserFolder is not null)
+            {
+                // WebView2's loader applies these overrides even when CreateAsync specifies a folder.
+                Environment.SetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable, browserFolder);
+                Environment.SetEnvironmentVariable(ClassroomWebViewBrowser.ProfileVariable, profile);
+            }
             // Local capture sends the host a numeric ICE offer. The host accepts only addresses on this PC.
             var options = hostCamera ? new CoreWebView2EnvironmentOptions("--disable-features=WebRtcHideLocalIpsWithMdns") : null;
-            var environment = await CoreWebView2Environment.CreateAsync(runtime, Path.Combine(dataDirectory, "browser-profile"), options)
-                .WaitAsync(lifetime.Token);
+            var environment = await CoreWebView2Environment.CreateAsync(runtime, profile, options).WaitAsync(lifetime.Token);
+            if (!ClassroomWebViewBrowser.IsSuitableVersion(environment.BrowserVersionString) || browserFolder is not null &&
+                !string.Equals(environment.UserDataFolder, profile, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("无法使用展台所需的 WebView2 运行组件或资料目录。");
             await Browser.EnsureCoreWebView2Async(environment).WaitAsync(lifetime.Token);
+            var core = Browser.CoreWebView2;
+            if (browserFolder is not null && !ClassroomWebViewBrowser.IsBrowserProcess(core.BrowserProcessId, browserFolder))
+                throw new InvalidOperationException("展台未能启动教室端指定的 WebView2 运行组件。");
             await serverStartup.WaitAsync(lifetime.Token);
             if (closing) return;
-            var core = Browser.CoreWebView2;
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
@@ -569,8 +606,7 @@ internal sealed class WorkbenchForm : Form
             graphics.TranslateTransform(Width / 2f, Height / 2f - LogicalToDeviceUnits(32));
             graphics.ScaleTransform(DeviceDpi / 96f, DeviceDpi / 96f);
 
-            using var badge = new GraphicsPath();
-            badge.AddRoundedRectangle(new RectangleF(-26, -26, 52, 52), new SizeF(17, 17));
+            using var badge = RoundedRectangle(new RectangleF(-26, -26, 52, 52), 17);
             using var fill = new LinearGradientBrush(new Rectangle(-26, -26, 52, 52), Color.White,
                 Color.FromArgb(175, 215, 248), 48);
             using var edge = new Pen(contrast ? SystemColors.WindowText : Color.FromArgb(245, 252, 255));
@@ -579,8 +615,7 @@ internal sealed class WorkbenchForm : Form
 
             using var ink = new Pen(contrast ? SystemColors.WindowText : Blue, 1.8f)
             { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-            using var camera = new GraphicsPath();
-            camera.AddRoundedRectangle(new RectangleF(-10, -6, 14, 12), new SizeF(3, 3));
+            using var camera = RoundedRectangle(new RectangleF(-10, -6, 14, 12), 3);
             graphics.DrawPath(ink, camera);
             graphics.DrawLines(ink, [new PointF(4, -2), new PointF(10, -6), new PointF(10, 6), new PointF(4, 2)]);
 
@@ -589,6 +624,18 @@ internal sealed class WorkbenchForm : Form
             graphics.DrawLine(rail, -22, 38, 22, 38);
             var position = pulse.Enabled ? -22f + 29f * (float)(.5 - .5 * Math.Cos(Environment.TickCount64 % 1500 * Math.Tau / 1500)) : -8f;
             graphics.DrawLine(ink, position, 38, position + 15, 38);
+        }
+
+        private static GraphicsPath RoundedRectangle(RectangleF bounds, float radius)
+        {
+            var diameter = radius * 2;
+            var path = new GraphicsPath();
+            path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+            path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+            path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+            path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+            path.CloseFigure();
+            return path;
         }
 
         protected override void Dispose(bool disposing)

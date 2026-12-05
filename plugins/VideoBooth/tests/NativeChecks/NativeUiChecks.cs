@@ -1,43 +1,53 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Channels;
 using ICeClass.VideoBooth;
 using ICeClass.VideoBooth.Transport;
+using ICeClass.WebViews;
 
 internal static class NativeUiChecks
 {
-    private static readonly string Root = FindPluginRoot();
-    private static readonly string DirectoryRoot = Path.Combine(Root, "..", "..", ".tools", "video-booth-workbench", "native-checks", DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..6]);
+    private static readonly string DirectoryRoot = Path.Combine(Path.GetTempPath(), "ICeClass.VideoBooth.NativeUiChecks", Guid.NewGuid().ToString("N"));
 
     internal static async Task Run(Form owner)
     {
         Directory.CreateDirectory(DirectoryRoot);
-        await EarlyProcess("exit");
-        await EarlyProcess("disconnect");
-        await EarlyProcess("ready-exit");
+        var architecture = RuntimeInformation.ProcessArchitecture;
+        var candidate = Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable) ??
+            Path.Combine(AppContext.BaseDirectory, "browser");
+        var browser = ClassroomWebViewBrowser.IsCompatible(candidate, architecture) ? Path.GetFullPath(candidate) :
+            ClassroomWebViewBrowser.FindEvergreen(architecture) ??
+            throw new InvalidOperationException("The native UI checks need a compatible WebView2 runtime.");
+        await EarlyProcess("exit", browser);
+        await EarlyProcess("disconnect", browser);
+        await EarlyProcess("ready-exit", browser);
         await ColdFloatingWindow(owner);
         await PreparedHostedWindow(owner);
         await ManagedWindow(owner);
         Console.WriteLine("Isolated native UI artifacts: " + Path.GetFullPath(DirectoryRoot));
     }
 
-    private static async Task EarlyProcess(string mode)
+    private static async Task EarlyProcess(string mode, string browser)
     {
         var pipeName = "ICeClass.VideoBooth.Early." + Guid.NewGuid().ToString("N");
         using var host = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         var accepting = host.WaitForConnectionAsync();
         var executable = Path.Combine(AppContext.BaseDirectory, "ICeClass.VideoBooth.exe");
-        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Root };
+        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory };
         start.ArgumentList.Add("--data"); start.ArgumentList.Add(Path.Combine(DirectoryRoot, "early-" + mode));
         start.ArgumentList.Add("--iceclass-pipe"); start.ArgumentList.Add(pipeName);
-        start.Environment["DOTNET_ROOT"] = Path.GetDirectoryName(Environment.ProcessPath)!;
-        // NativeChecks is launched via dotnet run; the explicit runtime root avoids depending on global .NET 10 installation.
-        if (!File.Exists(Path.Combine(start.Environment["DOTNET_ROOT"]!, "dotnet.exe")))
-            start.Environment["DOTNET_ROOT"] = Path.GetDirectoryName(GetCurrentRuntimeHost());
+        start.ArgumentList.Add("--browser-folder"); start.ArgumentList.Add(browser);
+        start.Environment["DOTNET_ROOT"] = Path.GetFullPath(Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(), "..", "..", ".."));
+        start.Environment[ClassroomWebViewBrowser.FolderVariable] = Path.Combine(DirectoryRoot, "unexpected-browser");
+        start.Environment[ClassroomWebViewBrowser.ProfileVariable] = Path.Combine(DirectoryRoot, "unexpected-profile");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start new native executable.");
         try
         {
+            var exited = process.WaitForExitAsync();
+            if (await Task.WhenAny(accepting, exited).WaitAsync(TimeSpan.FromSeconds(12)) == exited)
+                throw new InvalidOperationException($"Native executable exited before connecting in {mode} (code {process.ExitCode}).");
             await accepting.WaitAsync(TimeSpan.FromSeconds(12));
             var hello = await IceClassProtocol.ReadAsync(host, default).WaitAsync(TimeSpan.FromSeconds(12));
             Program.Expect(hello?.GetProperty("type").GetString() == "hello" && hello.Value.GetProperty("payload").GetProperty("processId").GetInt32() == process.Id, "real new executable sends early verified hello: " + mode);
@@ -70,12 +80,6 @@ internal static class NativeUiChecks
             // A failed assertion must not leave this test-owned process alive.
             if (!process.HasExited) { host.Dispose(); await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
         }
-    }
-
-    private static string GetCurrentRuntimeHost()
-    {
-        var runtime = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
-        return Path.GetFullPath(Path.Combine(runtime, "..", "..", "..", "dotnet.exe"));
     }
 
     private static async Task ColdFloatingWindow(Form owner)
@@ -368,11 +372,5 @@ internal static class NativeUiChecks
     {
         var deadline=DateTime.UtcNow.AddSeconds(15);
         while(!await condition()) { if(DateTime.UtcNow>=deadline) throw new TimeoutException("Native page did not reach expected state."); await Task.Delay(80); }
-    }
-    private static string FindPluginRoot()
-    {
-        for(var directory=new DirectoryInfo(AppContext.BaseDirectory);directory is not null;directory=directory.Parent)
-            if(File.Exists(Path.Combine(directory.FullName,"ICeClass.VideoBooth.csproj"))) return directory.FullName;
-        throw new DirectoryNotFoundException("Plugin project root not found.");
     }
 }

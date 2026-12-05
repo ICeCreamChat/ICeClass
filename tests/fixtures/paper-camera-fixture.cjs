@@ -7,7 +7,10 @@ if (!destination) throw new Error('Provide an output path for the two-card Y4M f
 const width = 640, height = 480, cell = 22;
 const luma = Buffer.alloc(width * height, 224);
 for (const [card, left, top] of [[1, 90, 136], [2, 369, 169]]) {
-  matrix(card).forEach((row, y) => row.forEach((white, x) => {
+  const cells = matrix(card);
+  // Card 1 presents A and card 2 presents B, as in the native distribution and judgment checks.
+  const oriented = card === 1 ? cells : cells.map((row, y) => row.map((_, x) => cells[x][row.length - 1 - y]));
+  oriented.forEach((row, y) => row.forEach((white, x) => {
     for (let line = 0; line < cell; line++) {
       const start = (top + y * cell + line) * width + left + x * cell;
       luma.fill(white ? 235 : 16, start, start + cell);

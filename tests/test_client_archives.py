@@ -39,6 +39,43 @@ def make_release(root):
     return receiver, teacher, files
 
 
+def make_external_release(root):
+    receiver, teacher, entries = make_release(root)
+    core = entries[0]
+    (receiver / 'ICeClass.exe').unlink()
+    (receiver / 'manifest.json').write_text(json.dumps({'version': '2.5.5', **core}))
+    desktop = teacher / 'ICeClass.Desktop.exe'
+    (teacher / 'payloads').mkdir()
+    desktop.rename(teacher / 'payloads' / hashlib.sha256(desktop.read_bytes()).hexdigest())
+
+    def add(path, content):
+        digest = hashlib.sha256(content).hexdigest()
+        (receiver / 'payloads' / digest).write_bytes(content)
+        item = {'path': path, 'sha256': digest, 'size': len(content), 'deltas': []}
+        entries.append(item)
+        return item
+
+    prefix = 'VoiceResources/'
+    for group, name in [('', 'wake.onnx'), ('Tts/', 'voice.pack'), ('Vad/', 'vad.onnx'), ('Speaker/', 'speaker.onnx'), ('Asr/', None)]:
+        group_entries = entries[1:3] if name is None else [add(prefix + group + name, name.encode())]
+        manifest = {'parts' if group == 'Tts/' else 'files': [
+            {'name': Path(file['path']).name, 'sha256': file['sha256'], 'size': file['size']} for file in group_entries
+        ]}
+        add(prefix + group + 'manifest.json', json.dumps(manifest).encode())
+    booth = add(generator.BOOTH_PATH, b'signed booth')
+    booth = {**booth, 'version': '2.0.0'}
+    (receiver / 'VideoBooth.json').write_text(json.dumps({**booth, 'sha256': booth['sha256'].upper()}))
+    (receiver / 'VideoBooth.sig').write_bytes(b'c3ludGhldGlj\n')
+    runtime = add(generator.RUNTIME_PATH, b'fixed cabinet')
+    plan = {'schema': 1, 'product': 'classroom', 'version': '2.5.5', 'files': entries}
+    (receiver / 'update-plan.json').write_text(json.dumps(plan))
+    (receiver / 'update-plan.sig').write_bytes(b'c3ludGhldGlj\n')
+    (receiver / 'program-manifest.json').write_text(json.dumps({
+        'offlineVoice': True, 'videoBooth': booth, 'webView2': {**runtime, 'version': '158.0.4370.45'},
+    }))
+    return receiver, teacher, plan
+
+
 class ClientArchiveTests(unittest.TestCase):
     def test_lightweight_and_offline_contents_match_their_promises(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -97,6 +134,52 @@ class ClientArchiveTests(unittest.TestCase):
             (receiver / 'payloads' / files[1]['sha256']).write_bytes(b'wrong')
             with self.assertRaises(ValueError):
                 generator.create_archives(root, root / 'invalid-downloads')
+
+    def test_external_voice_and_content_addressed_programs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receiver, _, plan = make_external_release(root)
+            output = root / 'downloads'
+            generator.create_archives(root, output, write_manifest=True)
+            prefix = 'ICeClass/教室端/'
+            with zipfile.ZipFile(output / 'ICeClass-classroom.zip') as light, \
+                    zipfile.ZipFile(output / 'ICeClass-classroom-offline.zip') as offline:
+                expected = {item['path'] for item in plan['files']} - {generator.RUNTIME_PATH, generator.BOOTH_PATH, 'ICeClass.exe'}
+                self.assertTrue(expected)
+                for item in plan['files']:
+                    if item['path'] in expected:
+                        self.assertIn(prefix + item['path'], offline.namelist())
+                        self.assertNotIn(prefix + item['path'], light.namelist())
+                        data = offline.read(prefix + item['path'])
+                        self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), (item['size'], item['sha256']))
+                self.assertEqual(light.read(prefix + 'ICeClass.exe'), offline.read(prefix + 'ICeClass.exe'))
+                self.assertNotIn(prefix + 'WebView2-x64.cab', light.namelist())
+                self.assertEqual(offline.read(prefix + 'WebView2-x64.cab'), b'fixed cabinet')
+                for archive in (light, offline):
+                    self.assertEqual(archive.read(prefix + generator.BOOTH_PATH), b'signed booth')
+                    for name in ('update-plan.json', 'update-plan.sig', *generator.BOOTH_RECEIPTS):
+                        self.assertEqual(archive.read(prefix + name), (receiver / name).read_bytes())
+                self.assertFalse(json.loads(light.read(prefix + 'program-manifest.json')).get('offlineVoice'))
+                self.assertIs(json.loads(offline.read(prefix + 'program-manifest.json'))['offlineVoice'], True)
+            with zipfile.ZipFile(output / 'ICeClass-teacher-offline.zip') as archive:
+                self.assertEqual(archive.read('Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher')
+                self.assertEqual(archive.read('Windows教师端/VoiceResources/Asr/model.int8.onnx'), b'model')
+
+    def test_external_voice_requires_a_complete_index_before_writing_archives(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receiver, _, plan = make_external_release(root)
+            plan_path = receiver / 'update-plan.json'
+            plan_path.write_text(json.dumps({**plan, 'files': [entry for entry in plan['files'] if entry['path'] != 'VoiceResources/Tts/voice.pack']}))
+            output = root / 'downloads'
+            with self.assertRaisesRegex(ValueError, 'Offline voice resource does not match'):
+                generator.create_archives(root, output, write_manifest=True)
+            self.assertFalse(output.exists())
+            plan_path.write_text(json.dumps(plan))
+            (receiver / 'update-plan.sig').unlink()
+            with self.assertRaisesRegex(ValueError, 'Missing classroom update-plan signature'):
+                generator.create_archives(root, output, write_manifest=True)
+            self.assertFalse(output.exists())
 
     def test_school_signature_files_match_and_follow_the_regenerated_archives(self):
         with tempfile.TemporaryDirectory() as temporary:

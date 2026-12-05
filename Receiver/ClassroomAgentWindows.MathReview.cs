@@ -4,8 +4,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
 
 namespace ICeClass.Receiver;
 
@@ -63,16 +61,12 @@ internal sealed partial class ClassroomAgentWindows
         for (var offset = 0; offset + 2 < pixels.Length; offset += 64)
             if (pixels[offset] != pixels[0] || pixels[offset + 1] != pixels[1] || pixels[offset + 2] != pixels[2]) { changed = true; break; }
         if (!changed) throw new InvalidOperationException("放映窗口未返回可读的题目画面，请检查放映后重试。");
-        var source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr32, null, pixels, width * 4); source.Freeze();
-        var scale = Math.Min(1d, 1920d / Math.Max(width, height));
-        BitmapSource image = scale == 1 ? source : new TransformedBitmap(source, new ScaleTransform(scale, scale));
-        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image));
-        using var memory = new MemoryStream(); encoder.Save(memory);
-        if (memory.Length > 2 * 1024 * 1024) throw new InvalidOperationException("题目画面过大，请缩小放映窗口或简化页面后重试。");
+        var png = EncodeWindowPng(pixels, width, height, 1920, out var imageWidth, out var imageHeight);
+        if (png.Length > 2 * 1024 * 1024) throw new InvalidOperationException("题目画面过大，请缩小放映窗口或简化页面后重试。");
         token.ThrowIfCancellationRequested();
         // This branch never creates or replaces the general computer-control screenshot credential.
-        return new JsonObject { ["dataUrl"] = "data:image/png;base64," + Convert.ToBase64String(memory.ToArray()),
-            ["width"] = image.PixelWidth, ["height"] = image.PixelHeight, ["capturedAt"] = capturedAt };
+        return new JsonObject { ["dataUrl"] = "data:image/png;base64," + Convert.ToBase64String(png),
+            ["width"] = imageWidth, ["height"] = imageHeight, ["capturedAt"] = capturedAt };
     }, token, ApartmentState.STA);
 
     private static (ReceiverConfig Binding, ClassroomAgentPolicy Policy) ReadMathAuthorization()

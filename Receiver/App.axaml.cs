@@ -77,7 +77,7 @@ public sealed partial class App : Application
             captureApproval: ClassroomAgentCapturePrompt.ConfirmAsync));
         ReceiverConfig.TryLoad(out var workshopBinding);
         var workshopPreview = workshopBinding is not null && ReceiverConfig.IsPreview(workshopBinding);
-        _workshop = new ClassroomWorkshopService(workshopPreview ? Path.Combine(AppContext.BaseDirectory, "Plugins") : null,
+        _workshop = new ClassroomWorkshopService(ClassroomPluginPackage.ProfileRoot(AppContext.BaseDirectory, workshopPreview),
             workshopPreview ? Path.Combine(AppContext.BaseDirectory, "PluginData", "VideoBooth", "data") : null);
         _mathReview = new ClassroomMathReview(_workshop, () => ReceiverConfig.TryLoad(out var current) ? current : null);
         _workshop.Changed += () => Dispatcher.UIThread.Post(() => _studentVoiceWindow?.SetWorkshopState(_workshop.Snapshot()));

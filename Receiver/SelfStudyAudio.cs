@@ -27,8 +27,8 @@ internal sealed class SelfStudyAudio : IDisposable
         using var devices = new MMDeviceEnumerator();
         using var microphone = devices.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
         var deviceNumber = -1;
-        for (var i = 0; i < WaveIn.DeviceCount; i++)
-            if (microphone.FriendlyName.StartsWith(WaveIn.GetCapabilities(i).ProductName, StringComparison.OrdinalIgnoreCase))
+        for (var i = 0; i < WaveInEvent.DeviceCount; i++)
+            if (microphone.FriendlyName.StartsWith(WaveInEvent.GetCapabilities(i).ProductName, StringComparison.OrdinalIgnoreCase))
             { deviceNumber = i; break; }
         _capture = new WaveInEvent { DeviceNumber = deviceNumber, WaveFormat = new WaveFormat(16000, 16, 1),
             BufferMilliseconds = 50, NumberOfBuffers = 3 };

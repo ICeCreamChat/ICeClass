@@ -227,7 +227,17 @@ function Restore-Previous {
       if($entry.backup -ne ('.updates/previous/'+$entry.path)){throw 'Invalid recovery backup.'}
       $target=Resolve-Safe $entry.path
       $backup=Resolve-Safe $entry.backup
-      if($entry.existed){Copy-Item -LiteralPath $backup -Destination $target -Force}
+      if($entry.existed){
+        foreach($delay in @(100,200,400,0)){
+          try{Copy-Item -LiteralPath $backup -Destination $target -Force -ErrorAction Stop;break}
+          catch [IO.IOException]{
+            if($delay -eq 0 -or ($_.Exception.HResult -band 65535) -notin 32,33){throw}
+            Start-Sleep -Milliseconds $delay
+            $target=Resolve-Safe $entry.path
+            $backup=Resolve-Safe $entry.backup
+          }
+        }
+      }
       else{Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue}
     }
   }

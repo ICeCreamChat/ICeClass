@@ -1,9 +1,8 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Windows.Automation;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
+using SkiaSharp;
+using static ICeClass.Receiver.WindowsUiAutomation;
 
 namespace ICeClass.Receiver;
 
@@ -44,7 +43,7 @@ internal sealed partial class ClassroomAgentWindows
         return rect;
     }
 
-    private JsonObject CaptureWindow(string id, Target target, IReadOnlyList<AgentApplication> apps, CancellationToken token)
+    private JsonObject CaptureWindow(WindowsUiAutomation automation, string id, Target target, IReadOnlyList<AgentApplication> apps, CancellationToken token)
     {
         VisualAllowed(target);
         var bounds = WindowBounds(target);
@@ -58,18 +57,12 @@ internal sealed partial class ClassroomAgentWindows
         for (var offset = 4; offset < pixels.Length; offset += 4096)
             if (pixels[offset] != pixels[0] || pixels[offset + 1] != pixels[1] || pixels[offset + 2] != pixels[2]) { changed = true; break; }
         if (!changed) throw new InvalidOperationException("此窗口未返回可识别的画面，未发送空白截图，请使用应用公开的控件或文稿接口。");
-        var source = BitmapSource.Create(nativeWidth, nativeHeight, 96, 96, PixelFormats.Bgr32, null, pixels, nativeWidth * 4);
-        source.Freeze();
         byte[] encoded = [];
         var width = 0; var height = 0;
         foreach (var edge in new[] { 1280, 960, 768 })
         {
             token.ThrowIfCancellationRequested();
-            var scale = Math.Min(1d, (double)edge / Math.Max(nativeWidth, nativeHeight));
-            BitmapSource image = scale == 1 ? source : new TransformedBitmap(source, new ScaleTransform(scale, scale));
-            width = image.PixelWidth; height = image.PixelHeight;
-            var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image));
-            using var memory = new MemoryStream(); encoder.Save(memory); encoded = memory.ToArray();
+            encoded = EncodeWindowPng(pixels, nativeWidth, nativeHeight, edge, out width, out height);
             if (encoded.Length <= MaximumImageBytes) break;
         }
         if (encoded.Length > MaximumImageBytes) throw new InvalidOperationException("窗口画面过于复杂，请缩小目标窗口后再试。");
@@ -88,9 +81,9 @@ internal sealed partial class ClassroomAgentWindows
         result["screenshot"] = new JsonObject { ["id"] = frameId, ["targetId"] = id, ["width"] = width, ["height"] = height,
             ["dataUrl"] = "data:image/png;base64," + Convert.ToBase64String(encoded) };
         result["verified"] = true;
-        var focused = AutomationElement.FocusedElement;
         result["textInputReady"] = _visualFocus is { } focus && focus.WindowId == id &&
-            (DateTime.UtcNow - focus.Seen).TotalSeconds < 60 && focused is not null && focused.GetRuntimeId().SequenceEqual(focus.RuntimeId);
+            (DateTime.UtcNow - focus.Seen).TotalSeconds < 60 &&
+            PublicFocusedRuntimeId(automation) is { } runtimeId && runtimeId.AsSpan().SequenceEqual(focus.RuntimeId);
         result["detail"] = "已读取所选窗口的当前画面。";
         var activePopup = result["windows"]!.AsArray().FirstOrDefault(w => w?["foreground"]?.GetValue<bool>() == true &&
             w["isPopup"]?.GetValue<bool>() == true && w["id"]?.GetValue<string>() != id);
@@ -105,6 +98,30 @@ internal sealed partial class ClassroomAgentWindows
             }
         }
         return result;
+    }
+
+    private static byte[] EncodeWindowPng(byte[] pixels, int nativeWidth, int nativeHeight, int edge, out int width, out int height)
+    {
+        var scale = Math.Min(1d, (double)edge / Math.Max(nativeWidth, nativeHeight));
+        width = Math.Max(1, (int)Math.Round(nativeWidth * scale));
+        height = Math.Max(1, (int)Math.Round(nativeHeight * scale));
+        // The worker does not initialize Avalonia. Use its existing SkiaSharp
+        // dependency directly with the opaque BGRX buffer from PrintWindow.
+        var pinned = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+        try
+        {
+            using var source = new SKBitmap();
+            var format = new SKImageInfo(nativeWidth, nativeHeight, SKColorType.Bgra8888, SKAlphaType.Opaque);
+            if (!source.InstallPixels(format, pinned.AddrOfPinnedObject(), nativeWidth * 4))
+                throw new InvalidOperationException("无法读取窗口截图缓冲区。");
+            var size = new SKImageInfo(width, height, format.ColorType, format.AlphaType);
+            using var resized = scale == 1 ? null :
+                source.Resize(size, SKFilterQuality.Medium) ?? throw new InvalidOperationException("无法缩小窗口画面。");
+            using var png = (resized ?? source).Encode(SKEncodedImageFormat.Png, 100)
+                ?? throw new InvalidOperationException("无法编码窗口画面。");
+            return png.ToArray();
+        }
+        finally { pinned.Free(); }
     }
 
     private static byte[] ReadWindowPixels(Target target, int width, int height, CancellationToken token, Action? beforeRead = null)
@@ -133,7 +150,8 @@ internal sealed partial class ClassroomAgentWindows
         }
     }
 
-    private JsonObject VisualInput(string action, string id, Target target, JsonElement args, IReadOnlyList<AgentApplication> apps, CancellationToken token)
+    private JsonObject VisualInput(WindowsUiAutomation automation, string action, string id, Target target, JsonElement args,
+        IReadOnlyList<AgentApplication> apps, CancellationToken token)
     {
         VisualAllowed(target);
         var frameId = ClassroomAgentService.Text(args, "screenshotId", 100);
@@ -165,29 +183,29 @@ internal sealed partial class ClassroomAgentWindows
         if (action == "scroll_window" && (amount == 0 || amount is < -1200 or > 1200)) throw new InvalidOperationException("滚动量超出范围。");
         Focus(target);
         token.ThrowIfCancellationRequested();
-        if (action is not ("press_window_key" or "type_window_text")) EnsurePoint(target, point);
-        if (action == "drag_window") EnsurePoint(target, destination);
+        if (action is not ("press_window_key" or "type_window_text")) EnsurePoint(automation, target, point);
+        if (action == "drag_window") EnsurePoint(automation, target, destination);
         // Consume before the first input. Partial input, cancellation or a
         // failed acknowledgement can never authorize a second attempt.
         lock (_gate) _frames.Clear();
         if (action == "press_window_key")
         {
-            EnsureNotPrivate(); Keys(target, key, token);
+            EnsureNotPrivate(automation); Keys(target, key, token);
         }
         else if (action == "scroll_window")
         {
-            MoveCursor(target, point, token); Mouse(0x0800, unchecked((uint)-amount));
+            MoveCursor(automation, target, point, token); Mouse(0x0800, unchecked((uint)-amount));
         }
         else if (action == "drag_window")
         {
-            MoveCursor(target, point, token);
+            MoveCursor(automation, target, point, token);
             try
             {
                 Mouse(0x0002);
                 for (var step = 1; step <= 12; step++)
                 {
                     var next = new POINT { x = point.x + (destination.x - point.x) * step / 12, y = point.y + (destination.y - point.y) * step / 12 };
-                    MoveCursor(target, next, token);
+                    MoveCursor(automation, target, next, token);
                     if (token.WaitHandle.WaitOne(15)) token.ThrowIfCancellationRequested();
                 }
             }
@@ -195,10 +213,9 @@ internal sealed partial class ClassroomAgentWindows
         }
         else if (action == "type_window_text")
         {
-            EnsureNotPrivate();
-            var focused = AutomationElement.FocusedElement;
+            var focused = EnsureNotPrivate(automation);
             if (_visualFocus is not { } saved || saved.WindowId != id || (DateTime.UtcNow - saved.Seen).TotalSeconds >= 60 ||
-                focused is null || !focused.GetRuntimeId().SequenceEqual(saved.RuntimeId))
+                focused.GetRuntimeId() is not { } runtimeId || !runtimeId.AsSpan().SequenceEqual(saved.RuntimeId))
                 throw new InvalidOperationException("输入区域未获得可核对的焦点，请先点击目标输入区域并重新截图。");
             foreach (var unit in text)
             {
@@ -211,7 +228,7 @@ internal sealed partial class ClassroomAgentWindows
         }
         else
         {
-            MoveCursor(target, point, token);
+            MoveCursor(automation, target, point, token);
             for (var n = 0; n < count; n++)
             {
                 token.ThrowIfCancellationRequested();
@@ -223,8 +240,8 @@ internal sealed partial class ClassroomAgentWindows
         if (token.WaitHandle.WaitOne(100)) token.ThrowIfCancellationRequested();
         if (action == "click_window")
         {
-            var focused = AutomationElement.FocusedElement;
-            _visualFocus = focused is null ? null : new(id, focused.GetRuntimeId(), DateTime.UtcNow);
+            var runtimeId = PublicFocusedRuntimeId(automation);
+            _visualFocus = runtimeId is null ? null : new(id, runtimeId, DateTime.UtcNow);
         }
         var result = Inspect(apps, token);
         result["targetId"] = id; result["inputSent"] = true; result["effectVerified"] = false;
@@ -234,7 +251,7 @@ internal sealed partial class ClassroomAgentWindows
             var current = ReadTarget(target.Handle);
             if (WindowIdentity(current) != id)
                 throw new InvalidOperationException("窗口已切换到新文档，请从返回的窗口列表选择新目标并重新查看；不要重复刚才的输入。");
-            var observed = CaptureWindow(id, current, apps, token);
+            var observed = CaptureWindow(automation, id, current, apps, token);
             foreach (var field in observed) result[field.Key] = field.Value?.DeepClone();
             result["detail"] = "已发送输入并返回操作后的新画面，请根据实际画面核对任务结果。";
         }
@@ -255,33 +272,44 @@ internal sealed partial class ClassroomAgentWindows
         _ => throw new InvalidOperationException("仅支持当前窗口的标准编辑和导航按键。")
     };
 
-    private static void EnsureNotPrivate()
+    private static int[]? PublicFocusedRuntimeId(WindowsUiAutomation automation)
     {
         try
         {
-            if (AutomationElement.FocusedElement is { } focused && SensitiveControl(focused.Current))
-                throw new InvalidOperationException("不会操作密码或其他私密输入框。");
+            var element = automation.FocusedElement;
+            return element is not null && ReadPublicControlIdentity(element) is not null ? element.GetRuntimeId() : null;
         }
-        catch (ElementNotAvailableException) { throw new InvalidOperationException("输入焦点已变化，请重新查看窗口。"); }
+        catch (COMException error) when (IsElementNotAvailable(error)) { return null; }
     }
 
-    private static void EnsurePoint(Target target, POINT point)
+    private static IUIAutomationElement EnsureNotPrivate(WindowsUiAutomation automation)
+    {
+        try
+        {
+            if (automation.FocusedElement is not { } focused || ReadPublicControlIdentity(focused) is null)
+                throw new InvalidOperationException("不会操作密码或其他私密输入框。");
+            return focused;
+        }
+        catch (COMException error) when (IsElementNotAvailable(error)) { throw new InvalidOperationException("输入焦点已变化，请重新查看窗口。"); }
+    }
+
+    private static void EnsurePoint(WindowsUiAutomation automation, Target target, POINT point)
     {
         if (GetAncestor(WindowFromPoint(point), 2) != target.Handle)
             throw new InvalidOperationException("该位置被其他窗口或弹窗遮挡，请重新查看并选择目标窗口。");
         try
         {
-            var element = AutomationElement.FromPoint(new System.Windows.Point(point.x, point.y));
-            if (element is not null && SensitiveControl(element.Current)) throw new InvalidOperationException("不会点击密码或私密输入框。");
+            var element = automation.FromPoint(point.x, point.y);
+            if (element is null || ReadPublicControlIdentity(element) is null) throw new InvalidOperationException("不会点击密码或私密输入框。");
         }
-        catch (ElementNotAvailableException) { throw new InvalidOperationException("目标位置已变化，请重新查看窗口。"); }
+        catch (COMException error) when (IsElementNotAvailable(error)) { throw new InvalidOperationException("目标位置已变化，请重新查看窗口。"); }
     }
 
-    private static void MoveCursor(Target target, POINT point, CancellationToken token)
+    private static void MoveCursor(WindowsUiAutomation automation, Target target, POINT point, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (GetForegroundWindow() != target.Handle) throw new InvalidOperationException("前台窗口已变化，未继续发送鼠标输入。");
-        EnsurePoint(target, point);
+        EnsurePoint(automation, target, point);
         if (!SetCursorPos(point.x, point.y)) throw new InvalidOperationException("系统未允许移动鼠标。");
     }
 

@@ -35,16 +35,14 @@ function Invoke-ReleaseSigning([string[]]$SignerArguments) {
 if ($signUpdates) { Invoke-ReleaseSigning -SignerArguments @('check-key') }
 $distributionRoot = if ($DistributionDirectory) { [IO.Path]::GetFullPath($DistributionDirectory) } else { Join-Path $projectRoot 'dist' }
 if (-not $SkipBuild) {
-    & (Join-Path $PSScriptRoot 'build-classroom.ps1') -DistributionDirectory $distributionRoot @videoBoothArguments
-    & (Join-Path $PSScriptRoot 'build-desktop.ps1') -DistributionDirectory $distributionRoot -ProgramOnly:$RequireAuthenticode
+    & (Join-Path $PSScriptRoot 'build-classroom.ps1') -DistributionDirectory $distributionRoot -BuildScratchDirectory (Join-Path $distributionRoot 'build') @videoBoothArguments
+    & (Join-Path $PSScriptRoot 'build-desktop.ps1') -DistributionDirectory $distributionRoot -ProgramOnly
     if ($LASTEXITCODE -ne 0) { throw 'Windows 教师端构建失败。' }
 }
 $desktopExecutable = Join-Path $distributionRoot 'desktop\ICeClass.Desktop.exe'
 if (-not (Test-Path -LiteralPath $desktopExecutable)) { throw '缺少Windows 教师端，请先运行 build-desktop.bat。' }
 $receiver = Join-Path $distributionRoot 'receiver\ICeClass.exe'
 if (-not (Test-Path -LiteralPath $receiver)) { throw '缺少 dist\receiver\ICeClass.exe，请先构建。' }
-$receiverCore = Join-Path $distributionRoot 'receiver-core\ICeClass.exe'
-if (-not (Test-Path -LiteralPath $receiverCore -PathType Leaf)) { throw '缺少 receiver-core\ICeClass.exe，请运行 build.bat 生成精简更新核心。' }
 $payloadPython = 'python.exe'
 if ($env:ICECLASS_PYTHON) { $payloadPython = $env:ICECLASS_PYTHON }
 $previousServerRoot = if ($PreviousServerDirectory) { [IO.Path]::GetFullPath($PreviousServerDirectory) } else { '' }
@@ -60,7 +58,7 @@ $project = [xml](Get-Content -LiteralPath (Join-Path $projectRoot 'Receiver\Rece
 $version = [string]$project.Project.PropertyGroup.Version
 $desktopProject = [xml](Get-Content -LiteralPath (Join-Path $projectRoot 'Desktop\ICeClass.Desktop.csproj') -Raw -Encoding UTF8)
 $desktopVersion = [string]$desktopProject.Project.PropertyGroup.Version
-$programs = @($receiver, $receiverCore, $desktopExecutable)
+$programs = @($receiver, $desktopExecutable)
 if ($signUpdates -or $RequireAuthenticode) {
     foreach ($program in $programs) {
         $expectedVersion = if ($program -eq $desktopExecutable) { $desktopVersion } else { $version }
@@ -98,29 +96,26 @@ try {
     Copy-Item -LiteralPath (Join-Path $projectRoot 'web_controller') -Destination $serverRoot -Recurse
     Get-ChildItem -LiteralPath (Join-Path $projectRoot 'cloud\migrations') -Filter '*.sql' -File |
         Copy-Item -Destination (Join-Path $serverRoot 'cloud\migrations')
-    Copy-Item -LiteralPath $receiver -Destination (Join-Path $serverRoot 'receiver_release\ICeClass.exe')
-    Copy-Item -LiteralPath (Join-Path $windowsRoot '纸卡') -Destination (Join-Path $serverRoot 'receiver_release\纸卡') -Recurse
+    Copy-Item -LiteralPath (Join-Path $windowsRoot 'docs') -Destination $serverRoot -Recurse
     foreach ($name in @('install.ps1', '安装或升级.cmd', 'program-manifest.json', '一步使用说明.txt')) {
         Copy-Item -LiteralPath (Join-Path $windowsRoot "教室端\$name") -Destination (Join-Path $serverRoot "receiver_release\$name")
     }
-    $manifest = [ordered]@{ version = $version; sha256 = (Get-FileHash -LiteralPath $receiver -Algorithm SHA256).Hash.ToLowerInvariant(); size = (Get-Item -LiteralPath $receiver).Length } | ConvertTo-Json
-    [IO.File]::WriteAllText((Join-Path $serverRoot 'receiver_release\manifest.json'), $manifest, (New-Object Text.UTF8Encoding($false)))
-    Copy-Item -LiteralPath $desktopExecutable -Destination (Join-Path $serverRoot 'desktop_release\ICeClass.Desktop.exe')
     foreach ($name in @('install.ps1', 'install-voice-resources.ps1', '安装到本机.cmd')) {
         Copy-Item -LiteralPath (Join-Path $windowsRoot "Windows教师端\$name") -Destination (Join-Path $serverRoot 'desktop_release')
     }
-    $desktopManifest = [ordered]@{ version = $desktopVersion; sha256 = (Get-FileHash -LiteralPath $desktopExecutable -Algorithm SHA256).Hash.ToLowerInvariant(); size = (Get-Item -LiteralPath $desktopExecutable).Length } | ConvertTo-Json
-    [IO.File]::WriteAllText((Join-Path $serverRoot 'desktop_release\manifest.json'), $desktopManifest, (New-Object Text.UTF8Encoding($false)))
     $receiverPayloadArguments = @(
         (Join-Path $PSScriptRoot 'prepare-update-payloads.py'),
         '--project', (Join-Path $projectRoot 'Receiver\Receiver.csproj'),
-        '--executable', $receiverCore,
+        '--executable', $receiver,
         '--voice-directory', (Join-Path $projectRoot 'Receiver\Assets\Voice'),
         '--webview2-cab', (Join-Path $windowsRoot '教室端\WebView2-x64.cab'),
         '--release-directory', (Join-Path $serverRoot 'receiver_release')
     )
     if ($deliveryVideoBooth.Count) {
         $receiverPayloadArguments += @('--video-booth-zip', (Join-Path $windowsRoot '教室端\VoiceResources\VideoBooth.zip'))
+        foreach ($name in @('VideoBooth.json', 'VideoBooth.sig')) {
+            Copy-Item -LiteralPath (Join-Path $windowsRoot "教室端\$name") -Destination (Join-Path $serverRoot 'receiver_release')
+        }
     }
     $desktopPayloadArguments = @(
         (Join-Path $PSScriptRoot 'prepare-update-payloads.py'),
@@ -141,6 +136,9 @@ try {
             $updateDirectory = Join-Path $serverRoot $kind
             Invoke-ReleaseSigning -SignerArguments @('sign', (Join-Path $updateDirectory 'update-plan.json'), (Join-Path $updateDirectory 'update-plan.sig'))
         }
+        foreach ($name in @('update-plan.json', 'update-plan.sig')) {
+            Copy-Item -LiteralPath (Join-Path $serverRoot "receiver_release\$name") -Destination (Join-Path $windowsRoot '教室端')
+        }
     }
     $clientDownloads = Join-Path $stage 'client-downloads'
     $archiveArguments = @((Join-Path $PSScriptRoot 'create-client-archives.py'), $serverRoot, $clientDownloads)
@@ -155,7 +153,6 @@ try {
     foreach ($name in @('README.md', 'LICENSE')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot $name) -Destination $serverRoot -Recurse
     }
-    Copy-Item -LiteralPath (Join-Path $windowsRoot 'docs') -Destination $serverRoot -Recurse
     $windowsZip = Join-Path $releaseRoot "ICeClass-$version-windows-x64.zip"
     $serverZip = Join-Path $releaseRoot "ICeClass-$version-server.zip"
     Compress-Archive -LiteralPath $windowsRoot -DestinationPath $windowsZip -Force

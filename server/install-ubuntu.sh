@@ -51,8 +51,8 @@ require_new_install
 [[ -f "$PACKAGE_ROOT/web_controller/index.html" ]] || fail "安装包缺少教师网页。"
 [[ -f "$PACKAGE_ROOT/cloud/migrations/0001_initial.sql" ]] || fail "安装包缺少数据库结构。"
 [[ -f "$PACKAGE_ROOT/receiver_release/manifest.json" ]] || fail "安装包缺少教室端更新信息。"
-[[ -f "$PACKAGE_ROOT/receiver_release/ICeClass.exe" ]] || fail "安装包缺少教室端 EXE。"
-[[ -f "$PACKAGE_ROOT/scripts/create-client-archives.py" && -f "$PACKAGE_ROOT/receiver_release/update-plan.json" ]] || fail "请使用完整的学校服务发布包。"
+[[ -f "$PACKAGE_ROOT/scripts/create-client-archives.py" && -f "$PACKAGE_ROOT/receiver_release/update-plan.json" &&
+   -d "$PACKAGE_ROOT/receiver_release/payloads" ]] || fail "请使用完整的学校服务发布包。"
 
 if [[ ! -r /etc/os-release ]]; then
   fail "无法识别服务器系统。请重装为 Ubuntu Server 24.04 LTS。"
@@ -90,7 +90,13 @@ chmod -R a+rX "$STAGING_DIR/web_controller"
 install -m 0644 "$PACKAGE_ROOT"/cloud/migrations/*.sql "$STAGING_DIR/cloud/migrations/"
 cp -R "$PACKAGE_ROOT/receiver_release/." "$STAGING_DIR/receiver_release/"
 chmod -R a+rX "$STAGING_DIR/receiver_release"
-if [[ -f "$PACKAGE_ROOT/desktop_release/manifest.json" && -f "$PACKAGE_ROOT/desktop_release/ICeClass.Desktop.exe" ]]; then
+if [[ -d "$PACKAGE_ROOT/docs/纸卡" ]]; then
+    install -d -m 0755 "$STAGING_DIR/docs/纸卡"
+    install -m 0644 "$PACKAGE_ROOT/docs/纸卡/"*.pdf "$STAGING_DIR/docs/纸卡/"
+fi
+if [[ -e "$PACKAGE_ROOT/desktop_release" || -L "$PACKAGE_ROOT/desktop_release" ]]; then
+    [[ -d "$PACKAGE_ROOT/desktop_release" && ! -L "$PACKAGE_ROOT/desktop_release" &&
+       -f "$PACKAGE_ROOT/desktop_release/manifest.json" ]] || fail "安装包缺少有效的教师端更新信息。"
     install -d -m 0755 "$STAGING_DIR/desktop_release"
     cp -R "$PACKAGE_ROOT/desktop_release/." "$STAGING_DIR/desktop_release/"
     chmod -R a+rX "$STAGING_DIR/desktop_release"

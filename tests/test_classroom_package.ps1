@@ -17,7 +17,12 @@ function Get-Process {
     else { throw 'Unexpected process query in classroom package verification.' }
 }
 
-& (Join-Path $Package 'install.ps1') -InstallDirectory $InstallDirectory -NoLaunch
+$installer = Join-Path $Package 'install.ps1'
+$installOptions = @{ InstallDirectory = $InstallDirectory; NoLaunch = $true }
+if ((Get-Command -Name $installer).Parameters.ContainsKey('RequirePreviewBinding')) {
+    $installOptions.RequirePreviewBinding = $true
+}
+& $installer @installOptions
 if (-not $VerifyWebView2) { return }
 
 $manifest = Get-Content -LiteralPath (Join-Path $Package 'program-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json

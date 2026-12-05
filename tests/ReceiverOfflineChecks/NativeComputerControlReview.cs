@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Media.Imaging;
@@ -85,7 +86,8 @@ internal static class NativeComputerControlReview
             {
                 var policy = new ClassroomAgentPolicy { AllowAllFolders = false, Folders = [@"C:\教学课件\高一数学与跨学科主题学习\2026年秋季课程示例文件夹"] };
                 using var agent = new ClassroomAgentService();
-                window = new ComputerControlSettingsWindow(agent, null, policy) { Width = width, Height = height };
+                var binding = new ReceiverConfig { Endpoint = "https://fixture.invalid", DeviceId = "native-review", ClassId = "native-review" };
+                window = new ComputerControlSettingsWindow(agent, binding, policy) { Width = width, Height = height };
                 window.Show(); await Task.Delay(150); window.UpdateLayout();
                 var fileAccess = window.GetVisualDescendants().OfType<CheckBox>().Single(c => c.Name == "AllowAllFolders");
                 var selectedFolder = window.GetVisualDescendants().OfType<TextBlock>().Single(t => t.Text == policy.Folders[0]);
@@ -131,8 +133,9 @@ internal static class NativeComputerControlReview
                 Check(!string.IsNullOrEmpty(id), $"{width}: isolated adapter identifies the exact fixture window");
                 var controls = await worker.OperateAsync("inspect_controls", Args(new { targetId = id }), apps, timeout.Token);
                 Console.WriteLine($"{width}: selected-window controls returned.");
-                var toggle = controls["controls"]!.AsArray().Single(c => c!["name"]!.GetValue<string>().StartsWith("允许有本班操作权限"))!;
-                var checkBox = window.GetVisualDescendants().OfType<CheckBox>().First();
+                var checkBox = window.GetVisualDescendants().OfType<CheckBox>().Single(c => c.Name == "EnableComputerControl");
+                var toggle = controls["controls"]!.AsArray().Single(c => c!["type"]!.GetValue<string>() == "CheckBox" &&
+                    c["name"]!.GetValue<string>() == AutomationProperties.GetName(checkBox))!;
                 var before = checkBox.IsChecked;
                 var result = await worker.OperateAsync("invoke_control", Args(new { targetId = id, controlId = toggle["id"]!.GetValue<string>() }), apps, timeout.Token);
                 Check(checkBox.IsChecked != before, $"{width}: UI Automation changes only the selected local checkbox");
@@ -142,8 +145,9 @@ internal static class NativeComputerControlReview
                     var changed = await worker.OperateAsync(action, Args(new { targetId = id }), apps, timeout.Token);
                     Check(changed["verified"]!.GetValue<bool>(), $"{width}: {action} verifies the actual window state");
                 }
-                var launchPolicy = new ClassroomAgentPolicy { AllowAllFolders = false, Applications = [executable] };
-                using var launcher = new ClassroomAgentService(() => launchPolicy);
+                var launchPolicy = new ClassroomAgentPolicy { Enabled = true, AllowInteraction = true, Applications = [executable] };
+                using var launcher = new ClassroomAgentService(() => launchPolicy, stateRoot: Path.Combine(output, "launch-policy"));
+                launcher.SaveLocalPolicy(launchPolicy, binding);
                 var launchApp = launchPolicy.Available().Single(a => a.MatchesPath(ClassroomAgentPolicy.ApplicationPath(executable)));
                 for (var repetition = 0; repetition < 2; repetition++)
                 {
@@ -151,10 +155,10 @@ internal static class NativeComputerControlReview
                     await Task.Delay(100);
                     var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     var opened = await launcher.ExecuteAsync(Args(new {
-                        commandId = Guid.NewGuid().ToString(), deviceId = "local-window-review", classId = "local-window-review",
+                        commandId = Guid.NewGuid().ToString(), deviceId = binding.DeviceId, classId = binding.ClassId,
                         issuedAt = now, expiresAt = now + 25000,
                         parameters = new { action = "open_app", appId = launchApp.Id } }),
-                        new ReceiverConfig { DeviceId = "local-window-review", ClassId = "local-window-review" }, CancellationToken.None);
+                        binding, CancellationToken.None);
                     var actual = opened["result"]?["windows"]?.AsArray().Single(w => w?["title"]?.GetValue<string>() == window.Title);
                     File.WriteAllText(Path.Combine(output, $"open-{width:0}-{repetition}.json"), opened.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                     Console.WriteLine($"{width}: open {repetition}, native maximized={actual?["maximized"]}, foreground={actual?["foreground"]}, Avalonia={window.WindowState}, error={opened["error"]}");

@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using Avalonia.Threading;
 using ICeClass.Updates;
+using ICeClass.WebViews;
 using Microsoft.Web.WebView2.Core;
 
 namespace ICeClass.Receiver;
@@ -17,16 +19,12 @@ internal sealed class ClassroomBrowser : ReadingBrowser
 internal static class ClassroomWebViewRuntime
 {
     internal static string BundledVersion => ClassroomWebViewPackage.Version;
-    private static readonly Version MinimumVersion = new(122, 0, 2365, 46); // ICoreWebView2_22: document-source request filters.
     private const string Repair = "请从托盘退出班伴，完整解压教室端安装包，双击“安装或升级.cmd”修复运行组件，再打开班伴。无需重新绑定。";
     private const string CheckPolicy = "若仍无法打开，请让学校管理员检查 WebView2 运行路径策略和组件的读取、执行权限。";
 
     private sealed class RuntimeException(string message, Exception? cause = null) : Exception(message, cause) { }
 
     internal static bool IsUnavailable(Exception error) => error is RuntimeException;
-
-    private static bool Suitable(string version) =>
-        Version.TryParse(version.Split(' ', 2)[0], out var actual) && actual >= MinimumVersion;
 
     private static bool MissingInterface(Exception error) => error is NotImplementedException or InvalidCastException ||
         error.HResult is unchecked((int)0x80004002) or unchecked((int)0x80004001); // E_NOINTERFACE / E_NOTIMPL
@@ -42,8 +40,7 @@ internal static class ClassroomWebViewRuntime
             {
                 var root = AppContext.BaseDirectory;
                 if (!File.Exists(IncrementalUpdates.SafePath(root, ClassroomWebViewPackage.UpdatePath))) return;
-                try { if (Suitable(CoreWebView2Environment.GetAvailableBrowserVersionString())) return; }
-                catch (WebView2RuntimeNotFoundException) { }
+                if (InstalledCandidate(RuntimeInformation.ProcessArchitecture, null) is not null) return;
                 await ClassroomWebViewPackage.EnsureAsync(root, null, CancellationToken.None);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
@@ -51,22 +48,54 @@ internal static class ClassroomWebViewRuntime
         });
     }
 
+    private static string? InstalledCandidate(Architecture architecture, string? installedBrowserFolder)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(installedBrowserFolder)) return ClassroomWebViewBrowser.FindEvergreen(architecture);
+            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installedBrowserFolder));
+            return ClassroomWebViewBrowser.IsCompatible(folder, architecture) ? folder : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            AppLog.Error("Could not inspect installed WebView2", error);
+            return null;
+        }
+    }
+
+    internal static async Task<string> SelectForPluginAsync(ClassroomPluginLaunchFiles files, Architecture architecture,
+        string? installedBrowserFolder, CancellationToken token)
+    {
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            if (InstalledCandidate(architecture, installedBrowserFolder) is { } system) return system;
+            var bundled = await ClassroomWebViewPackage.EnsureAsync(AppContext.BaseDirectory, null, token);
+            ClassroomWebViewPackage.LockForPlugin(bundled, architecture, files, token);
+            return bundled;
+        }
+        catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
+        { throw new RuntimeException("视频展台无法使用所需的 WebView2 运行组件。" + Repair + CheckPolicy, error); }
+    }
+
     internal static async Task<CoreWebView2Controller> CreateControllerAsync(IntPtr parent, string profile,
         CancellationToken token, string? installedBrowserFolder = null, bool allowReadingFrames = false,
         CoreWebView2EnvironmentOptions? environmentOptions = null)
     {
-        async Task<CoreWebView2Controller> OpenAsync(string? folder)
+        async Task<CoreWebView2Controller> OpenAsync(string folder)
         {
             var environment = await CoreWebView2Environment.CreateAsync(folder, profile, environmentOptions);
             token.ThrowIfCancellationRequested();
             // The loader can replace even an explicit folder through machine policy.
-            if (!Suitable(environment.BrowserVersionString))
+            if (!ClassroomWebViewBrowser.IsSuitableVersion(environment.BrowserVersionString))
                 throw new NotSupportedException("WebView2 " + environment.BrowserVersionString);
             var controller = await environment.CreateCoreWebView2ControllerAsync(parent);
             try
             {
                 token.ThrowIfCancellationRequested();
                 var core = controller.CoreWebView2;
+                if (!ClassroomWebViewBrowser.IsBrowserProcess(core.BrowserProcessId, folder))
+                    throw new InvalidOperationException("WebView2 selected an unexpected browser path.");
                 // Exercise the same overload used for credentials, before any page or bridge is loaded.
                 const string probe = "https://webview-check.invalid/";
                 core.AddWebResourceRequestedFilter(probe, CoreWebView2WebResourceContext.Document, CoreWebView2WebResourceRequestSourceKinds.Document);
@@ -88,8 +117,9 @@ internal static class ClassroomWebViewRuntime
             token.ThrowIfCancellationRequested();
             try
             {
-                if (Suitable(CoreWebView2Environment.GetAvailableBrowserVersionString(installedBrowserFolder)))
-                    return await OpenAsync(installedBrowserFolder);
+                var requested = installedBrowserFolder ?? Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable);
+                if (InstalledCandidate(RuntimeInformation.ProcessArchitecture, requested) is { } installed)
+                    return await OpenAsync(installed);
             }
             catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
             { AppLog.Error("Installed WebView2 initialization failed", error); }

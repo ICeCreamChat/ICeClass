@@ -18,7 +18,7 @@ internal sealed class BanbanSpeechRecognizer : IDisposable
 
     internal BanbanSpeechRecognizer(string? modelFolder = null, string language = "auto", bool useInverseTextNormalization = true)
     {
-        var folder = modelFolder ?? BanbanVoiceModels.Extract("ICeClass.Voice.Asr.", "sensevoice-small-int8-2365baea");
+        var folder = modelFolder ?? BanbanVoiceModels.Resolve("ICeClass.Voice.Asr.", "sensevoice-small-int8-2365baea");
         _recognizer = new SenseVoiceRecognizer(folder, language, useInverseTextNormalization);
         if (modelFolder is null) BanbanVoiceModels.RetireSpeechModels();
     }

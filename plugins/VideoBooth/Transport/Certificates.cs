@@ -32,7 +32,7 @@ public sealed class Certificates : IDisposable
         Directory.CreateDirectory(dataDirectory);
         var path = Path.Combine(dataDirectory, "authority.pfx");
         if (File.Exists(path))
-            Authority = X509CertificateLoader.LoadPkcs12FromFile(path, null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+            Authority = new X509Certificate2(path, (string?)null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
         else
         {
             using var rsa = RSA.Create(3072);
@@ -43,7 +43,7 @@ public sealed class Certificates : IDisposable
             using var created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.AddYears(5));
             var bytes = created.Export(X509ContentType.Pfx);
             File.WriteAllBytes(path, bytes);
-            Authority = X509CertificateLoader.LoadPkcs12(bytes, null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+            Authority = new X509Certificate2(bytes, (string?)null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
         }
         if (Authority.NotAfter.ToUniversalTime() <= DateTime.UtcNow.AddDays(1))
             throw new InvalidOperationException("展台证书已经过期。请备份 data 文件夹后删除 authority.pfx，重启程序，并在手机上重新设置新证书。");
@@ -100,7 +100,7 @@ public sealed class Certificates : IDisposable
         using var keyed = signed.CopyWithPrivateKey(serverKey);
         // Windows Schannel cannot serve TLS with an ephemeral private key.
         // A temporary current-user key container is cleaned up on disposal.
-        return X509CertificateLoader.LoadPkcs12(keyed.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.UserKeySet);
+        return new X509Certificate2(keyed.Export(X509ContentType.Pfx), (string?)null, X509KeyStorageFlags.UserKeySet);
     }
 
     public byte[] AppleProfile()

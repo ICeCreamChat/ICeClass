@@ -35,6 +35,9 @@ def main():
     icon = square.resize((1024, 1024), Image.Resampling.LANCZOS)
     icon.save(BRANDING / "app-icon.png")
     icon.save(BRANDING / "app.ico", sizes=[(size, size) for size in (16, 24, 32, 48, 64, 128, 256)])
+    icon.resize((256, 256), Image.Resampling.LANCZOS).save(
+        ROOT / "web_controller" / "assets" / "classroom-icon.webp", lossless=True, method=6
+    )
     output = ROOT / "output" / "branding"
     output.mkdir(parents=True, exist_ok=True)
     preview = Image.new("RGBA", (256, 256), "#91B2C8")

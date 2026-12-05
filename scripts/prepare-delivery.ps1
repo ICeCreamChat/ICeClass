@@ -58,11 +58,10 @@ if (Test-Path -LiteralPath $delivery) {
 $classroom = Join-Path $delivery '教室端'
 New-Item -ItemType Directory -Force -Path $classroom | Out-Null
 Copy-Item -LiteralPath $receiver -Destination (Join-Path $classroom 'ICeClass.exe') -Force
-$printDirectory = Join-Path $delivery '纸卡'
-New-Item -ItemType Directory -Path $printDirectory -Force | Out-Null
-foreach ($sheet in @('通用纸卡-1-2.pdf', '通用纸卡-1-40.pdf', '通用纸卡-1-60.pdf')) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\docs\纸卡\$sheet") -Destination $printDirectory -Force
-}
+$voiceSource = Join-Path (Get-Location) 'Receiver\Assets\Voice'
+$resources = Join-Path $classroom 'VoiceResources'
+New-Item -ItemType Directory -Path $resources | Out-Null
+Get-ChildItem -LiteralPath $voiceSource | Copy-Item -Destination $resources -Recurse
 # Windows PowerShell 5.1 needs the BOM to display Chinese installer messages.
 [IO.File]::WriteAllText((Join-Path $classroom 'install.ps1'), (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'install-classroom.ps1') -Raw -Encoding UTF8), (New-Object Text.UTF8Encoding($true)))
 [IO.File]::WriteAllText((Join-Path $classroom '安装或升级.cmd'), "@echo off`r`ncd /d `"%~dp0`"`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0install.ps1`"`r`nif errorlevel 1 pause`r`n", [Text.Encoding]::ASCII)
@@ -81,12 +80,11 @@ $classroomProgram = [ordered]@{
     version = (Get-Item -LiteralPath $receiver).VersionInfo.FileVersion
     size = (Get-Item -LiteralPath $receiver).Length
     sha256 = (Get-FileHash -LiteralPath $receiver -Algorithm SHA256).Hash.ToLowerInvariant()
+    offlineVoice = $true
     webView2 = [ordered]@{ version = $runtime.version; size = $runtime.size; sha256 = $runtime.sha256 }
 }
 if ($VideoBoothArchive -or $VideoBoothManifest) {
     . (Join-Path $PSScriptRoot 'video-booth-release.ps1')
-    $resources = Join-Path $classroom 'VoiceResources'
-    New-Item -ItemType Directory -Path $resources | Out-Null
     $boothDestination = Join-Path $resources 'VideoBooth.zip'
     $classroomProgram.videoBooth = Read-VideoBoothBuildManifest $VideoBoothArchive $VideoBoothManifest
     Copy-Item -LiteralPath $VideoBoothArchive -Destination $boothDestination
@@ -94,8 +92,11 @@ if ($VideoBoothArchive -or $VideoBoothManifest) {
         (Get-FileHash -LiteralPath $boothDestination -Algorithm SHA256).Hash -ine $classroomProgram.videoBooth.sha256) {
         throw '复制视频展台后摘要校验失败。'
     }
+    Copy-Item -LiteralPath $VideoBoothManifest -Destination (Join-Path $classroom 'VideoBooth.json')
+    Copy-Item -LiteralPath ([IO.Path]::ChangeExtension($VideoBoothManifest, '.sig')) -Destination (Join-Path $classroom 'VideoBooth.sig')
 }
 [IO.File]::WriteAllText((Join-Path $classroom 'program-manifest.json'), ($classroomProgram | ConvertTo-Json -Depth 3), (New-Object Text.UTF8Encoding($false)))
+& (Join-Path $classroom 'install.ps1') -ValidateOnly
 $desktopExecutable = Join-Path $distributionRoot 'desktop\ICeClass.Desktop.exe'
 if (Test-Path -LiteralPath $desktopExecutable) {
     $desktopFolder = Join-Path $delivery 'Windows教师端'
@@ -103,18 +104,12 @@ if (Test-Path -LiteralPath $desktopExecutable) {
     Copy-Item -LiteralPath $desktopExecutable -Destination $desktopFolder -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-desktop.ps1') -Destination (Join-Path $desktopFolder 'install.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-voice-resources.ps1') -Destination $desktopFolder -Force
-    $asrDirectory = Join-Path (Get-Location) 'Receiver\Assets\Voice\Asr'
+    $asrDirectory = Join-Path $resources 'Asr'
     $asrManifest = Get-Content -LiteralPath (Join-Path $asrDirectory 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $offlineFiles = @($asrManifest.files | ForEach-Object {
         [ordered]@{ path = ('VoiceResources/Asr/' + $_.name); size = $_.size; sha256 = $_.sha256 }
     })
-    $asrTarget = Join-Path $desktopFolder 'VoiceResources\Asr'
-    New-Item -ItemType Directory -Path $asrTarget -Force | Out-Null
-    foreach ($asrFile in $asrManifest.files) {
-        if ($asrFile.name -cnotin @('model.int8.onnx', 'tokens.txt')) { throw '教师端离线识别资源名称无效。' }
-        Copy-Item -LiteralPath (Join-Path $asrDirectory $asrFile.name) -Destination $asrTarget -Force
-    }
-    [IO.File]::WriteAllText((Join-Path $desktopFolder 'voice-resources.json'), (@{ files = $offlineFiles } | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $desktopFolder 'voice-resources.json'), (@{ sharedClassroom = $true; files = $offlineFiles } | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
     . (Join-Path $PSScriptRoot 'install-voice-resources.ps1')
     Install-VoiceResources -PackageDirectory $desktopFolder -InstallDirectory $desktopFolder -ValidateOnly
     [IO.File]::WriteAllText((Join-Path $desktopFolder '安装到本机.cmd'), "@echo off`r`ncd /d `"%~dp0`"`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0install.ps1`"`r`nif errorlevel 1 pause`r`n", [Text.Encoding]::ASCII)
@@ -137,7 +132,7 @@ $classroomReadme = @'
 教室电脑一步使用
 
 1. 完整解压安装包。已有教室端时，先从托盘菜单“退出”，然后双击“安装或升级.cmd”；程序优先升级桌面图标指向的原目录，保留绑定和设置。首次安装使用当前用户的应用目录。
-2. 安装器会把教室端专用的 WebView2 网页组件放进程序目录，再打开教室端。旧白板也用同一个安装入口。
+2. 安装器会校验并准备随包的语音资源、教室端专用的 WebView2 和视频展台，再打开教室端。旧白板也用同一个安装入口。
 3. 若未预置网址，先输入管理员提供的 ICeClass 班伴 HTTPS 网址。
 4. 输入管理员提供的当前全校绑定码，点击“读取班级”，依次下拉选择年级、本教室班级。无需管理员逐班生成绑定码。
 5. 点击“绑定此教室”。以后电脑开机后会自动在后台连接平台。
@@ -145,7 +140,7 @@ $classroomReadme = @'
 
 班班语音助手
 
-教室绑定班级后，班班自动使用该班班主任账号，无需再次登录。教室首页点击“班班”，或使用托盘“班班语音助手”；开启输入框左侧麦克风，看到“等候‘你好班班’”后即可关闭窗口，后台仍可唤醒。学校服务器与教室端需使用本次配套版本，并给班级分配唯一可用的班主任；班班沿用该账号的学校或个人模型连接。唤醒、SenseVoice 整句识别与中英神经语音模型随应用携带；没听清时要求重说。班班对话不依赖 Windows 中文声音包。需要可用的麦克风、扬声器和 Windows 桌面应用麦克风权限。
+教室绑定班级后，班班自动使用该班班主任账号，无需再次登录。教室首页点击“班班”，或使用托盘“班班语音助手”；开启输入框左侧麦克风，看到“等候‘你好班班’”后即可关闭窗口，后台仍可唤醒。学校服务器与教室端需使用本次配套版本，并给班级分配唯一可用的班主任；班班沿用该账号的学校或个人模型连接。完整安装包附带唤醒、SenseVoice 整句识别与中英神经语音模型；没听清时要求重说。班班对话不依赖 Windows 中文声音包。需要可用的麦克风、扬声器和 Windows 桌面应用麦克风权限。
 说“你好班班”开始安排，连续对话不必重复唤醒；说“班班停一下”打断播报，“班班取消操作”请求停止当前任务，“再见班班”恢复待机。回声消除和语音活动检测可用时，也能在播报中直接说出新的完整安排；若现场效果不佳，先用停止口令。明确的语音安排直接执行，普通文字任务保留原确认规则；缺少目标、正文或密码时仍需补充，密码在窗口填写。已完成的操作不会被取消回滚。锁屏暂停语音，实际教室噪声和麦克风效果需在现场确认。详细说明见项目文档“班班语音助手”。
 
 班班桌宠平时小尺寸贴在屏幕边缘，按已同步课表在上课时间隐藏，喊“你好班班”仍可跳出办事。单击桌宠开始对话，双击查看完整聊天；右键可停止、暂停语音或隐藏。拖动后自动贴边，闲置后收回，遵循 Windows 减少动态效果设置。
@@ -201,7 +196,8 @@ ICeClass 班伴 交付包
 
 教室端：把完整的“教室端”文件夹复制到教室电脑，双击“安装或升级.cmd”。首次安装时输入全校绑定码并选择本班。升级沿用已有绑定。首次运行创建桌面快捷图标，关闭窗口后常驻托盘接收通知。
 网页端：打开管理员提供的网址或“网页端.url”，在浏览器中登录。
-Windows 教师端：安装“Windows教师端”文件夹中的应用，从桌面进入完整网页工作台，关闭后收起到托盘。沿用网页账号与权限，不需要教室绑定码。
+Windows 教师端：完整解压后安装“Windows教师端”文件夹中的应用。安装时从同包的“教室端”文件夹复制离线识别资源。安装后从桌面进入工作台，沿用网页账号与权限。
+纸卡：请打开“docs”下的“纸卡”文件夹，按实际尺寸打印。
 早读：从已绑定的教室端打开，四种模式共用管理员统计规则。
 远程控制：ICe 可设置白板播放音量 30%/50%，或远程打开在线教室的早读页面。
 客户端已内置 ICeClass 班伴正式网址；其他平台可在连接设置中修改。

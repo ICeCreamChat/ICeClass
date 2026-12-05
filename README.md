@@ -10,10 +10,10 @@
 
 | 组件 | 源码版本 | 技术 |
 | --- | --- | --- |
-| Windows 教室端 | 2.5.36 | .NET 8 / Avalonia / WebView2 |
-| Windows 教师端 | 2.5.36 | .NET 8 / Avalonia / WebView2 |
-| 学校服务 | 2.5.36 | Python / aiohttp / SQLite / WebSocket |
-| 视频展台插件 | 1.0.0 | .NET 10 / Windows Forms / WebView2 |
+| Windows 教室端 | 2.5.37 | .NET 8 / Avalonia / WebView2 |
+| Windows 教师端 | 2.5.37 | .NET 8 / Avalonia / WebView2 |
+| 学校服务 | 2.5.37 | Python / aiohttp / SQLite / WebSocket |
+| 视频展台插件 | 1.1.0 | .NET 8 / Windows Forms / WebView2 |
 
 本仓库包含教室端创意工坊中的视频展台和纸卡答题。源码、Release 附件和学校服务器分别更新，公开下载入口以实际发布内容为准。
 
@@ -140,7 +140,7 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 | `scripts/`、`tests/` | 构建、打包、部署和检查入口 |
 | `workflows/` | 视频展台与数学点评的交互、身份和生命周期约定 |
 
-主客户端 SDK 以根目录 global.json 为准，当前为 .NET 8；视频展台有自己的 global.json，使用 .NET 10。完整学校平台运行 server/，cloud/src/ 是旧通知服务参考实现。服务端要求 Python 3.10+，语音准备脚本要求 Python 3.11+；GitHub 构建使用 Python 3.12 与 Node.js 22，运行 ESLint 需要 Node.js 22.13 或兼容版本。
+Windows 教室端、教师端和视频展台使用根目录 global.json 锁定的 .NET 8 SDK。完整学校平台运行 server/，cloud/src/ 是旧通知服务参考实现。服务端要求 Python 3.10+，语音准备脚本要求 Python 3.11+；GitHub 构建使用 Python 3.12 与 Node.js 22，运行 ESLint 需要 Node.js 22.13 或兼容版本。
 
 安装开发依赖并检查：
 
@@ -184,7 +184,7 @@ dotnet run --project tests/CardQuizServiceChecks -c Release
 dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release -p:EmbedVoiceResources=false -- --card-quiz-wheel-checks output/card-quiz-wheel-checks
 ~~~
 
-网页界面回归另需 Playwright 与 Microsoft Edge。插件的 .NET 10 构建、摄像头授权检查及固定浏览器要求见[插件工程说明](plugins/VideoBooth/README.md)。合成图片、模拟设备和模型契约检查不能代替真实硬件与模型效果验收；完整检查选择见[验收指南](docs/验收指南.md)。
+网页界面回归另需 Playwright 与 Microsoft Edge。插件构建、摄像头授权和共享 WebView2 的检查见[插件工程说明](plugins/VideoBooth/README.md)。合成图片、模拟设备和模型契约检查不能代替真实硬件与模型效果验收；完整检查选择见[验收指南](docs/验收指南.md)。
 
 ## 构建与打包
 
@@ -198,14 +198,13 @@ dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c
 
 | 产物 | 内容 |
 | --- | --- |
-| `dist/receiver/` | 含完整语音资源的教室端 |
-| `dist/receiver-core/` | 轻量教室核心与增量更新用程序 |
+| `dist/receiver/` | 教室端唯一的自包含程序，离线语音由同目录的 `VoiceResources/` 提供 |
 | `dist/desktop/` | Windows 教师端 |
 | `dist/release/` | 客户端、Windows 完整交付与服务端 ZIP |
 
-构建校验语音资源，模型二进制不进入 Git。打包默认重新构建两端，复用已验收产物时使用 scripts/package-release.ps1 的 -SkipBuild。插件单独通过 scripts/package-video-booth-plugin.ps1 生成 x64 / x86 ZIP，需显式提供 .NET 10 SDK 与对应架构的完整固定 WebView2 目录。
+构建校验语音资源，模型二进制不进入 Git。打包默认重新构建两端，复用已验收产物时使用 `scripts/package-release.ps1 -SkipBuild`。单独运行 `scripts/package-video-booth-plugin.ps1` 可构建并签发自包含的 x64 和 x86 展台三件套。展台 ZIP 使用教室端提供的 WebView2。服务器包里的两端 EXE 均通过清单指向各自的 SHA-256 载荷，Windows 完整交付包内两端共用一份识别模型和词表。
 
-旧白板首次安装教室端时，完整解压教室端离线包，运行“安装或升级.cmd”。支持文件级更新的教室端从 2.5.34 起也可随更新取得同一份 WebView2。系统组件不可用时，教室内嵌页使用经校验的本地组件，沿用已有班级绑定。构建完整交付包时读取 `scripts/classroom-webview2.json` 固定的微软 x64 CAB，也可以用 `-WebView2Cab` 指定同一文件的本地副本。更新该组件时同步核对微软数字签名、版本、大小和 SHA-256。
+旧白板或断网环境首次安装时，完整解压教室端离线包，再运行“安装或升级.cmd”。安装器校验并准备离线语音和固定 WebView2，沿用已有的绑定和设置。系统 WebView2 缺失或低于 122.0.2365.46 时，教室内嵌页和受管展台共用安装目录内的固定运行时。轻量包包含签名展台和同一教室程序，语音模型与固定 WebView2 由完整包或配套学校服务提供。首次绑定、学校同步和 AI 数学点评仍需要连接学校服务。构建时用 `-WebView2Cab` 可指定 `scripts/classroom-webview2.json` 锁定的微软 x64 CAB 的本地副本。
 
 GitHub Actions 的 **Publish release** 在推送 v* 标签或手动运行时检查、构建和发布；普通分支推送只更新源码。发布步骤见[GitHub 自动发布](docs/GitHub自动发布.md)。
 

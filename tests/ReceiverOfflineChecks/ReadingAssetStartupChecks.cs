@@ -5,10 +5,27 @@ using System.Text.Json;
 using ICeClass.Receiver;
 
 // Compile the production extractor with the same embedded reading resources.
-// A unique test version isolates all file writes from installed client caches.
+// Keep extraction and pruning under the test output, away from installed client caches.
 var output = Path.GetFullPath(args.FirstOrDefault() ?? ".tools/banban-voice-window/reading-assets");
-Directory.CreateDirectory(output);
+var cacheParent = Directory.CreateDirectory(Path.Combine(output, "ReadingAssets-" + Guid.NewGuid().ToString("N"))).FullName;
+string MakeGeneration(string? stage = null, bool expired = false)
+{
+    var name = "2.1.0-" + Guid.NewGuid().ToString("N");
+    if (stage is not null) name += "." + stage + "-" + Guid.NewGuid().ToString("N");
+    var generation = Directory.CreateDirectory(Path.Combine(cacheParent, name)).FullName;
+    File.WriteAllText(Path.Combine(generation, "asset.txt"), "fixture");
+    if (stage is null) File.WriteAllText(Path.Combine(generation, ".complete"), "2.1.0");
+    if (expired) Directory.SetLastWriteTimeUtc(generation, DateTime.UtcNow.AddDays(-2));
+    return generation;
+}
+var old = MakeGeneration();
+var expiredExtract = MakeGeneration("extract", expired: true);
+var expiredIncomplete = MakeGeneration("incomplete", expired: true);
+var freshStage = MakeGeneration("extract");
+var busy = MakeGeneration();
+var unrelated = Directory.CreateDirectory(Path.Combine(cacheParent, "classroom-records")).FullName;
 using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+using var openAsset = new FileStream(Path.Combine(busy, "asset.txt"), FileMode.Open, FileAccess.Read, FileShare.Read);
 var context = new HeldUiContext();
 var pending = new TaskCompletionSource<Task<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
 var elapsed = Stopwatch.StartNew();
@@ -17,7 +34,7 @@ var ui = new Thread(() =>
 {
     SynchronizationContext.SetSynchronizationContext(context);
     var call = Stopwatch.StartNew();
-    var task = ReadingLocalAssets.EnsureAsync(lifetime.Token);
+    var task = ReadingLocalAssets.EnsureAsync(cacheParent, lifetime.Token);
     initialCallMs = call.Elapsed.TotalMilliseconds;
     pending.SetResult(task);
 });
@@ -41,19 +58,38 @@ var files = Directory.GetFiles(folder, "*", SearchOption.AllDirectories);
 var published = File.Exists(Path.Combine(folder, ".complete")) && File.Exists(Path.Combine(folder, "reading", "index.html"));
 Console.WriteLine((published ? "PASS " : "FAIL ") + "all resources are published with a complete reading homepage");
 var warm = Stopwatch.StartNew();
-var same = await ReadingLocalAssets.EnsureAsync(lifetime.Token) == folder;
+var same = await ReadingLocalAssets.EnsureAsync(cacheParent, lifetime.Token) == folder;
 var warmMs = warm.Elapsed.TotalMilliseconds;
 Console.WriteLine((same ? "PASS " : "FAIL ") + "a warm open reuses the completed cache");
 using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
 var respectedCancellation = false;
-try { await ReadingLocalAssets.EnsureAsync(cancelled.Token); }
+try { await ReadingLocalAssets.EnsureAsync(cacheParent, cancelled.Token); }
 catch (OperationCanceledException) { respectedCancellation = true; }
 Console.WriteLine((respectedCancellation ? "PASS " : "FAIL ") + "a cancelled startup does not consume or overwrite the cache");
-var metrics = new { independent, published, same, respectedCancellation, initialCallMs, coldMs, warmMs,
+var cleanupWait = Stopwatch.StartNew();
+while ((Directory.Exists(old) || Directory.Exists(expiredExtract) || Directory.Exists(expiredIncomplete)) &&
+       cleanupWait.Elapsed < TimeSpan.FromSeconds(5))
+    await Task.Delay(20, lifetime.Token);
+var pruned = !Directory.Exists(old) && !Directory.Exists(expiredExtract) && !Directory.Exists(expiredIncomplete);
+var retained = File.Exists(Path.Combine(folder, "reading", "index.html")) &&
+    File.Exists(Path.Combine(folder, ".complete")) && File.Exists(Path.Combine(busy, "asset.txt")) &&
+    File.Exists(Path.Combine(busy, ".complete")) && Directory.Exists(freshStage) && Directory.Exists(unrelated);
+Console.WriteLine((pruned ? "PASS " : "FAIL ") + "obsolete and expired interrupted caches are pruned in the background");
+Console.WriteLine((retained ? "PASS " : "FAIL ") + "the current, in-use, fresh and unrelated directories stay intact");
+openAsset.Dispose();
+cleanupWait.Restart();
+while (Directory.Exists(busy) && cleanupWait.Elapsed < TimeSpan.FromSeconds(5))
+{
+    ReadingLocalAssets.Prune(cacheParent, folder);
+    if (Directory.Exists(busy)) await Task.Delay(20, lifetime.Token);
+}
+var released = !Directory.Exists(busy);
+Console.WriteLine((released ? "PASS " : "FAIL ") + "an obsolete cache can be retired after its file is closed");
+var metrics = new { independent, published, same, respectedCancellation, pruned, retained, released, initialCallMs, coldMs, warmMs,
     queuedUiContinuations, resourceFiles = files.Length, bytes = files.Sum(file => new FileInfo(file).Length), folder };
 Console.WriteLine(JsonSerializer.Serialize(metrics));
 File.WriteAllText(Path.Combine(output, "metrics.json"), JsonSerializer.Serialize(metrics, new JsonSerializerOptions { WriteIndented = true }));
-Environment.ExitCode = independent && published && same && respectedCancellation ? 0 : 1;
+Environment.ExitCode = independent && published && same && respectedCancellation && pruned && retained && released ? 0 : 1;
 
 internal sealed class HeldUiContext : SynchronizationContext
 {
@@ -75,7 +111,7 @@ namespace ICeClass.Receiver
 {
     internal static class ReceiverUpdateService
     {
-        internal static readonly string CurrentVersionText = "reading-startup-check-" + Guid.NewGuid().ToString("N");
+        internal const string CurrentVersionText = "2.5.37";
     }
 }
 #endif

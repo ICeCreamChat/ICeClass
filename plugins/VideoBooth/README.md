@@ -14,21 +14,23 @@ ICeClass 创意工坊的独立 Windows 插件。准备时使用工作台，展�
 
 ## 构建
 
-本目录使用 .NET 10 SDK，宿主继续使用 .NET 8。无需引用原 VideoBooth 工作区。于本目录运行：
+展台与教室宿主使用 .NET 8 SDK。本目录可独立于原 VideoBooth 工作区构建。
 
 ```powershell
 dotnet build ICeClass.VideoBooth.csproj
 dotnet run --project tests/NativeChecks/ICeClass.VideoBooth.NativeChecks.csproj
 ```
 
-摄像头授权回归使用 `dotnet run --project tests/NativeChecks/ICeClass.VideoBooth.NativeChecks.csproj -- --camera-permission`。检查使用隔离资料和模拟摄像头硬件，保留真实 WebView2 授权事件，覆盖独立窗口、宿主模式与旧拒绝记录恢复；不能代替实际摄像头验收。开发机未安装 WebView2 时，将 `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` 设为固定运行时的 Windows 绝对路径。
+在同一项目命令后加 `-- --ui` 运行窗口与管道检查，或加 `-- --camera-permission` 检查摄像头授权和旧拒绝记录恢复。检查使用隔离资料、真实 WebView2 事件和模拟摄像头。实体摄像头在课堂设备上另行验收。
 
-在仓库根目录使用 PowerShell 7+ 运行打包脚本，并指定 .NET 10 SDK 可执行文件和各架构的完整固定 WebView2 目录：
+在仓库根目录使用 PowerShell 7+ 打包。
 
 ```powershell
-./scripts/package-video-booth-plugin.ps1 -Dotnet <dotnet.exe> -BrowserX64 <x64浏览器目录> -BrowserX86 <x86浏览器目录>
+./scripts/package-video-booth-plugin.ps1 -Dotnet $dotnet8 -OutputRoot $boothRoot
 ```
 
-默认生成双架构自包含插件；可用 `-Runtime win-x64` 单独构建。输出目录必须为新目录。包中保留完整固定浏览器、NOTICE、licenses 和公共服务配置，不包含配对、证书私钥、账号、设置或缓存。
+默认生成 x64 和 x86 自包含插件，附简体中文资源和英语回退。用 `-Runtime win-x64` 可单独构建 x64。输出目录必须为新目录。签名和独立验签见教室插件指南。已签 ZIP 声明 `webView2: "host"`，浏览器由配套教室宿主选择。包中包含 WebView2 SDK 加载器、NOTICE、licenses 和公共服务配置。
 
-资料默认保存在 `%LOCALAPPDATA%/ICeClass/Receiver/VideoBooth/data`，可用 `--data` 指定隔离目录。规范化资料目录有进程互斥；旧展台资料不会自动读取或迁移。协议、安装及数学点评维护方法见仓库的 `docs/视频展台插件.md`。
+独立预览使用 `./ICeClass.VideoBooth.exe --preview --data $previewData`。在 EXE 同目录的 `browser/` 放置兼容的完整固定版 WebView2 可离线预览，否则使用系统 WebView2。最低版本为 `122.0.2365.46`。预览使用独立资料目录和启动者的 Windows 权限。
+
+资料默认保存在 `%LOCALAPPDATA%/ICeClass/Receiver/VideoBooth/data`，同一资料目录只允许一个实例使用。旧展台资料保留原位。协议、安装及数学点评维护方法见仓库的 `docs/视频展台插件.md`。

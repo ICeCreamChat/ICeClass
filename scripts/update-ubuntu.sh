@@ -141,7 +141,7 @@ trap 'deployment_failed 130' INT
 trap 'deployment_failed 143' TERM
 printf 'Preparing ICeClass %s\n' "$VERSION"
 python3 - "$PACKAGE" "$STAGE" "$VERSION" <<'PY'
-import ast, hashlib, json, runpy, sys, zipfile
+import ast, json, runpy, sys, zipfile
 from pathlib import Path
 package, stage, version = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 with zipfile.ZipFile(package) as archive:
@@ -160,20 +160,15 @@ for name in root.glob('server/*.py'):
 version_file = root / 'server/version.py'
 if version_file.is_file() and runpy.run_path(str(version_file))['SERVER_VERSION'] != version:
     sys.exit('The packaged school service version differs from the requested release.')
+archives = runpy.run_path(str(root / 'scripts/create-client-archives.py'))
 for directory, filename in (
     ('receiver_release', 'ICeClass.exe'),
     ('desktop_release', 'ICeClass.Desktop.exe'),
 ):
-    manifest = json.loads((root / directory / 'manifest.json').read_text('utf-8-sig'))
-    executable = root / directory / filename
+    release = root / directory
+    manifest = json.loads((release / 'manifest.json').read_text('utf-8-sig'))
     assert manifest['version'] == version, directory
-    assert manifest['size'] == executable.stat().st_size, directory
-    with executable.open('rb') as stream:
-        checksum = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            checksum.update(chunk)
-        assert checksum.hexdigest() == manifest['sha256'], directory
-archives = runpy.run_path(str(root / 'scripts/create-client-archives.py'))
+    archives['payload'](release, manifest, filename)
 archives['create_archives'](root, root / 'client-downloads')
 print('Package and four verified client downloads ready.', flush=True)
 PY

@@ -71,8 +71,7 @@ public sealed class TrustedEndpoint : IDisposable
                 password = File.ReadAllText(ResolveFile(dataDirectory, settings.PasswordFile)).TrimEnd('\r', '\n');
 
             // Schannel needs a temporary user key container. It is removed on disposal.
-            result.certificates.AddRange(X509CertificateLoader.LoadPkcs12CollectionFromFile(
-                ResolveFile(dataDirectory, settings.CertificateFile), password, X509KeyStorageFlags.UserKeySet));
+            result.certificates.Import(ResolveFile(dataDirectory, settings.CertificateFile), password, X509KeyStorageFlags.UserKeySet);
             var matches = result.certificates.Cast<X509Certificate2>()
                 .Where(certificate => certificate.HasPrivateKey && certificate.MatchesHostname(result.CameraHost, allowWildcards: true, allowCommonName: false)).ToArray();
             if (matches.Length != 1)

@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using ICeClass.WebViews;
 using Microsoft.Win32.SafeHandles;
 
 namespace ICeClass.Receiver;
@@ -17,6 +18,9 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
     internal static ClassroomPluginProcess Start(ClassroomPluginLaunchFiles files, string pipeName, string dataDirectory,
         out NamedPipeServerStream pipe, bool prepare = false)
     {
+        var browser = files.BrowserFolder;
+        if (files.UsesHostWebView2 && browser is null)
+            throw new InvalidOperationException("教室端尚未准备好展台 WebView2 运行组件。");
         var dataIdentity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             Path.TrimEndingDirectorySeparator(dataDirectory).ToUpperInvariant())));
         using var container = new AppContainer("ICeClass.VideoBooth." + dataIdentity[..32]);
@@ -51,11 +55,12 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
                     (nuint)Marshal.SizeOf<SecurityCapabilities>(), IntPtr.Zero, IntPtr.Zero)) throw StartupError();
 
             channel = CreatePipe(pipeName, sid);
-            environment = Marshal.StringToHGlobalUni(BuildEnvironment());
+            environment = Marshal.StringToHGlobalUni(BuildEnvironment(browser, dataDirectory));
             var startup = new ExtendedStartupInfo { Attributes = attributes };
             startup.Info.Size = (uint)Marshal.SizeOf<ExtendedStartupInfo>();
             var entry = files.EntryPoint;
             var command = new StringBuilder(QuotePath(entry) + " --iceclass-pipe " + pipeName + " --data " + QuotePath(dataDirectory));
+            if (files.UsesHostWebView2) command.Append(" --browser-folder ").Append(QuotePath(browser!));
             if (prepare) command.Append(" --prepare");
             const uint flags = 0x08000000 | 0x00080000 | 0x00000400 | 0x00000004; // No console, extended startup info, Unicode environment, suspended
             if (!CreateProcess(entry, command, IntPtr.Zero, IntPtr.Zero, false, flags, environment,
@@ -134,7 +139,7 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
         return "\"" + path + new string('\\', trailing) + "\"";
     }
 
-    private static string BuildEnvironment()
+    private static string BuildEnvironment(string? browserFolder, string dataDirectory)
     {
         // Windows uses LOCALAPPDATA to locate the profile it created and redirects the child's data and temp paths there.
         var variables = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -146,6 +151,11 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
         foreach (var name in new[] { "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemDrive", "windir" })
         {
             if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } value) variables.Add(name, value);
+        }
+        if (browserFolder is not null)
+        {
+            variables[ClassroomWebViewBrowser.FolderVariable] = browserFolder;
+            variables[ClassroomWebViewBrowser.ProfileVariable] = Path.Combine(dataDirectory, "browser-profile");
         }
         return string.Join('\0', variables.Select(variable => variable.Key + "=" + variable.Value)) + "\0\0";
     }

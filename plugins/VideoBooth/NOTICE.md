@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | QRCoder | 1.8.0 | MIT，`licenses/QRCoder.txt` |
 | Microsoft.Web.WebView2 SDK | 1.0.4258.31 | Microsoft，`licenses/WebView2.txt`、`licenses/WebView2-NOTICE.txt` |
-| .NET、Windows Forms、ASP.NET Core | 10.0.12 runtime / SDK 10.0.401 | `licenses/dotnet.txt`、`licenses/dotnet-ThirdPartyNotices.txt` |
+| .NET、Windows Forms、ASP.NET Core | .NET 8，自包含运行时补丁版本由 SDK 解析 | MIT，`licenses/dotnet.txt`、`licenses/dotnet-ThirdPartyNotices.txt`、`licenses/aspnetcore-ThirdPartyNotices.txt` |
 | fflate（手机静态配对页使用时） | 0.8.2 | MIT，`licenses/fflate-LICENSE.txt` |
 
-自包含分发时保留 .NET 自带的第三方声明；附带 WebView2 固定浏览器时保留微软完整原件、软件条款及第三方声明。ICeClass 图标取自本仓库 `branding/app.ico`。
+自包含分发保留 .NET 运行时和 ASP.NET Core 的第三方声明。展台 ZIP 通过 WebView2 SDK 接入教室宿主管理的浏览器。固定版浏览器随教室端资源分发，适用 Microsoft WebView2 软件条款及第三方声明。ICeClass 图标取自本仓库 `branding/app.ico`。

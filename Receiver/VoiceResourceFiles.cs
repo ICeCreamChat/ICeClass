@@ -1,6 +1,6 @@
 namespace ICeClass.Receiver;
 
-/// <summary>Complete offline builds embed these files; incremental cores reuse a verified adjacent resource folder.</summary>
+/// <summary>Opens embedded manifests and the adjacent voice files supplied by offline installation or updates.</summary>
 internal static class VoiceResourceFiles
 {
     internal static readonly ICeClass.Updates.VoiceResources Resources = ICeClass.Updates.VoiceResources.ForClient(typeof(VoiceResourceFiles).Assembly, teacher: false);
@@ -16,7 +16,7 @@ internal static class VoiceResourceFiles
         if (!path.StartsWith("VoiceResources/", StringComparison.Ordinal)) return null;
         return Open("ICeClass.Voice." + path["VoiceResources/".Length..].Replace('/', '.'));
     }
-    private static string? PathForResource(string name)
+    internal static string? PathForResource(string name)
     {
         const string prefix = "ICeClass.Voice.";
         if (!name.StartsWith(prefix, StringComparison.Ordinal)) return null;

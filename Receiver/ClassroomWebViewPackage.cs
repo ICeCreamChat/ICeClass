@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ICeClass.Updates;
+using ICeClass.WebViews;
 
 namespace ICeClass.Receiver;
 
@@ -14,12 +15,8 @@ internal static class ClassroomWebViewPackage
     private static readonly Cabinet Package = ReadManifest();
     private static readonly SemaphoreSlim Installation = new(1);
     private static readonly string[] RequiredFiles =
-        ["msedgewebview2.exe", "msedge.dll", "icudtl.dat", "resources.pak", "locales/zh-CN.pak", "EBWebView/x64/EmbeddedBrowserWebView.dll"];
+        ["msedge.dll", "icudtl.dat", "resources.pak", "locales/zh-CN.pak"];
     private const string Marker = ".iceclass-cab-sha256";
-
-    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CreateHardLink(string link, string existing, IntPtr securityAttributes);
 
     internal static string Version => Package.Version;
 
@@ -32,15 +29,16 @@ internal static class ClassroomWebViewPackage
     internal static async Task<string> EnsureAsync(string installDirectory, string? installerCab, CancellationToken token)
     {
         var target = IncrementalUpdates.SafePath(installDirectory, "WebView2/" + Package.Version);
-        if (installerCab is null && Ready(target)) return target;
+        if (installerCab is null && Ready(target, token)) return target;
 
         await Installation.WaitAsync(token);
         try
         {
-            if (installerCab is null && Ready(target)) return target;
-            var cab = installerCab ?? IncrementalUpdates.SafePath(installDirectory, UpdatePath);
+            if (installerCab is null && Ready(target, token)) return target;
+            var cab = installerCab is null ? IncrementalUpdates.SafePath(installDirectory, UpdatePath) : Path.GetFullPath(installerCab);
             if (!File.Exists(cab))
                 throw new FileNotFoundException("找不到白板网页组件。", cab);
+            ClassroomPluginPackage.AssertNoLinks(cab);
             var root = Path.GetDirectoryName(target)!;
 
             // Publish a complete runtime by renaming a directory on the installation volume.
@@ -51,33 +49,36 @@ internal static class ClassroomWebViewPackage
                 const string localCab = "WebView2-x64.cab";
                 const string output = "expanded";
                 // Keep out writers while expand.exe reads the verified cabinet.
-                await using var cabinet = File.OpenRead(cab);
+                await using var cabinet = ClassroomPluginLaunchFiles.OpenSingleFile(cab, useAsync: true);
                 if (cabinet.Length != Package.Size ||
                     !Convert.ToHexString(await SHA256.HashDataAsync(cabinet, token)).Equals(Package.Sha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("白板网页组件缺失或未通过完整性检查。");
-                if (Ready(target)) return target;
+                if (Ready(target, token)) return target;
 
                 Directory.CreateDirectory(root);
                 var lockFile = IncrementalUpdates.SafePath(root, ".install.lock");
-                using var installLock = new FileStream(lockFile, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
-                if (Ready(target)) return target;
+                using var installLock = await WaitForInstallLockAsync(lockFile, token);
+                if (Ready(target, token)) return target;
                 token.ThrowIfCancellationRequested();
+                if (Directory.Exists(target)) VerifyTree(target, token);
 
                 Directory.CreateDirectory(Path.Combine(incoming, output));
-                var stagedCab = Path.Combine(incoming, localCab);
-                // expand.exe takes ANSI arguments. Pass ASCII names relative to its Unicode working directory.
-                if (!CreateHardLink(stagedCab, cab, IntPtr.Zero))
+                var cabArgument = cab;
+                // expand.exe takes ANSI arguments. Use an ASCII staging name for Unicode source paths.
+                if (!cab.All(char.IsAscii))
                 {
+                    cabArgument = localCab;
                     cabinet.Position = 0;
-                    await using var copy = new FileStream(stagedCab, FileMode.CreateNew, FileAccess.Write,
+                    await using var copy = new FileStream(Path.Combine(incoming, localCab), FileMode.CreateNew, FileAccess.Write,
                         FileShare.None, 1024 * 1024, FileOptions.Asynchronous);
                     await cabinet.CopyToAsync(copy, token);
                 }
-                await RunAsync("expand.exe", incoming, localCab, "-F:*", output);
+                await RunAsync("expand.exe", incoming, cabArgument, "-F:*", output);
                 var expandedName = Path.Combine(output, $"Microsoft.WebView2.FixedVersionRuntime.{Package.Version}.x64");
                 var expanded = Path.Combine(incoming, expandedName);
-                if (!Complete(expanded) || FileVersionInfo.GetVersionInfo(Path.Combine(expanded, RequiredFiles[0])).ProductVersion != Package.Version)
+                if (!Complete(expanded))
                     throw new InvalidDataException("白板网页组件内容与锁定版本不符。");
+                VerifyTree(expanded, token);
                 // Allow the WebView2 sandbox identities to read and execute the private runtime.
                 await RunAsync("icacls.exe", incoming, expandedName, "/grant",
                     "*S-1-15-2-2:(OI)(CI)(RX)", "*S-1-15-2-1:(OI)(CI)(RX)");
@@ -99,12 +100,59 @@ internal static class ClassroomWebViewPackage
     }
 
     private static bool Complete(string directory) => RequiredFiles.All(file =>
-        File.Exists(IncrementalUpdates.SafePath(directory, file)));
+        File.Exists(IncrementalUpdates.SafePath(directory, file))) &&
+        ClassroomWebViewBrowser.IsCompatible(directory, Architecture.X64) &&
+        FileVersionInfo.GetVersionInfo(IncrementalUpdates.SafePath(directory, ClassroomWebViewBrowser.Executable)).ProductVersion == Package.Version;
 
-    private static bool Ready(string directory)
+    private static bool Ready(string directory, CancellationToken token)
     {
         var marker = IncrementalUpdates.SafePath(directory, Marker);
-        return File.Exists(marker) && File.ReadAllText(marker) == Package.Sha256 && Complete(directory);
+        if (!File.Exists(marker)) return false;
+        using var file = ClassroomPluginLaunchFiles.OpenSingleFile(marker);
+        using var reader = new StreamReader(file);
+        if (file.Length != Package.Sha256.Length || reader.ReadToEnd() != Package.Sha256 || !Complete(directory)) return false;
+        VerifyTree(directory, token);
+        return true;
+    }
+
+    private static async Task<FileStream> WaitForInstallLockAsync(string path, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                ClassroomPluginPackage.AssertNoLinks(path);
+                var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                try { ClassroomPluginLaunchFiles.AssertSingleLink(stream.SafeFileHandle); return stream; }
+                catch { stream.Dispose(); throw; }
+            }
+            catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
+            { await Task.Delay(100, token); }
+        }
+    }
+
+    internal static void LockForPlugin(string directory, Architecture architecture, ClassroomPluginLaunchFiles files, CancellationToken token)
+    {
+        var root = Path.GetDirectoryName(directory)!;
+        ClassroomPluginPackage.AssertNoLinks(root);
+        files.LockDirectory(Path.GetDirectoryName(root)!);
+        files.LockDirectory(root);
+        VerifyTree(directory, token, files);
+        if (!ClassroomWebViewBrowser.IsCompatible(directory, architecture))
+            throw new InvalidDataException("教室端 WebView2 运行组件与展台架构不兼容。");
+        files.FixedRuntimeFolder = directory;
+    }
+
+    private static void VerifyTree(string directory, CancellationToken token, ClassroomPluginLaunchFiles? files = null)
+    {
+        Action<string>? lockDirectory = files is null ? null : files.LockDirectory;
+        foreach (var file in ClassroomPluginPackage.EnumerateFiles(directory, lockDirectory))
+        {
+            token.ThrowIfCancellationRequested();
+            if (files is null) ClassroomPluginLaunchFiles.AssertSingleLink(file);
+            else files.LockFile(file);
+        }
     }
 
     private static async Task RunAsync(string program, string workingDirectory, params string[] arguments)

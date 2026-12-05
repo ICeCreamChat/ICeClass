@@ -51,6 +51,7 @@ internal static class InstallerChecks
             ("a crash immediately after publishing readiness rolls back", EarlyCrashAsync),
             ("a crash after startup but before the local health check rolls back", DelayedCrashAsync),
             ("interrupted applying journal restores files and discards a newer pending update", InterruptedInstallAsync),
+            ("interrupted recovery retries when a target is briefly locked", LockedRecoveryAsync),
             ("interruption before the first journal entry restarts the unchanged application", InterruptedBeforeReplacementAsync),
             ("quoted and Unicode restart arguments survive a successful update", RestartArgumentsAsync),
             ("forbidden destination cannot replace the application or settings", InvalidDestinationAsync),
@@ -155,6 +156,29 @@ internal static class InstallerChecks
             Assert(!File.Exists(install.PathFor(".fixture/confirmed.log")), "Recovery must not launch the interrupted replacement.");
             var launch = await install.LaunchAsync("old");
             Assert(launch.Arguments.SequenceEqual(ExpectedArguments), "Interrupted recovery must preserve restart arguments.");
+        }
+
+        async Task LockedRecoveryAsync()
+        {
+            var install = new Installation(root, "temporarily locked recovery", fixtures, fixtures.Confirmed);
+            install.InterruptAfterReplacements();
+            // Release a real exclusive Windows file handle when the helper first backs off.
+            const string holdTargetUntilRetry = """
+                $script:fixtureLock=[IO.File]::Open((Join-Path $root $ExecutableName),'Open','Read','None')
+                function Start-Sleep([int]$Milliseconds){
+                  $script:fixtureLock.Dispose()
+                  Write-Output 'FIXTURE_RELEASED_ROLLBACK_LOCK'
+                  Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+                }
+                """;
+            var script = UpdateInstaller.ApplyScript.Replace("function Restore-Previous {",
+                holdTargetUntilRetry + "\nfunction Restore-Previous {", StringComparison.Ordinal);
+            var result = await install.ApplyAsync(powershell, exited.ProcessId, applyScript: script);
+            Assert(result.ExitCode == 0 && result.Output.Contains("FIXTURE_RELEASED_ROLLBACK_LOCK", StringComparison.Ordinal),
+                "Recovery did not retry after the file was locked: " + result.Error);
+            Assert(!File.Exists(install.PathFor(".updates/applying.json")), "Recovered installation must clear the applying journal.");
+            install.AssertOriginalFiles();
+            await install.LaunchAsync("old");
         }
 
         async Task InterruptedBeforeReplacementAsync()
@@ -393,10 +417,10 @@ internal static class InstallerChecks
 
         internal string PendingDigest() => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(PathFor(".updates/pending.json"))));
 
-        internal async Task<ProcessResult> ApplyAsync(string powershell, int exitedProcessId, string restart = "", string? expectedDigest = null)
+        internal async Task<ProcessResult> ApplyAsync(string powershell, int exitedProcessId, string restart = "", string? expectedDigest = null, string? applyScript = null)
         {
             var script = PathFor(".updates/apply-incremental-update.ps1");
-            File.WriteAllText(script, UpdateInstaller.ApplyScript, new UTF8Encoding(true));
+            File.WriteAllText(script, applyScript ?? UpdateInstaller.ApplyScript, new UTF8Encoding(true));
             return await RunProcessAsync(powershell,
                 ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, exitedProcessId.ToString(), Root, Update.ExecutableName,
                     expectedDigest ?? (File.Exists(PathFor(".updates/applying.json")) ? "recovery" : PendingDigest()),

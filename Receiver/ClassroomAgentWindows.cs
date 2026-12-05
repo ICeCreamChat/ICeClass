@@ -3,7 +3,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Windows.Automation;
 
 namespace ICeClass.Receiver;
 
@@ -143,13 +142,17 @@ internal sealed partial class ClassroomAgentWindows
         token.ThrowIfCancellationRequested();
         var app = apps.First(a => a.MatchesPath(target.Path));
         var kind = WindowKind(app.Kind, target.Title);
-        if (action == "capture_window") return CaptureWindow(id, target, apps, token);
-        if (VisualActions.Contains(action)) return VisualInput(action, id, target, args, apps, token);
+        if (action == "capture_window") return CaptureWindow(new WindowsUiAutomation(), id, target, apps, token);
+        if (VisualActions.Contains(action)) return VisualInput(new WindowsUiAutomation(), action, id, target, args, apps, token);
         if (action is not ("inspect_controls" or "wait_for_control" or "read_document")) lock (_gate) { _frames.Clear(); _visualFocus = null; }
         if (action is "read_document" or "replace_document_text") return ClassroomAgentDocuments.Execute(action, args, kind, target.Handle, token);
-        if (action == "inspect_controls") return InspectControls(id, target, token, args);
-        if (action == "wait_for_control") return WaitForControl(id, target, args, token);
-        if (ControlActions.Contains(action)) return Control(action, id, target, args, apps, token);
+        if (action is "inspect_controls" or "wait_for_control" || ControlActions.Contains(action))
+        {
+            var automation = new WindowsUiAutomation();
+            if (action == "inspect_controls") return InspectControls(automation, id, target, token, args);
+            if (action == "wait_for_control") return WaitForControl(automation, id, target, args, token);
+            return Control(automation, action, id, target, args, apps, token);
+        }
         if (action is "focus_window" or "minimize_window" or "maximize_window" or "restore_window" or "close_window")
         {
             if (action == "minimize_window") ShowWindow(target.Handle, 6);
@@ -247,7 +250,8 @@ internal sealed partial class ClassroomAgentWindows
         after["verified"] = false;
         after["detail"] = action == "save_document" ? "已向选定窗口发送保存请求，请检查应用提示和文件状态。" : "已向选定浏览器发送操作，请核对页面状态。";
         return after;
-    }, token, action is "inspect_controls" or "wait_for_control" || ControlActions.Contains(action) ? ApartmentState.MTA : ApartmentState.STA);
+    }, token, action is "inspect_controls" or "wait_for_control" or "capture_window" || ControlActions.Contains(action) ||
+        VisualActions.Contains(action) ? ApartmentState.MTA : ApartmentState.STA);
 
     private Target ValidateTarget(string id, IReadOnlyList<AgentApplication> apps)
     {

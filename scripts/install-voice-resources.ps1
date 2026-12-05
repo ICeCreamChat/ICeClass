@@ -1,4 +1,4 @@
-function Install-VoiceResources {
+﻿function Install-VoiceResources {
     param([string]$PackageDirectory, [string]$InstallDirectory, [switch]$ValidateOnly)
     $ErrorActionPreference = 'Stop'
     $voicePackage = [IO.Path]::GetFullPath($PackageDirectory)
@@ -19,6 +19,15 @@ function Install-VoiceResources {
     Assert-VoicePath $voiceManifest
     Assert-VoicePath $voiceInstall
     $voiceData = Get-Content -LiteralPath $voiceManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+    $voiceSourceDirectory = if ($voiceData.sharedClassroom -eq $true) {
+        $classroom = Join-Path (Split-Path -Parent $voicePackage) '教室端'
+        $classroomAsr = Join-Path $classroom 'VoiceResources\Asr'
+        Assert-VoicePath $classroomAsr
+        if (-not (Test-Path -LiteralPath $classroomAsr -PathType Container)) {
+            throw '缺少同级教室端的离线语音资源。请保留同级“教室端”目录，或改用独立的 desktop-windows-x64-offline.zip。'
+        }
+        $classroom
+    } else { $voicePackage }
     $voiceFiles = @($voiceData.files)
     $voiceNames = @('VoiceResources/Asr/model.int8.onnx', 'VoiceResources/Asr/tokens.txt')
     if ($voiceFiles.Count -ne 2 -or @($voiceFiles.path | Select-Object -Unique).Count -ne 2) { throw 'Invalid offline voice resource list.' }
@@ -26,7 +35,7 @@ function Install-VoiceResources {
     foreach ($voiceFile in $voiceFiles) {
         if ($voiceFile.path -cnotin $voiceNames -or $voiceFile.size -isnot [ValueType] -or $voiceFile.size -le 0 -or $voiceFile.size -gt 1073741824 -or
             $voiceFile.sha256 -cnotmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid offline voice resource metadata.' }
-        $voiceSource = Join-Path $voicePackage $voiceFile.path
+        $voiceSource = Join-Path $voiceSourceDirectory $voiceFile.path
         Assert-VoicePath $voiceSource
         Assert-VoicePath (Join-Path $voiceInstall $voiceFile.path)
         if (-not (Test-Path -LiteralPath $voiceSource -PathType Leaf) -or (Get-Item -LiteralPath $voiceSource).Length -ne $voiceFile.size -or
@@ -34,7 +43,7 @@ function Install-VoiceResources {
     }
     if ($ValidateOnly) { return }
     foreach ($voiceFile in $voiceFiles) {
-        $voiceSource = Join-Path $voicePackage $voiceFile.path
+        $voiceSource = Join-Path $voiceSourceDirectory $voiceFile.path
         $voiceTarget = Join-Path $voiceInstall $voiceFile.path
         if ([IO.Path]::GetFullPath($voiceSource) -eq [IO.Path]::GetFullPath($voiceTarget)) { continue }
         if ((Test-Path -LiteralPath $voiceTarget -PathType Leaf) -and (Get-FileHash -LiteralPath $voiceTarget -Algorithm SHA256).Hash -ieq $voiceFile.sha256) { continue }

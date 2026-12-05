@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using ICeClass.VideoBooth;
 using ICeClass.VideoBooth.Transport;
+using ICeClass.WebViews;
 
 internal static class Program
 {
@@ -63,15 +64,22 @@ internal static class Program
         Reject(() => ProtocolValidation.EventPayload("review_requested", JsonSerializer.Deserialize<JsonElement>("{\"generation\":1,\"generation\":2}")), "duplicate event fields rejected");
         var options = StartupOptions.Parse([]);
         Expect(options.DataDirectory.EndsWith(Path.Combine("ICeClass", "Receiver", "VideoBooth", "data"), StringComparison.Ordinal), "new independent default data directory");
-        Expect(StartupOptions.Parse(["--data", ".", "--iceclass-pipe", "test"]).DataDirectory == Path.GetFullPath("."), "explicit data directory");
+        var browser = Path.Combine(Path.GetTempPath(), "shared runtime");
+        var hosted = StartupOptions.Parse(["--data", ".", "--iceclass-pipe", "test", "--browser-folder", browser + "\\"]);
+        Expect(hosted.DataDirectory == Path.GetFullPath(".") && hosted.BrowserFolder == browser, "explicit data and host browser directories");
         Expect(StartupOptions.Parse(["--preview", "--data", "."]).PipeName is null, "preview opens independent interface without managed AI");
-        Expect(StartupOptions.Parse(["--iceclass-pipe", "test", "--float-bounds", "-640,120,560,360"]).FloatingBounds == new Rectangle(-640, 120, 560, 360),
+        Expect(StartupOptions.Parse(["--iceclass-pipe", "test", "--browser-folder", browser, "--float-bounds", "-640,120,560,360"]).FloatingBounds == new Rectangle(-640, 120, 560, 360),
             "managed float accepts physical desktop coordinates on a secondary monitor");
         Reject(() => StartupOptions.Parse(["--float-bounds", "10,invalid"]), "incomplete float rectangle is rejected");
         Reject(() => StartupOptions.Parse(["--float-bounds", "10,10,0,380"]), "empty float rectangle is rejected");
-        Expect(StartupOptions.Parse(["--iceclass-pipe", "test", "--prepare"]).Prepare, "managed process can prepare without showing a window");
+        Expect(StartupOptions.Parse(["--iceclass-pipe", "test", "--browser-folder", browser, "--prepare"]).Prepare, "managed process can prepare without showing a window");
         Reject(() => StartupOptions.Parse(["--prepare"]), "independent process cannot prepare an invisible window");
-        Reject(() => StartupOptions.Parse(["--preview", "--iceclass-pipe", "test"]), "preview cannot imply a managed host");
+        Reject(() => StartupOptions.Parse(["--preview", "--iceclass-pipe", "test", "--browser-folder", browser]), "preview cannot imply a managed host");
+        Reject(() => StartupOptions.Parse(["--preview", "--browser-folder", browser]), "preview cannot specify a managed browser");
+        Reject(() => StartupOptions.Parse(["--iceclass-pipe", "test"]), "managed startup requires a host-selected browser");
+        Reject(() => StartupOptions.Parse(["--iceclass-pipe", "test", "--browser-folder", "browser"]), "relative browser path rejected");
+        Expect(ClassroomWebViewBrowser.IsSuitableVersion("122.0.2365.46") && !ClassroomWebViewBrowser.IsSuitableVersion("122.0.2365.45") &&
+            !ClassroomWebViewBrowser.IsSuitableVersion("109.0.1518.78"), "inclusive shared WebView2 version floor");
         foreach (var invalid in new[] { new[] { "--data" }, new[] { "--headless" }, new[] { "--data", "a", "--data", "b" }, new[] { "--data", "--iceclass-pipe" } })
             Reject(() => StartupOptions.Parse(invalid), "invalid/legacy startup options rejected");
         var directory = Path.Combine(Path.GetTempPath(), "ICeClass.VideoBooth.Checks", Guid.NewGuid().ToString("N"));

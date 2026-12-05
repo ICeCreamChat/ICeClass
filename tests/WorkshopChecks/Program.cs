@@ -18,6 +18,13 @@ var root = Path.Combine(Path.GetTempPath(), "ICeClass-workshop-checks-" + Guid.N
 Directory.CreateDirectory(root);
 var count = 0;
 void Check(bool value, string text) { if (!value) throw new Exception(text); count++; }
+var deepDirectory = Path.Combine(root, new string('a', 120), new string('b', 120));
+Directory.CreateDirectory(deepDirectory);
+var deepFile = Path.Combine(deepDirectory, "runtime-resource.txt");
+File.WriteAllText(deepFile, "runtime");
+ClassroomPluginLaunchFiles.AssertSingleLink(deepFile);
+using (var file = ClassroomPluginLaunchFiles.OpenSingleFile(deepFile))
+    Check(file.Length == 7, "verified runtime resources can be opened through a long install path");
 void Reject(Action action, string text) { try { action(); } catch (InvalidDataException) { count++; return; } throw new Exception("Accepted " + text); }
 async Task RejectAsync(Func<Task> action, string text)
 {
@@ -117,6 +124,32 @@ bundled.Uninstall();
 Check(!await bundled.ProvisionBundledAsync(CancellationToken.None) && bundled.Read() is null, "explicit uninstall persists through provisioning");
 var rejectedBundle = new ClassroomPluginPackage(Path.Combine(root, "rejected-bundle"), "win-x64", receipt, unapproved);
 await RejectAsync(() => rejectedBundle.ProvisionBundledAsync(CancellationToken.None), "bundled location with unapproved bytes");
+var freshRoot = Path.Combine(root, "installer-prepare");
+var fresh = new ClassroomPluginPackage(freshRoot, "win-x64", receipt, valid);
+var transaction = Guid.NewGuid();
+await fresh.PrepareBundledInstallAsync(transaction, CancellationToken.None);
+using (await fresh.VerifyLaunchAsync(true, CancellationToken.None))
+    Check(fresh.Read() is { Enabled: true }, "offline installer registers a fresh verified booth as enabled before launch");
+fresh.FinishBundledInstall(transaction, rollback: true);
+Check(fresh.Read() is null && !File.Exists(Path.Combine(freshRoot, "video-booth-state.json")), "failed fresh install removes the new registration");
+using (var candidate = ClassroomPluginPackage.Open(valid)) await fresh.InstallAsync(candidate, CancellationToken.None);
+var statePath = Path.Combine(freshRoot, "video-booth-state.json");
+var savedState = File.ReadAllText(statePath);
+var newResource = Path.Combine(freshRoot, ClassroomPluginPackage.PluginId, "browser", "synthetic-resource.bin");
+var updated = new ClassroomPluginPackage(freshRoot, "win-x64",
+    new("1.0.0", new FileInfo(unapproved).Length, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(unapproved)))), unapproved);
+transaction = Guid.NewGuid();
+await updated.PrepareBundledInstallAsync(transaction, CancellationToken.None);
+using (await updated.VerifyLaunchAsync(false, CancellationToken.None))
+    Check(updated.Read() is { Enabled: false } && File.ReadAllText(newResource) == "modified bytes", "prepared booth upgrade keeps the disabled state");
+updated.FinishBundledInstall(transaction, rollback: true);
+Check(File.ReadAllText(statePath) == savedState && File.ReadAllText(newResource) == "approved bytes", "rollback restores the previous booth and its exact registration");
+transaction = Guid.NewGuid();
+await updated.PrepareBundledInstallAsync(transaction, CancellationToken.None);
+updated.FinishBundledInstall(transaction, rollback: false);
+Check(File.ReadAllText(statePath) == savedState && File.ReadAllText(newResource) == "modified bytes", "confirmed upgrade keeps its verified files and previous enabled setting");
+await bundled.PrepareBundledInstallAsync(Guid.NewGuid(), CancellationToken.None);
+Check(bundled.Read() is null, "offline installation respects a previous uninstall");
 Reject(()=>package.Inspect(Package("escape",extra:"../outside.txt")),"path traversal");
 Reject(()=>package.Inspect(Package("absolute",extra:"C:/outside.txt")),"absolute path");
 Reject(()=>package.Inspect(Package("duplicate",duplicate:true)),"duplicate case-insensitive file");

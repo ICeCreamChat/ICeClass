@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 param(
     [ValidateSet('win-x64', 'win-x86')][string[]]$Runtime = @('win-x64', 'win-x86'),
-    [string]$Dotnet = 'dotnet',
+    [string]$Dotnet = $env:ICECLASS_DOTNET,
     [string]$OutputRoot,
     [string]$BrowserX64,
     [string]$BrowserX86,
@@ -14,6 +14,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $pluginRoot = Join-Path $projectRoot 'plugins/VideoBooth'
 $project = Join-Path $pluginRoot 'ICeClass.VideoBooth.csproj'
+if (!$Dotnet) { $Dotnet = 'dotnet' }
 if (!$OutputRoot) { $OutputRoot = Join-Path $projectRoot ('output/video-booth-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)) }
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
 if (Test-Path -LiteralPath $OutputRoot) { throw "输出目录已存在，请使用新目录：$OutputRoot" }
@@ -29,7 +30,7 @@ function Assert-NoLinks([string]$Path) {
 function Assert-PublicFiles([string]$Root) {
     Assert-NoLinks $Root
     foreach ($item in Get-ChildItem -LiteralPath $Root -Recurse -Force) {
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "不能打包链接：$($item.FullName)" }
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType -eq 'HardLink') { throw "不能打包链接：$($item.FullName)" }
         if (!$item.PSIsContainer -and $item.Name -ieq 'VideoBooth.exe') {
             throw "新插件包不得包含旧展台入口：$($item.FullName)"
         }
@@ -66,43 +67,42 @@ if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { 
 foreach ($notice in @('README.md', 'NOTICE.md', 'licenses')) {
     if (!(Test-Path -LiteralPath (Join-Path $pluginRoot $notice))) { throw "缺少分发说明：$notice" }
 }
-$browsers = @{}
+# Accept the previous CLI inputs for callers migrating to the host-owned runtime.
 foreach ($rid in $Runtime) {
     $source = if ($rid -eq 'win-x64') { $BrowserX64 } else { $BrowserX86 }
-    if (!$source) { throw "请指定 $rid 的固定 WebView2 路径。" }
+    if (!$source) { continue }
     $source = [IO.Path]::GetFullPath($source)
     Assert-PublicFiles $source
     $stream = [IO.File]::OpenRead((Join-Path $source 'msedgewebview2.exe'))
     try { Assert-Executable $stream $rid } finally { $stream.Dispose() }
-    $browsers[$rid] = $source
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Push-Location $pluginRoot
 try {
     $sdk = & $Dotnet --version
-    if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.') { throw '视频展台构建需要 .NET 10 SDK。' }
+    if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^8\.') { throw '视频展台构建需要 .NET 8 SDK。' }
+    $artifacts = Join-Path $OutputRoot '.build'
     if (!$PrepareOnly) {
         . (Join-Path $PSScriptRoot 'video-booth-release.ps1')
-        Invoke-VideoBoothSigningTool -SigningArguments @('check-key')
+        Invoke-VideoBoothSigningTool -Dotnet $Dotnet -ArtifactsPath $artifacts -SigningArguments @('check-key')
     }
-    New-Item -ItemType Directory -Path $OutputRoot | Out-Null
+    if (!(Test-Path -LiteralPath $OutputRoot)) { New-Item -ItemType Directory -Path $OutputRoot | Out-Null }
     foreach ($rid in $Runtime) {
         $package = Join-Path $OutputRoot "ICeClass-VideoBooth-$rid"
-        & $Dotnet publish $project -c Release -r $rid --self-contained true -o $package --nologo -v minimal `
+        & $Dotnet publish $project -c Release -r $rid --self-contained true --artifacts-path $artifacts -o $package --nologo -v minimal `
             '-p:DebugType=None' '-p:DebugSymbols=false' '-p:UseSharedCompilation=false' '-m:1'
         if ($LASTEXITCODE -ne 0) { throw "$rid 发布失败，未生成插件 ZIP。" }
-        Copy-Item -LiteralPath $browsers[$rid] -Destination (Join-Path $package 'browser') -Recurse
         Copy-Item -LiteralPath (Join-Path $pluginRoot 'README.md') -Destination $package
         Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $package
-        @{schemaVersion = 1; id = 'iceclass.video-booth'; name = '视频展台'; version = $version; hostApiVersion = 1; runtime = $rid; entryPoint = 'ICeClass.VideoBooth.exe'} |
+        @{schemaVersion = 1; id = 'iceclass.video-booth'; name = '视频展台'; version = $version; hostApiVersion = 1; runtime = $rid; entryPoint = 'ICeClass.VideoBooth.exe'; webView2 = 'host'} |
             ConvertTo-Json | Set-Content -LiteralPath (Join-Path $package 'plugin.json') -Encoding utf8NoBOM
         @{url = $PreparationService; cameraDomain = $CameraDomain} | ConvertTo-Json |
             Set-Content -LiteralPath (Join-Path $package 'preparation-service.json') -Encoding utf8NoBOM
         @{url = $OnlineService} | ConvertTo-Json |
             Set-Content -LiteralPath (Join-Path $package 'online-service.json') -Encoding utf8NoBOM
         Assert-PublicFiles $package
-        if (Test-Path -LiteralPath (Join-Path $package 'VideoBooth.exe')) { throw '新插件包不得包含旧展台入口。' }
+        if (Test-Path -LiteralPath (Join-Path $package 'browser')) { throw '展台发布包使用教室端准备的 WebView2。' }
         $fileHashes = [ordered]@{}
         foreach ($file in Get-ChildItem -LiteralPath $package -Recurse -File -Force | Sort-Object FullName) {
             $relative = [IO.Path]::GetRelativePath($package, $file.FullName).Replace('\', '/')
@@ -118,11 +118,14 @@ try {
             foreach ($entry in $archive.Entries) {
                 if (!$names.Add($entry.FullName)) { throw "ZIP 路径重复：$($entry.FullName)" }
             }
-            foreach ($required in @('plugin.json', 'ICeClass.VideoBooth.exe', 'browser/msedgewebview2.exe')) {
+            foreach ($required in @('plugin.json', 'ICeClass.VideoBooth.exe', 'coreclr.dll', 'System.Windows.Forms.dll',
+                'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll')) {
                 if (!$names.Contains($required)) { throw "插件 ZIP 缺少：$required" }
             }
-            $stream = $archive.GetEntry('ICeClass.VideoBooth.exe').Open()
-            try { Assert-Executable $stream $rid } finally { $stream.Dispose() }
+            foreach ($native in @('ICeClass.VideoBooth.exe', 'coreclr.dll', 'WebView2Loader.dll')) {
+                $stream = $archive.GetEntry($native).Open()
+                try { Assert-Executable $stream $rid } finally { $stream.Dispose() }
+            }
         } finally { $archive.Dispose() }
         $receiptPath = [IO.Path]::ChangeExtension($zipPath, '.json')
         [ordered]@{
@@ -138,7 +141,7 @@ try {
         if ($PrepareOnly) {
             Write-Host "已暂存待签展台包：$rid"
         } else {
-            Invoke-VideoBoothSigningTool -SigningArguments @('sign-video-booth', $receiptPath, [IO.Path]::ChangeExtension($receiptPath, '.sig'), $rid, $zipPath)
+            Invoke-VideoBoothSigningTool -Dotnet $Dotnet -ArtifactsPath $artifacts -SigningArguments @('sign-video-booth', $receiptPath, [IO.Path]::ChangeExtension($receiptPath, '.sig'), $rid, $zipPath)
         }
         Write-Output $zipPath
     }

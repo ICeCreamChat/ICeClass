@@ -7,6 +7,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using ICeClass.Updates;
 using Microsoft.Win32;
 
 namespace ICeClass.Receiver;
@@ -16,6 +17,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
 {
     private readonly ClassroomPluginPackage _package;
     private readonly string _boothData;
+    private readonly string? _installedBrowserFolder;
     private readonly SemaphoreSlim _operations = new(1, 1), _writes = new(1, 1);
     private readonly SemaphoreSlim _cameraStarts = new(1, 1);
     private readonly Dictionary<(object Owner, string Id), CancellationTokenSource> _cameraOpenings = new();
@@ -34,19 +36,20 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     internal bool IsRunning => _child?.Process is { HasExited: false };
 
     internal ClassroomWorkshopService(string? root = null, string? boothData = null)
-        : this(new ClassroomPluginPackage(root ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ICeClass", "Receiver", "Plugins"), RuntimeInformation.OSArchitecture == Architecture.X86 ? "win-x86" : "win-x64",
+        : this(new ClassroomPluginPackage(root ?? ClassroomPluginPackage.ProfileRoot(AppContext.BaseDirectory, preview: false),
+            RuntimeInformation.OSArchitecture == Architecture.X86 ? "win-x86" : "win-x64",
             ClassroomPluginTrust.ReadEmbedded(), Path.Combine(AppContext.BaseDirectory, ClassroomPluginPackage.BundledArchivePath)),
             boothData ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver", "VideoBooth", "data"))
     {
-        if (_package.HasApprovedBuild && _installation is null && !_damaged)
+        if (!_damaged && _package.NeedsBundledProvision(_installation))
             Dispatcher.UIThread.Post(async () => await PrepareBundledAsync(), DispatcherPriority.Background);
     }
 
-    internal ClassroomWorkshopService(ClassroomPluginPackage package, string boothData)
+    internal ClassroomWorkshopService(ClassroomPluginPackage package, string boothData, string? installedBrowserFolder = null)
     {
         _package = package;
         _boothData = Path.GetFullPath(boothData);
+        _installedBrowserFolder = installedBrowserFolder;
         try
         {
             _installation = _package.Read();
@@ -80,13 +83,20 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         await _operations.WaitAsync();
         try
         {
-            if (_disposed || _damaged || _installation is not null) return;
+            if (_disposed || _damaged || !_package.NeedsBundledProvision(_installation)) return;
             _busy = true;
             Publish();
+            // Wait out the executable's rollback window before replacing an existing plugin.
+            if (UpdateInstaller.IsUpdateLaunch)
+            {
+                var applying = IncrementalUpdates.SafePath(AppContext.BaseDirectory, ".updates/applying.json");
+                while (!_disposed && File.Exists(applying)) await Task.Delay(250);
+                if (_disposed) return;
+            }
             if (await Task.Run(() => _package.ProvisionBundledAsync(CancellationToken.None)))
             {
                 _installation = _package.Read();
-                SetMessage("已启用，可以打开视频展台。");
+                SetMessage(_installation?.Enabled == true ? "已启用，可以打开视频展台。" : "已安装，启用后即可使用。");
             }
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -197,7 +207,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         ClassroomPluginLaunchFiles? files = null;
         try
         {
-            files = await Task.Run(() => _package.VerifyLaunchAsync(requireEnabled: true, opening.Token), opening.Token);
+            files = await Task.Run(() => _package.VerifyLaunchAsync(requireEnabled: true, opening.Token, _installedBrowserFolder), opening.Token);
             opening.Token.ThrowIfCancellationRequested();
             if (_scope != Scope(binding)) throw new InvalidOperationException("教室绑定已变化，请重新打开工坊。");
             var name = "ICeClass.VideoBooth." + Guid.NewGuid().ToString("N");

@@ -111,7 +111,7 @@ internal sealed class IdeasVoiceTranscriber
     private static string Recognize(float[] samples, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var folder = BanbanVoiceModels.Extract("ICeClass.Voice.Asr.", "sensevoice-small-int8-2365baea");
+        var folder = BanbanVoiceModels.Resolve("ICeClass.Voice.Asr.", "sensevoice-small-int8-2365baea");
         token.ThrowIfCancellationRequested();
         // Occasional student requests need no resident model cache. The process gate bounds native memory.
         using var recognizer = new SenseVoiceRecognizer(folder);

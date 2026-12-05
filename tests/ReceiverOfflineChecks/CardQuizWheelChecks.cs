@@ -45,7 +45,7 @@ internal static class CardQuizWheelChecks
             .AfterSetup(_ => Dispatcher.UIThread.Post(async () =>
             {
                 var config = new ReceiverConfig { Endpoint = "http://127.0.0.1:9/", ClassId = Guid.NewGuid().ToString(), DeviceId = Guid.NewGuid().ToString(), DeviceToken = "isolated-wheel-check", ClassName = "高一（1）班" };
-                // Card 4 in the video belongs to another class. Only cards 1 and 2 should count.
+                // The roster excludes card 4; the video for this test presents cards 1 and 2.
                 var cardNumbers = smallClass ? Enumerable.Range(1,12).ToArray() : Enumerable.Range(1, 61).Where(n => n != 4).ToArray();
                 var students = new JsonArray();
                 foreach (var number in cardNumbers)

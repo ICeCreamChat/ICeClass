@@ -5,11 +5,46 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using ICeClass.Receiver;
+using Wpf = System.Windows;
 
 internal static class GeneralComputerControlReview
 {
+    private sealed class HostedEdit : NativeControlHost
+    {
+        private readonly Wpf.FrameworkElement _editor;
+        private Wpf.Interop.HwndSource? _source;
+
+        internal HostedEdit(string name, string text, bool masked = false)
+        {
+            _editor = masked ? new Wpf.Controls.PasswordBox { Password = text } : new Wpf.Controls.TextBox { Text = text };
+            Wpf.Automation.AutomationProperties.SetName(_editor, name);
+            Height = 30;
+        }
+
+        internal string Text => ((Wpf.Controls.TextBox)_editor).Text;
+
+        protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
+        {
+            _source = new Wpf.Interop.HwndSource(new Wpf.Interop.HwndSourceParameters(nameof(HostedEdit))
+            {
+                ParentWindow = parent.Handle,
+                WindowStyle = 0x50000000,
+                Width = 1,
+                Height = 1
+            }) { RootVisual = _editor };
+            return new PlatformHandle(_source.Handle, "HWND");
+        }
+
+        protected override void DestroyNativeControlCore(IPlatformHandle control)
+        {
+            _source?.Dispose();
+            _source = null;
+        }
+    }
+
     internal static void Run(string output)
     {
         if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
@@ -33,8 +68,9 @@ internal static class GeneralComputerControlReview
         JsonElement Args(object value) => JsonSerializer.SerializeToElement(value);
         try
         {
-            var title = new TextBox { Text = "原来的标题" }; AutomationProperties.SetName(title, "课程标题");
-            var password = new TextBox { Text = "fixture-private-password", PasswordChar = '*' }; AutomationProperties.SetName(password, "验收密码");
+            var title = new HostedEdit("课程标题", "原来的标题");
+            var password = new TextBox { Text = "fixture-private-password", PasswordChar = '*' }; AutomationProperties.SetName(password, "验收输入");
+            var flaggedPassword = new HostedEdit("原生验收输入", "fixture-flagged-password", masked: true);
             var enabled = new CheckBox { Content = "开启课堂提醒", IsChecked = false };
             var volume = new Slider { Minimum = 0, Maximum = 100, Value = 25 }; AutomationProperties.SetName(volume, "朗读音量");
             var subject = new ComboBox { ItemsSource = new[] { "数学", "英语" }, SelectedIndex = 0 };
@@ -49,7 +85,7 @@ internal static class GeneralComputerControlReview
                 { new TextBlock { Text = string.Join('\n', Enumerable.Range(1, 60).Select(n => "第" + n + "条课堂记录")) } } } };
             AutomationProperties.SetName(scroll, "课堂记录");
             var first = new TabItem { Header = "课堂安排", Content = new StackPanel { Spacing = 8, Children =
-                { new TextBlock { Text = "本周课堂安排" }, title, password, enabled, volume, subject, tree, scroll, save, status } } };
+                { new TextBlock { Text = "本周课堂安排" }, title, password, flaggedPassword, enabled, volume, subject, tree, scroll, save, status } } };
             Window? popup = null;
             var openPopup = new Button { Content = "打开结果窗口" };
             openPopup.Click += (_, _) => {
@@ -61,7 +97,7 @@ internal static class GeneralComputerControlReview
             var second = new TabItem { Header = "资料设置", Content = new StackPanel { Children = {
                 new TextBlock { Text = "资料设置已打开" }, openPopup,
                 new TextBlock { Text = new string('课', 140) + "资料检查已经完成" },
-                new TextBox { Text = new string('例', 650) + "完整课程资料已就绪", Name = "longCourseText" } } } };
+                new HostedEdit("长课程资料", new string('例', 650) + "完整课程资料已就绪") } } };
             var tabs = new TabControl { ItemsSource = new[] { first, second }, SelectedIndex = 0 };
             window = new Window { Title = "班班通用操作验收", Width = 700, Height = 760, Content = tabs };
             window.Show();
@@ -82,9 +118,13 @@ internal static class GeneralComputerControlReview
             string Control(JsonObject state, string name) => Find(state, name)["id"]!.GetValue<string>();
             Check(snapshot["controls"]!.AsArray().Any(c => c?["name"]?.GetValue<string>() == "本周课堂安排"), "read-only page text is available for reasoning");
             Check(Find(snapshot, "课程标题")["value"]?.GetValue<string>() == "原来的标题", "current input value is observed");
-            Check(!snapshot.ToJsonString().Contains("fixture-private-password") && !snapshot["controls"]!.AsArray().Any(c => c?["name"]?.GetValue<string>() == "验收密码"), "password fields and values are excluded");
+            Check(!snapshot.ToJsonString().Contains("fixture-private-password") && !snapshot["controls"]!.AsArray().Any(c => c?["name"]?.GetValue<string>() == "验收输入"), "password fields without a UIA privacy flag are excluded");
+            Check(!snapshot.ToJsonString().Contains("fixture-flagged-password") && !snapshot["controls"]!.AsArray().Any(c => c?["name"]?.GetValue<string>() == "原生验收输入"), "password fields explicitly marked by UIA are excluded");
 
-            var changed = await Send("set_control_value", new { targetId = id, controlId = Control(snapshot, "课程标题"), text = "今天开始上课" });
+            var focused = await Send("focus_control", new { targetId = id, controlId = Control(snapshot, "课程标题") });
+            Check(focused["verified"]?.GetValue<bool>() == true && Find(focused, "课程标题")["focused"]?.GetValue<bool>() == true,
+                "the selected edit receives keyboard focus and reports it");
+            var changed = await Send("set_control_value", new { targetId = id, controlId = Control(focused, "课程标题"), text = "今天开始上课" });
             Check(title.Text == "今天开始上课" && changed["verified"]?.GetValue<bool>() == true,
                 $"generic text field is filled and read back (actual={title.Text}; verified={changed["verified"]})");
             Check(Find(changed, "课程标题")["value"]?.GetValue<string>() == title.Text, "action receipt includes the fresh interface");

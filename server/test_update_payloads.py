@@ -191,6 +191,70 @@ class UpdatePayloadTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.get(legacy['downloadUrl'], headers=self.headers)
                 self.assertEqual(await response.read(), self.content)
 
+    async def test_2530_can_update_through_both_protocols_with_only_one_executable(self):
+        for kind, name in (('receiver', 'ICeClass.exe'), ('desktop', 'ICeClass.Desktop.exe')):
+            with self.subTest(kind=kind):
+                data = self.publish(kind)
+                data['version'] = '2.5.37'
+                self.write_plan(kind, data)
+                target = data['files'][0]
+                manifest = {'version': data['version'], 'sha256': target['sha256'], 'size': target['size']}
+                (self.roots[kind] / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+                params = {'currentVersion': '2.5.30'}
+                headers = {}
+                url = f'/api/{kind}/update/download'
+                if kind == 'receiver':
+                    params['deviceId'] = self.device_id
+                    headers = self.headers
+                    url += f'?deviceId={self.device_id}'
+                    for route in (url, f'/api/receiver/update?deviceId={self.device_id}&currentVersion=2.5.30'):
+                        self.assertEqual((await self.client.get(route)).status, 401)
+                response = await self.client.get(f'/api/{kind}/update', params=params, headers=headers)
+                self.assertEqual(await response.json(), {'available': True, **manifest, 'downloadUrl': url})
+                plan = await (await self.plan(kind, '2.5.30', headers=headers)).json()
+                self.assertTrue(plan['available'])
+                self.assertEqual(plan['files'][0]['sha256'], target['sha256'])
+                for endpoint, attachment in ((url, name), (plan['files'][0]['downloadUrl'], target['sha256'])):
+                    response = await self.client.get(endpoint, headers={**headers, 'Range': 'bytes=3-7'})
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.headers['Content-Disposition'], f'attachment; filename="{attachment}"')
+                    self.assertEqual(response.headers['Content-Range'], f'bytes 3-7/{len(self.content)}')
+                    self.assertEqual(await response.read(), self.content[3:8])
+                    etag = response.headers['ETag']
+                    response = await self.client.get(endpoint, headers={**headers, 'If-None-Match': etag})
+                    self.assertEqual(response.status, 304)
+                    self.assertEqual(await response.read(), b'')
+                    response = await self.client.head(endpoint, headers=headers)
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers['ETag'], etag)
+
+    async def test_legacy_receiver_manifest_is_independent_of_the_plan_allowlist(self):
+        self.publish('receiver')
+        content = b'full classroom bundle for old clients'
+        digest = self.payload_file('receiver', content)
+        root = self.roots['receiver']
+        manifest = {'version': '2.5.2', 'sha256': digest, 'size': len(content)}
+        (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        (root / 'ICeCreamShouter.exe').write_bytes(content)
+        query = f'?deviceId={self.device_id}'
+        url = f'/api/receiver/update/download{query}'
+        response = await self.client.get(url, headers=self.headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers['Content-Disposition'], 'attachment; filename="ICeClass.exe"')
+        self.assertEqual(await response.read(), content)
+        self.assertEqual((await self.payload('receiver', digest)).status, 404)
+        self.assertEqual((await self.client.get(f'/api/voice/resources/{digest}')).status, 404)
+
+        canonical = root / 'payloads' / digest
+        canonical.write_bytes(b'x' * len(content))
+        response = await self.client.get(url, headers=self.headers)
+        self.assertEqual(response.status, 404)
+        canonical.unlink()
+        response = await self.client.get(url, headers=self.headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers['Content-Disposition'], 'attachment; filename="ICeCreamShouter.exe"')
+        self.assertEqual(await response.read(), content)
+
     async def test_current_version_uses_existing_validation(self):
         for kind in self.roots:
             for version in ('', '../file', 'latest', '2.5.1-beta', '1', '1.2.3.4.5', '2147483648.0'):

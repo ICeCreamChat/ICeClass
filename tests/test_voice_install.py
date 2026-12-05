@@ -27,15 +27,18 @@ class VoiceInstallTests(unittest.TestCase):
             source.write_bytes(content)
             self.files.append({'path': path, 'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()})
 
-    def run_installer(self, files=None, validate=False):
-        (self.package / 'voice-resources.json').write_text(json.dumps({'files': self.files if files is None else files}), encoding='utf-8')
+    def run_installer(self, files=None, validate=False, shared=False):
+        (self.package / 'voice-resources.json').write_text(json.dumps({
+            'files': self.files if files is None else files, 'sharedClassroom': shared,
+        }), encoding='utf-8')
         def quote(value):
             return "'" + str(value).replace("'", "''") + "'"
         command = '. ' + quote(ROOT / 'scripts/install-voice-resources.ps1') + '; Install-VoiceResources -PackageDirectory ' + quote(self.package)
         command += ' -InstallDirectory ' + quote(self.target) + (' -ValidateOnly' if validate else '')
         # A Windows PowerShell child must load its own built-in modules, not inherited PowerShell 7 modules.
         environment = {key: value for key, value in os.environ.items() if key.lower() != 'psmodulepath'}
-        return subprocess.run(['powershell.exe', '-NoProfile', '-Command', "$ErrorActionPreference='Stop'; " + command], capture_output=True, env=environment)
+        preamble = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); "
+        return subprocess.run(['powershell.exe', '-NoProfile', '-Command', preamble + command], capture_output=True, env=environment)
 
     def test_offline_install_copies_verified_models_without_touching_settings(self):
         result = self.run_installer(validate=True)
@@ -52,6 +55,26 @@ class VoiceInstallTests(unittest.TestCase):
         result = self.run_installer()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.target / self.files[0]['path']).exists())
+
+    def test_combined_install_uses_the_classroom_copy(self):
+        shared = self.package.parent / '教室端'
+        shared.mkdir()
+        (self.package / 'VoiceResources').rename(shared / 'VoiceResources')
+        result = self.run_installer(shared=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.package / 'VoiceResources').exists())
+        for entry in self.files:
+            self.assertEqual((self.target / entry['path']).read_bytes(), (shared / entry['path']).read_bytes())
+        self.assertEqual((self.target / 'config.json').read_text(), 'keep settings')
+
+    def test_missing_shared_voice_directory_explains_how_to_install(self):
+        (self.package.parent / '教室端').mkdir()
+        result = self.run_installer(shared=True, validate=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('请保留同级“教室端”目录'.encode(), result.stderr)
+        self.assertIn(b'desktop-windows-x64-offline.zip', result.stderr)
+        self.assertFalse((self.target / 'VoiceResources').exists())
+        self.assertEqual((self.target / 'config.json').read_text(), 'keep settings')
 
     def test_unsafe_and_duplicate_targets_are_rejected(self):
         for name in ['../config.json', 'VoiceResources/Asr/../config.json', 'VoiceResources/Asr/model:stream', 'ICeClass.Desktop.exe']:

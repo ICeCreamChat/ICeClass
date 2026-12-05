@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -8,7 +9,7 @@ using SherpaOnnx;
 
 namespace ICeClass.Receiver;
 
-/// <summary>Local keyword spotting. Models are shipped with the application; audio stays in memory.</summary>
+/// <summary>Local keyword spotting with installed models and in-memory audio.</summary>
 internal sealed class BanbanWakeDetector : IDisposable
 {
     private readonly KeywordSpotter _spotter;
@@ -17,8 +18,12 @@ internal sealed class BanbanWakeDetector : IDisposable
 
     internal BanbanWakeDetector()
     {
-        var folder = BanbanVoiceModels.Extract("ICeClass.Voice.", "wenetspeech-kws-20240101");
-        BanbanVoiceModels.WriteText(Path.Combine(folder, "banban-keywords.txt"), Keywords);
+        const string version = "wenetspeech-kws-20240101";
+        var folder = BanbanVoiceModels.Resolve("ICeClass.Voice.", version);
+        var keywordDirectory = BanbanVoiceModels.CacheDirectory(version);
+        Directory.CreateDirectory(keywordDirectory);
+        var keywordFile = Path.Combine(keywordDirectory, "banban-keywords.txt");
+        BanbanVoiceModels.WriteText(keywordFile, Keywords);
         var config = new KeywordSpotterConfig();
         config.FeatConfig.SampleRate = 16000;
         config.FeatConfig.FeatureDim = 80;
@@ -28,7 +33,7 @@ internal sealed class BanbanWakeDetector : IDisposable
         config.ModelConfig.Tokens = Path.Combine(folder, "tokens.txt");
         config.ModelConfig.Provider = "cpu";
         config.ModelConfig.NumThreads = 1;
-        config.KeywordsFile = Path.Combine(folder, "banban-keywords.txt");
+        config.KeywordsFile = keywordFile;
         config.KeywordsScore = 1.5f;
         config.KeywordsThreshold = .25f;
         _spotter = new KeywordSpotter(config);
@@ -57,24 +62,34 @@ internal sealed class BanbanWakeDetector : IDisposable
 
 internal static class BanbanVoiceModels
 {
-    internal static string Extract(string resourcePrefix, string version)
+    internal static string CacheDirectory(string version) =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Voice", version);
+
+    internal static string Resolve(string resourcePrefix, string version)
     {
         using var manifest = VoiceResourceFiles.Open(resourcePrefix + "manifest.json")
             ?? throw new FileNotFoundException("缺少班班语音模型清单。");
         using var document = JsonDocument.Parse(manifest);
-        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Voice", version);
-        Directory.CreateDirectory(folder);
-        foreach (var item in document.RootElement.GetProperty("files").EnumerateArray())
+        var files = document.RootElement.GetProperty("files").EnumerateArray().Select(item =>
         {
             var name = item.GetProperty("name").GetString()!;
             if (string.IsNullOrEmpty(name) || Path.GetFileName(name) != name) throw new InvalidDataException("语音模型文件名无效。");
+            return (Name: name, Digest: item.GetProperty("sha256").GetString()!);
+        }).ToArray();
+        var adjacent = VoiceResourceFiles.PathForResource(resourcePrefix + "manifest.json");
+        var installed = adjacent is null ? null : Path.GetDirectoryName(adjacent);
+        if (installed is not null && files.All(item =>
+        {
+            var path = VoiceResourceFiles.PathForResource(resourcePrefix + item.Name);
+            return path is not null && NativePathSupported(path) && Matches(path, item.Digest);
+        })) return installed;
+
+        var folder = CacheDirectory(version);
+        Directory.CreateDirectory(folder);
+        foreach (var (name, expected) in files)
+        {
             var path = Path.Combine(folder, name);
-            var expected = item.GetProperty("sha256").GetString()!;
-            if (File.Exists(path))
-            {
-                using var existing = File.OpenRead(path);
-                if (Convert.ToHexString(SHA256.HashData(existing)).Equals(expected, StringComparison.OrdinalIgnoreCase)) continue;
-            }
+            if (Matches(path, expected)) continue;
             using var source = VoiceResourceFiles.Open(resourcePrefix + name)
                 ?? throw new FileNotFoundException("缺少班班语音模型：" + name);
             var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -89,6 +104,22 @@ internal static class BanbanVoiceModels
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
         return folder;
+    }
+
+    private static bool NativePathSupported(string path)
+    {
+        // The current inference wrapper passes Windows ANSI paths to native code.
+        // Preserve the established model cache when the installation path cannot be passed losslessly.
+        var native = Marshal.StringToHGlobalAnsi(path);
+        try { return string.Equals(path, Marshal.PtrToStringAnsi(native), StringComparison.Ordinal); }
+        finally { Marshal.FreeHGlobal(native); }
+    }
+
+    private static bool Matches(string path, string digest)
+    {
+        if (!File.Exists(path)) return false;
+        using var input = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(input)).Equals(digest, StringComparison.OrdinalIgnoreCase);
     }
 
     internal static void WriteText(string path, string text)
@@ -138,7 +169,7 @@ internal sealed class BanbanVoiceActivity : IDisposable
     private readonly VoiceActivityDetector _vad;
     internal BanbanVoiceActivity()
     {
-        var folder = BanbanVoiceModels.Extract("ICeClass.Voice.Vad.", "silero-vad-v5-20261025");
+        var folder = BanbanVoiceModels.Resolve("ICeClass.Voice.Vad.", "silero-vad-v5-20261025");
         var config = new VadModelConfig();
         config.SileroVad.Model = Path.Combine(folder, "silero_vad_v5.onnx");
         config.SileroVad.Threshold = .5f;
@@ -197,8 +228,8 @@ internal sealed class BanbanLocalAudio : IDisposable
         using var render = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Console);
         _captureId = device.ID; _renderId = render.ID;
         Microphone = device.FriendlyName;
-        var index = Enumerable.Range(0, WaveIn.DeviceCount).FirstOrDefault(i =>
-            Microphone.StartsWith(WaveIn.GetCapabilities(i).ProductName, StringComparison.OrdinalIgnoreCase), -1);
+        var index = Enumerable.Range(0, WaveInEvent.DeviceCount).FirstOrDefault(i =>
+            Microphone.StartsWith(WaveInEvent.GetCapabilities(i).ProductName, StringComparison.OrdinalIgnoreCase), -1);
         if (index < 0) throw new InvalidOperationException("当前默认麦克风无法打开，请在 Windows 声音设置中选择可用输入。");
         _detector = new BanbanWakeDetector();
         try { _segmenter = new BanbanSpeechSegmenter(); }
