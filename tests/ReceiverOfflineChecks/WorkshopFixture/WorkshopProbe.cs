@@ -82,10 +82,17 @@ internal static partial class WorkshopLifecycleChecks
                 File.WriteAllText(Path.Combine(data, "child-id.txt"), child.Id.ToString());
             }
             await Send("ready", Guid.NewGuid().ToString("N"), new { });
+            if (scenario is "self-close" or "close-before-placement")
+            {
+                if (scenario == "close-before-placement")
+                    await Send("state", Guid.NewGuid().ToString("N"), new { message = scenario });
+                while (!File.Exists(Path.Combine(data, scenario + ".txt"))) await Task.Delay(30, lifetime.Token);
+                return;
+            }
             while (true)
             {
                 var command = await ClassroomPluginProtocol.ReadAsync(pipe, lifetime.Token);
-                if (scenario == "disconnect") return;
+                if (scenario == "disconnect") { Environment.ExitCode = EarlyExitCode; return; }
                 if (command.Type == "freeze_frame")
                 {
                     if (scenario == "late-frame") await Task.Delay(300, lifetime.Token);

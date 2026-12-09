@@ -10,7 +10,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 from reading import SHANGHAI
 from banban_policy import IDENTITY_RULES, ANSWER_RULES, SCHOOL_ANALYSIS_ROLES, class_mentions, detail_requested, local_reply, protect_sentence
 from banban_connections import (AccountConnections, DEFAULT_BASE_URL, DEFAULT_MODEL, public_config,
@@ -85,6 +85,12 @@ class Banban:
         self.busy = set()
         self.connections = AccountConnections(self.db, self.config)
         self.quotas = BanbanQuota(self)
+        self._upstream_client = None
+        app.on_cleanup.append(self.close_upstream)
+
+    async def close_upstream(self, _app):
+        if self._upstream_client is not None:
+            await self._upstream_client.close()
 
     @staticmethod
     def runtime_key(user):
@@ -259,32 +265,40 @@ class Banban:
         return ''.join(lines)
 
     async def complete(self, cfg, messages):
-        async with ClientSession(timeout=ClientTimeout(total=55, connect=10), connector=upstream_connector()) as client:
-            async with client.post(completion_url(cfg),
-                                   headers={'Authorization': 'Bearer ' + cfg['apiKey']},
-                                   json={'model': cfg['model'], 'messages': messages, 'stream': False,
-                                         **provider_options(cfg), 'max_tokens': cfg.get('answerTokens', 700)}, allow_redirects=False) as response:
-                if response.status != 200:
-                    if response.status in {401, 403}:
-                        raise ValueError('班班连接验证失败，请在连接设置中检查密钥和服务地址。')
-                    if response.status in {402, 429}:
-                        raise ValueError('班班当前可用额度或请求次数不足，请稍后重试或联系超级管理员。')
-                    raise ValueError('班班暂时无法完成分析，请稍后重试。')
-                if response.content_length and response.content_length > 500_000:
+        url = completion_url(cfg)
+        payload = {'model': cfg['model'], 'messages': messages, 'stream': False,
+                   **provider_options(cfg), 'max_tokens': cfg.get('answerTokens', 700)}
+        if cfg.get('jsonObject'):
+            payload['response_format'] = {'type': 'json_object'}
+        if self._upstream_client is None:
+            self._upstream_client = ClientSession(timeout=ClientTimeout(total=55, connect=10),
+                                                  connector=upstream_connector(), cookie_jar=DummyCookieJar())
+        async with self._upstream_client.post(url, headers={'Authorization': 'Bearer ' + cfg['apiKey']},
+                                              json=payload, allow_redirects=False) as response:
+            if response.status != 200:
+                if response.status in {401, 403}:
+                    raise ValueError('班班连接验证失败，请在连接设置中检查密钥和服务地址。')
+                if response.status in {402, 429}:
+                    raise ValueError('班班当前可用额度或请求次数不足，请稍后重试或联系超级管理员。')
+                raise ValueError('班班暂时无法完成分析，请稍后重试。')
+            if response.content_length and response.content_length > 500_000:
+                raise ValueError('本次回答过长，请缩小日期范围后重试。')
+            raw = bytearray()
+            async for chunk in response.content.iter_chunked(16_384):
+                raw.extend(chunk)
+                if len(raw) > 500_000:
                     raise ValueError('本次回答过长，请缩小日期范围后重试。')
-                raw = bytearray()
-                async for chunk in response.content.iter_chunked(16_384):
-                    raw.extend(chunk)
-                    if len(raw) > 500_000:
-                        raise ValueError('本次回答过长，请缩小日期范围后重试。')
-                try:
-                    data = json.loads(raw)
-                    text = data['choices'][0]['message']['content']
-                    if not isinstance(text, str) or not text.strip():
-                        raise ValueError()
-                    return ''.join(protect_sentence(part) for part in re.split(r'(?<=[。！？\n])', text.strip()))[:16_000]
-                except (ValueError, KeyError, IndexError, TypeError):
-                    raise ValueError('本次没有收到完整回答，请重新提问。') from None
+            try:
+                data = json.loads(raw)
+                choice = data['choices'][0]
+                text = choice['message']['content']
+                if not isinstance(text, str) or not text.strip() or cfg.get('jsonObject') and choice.get('finish_reason') == 'length':
+                    raise ValueError()
+                if cfg.get('jsonObject'):
+                    return text.strip()[:16_000]
+                return ''.join(protect_sentence(part) for part in re.split(r'(?<=[。！？\n])', text.strip()))[:16_000]
+            except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+                raise ValueError('本次没有收到完整回答，请重新提问。') from None
 
     async def chat(self, request):
         user = self.s.require_user(request)

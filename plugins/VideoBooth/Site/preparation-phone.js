@@ -4,7 +4,18 @@ export async function loadPreparationPage(revision) {
   ]);
   return () => {
     const status = document.getElementById('preparationStatus'), retry = document.getElementById('preparationRetry');
-    let retryAt = 0, working = false, failures = 0, progress = null;
+    let retryAt = 0, working = false, failures = 0, progress = null, navigationTimer;
+    const encoded = new URLSearchParams(location.hash.slice(1)).get('bootstrap');
+    let resultUrl;
+    function navigateToComputer(url) {
+      navigationTimer = setTimeout(() => {
+        navigationTimer = undefined;
+        window.stop();
+        progress.stop();
+        progress.fail('10 秒内未连到电脑。请确认手机和电脑连接同一 Wi-Fi，关闭代理后重试，或在电脑端改用联网连接。');
+      }, 10000);
+      location.replace(url);
+    }
     function stateKey(id) { return 'videobooth-phone-preparation-' + id; }
     function bootstrapState(value) {
       const bootstrap = JSON.parse(new TextDecoder().decode(decode(value)));
@@ -17,12 +28,16 @@ export async function loadPreparationPage(revision) {
       return bootstrap;
     }
     async function run() {
-      if (working) return;
+      if (working || navigationTimer !== undefined) return;
       working = true;
       retry.hidden = true;
       try {
+        if (resultUrl) {
+          progress = preparationProgress();
+          progress.set('正在连接这台展台…', 3);
+          navigateToComputer(resultUrl); return;
+        }
         if (!crypto.subtle) throw new Error('请用系统相机重新扫码，在 Safari 或 Chrome 中打开。');
-        const hash = new URLSearchParams(location.hash.slice(1)), encoded = hash.get('bootstrap');
         if (encoded) {
           const bootstrap = bootstrapState(encoded);
           const startedAt = Date.now();
@@ -31,7 +46,7 @@ export async function loadPreparationPage(revision) {
           progress.set('正在连接这台展台…', 1);
           history.replaceState(null, '', location.pathname);
           const relay = new URL(bootstrap.returnUrl); relay.pathname = '/phone-preparation/relay'; relay.searchParams.set('session', bootstrap.sessionId);
-          location.replace(relay.href); return;
+          navigateToComputer(relay.href); return;
         }
         const envelope = JSON.parse(document.getElementById('preparationRelay').textContent);
         if (!envelope || !/^[a-f0-9]{32}$/.test(envelope.sessionId || '')) throw new Error('请重新扫描电脑当前的第 2 张码。');
@@ -46,7 +61,8 @@ export async function loadPreparationPage(revision) {
         // Keep bootstrap state until delivery: a transient return failure must not discard it.
         const destination = new URL(bootstrap.returnUrl);
         destination.hash = new URLSearchParams({ session: bootstrap.sessionId, payload }).toString();
-        location.replace(destination.href);
+        resultUrl = destination.href;
+        navigateToComputer(resultUrl);
       } catch (error) {
         if (progress?.signal.aborted) return;
         const message = error.name === 'OperationError' ? '连接信息未通过检查，请重新扫描电脑当前的二维码。'
@@ -64,7 +80,7 @@ export async function loadPreparationPage(revision) {
       if (Date.now() < retryAt) { status.textContent = '准备服务繁忙，请稍后再重试。'; return; }
       run();
     };
-    window.addEventListener('pagehide', () => progress?.stop());
+    window.addEventListener('pagehide', () => { clearTimeout(navigationTimer); progress?.stop(); });
     run();
   };
 }

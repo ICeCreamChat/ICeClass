@@ -25,11 +25,14 @@ public sealed class BoothServer : IAsyncDisposable
     private sealed record LocalPorts(int Http, int Https, int Stun = 0);
     private readonly WebApplication app;
     private readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly HttpClient directHttp = new(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly bool managed;
     private readonly SemaphoreSlim configuring = new(1);
     private bool addressSelected;
     private JsonElement[]? configuredIceServers;
     private readonly CancellationTokenSource networkMonitor = new();
     private Task? networkMonitoring;
+    private long lastDesktopPoll;
     public RoomStore Rooms { get; } = new();
     private readonly LocalStunResponder localStun;
     public int StunPort => localStun.Port;
@@ -43,7 +46,7 @@ public sealed class BoothServer : IAsyncDisposable
     public PhoneConnection Connection { get; } = new();
     public ConnectionAssessment? ConnectionAssessment { get; set; }
     public PublicPhonePairing PublicPhone { get; }
-    public bool UsesPublicPhone => RelayUrl is null && PublicPhone.Portal is not null;
+    public bool UsesPublicPhone => RelayUrl is null && !OnlineServiceConfigured && PublicPhone.Portal is not null;
     private bool publicPhoneIsComputer;
     public string DesktopKey { get; } = Secret();
     public RoomRegistration Registration { get; private set; } = NewRegistration();
@@ -53,11 +56,13 @@ public sealed class BoothServer : IAsyncDisposable
     public string Address { get; private set; }
     public string? RelayUrl { get; private set; }
     public string DataDirectory { get; }
+    internal bool OnlineServiceConfigured => File.Exists(Path.Combine(AppContext.BaseDirectory, ConnectionChoice.SettingsFileName));
     public string? StartupNotice { get; private set; }
     public string DesktopUrl => $"https://127.0.0.1:{HttpsPort}/desktop?key={DesktopKey}";
 
-    private BoothServer(string directory, LocalPorts? ports = null)
+    private BoothServer(string directory, bool managed, LocalPorts? ports = null)
     {
+        this.managed = managed;
         DataDirectory = Path.GetFullPath(directory);
         localStun = new LocalStunResponder(ports?.Stun ?? 0);
         Networks = NetworkSelection.Read();
@@ -103,6 +108,11 @@ public sealed class BoothServer : IAsyncDisposable
         AddCommonRoutes(app, Rooms, room => IceServers(room.Registration.IceServers));
         app.Use(async (context, next) =>
         {
+            if ((context.Request.Path == "/setup" || context.Request.Path == "/api/setup") && OnlineServiceConfigured)
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
             var localComputer = PhoneConnection.IsComputerBrowser(context.Connection.RemoteIpAddress, Networks);
             if (!localComputer && !context.Request.IsHttps
                 && (context.Request.Path == "/health" || AuthorizedPhone(context))) Connection.ReportNetworkStep("local-http");
@@ -118,22 +128,19 @@ public sealed class BoothServer : IAsyncDisposable
             }
         });
         app.MapGet("/desktop", (HttpContext context) => AuthorizedDesktop(context) ? Asset("desktop.html") : Results.Unauthorized());
-        app.MapGet("/api/desktop", (HttpContext context) => AuthorizedDesktop(context) ? Results.Json(Configuration()) : Results.Unauthorized());
+        app.MapGet("/api/desktop", (HttpContext context) =>
+        {
+            if (!AuthorizedDesktop(context)) return Results.Unauthorized();
+            Volatile.Write(ref lastDesktopPoll, Environment.TickCount64);
+            return Results.Json(Configuration());
+        });
         app.MapGet("/api/desktop-ice", async (HttpContext context) =>
         {
             if (!AuthorizedDesktop(context)) return Results.Unauthorized();
-            if (RelayUrl is null) return Results.Json(new { iceServers = IceServers(Registration.IceServers) });
-            try
-            {
-                await EnsureRelayRoom(context.RequestAborted);
-                using var response = await http.GetAsync(RelayUrl + "/api/viewer?room=" + Registration.Id + "&key=" + Registration.ViewerKey);
-                if (!response.IsSuccessStatusCode) return Results.StatusCode(503);
-                var data = await response.Content.ReadFromJsonAsync<JsonElement>();
-                return Results.Json(data);
-            }
-            catch (HttpRequestException) { return Results.StatusCode(503); }
-            catch (TaskCanceledException) { return Results.StatusCode(503); }
-            catch (InvalidOperationException) { return Results.StatusCode(503); }
+            try { return Results.Json(new { iceServers = await RefreshDesktopIce(context.RequestAborted) }); }
+            catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException
+                or JsonException or ArgumentException or NotSupportedException)
+            { return Results.StatusCode(503); }
         });
         app.MapGet("/phone-preparation/relay", (HttpContext context) =>
         {
@@ -190,8 +197,11 @@ public sealed class BoothServer : IAsyncDisposable
         app.MapMethods("/api/verify-phone", ["POST", "OPTIONS"], (HttpContext context) =>
         {
             if (!context.Request.IsHttps || !TrustedEndpoint.MatchesHost(context.Request.Host.Host)) return Results.Unauthorized();
-            var origin = $"http://{Address}:{HttpPort}";
-            if (context.Request.Headers.Origin != origin) return Results.Unauthorized();
+            var origin = context.Request.Headers.Origin.ToString();
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttp || uri.Port != HttpPort
+                || origin != uri.GetLeftPart(UriPartial.Authority) || uri.UserInfo.Length != 0
+                || !IPAddress.TryParse(uri.IdnHost, out var localAddress) || !PhoneConnection.IsComputerBrowser(localAddress, Networks))
+                return Results.Unauthorized();
             context.Response.Headers["Access-Control-Allow-Origin"] = origin;
             context.Response.Headers["Access-Control-Allow-Methods"] = "POST, OPTIONS";
             if (context.Request.Method == "OPTIONS") return Results.NoContent();
@@ -199,10 +209,13 @@ public sealed class BoothServer : IAsyncDisposable
             Connection.ConfirmBrowserConnection(PhoneConnection.IsComputerBrowser(context.Connection.RemoteIpAddress, Networks));
             return Results.Json(new { ready = true });
         });
-        app.MapGet("/api/qr", (HttpContext context) => AuthorizedDesktop(context)
-            ? UsesPublicPhone && PublicPhone.JoinUrl is null ? Results.StatusCode(409)
-                : Results.Bytes(PngByteQRCodeHelper.GetQRCode(JoinUrl(), UsesPublicPhone ? QRCodeGenerator.ECCLevel.M : QRCodeGenerator.ECCLevel.Q, 8), "image/png")
-            : Results.Unauthorized());
+        app.MapGet("/api/qr", (HttpContext context) =>
+        {
+            if (!AuthorizedDesktop(context)) return Results.Unauthorized();
+            var url = JoinUrl();
+            return url is null || UsesPublicPhone && PublicPhone.JoinUrl is null ? Results.Conflict()
+                : Results.Bytes(PngByteQRCodeHelper.GetQRCode(url, UsesPublicPhone ? QRCodeGenerator.ECCLevel.M : QRCodeGenerator.ECCLevel.Q, 8), "image/png");
+        });
         app.MapPost("/api/public-phone/offer", async (HttpContext context) =>
         {
             if (!AuthorizedDesktop(context) || !UsesPublicPhone) return Results.Unauthorized();
@@ -219,8 +232,8 @@ public sealed class BoothServer : IAsyncDisposable
         app.MapGet("/api/public-phone/answer", (HttpContext context) =>
         {
             if (!AuthorizedDesktop(context) || !UsesPublicPhone) return Results.Unauthorized();
-            return PublicPhone.Answer(context.Request.Query["generation"].ToString()) is { } answer
-                ? Results.Json(answer) : Results.NoContent();
+            var (current, answer) = PublicPhone.ReadAnswer(context.Request.Query["generation"].ToString());
+            return !current ? Results.Unauthorized() : answer is null ? Results.NoContent() : Results.Json(answer);
         });
         app.MapPost("/api/public-phone/state", async (HttpContext context) =>
         {
@@ -252,7 +265,7 @@ public sealed class BoothServer : IAsyncDisposable
             return Results.Content(html, "text/html; charset=utf-8");
         });
         app.MapGet("/api/wifi-qr", (HttpContext context) => !AuthorizedDesktop(context) ? Results.Unauthorized()
-            : Connection.WifiPayload() is { } payload
+            : RelayUrl is null && !OnlineServiceConfigured && Connection.WifiPayload() is { } payload
                 ? Results.Bytes(PngByteQRCodeHelper.GetQRCode(payload, QRCodeGenerator.ECCLevel.Q, 8), "image/png")
                 : Results.NotFound());
         app.MapPost("/api/refresh-network", async (HttpContext context) =>
@@ -304,10 +317,10 @@ public sealed class BoothServer : IAsyncDisposable
         app.MapGet("/certificate.mobileconfig", () => Results.File(Certificates.AppleProfile(), "application/x-apple-aspen-config", "VideoBooth.mobileconfig"));
     }
 
-    public static async Task<BoothServer> Start(string dataDirectory)
+    public static async Task<BoothServer> Start(string dataDirectory, bool managed = false)
     {
         var ports = ReadPorts(dataDirectory);
-        var server = new BoothServer(dataDirectory, ports);
+        var server = new BoothServer(dataDirectory, managed, ports);
         string? portNotice = null;
         try
         {
@@ -315,7 +328,7 @@ public sealed class BoothServer : IAsyncDisposable
             catch (Exception error) when (ports is not null && PortUnavailable(error))
             {
                 await server.DisposeAsync();
-                server = new BoothServer(dataDirectory);
+                server = new BoothServer(dataDirectory, managed);
                 await server.app.StartAsync();
                 portNotice = "原连接地址暂时不可用，已自动换用可用地址。手机再次出现摄像头权限提示时，请点“允许”。";
             }
@@ -340,12 +353,15 @@ public sealed class BoothServer : IAsyncDisposable
                     {
                         var address = NetworkSelection.RestoreAddress(server.Networks, saved.Address, saved.AddressSelected);
                         await server.Configure(saved with { Address = address, RelayUrl = null, AddressSelected = address == saved.Address && saved.AddressSelected != false }, persist: false);
-                        if (address != saved.Address && saved.Address is not null)
+                        if (!server.OnlineServiceConfigured && address != saved.Address && saved.Address is not null)
                             server.StartupNotice = "原连接地址已不适合手机连接，已改用推荐地址。无需互联网，请让手机与电脑连接同一 Wi-Fi 或热点。";
                     }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException or HttpRequestException or TaskCanceledException or InvalidOperationException)
-                { server.StartupNotice = "保存的连接设置暂时不可用，已使用本地离线连接。可在连接设置中重新配置。"; }
+                {
+                    if (!server.OnlineServiceConfigured)
+                        server.StartupNotice = "保存的连接设置暂时不可用，已使用本地离线连接。可在连接设置中重新配置。";
+                }
             }
             if (portNotice is not null) server.StartupNotice = server.StartupNotice is null ? portNotice : server.StartupNotice + " " + portNotice;
             server.networkMonitoring = server.MonitorNetworks();
@@ -373,6 +389,8 @@ public sealed class BoothServer : IAsyncDisposable
     public object Configuration()
     {
         var endpoint = TrustedEndpoint;
+        var onlineOnly = OnlineServiceConfigured;
+        var joinUrl = JoinUrl(endpoint);
         return new
         {
         room = Registration.Id, key = Registration.ViewerKey,
@@ -380,9 +398,9 @@ public sealed class BoothServer : IAsyncDisposable
         iceRefreshUrl = RelayUrl is null ? null : $"/api/desktop-ice?key={DesktopKey}",
         connectionAssessment = ConnectionAssessment,
         iceServers = IceServers(Registration.IceServers), configuredIceServers = configuredIceServers ?? [],
-        joinUrl = JoinUrl(endpoint), address = Address, networks = Networks, recommendedAddress = Networks.FirstOrDefault()?.Address, relayUrl = RelayUrl ?? "",
-        qrUrl = $"/api/qr?key={DesktopKey}", desktopKey = DesktopKey,
-        wifiQrUrl = $"/api/wifi-qr?key={DesktopKey}",
+        joinUrl, address = Address, networks = Networks, recommendedAddress = Networks.FirstOrDefault()?.Address, relayUrl = RelayUrl ?? "",
+        qrUrl = joinUrl is null ? null : $"/api/qr?key={DesktopKey}", desktopKey = DesktopKey,
+        wifiQrUrl = onlineOnly || RelayUrl is not null ? null : $"/api/wifi-qr?key={DesktopKey}",
         connection = RelayUrl is not null || UsesPublicPhone || PhonePreparation is not null ? Connection.Diagnostics : Connection.Snapshot(endpoint),
         publicPhone = new { enabled = UsesPublicPhone, generation = PublicPhone.Generation, ready = PublicPhone.JoinUrl is not null, error = PublicPhone.Error },
         phoneBrowser = Connection.Browser,
@@ -392,27 +410,38 @@ public sealed class BoothServer : IAsyncDisposable
             preparation = PhonePreparation?.State ?? CertificatePreparation,
             phonePreparation = PhonePreparation is not null, network = Connection.Diagnostics },
         localOnly = RelayUrl is null,
-        networkAvailable = Address != "127.0.0.1",
-        helpUrl = $"http://{Address}:{HttpPort}/setup?room={Registration.Id}&join={Registration.JoinKey}", startupNotice = StartupNotice
+        onlineServiceConfigured = onlineOnly,
+        networkAvailable = RelayUrl is not null || !onlineOnly && Address != "127.0.0.1",
+        helpUrl = onlineOnly ? null : $"http://{Address}:{HttpPort}/setup?room={Registration.Id}&join={Registration.JoinKey}", startupNotice = StartupNotice
         };
     }
 
-    public string JoinUrl() => JoinUrl(TrustedEndpoint);
+    public string? JoinUrl() => JoinUrl(TrustedEndpoint);
     private JsonElement[] IceServers(JsonElement[]? configured) => RelayUrl is null && (configured is null || configured.Length == 0)
         ? [JsonSerializer.SerializeToElement(new { urls = $"stun:{Address}:{StunPort}" })] : configured ?? [];
-    private string JoinUrl(TrustedEndpoint endpoint) => UsesPublicPhone ? PublicPhone.JoinUrl ?? PublicPhone.Portal!.AbsoluteUri : RelayUrl is null
-        ? PhonePreparation is { NeedsConnectionPreparation: true } preparation ? preparation.JoinUrl() : endpoint.IsReady
-            ? TrustedPhoneUrl(endpoint)
-            : $"http://{Address}:{HttpPort}/setup?room={Registration.Id}&join={Registration.JoinKey}"
-        : $"{RelayUrl}/phone?room={Registration.Id}&join={Registration.JoinKey}";
+    private string? JoinUrl(TrustedEndpoint endpoint)
+    {
+        if (RelayUrl is { } relay) return $"{relay}/phone?room={Registration.Id}&join={Registration.JoinKey}";
+        if (OnlineServiceConfigured) return null;
+        if (UsesPublicPhone) return PublicPhone.JoinUrl ?? PublicPhone.Portal!.AbsoluteUri;
+        if (PhonePreparation is { NeedsConnectionPreparation: true } preparation) return preparation.JoinUrl();
+        return endpoint.IsReady ? TrustedPhoneUrl(endpoint)
+            : $"http://{Address}:{HttpPort}/setup?room={Registration.Id}&join={Registration.JoinKey}";
+    }
 
     private string TrustedPhoneUrl(TrustedEndpoint endpoint) => $"https://{endpoint.CameraHost}:{HttpsPort}/phone?room={Registration.Id}&join={Registration.JoinKey}";
     public string CurrentPhoneUrl() => TrustedEndpoint.IsReady ? TrustedPhoneUrl(TrustedEndpoint)
         : throw new InvalidOperationException("摄像头证书尚未准备完成。");
+    // The managed AppContainer cannot use a system proxy on the desktop's loopback interface.
+    private HttpClient OnlineHttp(string url) => managed && ConnectionChoice.UsesLoopbackProxy(new Uri(url), HttpClient.DefaultProxy)
+        ? directHttp : http;
+
+    public Task<bool> ProbeOnline(string url, CancellationToken cancellation) => ConnectionChoice.Probe(OnlineHttp(url), url, cancellation);
+
     public async Task EnablePhonePreparation(PreparationServiceSettings settings, HttpClient? preparationHttp = null,
         CancellationToken cancellation = default, TimeProvider? clock = null)
     {
-        if (settings.CameraDomain is null || UsesPublicPhone || RelayUrl is not null) return;
+        if (settings.CameraDomain is null || OnlineServiceConfigured || UsesPublicPhone || RelayUrl is not null) return;
         PhonePreparation = await ICeClass.VideoBooth.Transport.PhonePreparation.Create(this, settings, preparationHttp ?? http, cancellation, clock);
     }
 
@@ -462,20 +491,27 @@ public sealed class BoothServer : IAsyncDisposable
     private async Task MonitorNetworks()
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        var lastRefresh = Environment.TickCount64;
         try
         {
             while (await timer.WaitForNextTickAsync(networkMonitor.Token))
             {
+                // LAN signaling maintains a socket. A public pairing uses WebRTC
+                // directly, so a visible phone panel's config polling marks activity.
+                var now = Environment.TickCount64;
+                var publicActive = UsesPublicPhone && PublicPhone.JoinUrl is not null && now - Volatile.Read(ref lastDesktopPoll) <= 6000;
+                if (!publicActive && Rooms.Find(Registration.Id)?.HasPeers != true && now - lastRefresh < 10000) continue;
+                lastRefresh = now;
                 try { await RefreshNetworks(networkMonitor.Token).ConfigureAwait(false); }
-                catch (Exception error) when (error is System.Net.NetworkInformation.NetworkInformationException or CryptographicException) { }
+                catch (Exception error) when (error is System.Net.NetworkInformation.NetworkInformationException or SocketException or CryptographicException) { }
             }
         }
         catch (OperationCanceledException) when (networkMonitor.IsCancellationRequested) { }
     }
 
-    public async Task Configure(ConnectionSettings settings, bool newPair = false, bool persist = true)
+    public async Task Configure(ConnectionSettings settings, bool newPair = false, bool persist = true, CancellationToken cancellation = default)
     {
-        await configuring.WaitAsync().ConfigureAwait(false);
+        await configuring.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
             var address = settings.Address ?? Address;
@@ -488,9 +524,11 @@ public sealed class BoothServer : IAsyncDisposable
             var next = changedRoom ? NewRegistration(settings.IceServers) : Registration;
             if (relay is not null && changedRoom)
             {
-                using var response = await http.PostAsJsonAsync(relay + "/api/rooms", next).ConfigureAwait(false);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                timeout.CancelAfter(ConnectionChoice.RequestTimeout);
+                using var response = await OnlineHttp(relay).PostAsJsonAsync(relay + "/api/rooms", next, timeout.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode) throw new InvalidOperationException("远程服务无法创建连接，请检查服务地址和服务器状态。");
-                var reply = await response.Content.ReadFromJsonAsync<JsonElement>().ConfigureAwait(false);
+                var reply = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token).ConfigureAwait(false);
                 if (reply.TryGetProperty("iceServers", out var supplied) && supplied.ValueKind == JsonValueKind.Array)
                 {
                     var servers = supplied.EnumerateArray().ToArray(); ValidateIceServers(servers);
@@ -520,29 +558,49 @@ public sealed class BoothServer : IAsyncDisposable
             StartupNotice = null;
             if (changedRoom && previousRelay is not null)
             {
-                try { using var request = new HttpRequestMessage(HttpMethod.Delete, previousRelay + "/api/rooms/" + previous.Id); request.Headers.Add("Authorization", "Bearer " + previous.ViewerKey); using var response = await http.SendAsync(request).ConfigureAwait(false); }
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                    using var request = new HttpRequestMessage(HttpMethod.Delete, previousRelay + "/api/rooms/" + previous.Id);
+                    request.Headers.Add("Authorization", "Bearer " + previous.ViewerKey);
+                    using var response = await OnlineHttp(previousRelay).SendAsync(request, timeout.Token).ConfigureAwait(false);
+                }
                 catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { }
             }
         }
         finally { configuring.Release(); }
     }
 
-    public async Task EnsureRelayRoom(CancellationToken cancellation = default)
+    private async Task<JsonElement[]> RefreshDesktopIce(CancellationToken cancellation)
     {
         await configuring.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
-            if (RelayUrl is null) return;
-            using var check = await http.GetAsync(RelayUrl + "/api/viewer?room=" + Registration.Id + "&key=" + Registration.ViewerKey, cancellation).ConfigureAwait(false);
-            if (check.IsSuccessStatusCode) return;
-            if (check.StatusCode != HttpStatusCode.Unauthorized)
-                throw new HttpRequestException("联网连接服务暂时不可用。");
+            if (RelayUrl is null) return IceServers(Registration.IceServers);
+            var online = OnlineHttp(RelayUrl);
+            var viewerUrl = RelayUrl + "/api/viewer?room=" + Registration.Id + "&key=" + Registration.ViewerKey;
+            using var check = await online.GetAsync(viewerUrl, cancellation).ConfigureAwait(false);
+            if (check.StatusCode != HttpStatusCode.Unauthorized) return await ReadIceServers(check, cancellation).ConfigureAwait(false);
             // Recover the same pairing after a relay restart, preserving the QR and
             // both independent authorization keys. An occupied ID must match both keys.
-            using var response = await http.PostAsJsonAsync(RelayUrl + "/api/rooms", Registration, cancellation).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) throw new InvalidOperationException("联网配对暂时无法恢复，请点击“重新准备连接”。");
+            using var response = await online.PostAsJsonAsync(RelayUrl + "/api/rooms", Registration, cancellation).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) throw new InvalidOperationException("暂时无法恢复手机连接，请在电脑端点「刷新二维码」。");
+            using var recovered = await online.GetAsync(viewerUrl, cancellation).ConfigureAwait(false);
+            return await ReadIceServers(recovered, cancellation).ConfigureAwait(false);
         }
         finally { configuring.Release(); }
+    }
+
+    private static async Task<JsonElement[]> ReadIceServers(HttpResponseMessage response, CancellationToken cancellation)
+    {
+        response.EnsureSuccessStatusCode();
+        var data = await response.Content.ReadFromJsonAsync<JsonElement>(cancellation).ConfigureAwait(false);
+        if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("iceServers", out var iceServers) || iceServers.ValueKind != JsonValueKind.Array)
+            throw new JsonException("未收到有效的连接服务信息。");
+        var servers = iceServers.EnumerateArray().ToArray();
+        ValidateIceServers(servers);
+        return servers;
     }
 
     private bool AuthorizedDesktop(HttpContext context)
@@ -612,27 +670,39 @@ public sealed class BoothServer : IAsyncDisposable
     public static RoomRegistration NewRegistration(JsonElement[]? servers = null) => new(Secret(), Secret(), Secret(), servers);
     public async ValueTask DisposeAsync()
     {
-        networkMonitor.Cancel();
-        if (networkMonitoring is not null) await networkMonitoring;
-        if (RelayUrl is not null)
+        try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            try
+            networkMonitor.Cancel();
+            if (networkMonitoring is not null) await networkMonitoring;
+            if (RelayUrl is not null)
             {
-                using var request = new HttpRequestMessage(HttpMethod.Delete, RelayUrl + "/api/rooms/" + Registration.Id);
-                request.Headers.Authorization = new("Bearer", Registration.ViewerKey);
-                using var response = await http.SendAsync(request, timeout.Token);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Delete, RelayUrl + "/api/rooms/" + Registration.Id);
+                    request.Headers.Authorization = new("Bearer", Registration.ViewerKey);
+                    using var response = await OnlineHttp(RelayUrl).SendAsync(request, timeout.Token);
+                }
+                catch (Exception error) when (error is HttpRequestException or OperationCanceledException) { }
             }
-            catch (Exception error) when (error is HttpRequestException or OperationCanceledException) { }
+            await Rooms.DisposeAsync();
+            await localStun.DisposeAsync();
+            using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try { await app.StopAsync(shutdown.Token).WaitAsync(shutdown.Token); }
+            catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
         }
-        await Rooms.DisposeAsync();
-        await localStun.DisposeAsync();
-        await app.StopAsync();
-        await app.DisposeAsync();
-        http.Dispose();
-        Certificates.Dispose();
-        TrustedEndpoint.Dispose();
-        foreach (var endpoint in retiredEndpoints) endpoint.Dispose();
-        networkMonitor.Dispose();
+        finally
+        {
+            try { await app.DisposeAsync(); }
+            finally
+            {
+                http.Dispose();
+                directHttp.Dispose();
+                Certificates.Dispose();
+                TrustedEndpoint.Dispose();
+                foreach (var endpoint in retiredEndpoints) endpoint.Dispose();
+                networkMonitor.Dispose();
+            }
+        }
     }
 }

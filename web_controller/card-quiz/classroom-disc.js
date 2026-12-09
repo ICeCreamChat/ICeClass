@@ -15,7 +15,7 @@
   const barsPerPage = 4;
 
   function subject(session) {
-    return [...byId('subject').options].find(option => option.value === session.subjectId)?.text || '课堂';
+    return window.CardQuizSubjects.names[session.subjectId] || '课堂';
   }
 
   function choice(id, label, name, icon, run, allowed = () => true, face = {}) {
@@ -55,9 +55,6 @@
       this.actions = new Map();
       this.journalNumbers = new Map();
       this.journalNumber = 0;
-      this.pairChanges = new MutationObserver(() => {
-        if (nativeDisc() && byId('pair-dialog').open) this.repaint();
-      });
       new MutationObserver(() => {
         if (nativeDisc()) return;
         this.releaseCardAlert();
@@ -154,14 +151,8 @@
       if (this.main?.identity !== identity) this.main = this.scope(identity);
       if (this.dialog !== dialog) {
         this.releaseCardAlert();
-        this.pairChanges.disconnect();
         this.dialog = dialog;
         this.modal = dialog ? this.scope(dialog.id) : null;
-        if (dialog?.id === 'pair-dialog') {
-          // Relay claims and expiry change the original DOM between wheel renders.
-          for (const id of ['pair-qr', 'pair-code', 'pair-status', 'confirm-phone'])
-            this.pairChanges.observe(byId(id), {attributes: true, attributeFilter: ['hidden', 'disabled'], childList: true, characterData: true, subtree: true});
-        }
       }
       this.active = dialog ? this.modal : this.main;
       this.cardAlert = dialog?.id === 'exempt-dialog' ? dialog.querySelector('[role="alert"]') : null;
@@ -247,9 +238,9 @@
     }
 
     distributionPage() {
-      const {q, r, lesson, summary, renderDistribution} = this.context;
+      const {q, r, lesson, summary, paintDistribution} = this.context;
       const chart = this.chartPage(lesson.bars);
-      byId('distribution').innerHTML = renderDistribution(q, summary, chart.rows);
+      paintDistribution(q, summary, chart.rows);
       const title = r.purpose === 'practice' ? '练习' : chart.pages > 1 ? '组合' : '分布';
       return this.page('reader', '第 ' + lesson.number + ' 题 · ' + title + chart.suffix, chart.turns,
         {surface: 'chart', key: String(chart.index)});

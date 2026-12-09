@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -10,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
 from banban_agent import BanbanAgent
+from homework import defaults
 from test_app import ServerTestCase
 
 
@@ -218,8 +220,10 @@ class SchoolPlatformTest(ServerTestCase):
         first_id, first_card = await prepare_accounts()
         await self.switch(school['code'])
         second_id, second_card = await prepare_accounts()
-        self.assertEqual(first_card['username'], second_card['username'])
+        self.assertNotEqual(first_card['username'], second_card['username'])
+        self.assertRegex(second_card['username'], r'^02[0-9]{2}10101$')
         self.assertEqual(second_card['schoolCode'], school['code'])
+        self.assertEqual((second_card['schoolNo'], second_card['schoolName']), (2, school['name']))
         for code, cid, card in (('mas22', first_id, first_card), ('maslg', second_id, second_card)):
             response = await self.client.post('/api/auth/login', json={
                 'schoolCode': code, 'username': 'schoolstaff', 'password': 'TeacherPassword123',
@@ -247,7 +251,7 @@ class SchoolPlatformTest(ServerTestCase):
         original_code = 'OLD-BOARD-123'
         response, _ = await self.json_request('POST', '/api/enrollment/school-code', {'code': original_code}, csrf=True)
         self.assertEqual(response.status, 200)
-        await self.create_school()
+        school = await self.create_school()
         await self.switch('maslg')
         room = await self.create_class('汽修一班', '2026 级')
         stopped = await self.create_class('临时走班')
@@ -261,7 +265,7 @@ class SchoolPlatformTest(ServerTestCase):
             self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': fixed})).status, 403)
             self.assertEqual((await self.client.post('/api/device/enroll', json={'code': fixed})).status, 403)
         response = await self.client.post('/api/device/enrollment/classes', json={'code': code})
-        self.assertEqual(await response.json(), {'school': {'code': 'maslg', 'name': '马鞍山市理工学校'}, 'classes': [room]})
+        self.assertEqual(await response.json(), {'school': school, 'classes': [room]})
         for token, cid in ((code, old_board['classId']), (original_code, room['id']), (code, stopped['id'])):
             response = await self.client.post('/api/device/enroll', json={'code': token, 'classId': cid})
             self.assertEqual(response.status, 404)
@@ -288,6 +292,144 @@ class SchoolPlatformTest(ServerTestCase):
             self.assertEqual((await self.client.post('/api/reading/device/connect', json=await response.json())).status, 200)
             response = await self.client.get('/api/reading/device/settings')
             self.assertEqual((await response.json())['className'], device['className'])
+
+    async def test_paper_card_school_number_migration_is_idempotent_and_only_applies_to_maslg(self):
+        await self.bootstrap_and_login()
+        await self.create_school('maslg')
+        await self.create_school('mashs3')
+        await self.client.close()
+        path = Path(self.temp.name) / 'test.db'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('DROP INDEX idx_schools_number')
+            db.execute('ALTER TABLE schools DROP COLUMN school_no')
+        for _ in range(2):
+            self.app = service.create_app(path)
+            self.client = TestClient(TestServer(self.app))
+            await self.client.start_server()
+            db = self.app[service.STORE_KEY]
+            self.assertEqual(db.all('SELECT code,school_no FROM schools ORDER BY code'),
+                             [{'code': 'mas22', 'school_no': None}, {'code': 'mashs3', 'school_no': None},
+                              {'code': 'maslg', 'school_no': 2}])
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.run("UPDATE schools SET school_no=2 WHERE code='mashs3'")
+            response, result = await self.json_request('GET', '/api/schools')
+            self.assertEqual(response.status, 200)
+            self.assertEqual({s['code']: s.get('schoolNo') for s in result['schools']},
+                             {'mas22': None, 'maslg': 2, 'mashs3': None})
+            await self.client.close()
+
+    async def test_maslg_previews_and_issues_card_numbers_with_a_stable_class_number(self):
+        await self.bootstrap_and_login()
+        await self.create_school()
+        await self.switch('maslg')
+        first = await self.create_class('职普融通2班')
+        second = await self.create_class('职普融通实验2班')
+        versions = ('revision', 'rosterRevision', 'cardRevision')
+
+        async def accounts(room):
+            path = f"/api/card-quiz/classes/{room['id']}/students"
+            response, state = await self.json_request('GET', path)
+            self.assertEqual(response.status, 200)
+            return path, state
+
+        async def issue(room, low, high, **options):
+            path, state = await accounts(room)
+            return await self.json_request('POST', path + '/number-cards', {
+                **{key: state[key] for key in versions}, 'firstNumber': low, 'lastNumber': high, **options,
+            }, csrf=True)
+
+        with patch('student_accounts.today', return_value='2026-12-08'):
+            self.assertEqual((await accounts(first))[1]['numberCardPlan']['classNo'], '02')
+            self.assertEqual((await issue(first, 1, 1, classNo='00'))[0].status, 400)
+            response, batch = await issue(first, 1, 1)
+            self.assertEqual(response.status, 200)
+            first_card = batch['credentials'][0]
+            self.assertEqual(first_card['username'], '022610201')
+            first_plan = (await accounts(first))[1]['numberCardPlan']
+            self.assertEqual(first_plan['classNosByYear']['2026']['assigned'], 2)
+            second_plan = (await accounts(second))[1]['numberCardPlan']
+            self.assertEqual((second_plan['classNo'], second_plan['personalClassNo']), ('03', '03'))
+            response, batch = await issue(second, 100, 100, classNo='02')
+            self.assertEqual(response.status, 200)
+            self.assertEqual(batch['credentials'][0]['username'], '0226103100')
+        with patch('student_accounts.today', return_value='2027-12-08'):
+            response, batch = await issue(first, 157, 157, classNo='19')
+            self.assertEqual(response.status, 200)
+            last_card = batch['credentials'][0]
+            self.assertEqual(last_card['username'], '0226102157')
+        for card, raw in ((first_card, ' 02 26102-01 '), (last_card, '02\t26102-157')):
+            response = await self.client.post('/api/student/login', json={
+                'schoolCode': 'maslg', 'username': raw, 'password': card['password'],
+            })
+            self.assertEqual(response.status, 200)
+            result = (await response.json())['student']
+            self.assertEqual((result['username'], result['schoolNo'], result['classId']),
+                             (card['username'], 2, first['id']))
+        response = await self.client.post('/api/student/login', json={
+            'schoolCode': 'maslg', 'username': '02错误', 'password': '000000',
+        })
+        self.assertEqual((response.status, (await response.json())['error']), (401, '纸卡登录号或密码错误'))
+
+    async def test_maslg_personal_card_plan_locks_the_selected_year_reservation(self):
+        await self.bootstrap_and_login()
+        await self.create_school()
+        await self.switch('maslg')
+        cid = (await self.create_class('职普融通2班'))['id']
+        other = (await self.create_class('实验2班'))['id']
+        db = self.app[service.PLATFORM_KEY].runners['maslg'].app[service.STORE_KEY]
+        db.run('INSERT INTO student_paper_class_numbers VALUES(2026,2,?),(2025,7,?)', (other, cid))
+        profile = defaults()
+        profile['students'] = [{'id': 's1', 'name': '测试学生'}]
+        response, _ = await self.json_request('PUT', f'/api/homework/classes/{cid}/profile',
+                                              {'revision': 0, 'value': profile}, csrf=True)
+        self.assertEqual(response.status, 200)
+        path = f'/api/card-quiz/classes/{cid}'
+        response, _ = await self.json_request('PUT', path + '/cards', {'revision': 0, 'initialize': True}, csrf=True)
+        self.assertEqual(response.status, 200)
+        path += '/students'
+        with patch('student_accounts.today', return_value='2026-12-08'):
+            _, state = await self.json_request('GET', path)
+            plan = state['numberCardPlan']
+            self.assertEqual((plan['entryYear'], plan['personalClassNo']), (2026, '03'))
+            self.assertEqual(plan['classNosByYear'], {'2025': {'assigned': 7, 'taken': []}, '2026': {'taken': [2]}})
+            body = {key: state[key] for key in ('revision', 'rosterRevision', 'cardRevision')}
+            denied, error = await self.json_request('POST', path, {**body, 'entryYear': 2025, 'classNo': '02'}, csrf=True)
+            self.assertEqual(denied.status, 409)
+            self.assertIn('2025 年入学已分配班号 07', error['error'])
+            self.assertIsNone(db.one('SELECT id FROM student_accounts WHERE class_id=?', (cid,)))
+            ok, result = await self.json_request('POST', path, {**body, 'entryYear': 2025, 'classNo': '07'}, csrf=True)
+            self.assertEqual(ok.status, 200)
+            self.assertEqual([card['username'] for card in result['credentials']], ['022520701'])
+        with patch('student_accounts.today', return_value='2025-12-08'):
+            _, state = await self.json_request('GET', path)
+            self.assertEqual(state['numberCardPlan']['personalClassNo'], '07')
+
+    async def test_maslg_uses_legacy_common_prefix_and_personal_logins_remain_valid(self):
+        await self.bootstrap_and_login()
+        await self.create_school()
+        await self.switch('maslg')
+        room = await self.create_class('职普融通2班')
+        cid = room['id']
+        db = self.app[service.PLATFORM_KEY].runners['maslg'].app[service.STORE_KEY]
+        common, personal = '26100001', '2610901'
+        for username, number in ((common, 1), (personal, None)):
+            db.run('''INSERT INTO student_accounts(id,username,password_hash,class_id,student_id,holder_card_number,created_at,updated_at)
+                      VALUES(?,?,?,?,?,?,1,1)''', (username, username, service.hash_password('659043'), cid, username, number))
+        path = f'/api/card-quiz/classes/{cid}/students'
+        _, state = await self.json_request('GET', path)
+        self.assertEqual(state['numberCardPlan']['prefix'], '261000')
+        response, batch = await self.json_request('POST', path + '/number-cards', {
+            **{key: state[key] for key in ('revision', 'rosterRevision', 'cardRevision')},
+            'firstNumber': 1, 'lastNumber': 2, 'classNo': '02',
+        }, csrf=True)
+        self.assertEqual(response.status, 200)
+        self.assertEqual([c['username'] for c in batch['credentials']], ['26100002'])
+        for username in (common, personal):
+            response = await self.client.post('/api/student/login', json={
+                'schoolCode': 'maslg', 'username': username, 'password': '659043',
+            })
+            self.assertEqual(response.status, 200)
+            self.assertEqual((await response.json())['student']['username'], username)
 
     async def test_upgrade_preserves_legacy_class_binding_and_revokes_fixed_code(self):
         device = await self.enroll_test_device()

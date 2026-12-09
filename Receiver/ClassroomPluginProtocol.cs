@@ -29,11 +29,15 @@ internal static class ClassroomPluginProtocol
 
     internal static async Task WriteAsync(Stream stream, string type, string requestId, object payload, CancellationToken token)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { protocolVersion = 1, requestId, type, payload });
-        if (bytes.Length is <= 0 or > MaximumBytes) throw new InvalidDataException("插件消息过大，请缩小展示范围后重试。");
-        var header = new byte[4]; BinaryPrimitives.WriteInt32LittleEndian(header, bytes.Length);
-        await stream.WriteAsync(header, token);
-        await stream.WriteAsync(bytes, token);
+        const int headerSize = sizeof(int);
+        using var frame = new MemoryStream();
+        frame.Position = headerSize;
+        JsonSerializer.Serialize(frame, new { protocolVersion = 1, requestId, type, payload });
+        var size = frame.Length - headerSize;
+        if (size is <= 0 or > MaximumBytes) throw new InvalidDataException("插件消息过大，请缩小展示范围后重试。");
+        var buffer = frame.GetBuffer();
+        BinaryPrimitives.WriteInt32LittleEndian(buffer, (int)size);
+        await stream.WriteAsync(buffer.AsMemory(0, (int)frame.Length), token);
         await stream.FlushAsync(token);
     }
 }

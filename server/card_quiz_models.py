@@ -416,17 +416,15 @@ def validate_transition(old, new, events):
                 fail('封存轮次不能被覆盖或删除。', 409)
             if nr['startedAt'] != r['startedAt'] or nr['purpose'] != r['purpose']:
                 fail('既有轮次的身份不能改变。', 409)
+            if r['status'] != 'closed':
+                for sid, answer in r['answers'].items():
+                    current_answer = nr['answers'].get(sid)
+                    if current_answer is None or current_answer != answer and current_answer['seq'] <= old['seq']:
+                        fail('作答变化必须有新的确认事件。')
     new_events = [e for e in events if e['seq'] > old['seq']]
     if (old['source'], old['sourceId']) != (new['source'], new['sourceId']):
         if not any(e['action'] == 'set_source' for e in new_events) or new['generation'] <= old['generation']:
             fail('切换来源必须有对应事件并推进采集代次。', 409)
-    for q in old['questions']:
-        for r in q['rounds']:
-            nr = next(nr for nr in new_questions[q['id']]['rounds'] if nr['id'] == r['id'])
-            for sid, answer in r['answers'].items():
-                current = nr['answers'].get(sid)
-                if current is None or current != answer and current['seq'] <= old['seq']:
-                    fail('作答变化必须有新的确认事件。')
     changes = sum(e['action'] in ('add_question', 'start_round', 'end_round', 'end_session',
                                   'recover', 'set_source', 'resume_round', 'set_multi_option') for e in new_events)
     # start/end may also advance the generation on the board.

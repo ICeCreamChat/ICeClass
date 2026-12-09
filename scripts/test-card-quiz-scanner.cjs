@@ -24,6 +24,14 @@ test('全幅与半幅阈值逐像素等同原盒式滤波，含边沿、奇数�
       mask.data=new Uint8Array(w*h);
       CV.adaptiveThreshold(src,mask,radius,threshold);
       assert.deepEqual(mask.data,expected,`${w}x${h}, radius ${radius}, threshold ${threshold}`);
+      if(threshold===7 && w>radius && h>radius){
+        const padded=new CV.Image(w,h,new Int32Array((w+2)*(h+2)).fill(-24));
+        const legacy=CV.binaryBorder(mask,new Int32Array(padded.data.length));
+        CV.adaptiveContourMask(src,padded,radius);
+        assert.deepEqual(padded.data,legacy);
+        const all=CV.findContours(mask,legacy);
+        assert.deepEqual(CV.findBinaryContours(padded.data,w,h,12),all.filter(contour=>contour.length>=12));
+      }
     }
   }
 });
@@ -62,6 +70,20 @@ test('密集候选按角点去重，与原顺序两两比较相同，等周长�
     const found=detector.notTooNear(candidates.map(square=>square.slice()),minDist);
     assert.deepEqual(found,candidates.filter((_,i)=>!rejected.has(i)));
   }
+});
+
+test('同一纸卡四种起点都能去重，旁边五像素外的小卡仍保留', () => {
+  const detector=new AR.Detector(), card=positions.A.slice();
+  const shiftedStart=[...card.slice(2),...card.slice(0,2)];
+  const other=card.map(({x,y})=>({x:x+6,y}));
+  assert.deepEqual(detector.notTooNear([card,shiftedStart,other],5),[card,other]);
+});
+
+test('透视采样越过画面边缘时读取边缘像素', () => {
+  const grey=new CV.Image(4,4,new Uint8Array(16).fill(207));
+  const patch=new CV.Image(5,5,new Uint8Array(25));
+  CV.warp(grey,patch,[{x:-5,y:-5},{x:2,y:-5},{x:2,y:2},{x:-5,y:2}],5);
+  assert.ok(patch.data.every(pixel=>pixel>=206));
 });
 
 test('320×180 全幅四角保留 12-18 像素的卡，六像素黑框不冒充其他卡',()=>{
@@ -167,7 +189,7 @@ async function renderScannerScene(render, input) {
   const browser = await chromium.launch({channel:'msedge', headless:true});
   try {
     const page = await browser.newPage();
-    for (const file of ['vendor/cv.js','vendor/aruco.js','cards.js','scanner.js']) {
+    for (const file of ['card-code-list.js','vendor/cv.js','vendor/aruco.js','cards.js','scanner.js']) {
       await page.addScriptTag({path:require.resolve('../web_controller/card-quiz/' + file)});
     }
     return await page.evaluate(render, input);
@@ -175,6 +197,55 @@ async function renderScannerScene(render, input) {
     await browser.close();
   }
 }
+
+test('正常 CSP 下扫码使用同源 Worker，Worker 启动失败时继续本机识卡', async () => {
+  const {chromium}=require('playwright');
+  const browser=await chromium.launch({channel:'msedge',headless:true});
+  const sources=['card-code-list.js','vendor/cv.js','vendor/aruco.js','scanner.js'];
+  try {
+    for(const blocked of [false,true]){
+      const page=await browser.newPage();
+      try {
+        await page.route('http://localhost/card-quiz/**',route=>{
+          const file=new URL(route.request().url()).pathname.slice('/card-quiz/'.length);
+          if(file==='scene.html')return route.fulfill({
+            headers:{'content-type':'text/html','content-security-policy':"default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'none'"},
+            body:sources.map(src=>`<script src="${src}" defer></script>`).join('')
+          });
+          if(blocked&&file==='scanner-worker.js')return route.abort();
+          return route.fulfill({contentType:'text/javascript',path:require.resolve('../web_controller/card-quiz/'+file)});
+        });
+        await page.goto('http://localhost/card-quiz/scene.html');
+        const result=await page.evaluate(async ({matrix,blocked})=>{
+          const canvas=document.createElement('canvas');
+          canvas.width=canvas.height=160;
+          const ctx=canvas.getContext('2d');
+          for(let y=0;y<8;y++)for(let x=0;x<8;x++){
+            ctx.fillStyle=matrix[y][x]?'#fff':'#000';
+            ctx.fillRect(x*20,y*20,20,20);
+          }
+          const scanner=new CardQuizScanner({video:{},onRead(){}});
+          scanner.running=true;
+          scanner.detector=new ICeCardAR.Detector({maxHammingDistance:2});
+          scanner.scheduleTick=()=>{};
+          scanner.startWorker();
+          try {
+            if(blocked)for(let i=0;i<100 && scanner.worker;i++)await new Promise(resolve=>setTimeout(resolve,10));
+            const processingInWorker=Boolean(scanner.worker);
+            const pixels=ctx.getImageData(0,0,160,160);
+            const markers=await new Promise((resolve,reject)=>{
+              const timeout=setTimeout(()=>reject(new Error('扫码 Worker 未返回识别结果')),3000);
+              scanner.onPreview=(_,markers)=>{clearTimeout(timeout);resolve(markers);};
+              scanner.inspectFrame(pixels,false,performance.now());
+            });
+            return {ids:markers.map(marker=>marker.id),processingInWorker,bufferSize:pixels.data.byteLength};
+          }finally{scanner.stop();}
+        },{matrix:Cards.matrix(29),blocked});
+        assert.deepEqual(result,{ids:[28],processingInWorker:!blocked,bufferSize:blocked?160*160*4:0});
+      }finally{await page.close();}
+    }
+  }finally{await browser.close();}
+});
 
 test('远处斜拍的纸卡可确认四向，遮挡不收且能区分 35 号与真正的 124 号', async () => {
   // 32 px crops from paper-card projections at different tilts, subpixel offsets and focus.
@@ -338,7 +409,20 @@ test('候选会过期，判断题不采 C/D，歧义角度不进入稳定记录'
   const stable=new Scanner.Stabilizer();stable.feed([marker('A')],0,2);stable.feed([marker('A')],150,2);
   assert.deepEqual(stable.feed([marker('A')],10000,2),[]);
   for(let i=0;i<10;i++)assert.deepEqual(stable.feed([marker('C')],11000+i*150,2),[]);
-  assert.equal(Scanner.answerFromCorners([{x:10,y:0},{x:10,y:2},{x:0,y:0},{x:0,y:2}]),'');
+  assert.equal(Scanner.answerFromCorners([{x:0,y:5},{x:5,y:0},{x:10,y:5},{x:5,y:10}]),'');
+});
+
+test('侧排斜拍按对边中点确认四个方向，交界两侧保持八度拒识', () => {
+  const oblique=[{x:0,y:0},{x:36,y:0},{x:-8,y:45},{x:-20,y:47}];
+  const WeChat=require('../miniprogram/teacher/lib/paper-scanner.js');
+  for(const answerFromCorners of [Scanner.answerFromCorners,WeChat.answerFromCorners]){
+    assert.deepEqual(oblique.map((_,i)=>answerFromCorners([...oblique.slice(i),...oblique.slice(0,i)])),['A','D','C','B']);
+    for(const [degrees,expected] of [[36,'A'],[38,''],[52,''],[54,'D']]){
+      const radians=degrees*Math.PI/180;
+      const turned=positions.A.map(({x,y})=>({x:x*Math.cos(radians)-y*Math.sin(radians),y:x*Math.sin(radians)+y*Math.cos(radians)}));
+      assert.equal(answerFromCorners(turned),expected);
+    }
+  }
 });
 
 test('检测器两次检测合并保留方向冲突，含更低纠错距离及后续同向重复',t=>{
@@ -363,7 +447,7 @@ test('同方向几何重复只计一帧，合并保留较低纠错距离',()=>{
 
 function deferred(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return{promise,resolve,reject};}
 async function settled(){for(let i=0;i<8;i++)await Promise.resolve();}
-function camera(t,{getUserMedia,play,onRead,trackProcessor,waitForFrames=false}={}){
+function camera(t,{getUserMedia,play,onRead,trackProcessor,waitForFrames=false,ScannerClass=Scanner}={}){
   let now=0,mediaCalls=0,timerId=0,constraints;const timers=new Map(),statuses=[],reads=[],streams=[];
   function stream(){
     const track=new EventTarget();Object.assign(track,{kind:'video',readyState:'live',stops:0,stop(){this.stops++;this.readyState='ended';},end(){this.readyState='ended';this.dispatchEvent(new Event('ended'));}});
@@ -378,9 +462,9 @@ function camera(t,{getUserMedia,play,onRead,trackProcessor,waitForFrames=false}=
   const descriptors=Object.fromEntries(Object.keys(globals).map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
   for(const [key,value]of Object.entries(globals))Object.defineProperty(globalThis,key,{value,configurable:true});
   t.mock.method(performance,'now',()=>now);
-  t.mock.method(globalThis,'setTimeout',fn=>{timers.set(++timerId,fn);return timerId;});
+  t.mock.method(globalThis,'setTimeout',(run,delay)=>{timers.set(++timerId,{run,delay});return timerId;});
   t.mock.method(globalThis,'clearTimeout',id=>timers.delete(id));
-  const scanner=new Scanner({video,readTrack:Boolean(trackProcessor),waitForFrames,onRead:onRead||(read=>{reads.push(read);}),onStatus:status=>statuses.push(status)});
+  const scanner=new ScannerClass({video,readTrack:Boolean(trackProcessor),waitForFrames,onRead:onRead||(read=>{reads.push(read);}),onStatus:status=>statuses.push(status)});
   scanner.reset('round-1');
   t.after(()=>{scanner.stop();for(const [key,descriptor]of Object.entries(descriptors)){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];}});
   async function frame({option='A',advance=true,changePixels=advance,elapsed=180}={}){
@@ -389,8 +473,78 @@ function camera(t,{getUserMedia,play,onRead,trackProcessor,waitForFrames=false}=
     if(changePixels)frameNumber++;
     scanner.detector.detect=()=>[marker(option)];clearTimeout(scanner.timer);scanner.tick();await settled();
   }
-  return{scanner,video,stream,streams,statuses,reads,frame,get mediaCalls(){return mediaCalls;},get constraints(){return constraints;}};
+  return{scanner,video,stream,streams,statuses,reads,frame,timers,get mediaCalls(){return mediaCalls;},get constraints(){return constraints;}};
 }
+
+test('切换收答项丢弃旧 Worker 识别后立即扫描新画面，旧镜头消息不影响新镜头',async t=>{
+  const {readFileSync}=require('node:fs'),{compileFunction}=require('node:vm');
+  const workers=[];
+  class ScannerWorker {
+    constructor(){this.frames=0;workers.push(this);}
+    postMessage(){this.frames++;}
+    reply(option){this.onmessage({data:[marker(option)]});}
+    terminate(){}
+  }
+  const browser={ICeCardAR:AR,isSecureContext:true,document:{currentScript:{src:'https://school.example/card-quiz/scanner.js'}}};
+  const script=readFileSync(require.resolve('../web_controller/card-quiz/scanner.js'),'utf8');
+  compileFunction(script,['globalThis','module','Worker'])(browser,undefined,ScannerWorker);
+  const h=camera(t,{ScannerClass:browser.CardQuizScanner});
+  let decoded=0,previews=0;
+  h.video.getVideoPlaybackQuality=()=>({totalVideoFrames:decoded});
+  h.scanner.onPreview=()=>previews++;
+  function tick(){
+    const id=h.scanner.timer;
+    const timer=h.timers.get(id);
+    assert.ok(timer);
+    h.timers.delete(id);
+    timer.run();
+  }
+
+  await h.scanner.start();
+  decoded=1;
+  await h.frame();
+  const [previous]=workers;
+  assert.equal(previous.frames,1);
+  h.scanner.setReading(false);
+  h.scanner.reset('round-2',2);
+  h.scanner.setReading(true);
+  tick(); // Still waiting for the previous option's Worker reply.
+  assert.ok(h.timers.get(h.scanner.timer).delay>0);
+  decoded=2;
+  previous.reply('A');
+  assert.equal(h.scanner.stabilizer.frame,0);
+  assert.equal(previews,0);
+  assert.deepEqual([...h.timers.values()].map(timer=>timer.delay),[0]);
+  tick();
+  assert.equal(previous.frames,2);
+  assert.equal(h.scanner.lastFrame,2);
+  previous.reply('B');
+  for(decoded=3;decoded<=4;decoded++){
+    tick();
+    previous.reply('B');
+  }
+  await settled();
+  assert.deepEqual(h.reads,[{cardNumber:1,option:'B'}]);
+  assert.equal(previews,3);
+
+  h.scanner.stop();
+  assert.equal(h.timers.size,0);
+  h.video.readyState=0;
+  decoded=0;
+  await h.scanner.start();
+  decoded=1;
+  await h.frame();
+  const current=workers[1],scan=h.scanner.workerScan;
+  const timers=[...h.timers.keys()];
+  assert.equal(current.frames,1);
+  previous.reply('A');
+  assert.equal(h.scanner.workerScan,scan);
+  assert.deepEqual([...h.timers.keys()],timers);
+  current.reply('B');
+  assert.equal(h.scanner.stabilizer.frame,1);
+  assert.equal(h.timers.size,1);
+  assert.equal(previews,4);
+});
 
 test('手机与白板扫码保留摄像头交付的高清细节，按实际帧限制扫描像素', async t => {
   const h=camera(t);
@@ -406,7 +560,7 @@ test('手机与白板扫码保留摄像头交付的高清细节，按实际帧�
   }
 });
 
-test('班班切项关闭摄像头，迟到的视频帧释放且不写入下一项',async t=>{
+test('班班关闭摄像头后，迟到的视频帧释放且不写入下一项',async t=>{
   const pending=deferred();let closed=0,cancelled=0,released=0;
   const reader={read:()=>pending.promise,async cancel(){cancelled++;},releaseLock(){released++;}};
   class Processor { constructor(){this.readable={getReader:()=>reader};} }
@@ -415,6 +569,28 @@ test('班班切项关闭摄像头，迟到的视频帧释放且不写入下一�
   pending.resolve({value:{timestamp:1,displayWidth:160,displayHeight:160,close(){closed++;}}});await settled();
   assert.equal(cancelled,1);assert.equal(released,1);assert.equal(closed,1);assert.deepEqual(h.reads,[]);
   assert.equal(h.scanner.running,false);assert.equal(h.streams[0].track.stops,1);
+});
+
+test('纸卡轨道持续排空帧队列，切项不重开且旧项缓存帧不计入新项',async t=>{
+  let expose,closed=[];
+  class Processor {
+    constructor(){this.readable=new ReadableStream({start(controller){expose=controller;}});}
+  }
+  const h=camera(t,{trackProcessor:Processor});
+  const enqueue=timestamp=>expose.enqueue({timestamp,displayWidth:160,displayHeight:160,close(){closed.push(timestamp);}});
+  await h.scanner.start();
+  for(const timestamp of [1,2,3])enqueue(timestamp);
+  await settled();
+  assert.deepEqual(closed,[1,2]);
+  h.scanner.reset('round-2',2,'round-1');
+  await h.frame();
+  assert.deepEqual(closed,[1,2,3]);
+  assert.equal(h.scanner.stabilizer.frame,0);
+  for(const timestamp of [4,5,6]){enqueue(timestamp);await settled();await h.frame();}
+  assert.deepEqual(h.reads,[{cardNumber:1,option:'A'}]);
+  assert.deepEqual(closed,[1,2,3,4,5,6]);
+  assert.equal(h.mediaCalls,1);
+  assert.equal(h.streams[0].track.stops,0);
 });
 
 test('重叠开启共用一次相机申请，停止时唯一视频轨释放',async t=>{

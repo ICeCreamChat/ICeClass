@@ -2,13 +2,16 @@
   'use strict';
   const frameSignalMaxAge=1000;
   const confirmInterval=75, searchInterval=150;
+  const scannerSource=globalThis.document?.currentScript?.src;
   function answerFromCorners(corners){
     if(!Array.isArray(corners)||corners.length!==4)return'';
-    const dx=corners[0].x-corners[2].x,dy=corners[0].y-corners[2].y;
-    if(!Number.isFinite(dx)||!Number.isFinite(dy)||Math.hypot(dx,dy)<1)return'';
-    const angle=Math.atan2(dy,dx)*180/Math.PI;
-    if(Math.abs(angle-Math.round(angle/90)*90)<8)return'';
-    return angle>0?(angle<90?'C':'B'):(angle> -90?'D':'A');
+    const [a,b,c,d]=corners;
+    const ux=a.x+b.x-c.x-d.x,uy=a.y+b.y-c.y-d.y;
+    if(!Number.isFinite(ux)||!Number.isFinite(uy)||Math.hypot(ux,uy)<2)return'';
+    const angle=Math.atan2(uy,ux)*180/Math.PI;
+    const axis=Math.round(angle/90);
+    if(Math.abs(angle-axis*90)>37)return'';
+    return 'BADCB'[axis+2];
   }
   function samePixels(previous,current){
     if(!previous || previous.length!==current.length)return false;
@@ -81,7 +84,7 @@
       this.video=video;this.onRead=onRead;this.onPreview=onPreview;this.onStatus=onStatus;
       this.readTrack=readTrack;this.waitForFrames=waitForFrames;
       this.stabilizer=new Stabilizer();this.optionCount=4;this.running=false;this.opening=0;
-      this.reading=true;
+      this.reading=true;this.readingRevision=0;
       this.contextKey='';this.contextRevision=0;this.starting=null;
     }
     reset(key,optionCount=4,presentationKey=key){
@@ -95,7 +98,9 @@
     setReading(enabled){
       if(this.reading===enabled)return;
       this.reading=enabled;
+      this.readingRevision++;
       this.stabilizer.discardCandidates();
+      if(enabled)this.queueTick(0);
     }
     waitForNewPresentation(cards){
       this.heldCards=cards;
@@ -148,7 +153,7 @@
       }finally{clearTimeout(previewTimer);}
       if(opening!==this.opening){release();return;}
       try{
-        this.canvas=document.createElement('canvas');this.ctx=this.canvas.getContext('2d',{willReadFrequently:true});
+        this.canvas=document.createElement('canvas');this.ctx=this.canvas.getContext('2d',{alpha:false,willReadFrequently:true});
         this.detector=new AR.Detector({dictionaryName:'QCMCAM_4X4_157h3',maxHammingDistance:2});
         if(this.readTrack && typeof MediaStreamTrackProcessor === 'function')
           this.reader=new MediaStreamTrackProcessor({track:tracks[0],maxBufferSize:1}).readable.getReader();
@@ -157,8 +162,25 @@
       this.waitingForFrames=this.waitForFrames;
       this.previewStartedAt=this.lastFrameAt=performance.now();this.stabilizer.reset();
       this.stabilizer.waitForNewPresentation(this.heldCards);
+      this.startWorker();
       this.onStatus(this.waitingForFrames?{kind:'starting',message:'等待相机画面…'}:{kind:'ready',message:'相机已开启'});
+      if(this.reader)void this.readLatestFrames(this.reader);
       this.tick();
+    }
+    async readLatestFrames(reader){
+      try{
+        while(this.reader===reader){
+          const {value:frame,done}=await reader.read();
+          if(this.reader!==reader){frame?.close();return;}
+          if(done){this.cameraError('相机连接已结束，请重新开启相机。');return;}
+          const first=this.lastFrame===null && !this.trackFrame;
+          this.trackFrame?.frame.close();
+          this.trackFrame={frame,revision:this.contextRevision};
+          if(first)this.queueTick(0);
+        }
+      }catch{
+        if(this.reader===reader)this.cameraError('相机画面无法读取，请重新开启相机。');
+      }
     }
     cameraError(message){
       this.stop();this.onStatus({kind:'error',message});
@@ -184,10 +206,7 @@
             if(count===this.presentedFrame)return;
             this.presentedFrame=count;
             this.presentedAt=performance.now();
-            if(this.waitingForFrames){
-              clearTimeout(this.timer);
-              this.timer=setTimeout(()=>this.tick(),0);
-            }
+            if(this.waitingForFrames)this.queueTick(0);
           });
         }
         if(this.presentedFrame!=null && now-this.presentedAt<frameSignalMaxAge)
@@ -212,10 +231,59 @@
       this.ctx.drawImage(source,0,0,w,h);
       return this.ctx.getImageData(0,0,w,h);
     }
-    async tick(){
+    startWorker(){
+      if(!scannerSource || typeof Worker!=='function')return;
+      try{
+        const worker=new Worker(new URL('scanner-worker.js',scannerSource));
+        this.worker=worker;
+        worker.onerror=event=>{
+          event.preventDefault();
+          if(this.worker===worker)this.stopWorker();
+        };
+        worker.onmessage=({data:markers})=>{
+          if(this.worker!==worker || !this.workerScan)return;
+          const scan=this.workerScan;
+          this.workerScan=null;
+          clearTimeout(this.workerTimer);
+          if(!this.running)return;
+          if(scan.revision!==this.contextRevision || scan.readingRevision!==this.readingRevision){
+            this.queueTick(0);
+            return;
+          }
+          this.acceptMarkers(markers);
+          this.previewMarkers(markers);
+          if(this.worker===worker)this.scheduleTick(scan.started);
+        };
+      }catch{this.stopWorker();}
+    }
+    stopWorker(){
+      clearTimeout(this.workerTimer);
+      this.workerScan=null;
+      this.worker?.terminate();
+      this.worker=null;
+    }
+    inspectFrame(image,byPixels,started){
+      // The pixel-change fallback must retain its reference buffer on this thread.
+      if(!this.worker || byPixels){this.previewMarkers(this.scanImage(image));return;}
+      const {width,height,data}=image;
+      this.workerScan={started,revision:this.contextRevision,readingRevision:this.readingRevision};
+      try{
+        this.worker.postMessage({width,height,data},[data.buffer]);
+        this.workerTimer=setTimeout(()=>this.stopWorker(),1500);
+      }catch{
+        this.stopWorker();
+        if(data.byteLength)this.previewMarkers(this.scanImage(image));
+      }
+    }
+    previewMarkers(markers){
+      try{this.onPreview?.(this.canvas,markers);}catch{ /* Preview cannot interrupt recognition. */ }
+    }
+    tick(){
       if(!this.running)return;const started=performance.now();
+      // Keep the preview pixels and the corresponding marker response together.
+      if(this.workerScan){this.scheduleTick(started);return;}
       const reader=this.reader,revision=this.contextRevision;
-      let captured,timeout;
+      let captured,sameContext=true;
       try{
         const v=this.video;
         const tracks=this.stream.getVideoTracks();
@@ -224,11 +292,13 @@
         let source=v,width=v.videoWidth,height=v.videoHeight,frame,frameSource='track';
         if(reader){
           // A small or covered pet can stop presenting preview frames while its camera is still live.
-          timeout=setTimeout(()=>{if(this.reader===reader)this.cameraError('相机画面已停止更新，请重新开启相机。');},3000);
-          const result=await reader.read(); captured=result.value;
-          if(this.reader!==reader)return;
-          if(result.done){this.cameraError('相机连接已结束，请重新开启相机。');return;}
-          source=captured;width=captured.displayWidth;height=captured.displayHeight;frame=captured.timestamp;
+          const latest=this.trackFrame;
+          this.trackFrame=null;
+          if(latest){
+            captured=latest.frame;
+            sameContext=latest.revision===revision;
+            source=captured;width=captured.displayWidth;height=captured.displayHeight;frame=captured.timestamp;
+          }
         }else{
           const sample=this.previewFrame(v,started);
           frame=sample.value;frameSource=sample.kind;
@@ -236,18 +306,19 @@
         const byPixels=frameSource==='pixels';
         const changedSource=this.lastFrameSource!=null && frameSource!==this.lastFrameSource;
         const advanced=Number.isFinite(frame) && (frame!==this.lastFrame || changedSource);
-        if(!muted&&(captured||v.readyState>=2)&&width&&height&&(byPixels||advanced)){
+        if(!muted&&(reader?captured:v.readyState>=2)&&width&&height&&(byPixels||advanced)){
           // A new counter may describe the frame already scanned. Only the pixel
           // fallback needs a readback on handover, to establish its reference.
           let image,fresh=true;
-          if(byPixels || (!changedSource && revision===this.contextRevision)){
+          if(byPixels || (!changedSource && sameContext)){
             image=this.captureImage(source,width,height);
-            if(!reader){
+            if(byPixels){
               const pixels=new Uint32Array(image.data.buffer,image.data.byteOffset,image.data.byteLength/4);
-              if(byPixels)fresh=!samePixels(this.lastPixels,pixels);
+              fresh=!changedSource && !samePixels(this.lastPixels,pixels);
               this.lastPixels=pixels;
             }
           }
+          if(!byPixels)this.lastPixels=null;
           this.lastFrame=frame;this.lastFrameSource=frameSource;
           if(!byPixels)this.sawFrameCounter=true;
           if(fresh || (!this.waitForFrames && !this.sawFrameCounter && advanced))this.lastFrameAt=started;
@@ -255,10 +326,8 @@
             this.waitingForFrames=false;
             this.onStatus({kind:'ready',message:'相机已开启'});
           }
-          if(image && fresh && !changedSource && revision===this.contextRevision){
-            const markers=this.scanImage(image);
-            try { this.onPreview?.(this.canvas,markers); } catch { /* Preview cannot interrupt recognition. */ }
-          }
+          if(image && fresh && !changedSource && sameContext && revision===this.contextRevision)
+            this.inspectFrame(image,byPixels,started);
         }
         if(muted||started-this.lastFrameAt>=3000){
           if(!this.waitForFrames){this.cameraError('相机画面已停止更新，请重新开启相机。');return;}
@@ -272,13 +341,25 @@
         if(reader && this.reader!==reader)return;
         if(reader){this.cameraError('相机画面无法读取，请重新开启相机。');return;}
         this.onStatus({kind:'error',message:'识别未完成，请检查相机或重新开启。'});
-      }finally{clearTimeout(timeout);captured?.close();}
-      let interval=this.stabilizer.needsEvidence?confirmInterval:searchInterval;
+      }finally{captured?.close();}
+      this.scheduleTick(started);
+    }
+    scheduleTick(started){
+      let interval=!this.reading?500:this.stabilizer.needsEvidence?confirmInterval:searchInterval;
       if(this.waitingForFrames)interval=started-this.previewStartedAt<frameSignalMaxAge?confirmInterval:500;
-      if(this.running)this.timer=setTimeout(()=>this.tick(),Math.max(30,interval-(performance.now()-started)));
+      this.queueTick(Math.max(30,interval-(performance.now()-started)));
+    }
+    queueTick(delay){
+      if(!this.running)return;
+      clearTimeout(this.timer);
+      this.timer=setTimeout(()=>this.tick(),delay);
     }
     scanImage(image){
       const markers=this.detector.detect(image);
+      this.acceptMarkers(markers);
+      return markers;
+    }
+    acceptMarkers(markers){
       const opening=this.opening,context=this.contextRevision,current=()=>this.running&&opening===this.opening&&context===this.contextRevision;
       for(const read of this.stabilizer.feed(markers,Date.now(),this.optionCount,this.reading))Promise.resolve().then(()=>{
         if(!current())return;
@@ -289,7 +370,6 @@
         this.stabilizer.forget(read.cardNumber);this.onStatus({kind:'error',message:error?.message||'作答提交未完成，请重试。'});
       });
       if(this.stabilizer.conflicts.length)this.onStatus({kind:'warning',message:`重复卡号方向冲突：${this.stabilizer.conflicts.join('、')}`});
-      return markers;
     }
     stop(){
       if(this.running)this.heldCards=this.stabilizer.cardsOnHold();
@@ -298,6 +378,8 @@
       this.frameCallback=null;this.presentedFrame=null;this.lastPixels=null;
       const reader=this.reader;this.reader=null;
       if(reader)reader.cancel().catch(()=>{}).finally(()=>reader.releaseLock());
+      this.trackFrame?.frame.close();this.trackFrame=null;
+      this.stopWorker();
       this.releaseStream?.();this.stream=null;this.video.srcObject=null;this.stabilizer.reset();
     }
   }

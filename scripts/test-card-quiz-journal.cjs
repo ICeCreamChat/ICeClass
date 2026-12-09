@@ -109,3 +109,38 @@ test('恢复时按规范化命令校验有效 JSON 指纹，保持持久化回�
   assert.deepEqual(await restored.dispatch(request),result);assert.deepEqual(restored.journal,journal);
   await assert.rejects(restored.dispatch({...request,payload:{type:'boolean'}}),/编号|内容/);
 });
+
+test('确认新事件只复制日志容器，落盘中收到的较新同步进度不被旧回执覆盖',async()=>{
+  let release, started;
+  const saving=new Promise(resolve=>{started=resolve;});
+  const hold=new Promise(resolve=>{release=resolve;});
+  const controller=new J.Controller(J.create(context()),async proposal=>{
+    const reply=structuredClone(proposal);
+    if(reply.session.seq===2){started();await hold;}
+    return reply;
+  });
+  const first=command(controller.session,'add_question',{type:'single'});
+  await controller.dispatch(first);
+  const before=controller.journal;
+  const second=command(controller.session,'start_round',{practice:false});
+  const writing=controller.dispatch(second);
+  second.payload.practice=true;
+  await saving;
+  assert.equal(controller.journal,before);
+  assert.equal(controller.updateSync(1,'隔离核对'),true);
+  const withProgress=controller.journal;
+  assert.equal(withProgress.events,before.events);
+  assert.equal(withProgress.receipts,before.receipts);
+  assert.equal(controller.updateSync(1,'隔离核对'),false);
+  assert.equal(controller.updateSync(0,null),false);
+  release();
+  const result=await writing, journal=controller.journal;
+  assert.equal(journal.events[0],before.events[0]);
+  assert.equal(journal.receipts[first.id],before.receipts[first.id]);
+  assert.equal(before.events.length,1);
+  assert.equal(Object.hasOwn(before.receipts,second.id),false);
+  assert.equal(journal.events[1].payload.practice,false);
+  assert.deepEqual([journal.syncedSeq,journal.reviewError],[1,'隔离核对']);
+  result.state.roundStatus='replaced';
+  assert.equal(journal.receipts[second.id].result.state.roundStatus,'collecting');
+});

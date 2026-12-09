@@ -7,7 +7,9 @@ const {chromium} = require('playwright');
 
 // With a git revision, run the same camera and measurement code against that revision.
 const root = path.resolve(__dirname, '..');
-const revision = process.argv[2];
+const workerMode = process.argv.includes('--worker');
+const revision = process.argv.slice(2).find(argument => argument !== '--worker');
+if (workerMode && revision) throw new Error('Worker mode benchmarks the current workspace.');
 function source(file) {
   const name = 'web_controller/card-quiz/' + file;
   return revision ? execFileSync('git', ['show', revision + ':' + name], {cwd:root, encoding:'utf8'})
@@ -83,14 +85,33 @@ async function measure(readTrack) {
       return original.apply(this, args);
     };
   }
-  const scan = scanner.scanImage.bind(scanner);
-  scanner.scanImage = image => {
-    const at = performance.now(), quality = video.getVideoPlaybackQuality();
-    const decoded = quality.totalVideoFrames - quality.droppedVideoFrames;
-    const markers = scan(image);
-    scans.push({at, decoded, cost:performance.now() - at});
-    return markers;
+  const decodedFrames = () => {
+    const quality = video.getVideoPlaybackQuality();
+    return quality.totalVideoFrames - quality.droppedVideoFrames;
   };
+  const detectorMainThread = [];
+  if (scanner.acceptMarkers) {
+    const inspect = scanner.inspectFrame.bind(scanner), accept = scanner.acceptMarkers.bind(scanner);
+    let at;
+    scanner.inspectFrame = (...args) => {
+      at = performance.now();
+      inspect(...args);
+      detectorMainThread.push(performance.now() - at);
+    };
+    scanner.acceptMarkers = markers => {
+      scans.push({at, decoded:decodedFrames(), cost:performance.now() - at});
+      accept(markers);
+    };
+  } else {
+    const scan = scanner.scanImage.bind(scanner);
+    scanner.scanImage = image => {
+      const at = performance.now(), markers = scan(image);
+      const cost = performance.now() - at;
+      scans.push({at, decoded:decodedFrames(), cost});
+      detectorMainThread.push(cost);
+      return markers;
+    };
+  }
   const started = performance.now();
   try {
     await scanner.start();
@@ -106,8 +127,9 @@ async function measure(readTrack) {
       worker.onmessage = event => resolve(event.data);
       worker.postMessage('source-fps');
     });
-    const medianCost = scans.map(s => s.cost).sort((a,b) => a-b)[Math.floor(scans.length / 2)];
-    return {reads, samples:scans.length, draws:copies.drawImage, readbacks:copies.getImageData, detectMs:medianCost,
+    const median = values => values.sort((a,b) => a-b)[Math.floor(values.length / 2)];
+    return {reads, samples:scans.length, draws:copies.drawImage, readbacks:copies.getImageData, detectMs:median(scans.map(scan=>scan.cost)),
+      detectorMainThreadMs:median(detectorMainThread), worker:scanner.worker ? 1 : 0,
       sourceFps, videoFps:(last.decoded - first.decoded) * 1000 / elapsed,
       scanFps:(scans.length - 1) * 1000 / elapsed, confirmingFps:5000 / (scans[5].at - first.at),
       firstMs:reads[0]?.at - started, allMs:reads.at(-1)?.at - started,
@@ -123,18 +145,27 @@ async function measure(readTrack) {
 async function main() {
   const browser = await chromium.launch({channel:'msedge', headless:true});
   try {
-    console.log('Edge', browser.version(), revision || 'workspace', '1920x1080, 60 synthetic cards, 30 fps source');
+    console.log('Edge', browser.version(), revision || (workerMode ? 'workspace Worker' : 'workspace inline'), '1920x1080, 60 synthetic cards, 30 fps source');
+    const files = [
+      ...(!revision ? ['card-code-list.js'] : []), 'vendor/cv.js','vendor/aruco.js','cards.js','scanner.js'
+    ];
     for (const readTrack of [false, true]) {
       const trials = [];
       for (let trial = 0; trial < 3; trial++) {
         const page = await browser.newPage();
         try {
-          await page.route('**/*', route => route.fulfill({contentType:'text/html', body:'<!doctype html><body></body>'}));
-          await page.goto('http://localhost/scanner');
-          for (const file of ['vendor/cv.js','vendor/aruco.js','cards.js','scanner.js']) {
+          await page.route('http://localhost/card-quiz/**', route => {
+            const file = new URL(route.request().url()).pathname.slice('/card-quiz/'.length);
+            if (file === 'scene.html') return route.fulfill({contentType:'text/html',
+              body:'<!doctype html><body>' + (workerMode ? files.map(name => `<script src="${name}" defer></script>`).join('') : '') + '</body>'});
+            return route.fulfill({contentType:'text/javascript', body:source(file)});
+          });
+          await page.goto('http://localhost/card-quiz/scene.html');
+          for (const file of workerMode ? [] : files) {
             await page.addScriptTag({content:source(file)});
           }
           const {reads, ...metrics} = await page.evaluate(measure, readTrack);
+          if (workerMode) assert.equal(metrics.worker, 1, 'The Worker must still be running in this measurement');
           const expected = Array.from({length:60}, (_, i) => [i + 1, 'ADCB'[i % 4]]);
           assert.deepEqual(reads.map(r => [r.cardNumber,r.option]).sort((a,b) => a[0] - b[0]), expected);
           for (const read of reads) assert.equal(read.frame, read.cardNumber <= 52 ? 3 : 6);

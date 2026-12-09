@@ -4,7 +4,7 @@
   const scripts = '₀₁₂₃₄₅₆₇₈₉₊₋₍₎ₐₑₓ⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁽⁾ᵐⁿ⁄';
   const baseline = '0123456789+−()aex0123456789+−()mn/';
   const normalize = text => Array.from(text, ch => scripts.includes(ch) ? baseline[scripts.indexOf(ch)] : ch).join('').replace(/[-－]/g, '−');
-  const tokens = /log(?<base>[₍₎₀-₉₊₋ₐₑₓ⁄]+|_(?:\([^()\n]+\)|\{[^{}\n]+\}|[−－-]?(?:\d+(?:\/\d+)?|[a-z])))(?<space>[ \t]*)(?<argument>\([^()\n]+\)|[−－-]?\d+(?:\.\d+)?|[A-Za-z](?![A-Za-z]))?|(?<powerBase>\([−－+\d./a-z -]+\)|\d+(?:\.\d+)?|[A-Za-z])(?:\^(?<power>\([−－+\d./a-z -]+\)|\{[−－+\d./a-z -]+\}|[−－-]?\d+|[A-Za-z])|(?<sup>[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ᵐⁿ]+))|(?<fraction>\d+\/\d+)(?![\d/])/gu;
+  const tokens = /log(?<base>[₍₎₀-₉₊₋ₐₑₓ⁄]+|_(?:\([^()\n]+\)|\{[^{}\n]+\}|[−－-]?(?:\d+(?:\/\d+)?|[A-Za-z])))(?<space>[ \t]*)(?<argument>\((?:[^()\n]|\([^()\n]*\))+\)|[−－-]?\d+(?:\.\d+)?|[A-Za-z](?![A-Za-z]))?|(?<powerBase>\([−－+\d./A-Za-z ^-]+\)|\d+(?:\.\d+)?|[A-Za-z])(?:\^(?<power>\([−－+\d./A-Za-z -]+\)|\{[−－+\d./A-Za-z -]+\}|[−－-]?\d+|[A-Za-z])|(?<sup>[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ᵐⁿ]+))|(?<fraction>\d+\/\d+)(?![\d/])/gu;
 
   function row(text) {
     let previous = '';
@@ -26,28 +26,30 @@
     // A minus introducing a number in Chinese prose is distinct from the hyphens in dates and identifiers.
     return escape(text.replace(/[-－](?=\d)/gu, (sign, index) => /[\dA-Za-z]/.test(text.charAt(index - 1)) ? sign : '−'));
   }
-  function math(value) {
-    const source = String(value ?? '');
+  function format(source, insideMath = false) {
+    const text = insideMath ? value => value ? row(normalize(value)) : '' : prose;
     let html = '', offset = 0;
     for (const match of source.matchAll(tokens)) {
       const {base, space, argument, powerBase, power, sup, fraction} = match.groups;
       const preceding = source.charAt(match.index - 1);
       if ((base && /[A-Za-z]/.test(preceding)) || (fraction && /[\d/]/.test(preceding))) continue;
-      html += prose(source.slice(offset, match.index));
+      html += text(source.slice(offset, match.index));
       let content;
       if (base) {
         content = '<msub><mi mathvariant="normal">log</mi>' + script(base.replace(/^_/, '')) + '</msub>';
-        if (argument) content += '<mo>&#x2061;</mo>' + (argument.startsWith('(') ? '' : '<mspace width="0.16em"/>') + row(normalize(argument));
+        if (argument) content += '<mo>&#x2061;</mo>' + (argument.startsWith('(') ? '' : '<mspace width="0.16em"/>') + format(argument, true);
       } else if (powerBase) {
-        content = '<msup>' + row(normalize(powerBase)) + script(power ?? sup) + '</msup>';
+        const baseMath = powerBase.includes('^') ? format(powerBase, true) : row(normalize(powerBase));
+        content = '<msup>' + baseMath + script(power ?? sup) + '</msup>';
       } else {
         content = script(fraction);
       }
-      html += '<math>' + content + '</math>';
-      if (base && !argument) html += space;
+      html += insideMath ? content : '<math>' + content + '</math>';
+      if (base && !argument) html += text(space);
       offset = match.index + match[0].length;
     }
-    return html + prose(source.slice(offset));
+    html += text(source.slice(offset));
+    return insideMath ? '<mrow>' + html + '</mrow>' : html;
   }
-  window.StudentReportText = {escape, math};
+  window.StudentReportText = {escape, math: value => format(String(value ?? ''))};
 })();

@@ -4,9 +4,7 @@ from __future__ import annotations
 import json
 from heapq import merge
 
-from aiohttp import web
-
-from card_quiz_models import dumps, fail, identifier
+from card_quiz_models import fail, identifier
 from card_quiz_sessions import counts, observations, official_round, rate, session_knowledge
 from teacher_capabilities import teacher_manual
 
@@ -14,7 +12,7 @@ from teacher_capabilities import teacher_manual
 REASON = '报告与题图须使用学生登录。实名账号按历史名单读取，通用卡按本班、本号和最近一节已结束的通用卡课堂读取。'
 
 # The same historical class and roster link must authorize the report, its images and single-lesson analysis.
-NAMED_SESSION = """s.ended_at IS NOT NULL AND json_extract(s.value,'$.attendanceMode') IS NULL AND EXISTS (
+NAMED_SESSION = """s.ended_at IS NOT NULL AND s.attendance_mode='roster' AND EXISTS (
     SELECT 1 FROM student_account_links l JOIN json_each(s.value,'$.roster') r
     ON json_extract(r.value,'$.id')=l.student_id WHERE l.account_id=:account AND l.class_id=s.class_id)"""
 REPORT_COLUMNS = """s.id,s.class_id,s.subject_id,s.started_at,s.ended_at,s.revision,s.value,s.publication_id,
@@ -25,13 +23,17 @@ ANALYSIS_COLUMNS = 's.id,s.class_id,s.device_id,s.subject_id,s.revision,s.value'
 
 
 class StudentReports:
+    def latest_number_lesson_id(self, cid):
+        row = self.db.one('''SELECT id FROM card_quiz_sessions WHERE class_id=? AND ended_at IS NOT NULL
+            AND attendance_mode='scanned' ORDER BY started_at DESC,id DESC LIMIT 1''', (cid,))
+        return row['id'] if row else None
+
     def latest_number_lesson(self, account, columns, subject=None, session_id=None):
-        # Choose the latest finished scanned lesson before testing the requested subject, ID or card.
-        row = self.db.one(f'''SELECT {columns} FROM card_quiz_sessions s WHERE class_id=? AND ended_at IS NOT NULL
-            AND json_extract(value,'$.attendanceMode')='scanned' ORDER BY started_at DESC,id DESC LIMIT 1''',
-                          (account['class_id'],))
-        if not row or session_id is not None and session_id != row['id']:
+        # Pick the latest lesson before testing the requested subject, ID or card.
+        sid = self.latest_number_lesson_id(account['class_id'])
+        if sid is None or session_id is not None and session_id != sid:
             return None
+        row = self.db.one(f'SELECT {columns} FROM card_quiz_sessions s WHERE s.id=?', (sid,))
         if subject is not None and identifier(subject) != row['subject_id']:
             return None
         value = json.loads(row['value'])
@@ -72,10 +74,6 @@ class StudentReports:
             rows = merge(*cursors, key=lambda row: (row['started_at'], row['id']))
         for row in rows:
             yield row, self.filter_students(json.loads(row['value']), links[row['class_id']])
-
-    def personal_rows(self, account, *, session_id):
-        # The single-lesson AI reader consumes zero or one row with a serialized personal snapshot.
-        return [{**row, 'value': dumps(value)} for row, value in self.visible_lessons(account, session_id=session_id)]
 
     @staticmethod
     def filter_students(value, ids):
@@ -162,7 +160,7 @@ class StudentReports:
                              'title': self.lesson_title(row, titles), 'revision': row['revision'],
                              'subjectId': row['subject_id'], 'startedAt': row['started_at'], 'endedAt': row['ended_at'],
                              'knowledge': session_knowledge(value['questions'], own_by_round)})
-            yield {'class_id': row['class_id'], 'value': dumps(value)}
+            yield {'class_id': row['class_id'], 'value': value}
         for _, record in latest.values():
             record['counted'] = True
 
@@ -185,16 +183,24 @@ class StudentReports:
         account = self.require_student(request)
         image_id = identifier(request.match_info['id'])
         if account.get('holder_card_number') is not None:
-            lesson = self.latest_number_lesson(account, 's.value')
-            allowed = lesson is not None and any(q['imageId'] == image_id for q in lesson[1]['questions'])
+            sid = self.latest_number_lesson_id(account['class_id'])
+            row = self.db.one('''SELECT s.value FROM card_quiz_image_refs r
+                JOIN card_quiz_sessions s ON s.id=r.ref_id AND s.class_id=r.class_id
+                WHERE r.image_id=? AND r.kind='session' AND r.ref_id=? AND r.class_id=?''',
+                              (image_id, sid, account['class_id'])) if sid else None
+            allowed = False
+            if row:
+                value = json.loads(row['value'])
+                number = account['holder_card_number']
+                position = next((i for i, student in enumerate(value['roster']) if student['cardNumber'] == number), None)
+                allowed = position is not None and any(q['imageId'] == image_id and any(
+                    r['status'] == 'closed' and position < r['participantCount'] for r in q['rounds']) for q in value['questions'])
         else:
-            allowed = self.db.one(f'''SELECT 1 FROM card_quiz_sessions s
-                WHERE s.class_id IN (SELECT class_id FROM student_account_links WHERE account_id=:account)
+            allowed = self.db.one(f'''SELECT 1 FROM card_quiz_image_refs r
+                JOIN card_quiz_sessions s ON s.id=r.ref_id AND s.class_id=r.class_id
+                WHERE r.image_id=:image AND r.kind='session'
                 AND EXISTS (SELECT 1 FROM json_each(s.value,'$.questions') q WHERE json_extract(q.value,'$.imageId')=:image)
                 AND {NAMED_SESSION} LIMIT 1''', {'account': account['id'], 'image': image_id})
         if not allowed:
             fail('无法查看此题目图片。', 403)
-        row = self.db.one('SELECT mime,data FROM card_quiz_images WHERE id=?', (image_id,))
-        if not row:
-            fail('题目图片不存在。', 404)
-        return web.Response(body=row['data'], content_type=row['mime'])
+        return self.quiz.image_response(request, image_id)

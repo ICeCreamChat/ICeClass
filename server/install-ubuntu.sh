@@ -87,6 +87,13 @@ done
 install -m 0644 "$PACKAGE_ROOT/server/requirements.txt" "$STAGING_DIR/server/requirements.txt"
 cp -R "$PACKAGE_ROOT/web_controller/." "$STAGING_DIR/web_controller/"
 chmod -R a+rX "$STAGING_DIR/web_controller"
+if [[ -f "$STAGING_DIR/server/videobooth_connect.py" ]]; then
+    booth_site=plugins/VideoBooth/Site
+    install -d -m 0755 "$STAGING_DIR/$booth_site"
+    for asset in phone.html phone.js phone-camera.js shared.js orientation.js preparation-client.js styles.css control-focus.css; do
+        install -m 0644 "$PACKAGE_ROOT/$booth_site/$asset" "$STAGING_DIR/$booth_site/"
+    done
+fi
 install -m 0644 "$PACKAGE_ROOT"/cloud/migrations/*.sql "$STAGING_DIR/cloud/migrations/"
 cp -R "$PACKAGE_ROOT/receiver_release/." "$STAGING_DIR/receiver_release/"
 chmod -R a+rX "$STAGING_DIR/receiver_release"
@@ -197,6 +204,22 @@ server {
     listen [::]:80;
     server_name $DOMAIN;
     client_max_body_size 9m;
+
+    location ^~ /videobooth-connect/ {
+        proxy_pass http://127.0.0.1:8865;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_read_timeout 75s;
+        client_max_body_size 64k;
+        access_log off;
+        error_log /var/log/nginx/iceclass-booth-error.log crit;
+    }
 
     location /ws/ {
         proxy_pass http://127.0.0.1:8865;

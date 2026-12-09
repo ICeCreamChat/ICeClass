@@ -49,6 +49,24 @@ internal sealed class ComputerControlSettingsWindow : Window
         var body = new StackPanel { Spacing = 18, Children = { ClassroomStyle.Title("班班电脑控制"),
             ClassroomStyle.SettingsSection("本机权限", new StackPanel { Spacing = 8, Children = { ClassroomStyle.Caption(bindingHint), enabled, interaction, capture,
                 ClassroomStyle.Caption("每次共享画面或执行视觉操作，都要在这台电脑上同意。保存权限设置会停止正在进行的电脑操作。"), stop, status } }) } };
+        if (binding is not null && agent.HasBoothReviewConsent(binding))
+        {
+            var revokeReview = ClassroomStyle.Button("撤销展台 PPT 对照授权");
+            var reviewStatus = ClassroomStyle.Caption("视频展台可在 AI 点评时读取所选课件程序的放映页。");
+            AutomationProperties.SetLiveSetting(reviewStatus, AutomationLiveSetting.Polite);
+            revokeReview.Click += (_, _) =>
+            {
+                try
+                {
+                    agent.RevokeBoothReview(binding);
+                    revokeReview.IsEnabled = false;
+                    reviewStatus.Text = "已撤销展台 PPT 对照授权。";
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                { reviewStatus.Text = "暂时无法保存，请重试。"; }
+            };
+            body.Children.Add(ClassroomStyle.SettingsSection("视频展台", new StackPanel { Spacing = 8, Children = { reviewStatus, revokeReview } }));
+        }
         var apps = new StackPanel { Spacing = 8 };
         var discovered = new StackPanel { Spacing = 8 };
         var candidates = policy.Available(binding).Where(a => ClassroomAgentPolicy.CanAuthorizeApplication(a.Path)).ToArray();

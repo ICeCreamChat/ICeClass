@@ -31,7 +31,7 @@ BACKUP_ROOT = Path('/var/backups/iceclass')
 SQLITE_SIDECARS = ('-wal', '-shm', '-journal')
 PRESERVED_TABLES = (
     'users', 'classes', 'devices', 'schools', 'teacher_classes', 'teaching_classes', 'user_grades',
-    'student_accounts', 'student_account_links', 'student_account_versions', 'quiet_periods',
+    'student_accounts', 'student_account_links', 'student_account_versions', 'student_paper_class_numbers', 'quiet_periods',
     'reading_settings', 'reading_rule_history', 'reading_sessions', 'reading_session_days',
     'reading_buckets', 'reading_events', 'reading_record_resets', 'reading_offline_contexts',
     'homework_profiles', 'homework_records', 'island_profiles', 'island_visibility',
@@ -266,9 +266,12 @@ def restore_snapshot(database: Path, backup: Path, *, with_media):
 
 
 def current_number_card_prefix(username, number):
-    if (isinstance(username, str) and isinstance(number, int) and 1 <= number <= 157
-            and re.fullmatch(r'[0-9]{2}1[0-9]{3}', username[:6]) and username[6:] == f'{number:02d}'):
-        return username[:6]
+    if not isinstance(username, str) or not isinstance(number, int) or not 1 <= number <= 157:
+        return None
+    suffix = f'{number:02d}'
+    prefix = username[:-len(suffix)]
+    if username.endswith(suffix) and re.fullmatch(r'[0-9]{2}1[0-9]{3}|[0-9]{4}1[0-9]{2}', prefix):
+        return prefix
     return None
 
 
@@ -353,8 +356,31 @@ def verify_legacy_conversations(before, after, changed):
     return count
 
 
+def verify_card_quiz_image_refs(before, expected, actual, names, changed):
+    original = set(expected)
+    count = len(original)
+    columns = [names.index(name) for name in ('image_id', 'kind', 'ref_id', 'class_id')]
+    # Check against the backup so upgraded rows cannot authorize their own additions.
+    archived_reference = '''SELECT 1 FROM card_quiz_sessions s
+        JOIN json_each(CASE WHEN json_valid(s.value) THEN s.value ELSE '{}' END,'$.questions') q
+        JOIN card_quiz_images i ON i.id=json_extract(CASE WHEN q.type='object' THEN q.value ELSE '{}' END,'$.imageId')
+        WHERE s.id=? AND s.class_id=? AND i.id=? LIMIT 1'''
+    for row in actual:
+        if row in original:
+            original.remove(row)
+            continue
+        image, kind, session, class_id = (row[index] for index in columns)
+        if kind != 'session' or not before.execute(archived_reference, (session, class_id, image)).fetchone():
+            raise RuntimeError(changed)
+    if original:
+        raise RuntimeError(changed)
+    return count
+
+
 def verify_upgrade_structure(before, after, relative):
-    if after.execute('PRAGMA user_version').fetchone()[0] < before.execute('PRAGMA user_version').fetchone()[0]:
+    previous_version = before.execute('PRAGMA user_version').fetchone()[0]
+    current_version = after.execute('PRAGMA user_version').fetchone()[0]
+    if current_version < previous_version:
         raise RuntimeError(f'Database schema version decreased: {relative}')
     query = "SELECT type,name,tbl_name FROM sqlite_master WHERE type IN ('index','trigger') AND sql IS NOT NULL"
     existing = {entry for entry in before.execute(query) if entry[2] in PRESERVED_TABLES}
@@ -362,6 +388,7 @@ def verify_upgrade_structure(before, after, relative):
     if missing:
         kind, name, table = min(missing)
         raise RuntimeError(f'Existing schema removed: {relative} ({table} {kind} {name})')
+    return previous_version, current_version
 
 
 def verify_upgrade(database: Path, backup: Path):
@@ -369,7 +396,7 @@ def verify_upgrade(database: Path, backup: Path):
         with read_only(backup / relative) as before, read_only(database.parent / relative) as after:
             if after.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or after.execute('PRAGMA foreign_key_check').fetchone():
                 raise RuntimeError(f'Database integrity check failed: {relative}')
-            verify_upgrade_structure(before, after, relative)
+            previous_version, current_version = verify_upgrade_structure(before, after, relative)
             migrated_classes = set()
             for table in PRESERVED_TABLES:
                 columns = before.execute('SELECT name,pk FROM pragma_table_info(?)', (table,)).fetchall()
@@ -399,6 +426,8 @@ def verify_upgrade(database: Path, backup: Path):
                         count, migrated_classes = verify_student_accounts(expected, actual, names, changed)
                     elif account_versions:
                         count = verify_student_account_versions(expected, actual, names, migrated_classes, changed)
+                    elif table == 'card_quiz_image_refs' and previous_version < 4 <= current_version:
+                        count = verify_card_quiz_image_refs(before, expected, actual, names, changed)
                     elif table in SEEDABLE_TABLES:
                         # Startup can insert presets and defaults into these tables.
                         old = set(expected)

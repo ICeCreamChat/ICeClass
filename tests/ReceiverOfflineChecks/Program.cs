@@ -4,6 +4,7 @@ using ICeClass.Receiver;
 
 if (args.Length == 4 && args[0] == "--iceclass-pipe" && args[2] == "--data") { await WorkshopLifecycleChecks.FakePluginAsync(args[1]); return; }
 if (args is ["--workshop-checks"]) { WorkshopLifecycleChecks.Run(); return; }
+if (args is ["--workshop-camera-checks", var worksheet]) { WorkshopLifecycleChecks.RunCamera(worksheet); return; }
 if (args is ["--workshop-package-checks", var workshopPackage]) { WorkshopLifecycleChecks.Run(workshopPackage); return; }
 if (args is ["--workshop-package-checks", var bundledWorkshopPackage, var boothRuntimeCandidate])
 { WorkshopLifecycleChecks.Run(bundledWorkshopPackage, boothRuntimeCandidate); return; }
@@ -148,6 +149,7 @@ if (args is ["--file-recycle-review", var recycleOutput])
 }
 if (args is ["--banban-pet-review", var petOutput]) { BanbanPetReview.Run(petOutput); return; }
 if (args is ["--banban-pet-settings", var petSettingsOutput]) { BanbanPetSettingsChecks.Run(petSettingsOutput); return; }
+if (args is ["--banban-pet-shutdown-checks", var petShutdownOutput]) { Environment.ExitCode = BanbanPetShutdownChecks.Run(petShutdownOutput); return; }
 if (args is ["--banban-pet-drag-checks", var petDragOutput]) { BanbanPetDragChecks.Run(petDragOutput); return; }
 if (args is ["--banban-pet-playground", var petPlayground]) { BanbanPetReview.Playground(petPlayground); return; }
 if (args is ["--banban-pet-size-preview", var petSizePreview]) { BanbanPetReview.Playground(petSizePreview, sizeControls: true); return; }
@@ -329,6 +331,21 @@ try
     var misplacedPreview = new ReceiverConfigStore(Path.Combine(root, "empty-install"), installDir);
     Check(!misplacedPreview.CanUseDefaultBinding(preview) && !misplacedPreview.TryLoad(out _),
         "a loopback binding in the user directory alone is not a default classroom");
+
+    const string acceptanceVariable = "ICECLASS_ACCEPTANCE_PROFILE";
+    var previousAcceptance = Environment.GetEnvironmentVariable(acceptanceVariable);
+    try
+    {
+        Environment.SetEnvironmentVariable(acceptanceVariable, "1");
+        var acceptanceDirectory = ReceiverConfig.InstallationProfileDirectory(installDir);
+        var acceptance = new ReceiverConfigStore(acceptanceDirectory, acceptanceDirectory);
+        Check(!acceptance.TryLoad(out _), "acceptance launch never falls through to the preview or user binding");
+        acceptance.Save(userBinding);
+        Check(acceptance.TryLoad(out var accepted) && accepted.Endpoint == userBinding.Endpoint && accepted.DeviceId == userBinding.DeviceId &&
+            File.ReadAllBytes(installedPath).SequenceEqual(previewBytes) && File.ReadAllBytes(userPath).SequenceEqual(userBeforePreview),
+            "acceptance launch reads its own HTTPS binding and preserves the preview and user bindings");
+    }
+    finally { Environment.SetEnvironmentVariable(acceptanceVariable, previousAcceptance); }
 
     var store = new ReadingOutbox(root);
     var shared = ReadingOutbox.Open(Path.Combine(root, "shared"));

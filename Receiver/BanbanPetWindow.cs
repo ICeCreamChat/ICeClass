@@ -34,7 +34,7 @@ internal sealed partial class BanbanPetWindow : Window
     private readonly BanbanToolSector _pause;
     private readonly BanbanToolSector? _videoBooth;
     private readonly ClassroomWorkshopService? _workshop;
-    private VideoBoothPlacementWindow? _videoBoothPlacement;
+    private CancellationTokenSource? _videoBoothPlacement;
     private readonly Slider _sizeSlider;
     private readonly TextBlock _sizeValue = BanbanClassroomStyle.Text("", 31, true);
     private readonly TextBlock _sizeError = BanbanClassroomStyle.Text("", 13);
@@ -46,10 +46,11 @@ internal sealed partial class BanbanPetWindow : Window
     private readonly Canvas _layout;
     private PetPreference _preference;
     private string _state = "off";
-    private bool _enabled, _suspended, _shutdown, _positioned, _pressed, _dragged, _doubleClick;
+    private bool _enabled, _suspended, _shutdown, _closed, _positioned, _pressed, _dragged, _doubleClick;
     private bool _docked = true, _right = true, _engaged, _inClass, _dismissed, _preparing;
     private int _successes;
     private PixelPoint _pressPoint, _pressPosition;
+    private bool HasWindow => !_closed && PlatformImpl is not null;
     private bool IsDragging => _pressed && _dragged;
     private double Scale => _preference.SizePercent / 100d * (_classroomBinding is null ? 1 : .75);
     private double RestWidth => _classroomBinding is null ? Math.Max(44, DockedWidth * Scale) : Math.Max(78,124 * Scale);
@@ -59,8 +60,7 @@ internal sealed partial class BanbanPetWindow : Window
     internal Func<double>? SpeechOpening { set => _mascot.SpeechOpening = value; }
 
     internal BanbanPetWindow(Action openChat, Action startTalk, Action cancelTask, Action<bool> setEnabled, string? preferencePath = null,
-        ReceiverConfig? classroomBinding = null, Func<Window, Task<PixelRect?>, CancellationToken, Task>? openVideoBooth = null,
-        ClassroomWorkshopService? workshop = null)
+        ReceiverConfig? classroomBinding = null, ClassroomWorkshopService? workshop = null)
     {
         _classroomBinding = classroomBinding;
         _workshop = workshop;
@@ -190,9 +190,9 @@ internal sealed partial class BanbanPetWindow : Window
         if (_classroomBinding is not null)
             PetMenu.AddAction("课堂功能", "课堂", "book-open", () => SetClassroomExpanded(true), primary: true,
                 visible: () => !ClassroomExpanded);
-        if (openVideoBooth is not null)
+        if (_workshop is not null && _classroomBinding is not null)
         {
-            _videoBooth = PetMenu.AddAction("打开视频展台", "展台", "camera", async () => await OpenVideoBoothAsync(openVideoBooth), dismiss: false);
+            _videoBooth = PetMenu.AddAction("打开视频展台", "展台", "camera", OpenVideoBoothAsync, dismiss: false);
             AutomationProperties.SetHelpText(_videoBooth, "先在屏幕上框选展台窗口的位置和大小。");
         }
         PetMenu.AddAction("打开对话", "对话", "message-circle", _openChat, primary: _classroomBinding is null);
@@ -232,94 +232,62 @@ internal sealed partial class BanbanPetWindow : Window
         Screens.Changed += ScreensChanged;
         PropertyChanged += (_, e) =>
         {
-            if (e.Property != IsVisibleProperty) return;
-            if (!IsVisible) { _videoBoothPlacement?.Close(); _departureFrames.Stop(); _mascot.Present(_state, _enabled, false, _docked, _right); }
+            if (e.Property != IsVisibleProperty || !HasWindow) return;
+            if (!IsVisible) { _videoBoothPlacement?.Cancel(); _departureFrames.Stop(); _mascot.Present(_state, _enabled, false, _docked, _right); }
             RefreshWaveform();
         };
         Opened += (_, _) => { Place(); Refresh(); };
         Closing += (_, e) => { if (!_shutdown && e.CloseReason is not (WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)) { e.Cancel = true; HidePet(); } };
-        Closed += (_, _) => { Screens.Changed -= ScreensChanged; _captionTimer.Stop(); _idleTimer.Stop(); _dockFrames.Stop(); _departureFrames.Stop(); _waveform.Dispose(); _mascot.Dispose(); };
+        Closed += (_, _) => { _closed = true; Shutdown(); };
         _captionButton.SizeChanged += (_, _) => ArrangeCaption();
         ArrangeCompanion(true);
     }
 
     private void OpenPetMenu(bool size = false, Control? opener = null)
     {
-        if (_shutdown || _suspended || _dismissed) return;
+        if (!HasWindow || _shutdown || _suspended || _dismissed) return;
         if (size && !ClassroomExpanded) Reveal(false);
         _idleTimer.Stop();
         AlignPetMenu();
         PetMenu.ShowPage(this, size, ClassroomExpanded, opener);
     }
 
-    private async Task OpenVideoBoothAsync(Func<Window, Task<PixelRect?>, CancellationToken, Task> openVideoBooth)
+    private async void OpenVideoBoothAsync()
     {
-        if (_shutdown || _suspended || _videoBooth is not { IsEnabled: true } entry ||
+        if (!HasWindow || _shutdown || _suspended || _videoBooth is not { IsEnabled: true } entry || _workshop is null || _classroomBinding is null ||
             ((ClassroomExpanded ? Screens.ScreenFromPoint(WheelCenterOnScreen()) : Screens.ScreenFromWindow(this)) ??
                 Screens.Primary) is not { } screen) return;
         using var gesture = new CancellationTokenSource();
+        _videoBoothPlacement = gesture;
         var restoreFocus = true;
-
-        void PlacementClosed(object? sender, EventArgs args)
-        {
-            _videoBoothPlacement = null;
-            gesture.Cancel();
-        }
-
-        void ClosePlacement()
-        {
-            if (_videoBoothPlacement is not { } active) return;
-            _videoBoothPlacement = null;
-            active.Closed -= PlacementClosed;
-            active.Close();
-        }
 
         entry.IsEnabled = false;
         try
         {
             PetMenu.Hide();
-            if (_workshop?.GetVideoBoothPlacementError() is { } reason)
+            var selection = await _workshop.PlaceVideoBoothAsync(this, screen, _classroomBinding, gesture.Token, selectionConfirmed: () =>
             {
-                await ShowVideoBoothErrorAsync(reason);
-                return;
-            }
-            var placement = new VideoBoothPlacementWindow(screen);
-            _videoBoothPlacement = placement;
-            placement.Closed += PlacementClosed;
-            placement.Show(this);
-            placement.Activate();
-            var gestureToken = gesture.Token;
-            async Task<PixelRect?> SelectedBounds()
-            {
-                var selected = await placement.Result;
-                if (selected is null || gestureToken.IsCancellationRequested || _shutdown || _suspended || !IsVisible) return null;
                 entry.SetFace("正在打开视频展台", "打开中", "camera");
                 AutomationProperties.SetItemStatus(entry, "正在打开视频展台");
-                return selected;
-            }
-
-            var selection = SelectedBounds();
-            await openVideoBooth(this, selection, gestureToken);
-            gestureToken.ThrowIfCancellationRequested();
-            if (await selection is { } bounds && ClassroomExpanded && IsVisible)
+            });
+            if (selection is { } bounds && HasWindow && !_shutdown && ClassroomExpanded && IsVisible)
                 MakeRoomForVideoBooth(bounds, screen.WorkingArea, screen.Scaling);
-            restoreFocus = false;
+            restoreFocus = selection is null;
         }
-        catch (OperationCanceledException) when (gesture.IsCancellationRequested || _shutdown || _suspended || !IsVisible) { }
+        catch (OperationCanceledException) when (gesture.IsCancellationRequested || !HasWindow || _shutdown || _suspended || !IsVisible) { }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            if (_shutdown || _suspended || !IsVisible) return;
-            ClosePlacement();
+            if (!HasWindow || _shutdown || _suspended || !IsVisible) return;
             PetMenu.Hide();
             await ShowVideoBoothErrorAsync(error.Message);
         }
         finally
         {
-            ClosePlacement();
+            _videoBoothPlacement = null;
             entry.SetFace("打开视频展台", "展台", "camera");
             AutomationProperties.SetItemStatus(entry, "");
             entry.IsEnabled = true;
-            if (restoreFocus && !_shutdown && !_suspended && IsVisible)
+            if (restoreFocus && HasWindow && !_shutdown && !_suspended && IsVisible)
             {
                 if (PetMenu.IsOpen) entry.Focus();
                 else _talk.Focus();
@@ -365,6 +333,7 @@ internal sealed partial class BanbanPetWindow : Window
 
     private void AlignPetMenu()
     {
+        if (!HasWindow) return;
         var diameter = BanbanClassroomWheel.Diameter * (ClassroomExpanded ? _wheelScale : 1);
         var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
         if (screen is not null)
@@ -499,6 +468,7 @@ internal sealed partial class BanbanPetWindow : Window
     }
     private void ResizeSurface(double width)
     {
+        if (!HasWindow) return;
         if (ClassroomExpanded) { RefitClassroom(); return; }
         if (IsDragging) width = FullWidth;
         var screen = Screens.ScreenFromPoint(new PixelPoint(Position.X + (int)(Width * RenderScaling / 2), Position.Y + (int)(Height * RenderScaling / 2))) ?? Screens.Primary;
@@ -514,8 +484,40 @@ internal sealed partial class BanbanPetWindow : Window
     internal void Shutdown()
     {
         if (_shutdown) return;
-        SetClassroomExpanded(false); _holdTimer.Stop();
-        _shutdown = true; PetMenu.Hide(); SavePreference(); _captionTimer.Stop(); _idleTimer.Stop(); _dockFrames.Stop(); _departureFrames.Stop(); _waveform.Dispose(); _mascot.Present("off", false, false); Close();
+        _shutdown = true;
+        try
+        {
+            if (HasWindow)
+            {
+                SavePreference();
+                SetClassroomExpanded(false);
+                PetMenu.Hide();
+            }
+        }
+        finally
+        {
+            try { if (HasWindow) Close(); }
+            finally { ReleaseResources(); }
+        }
+    }
+
+    private void ReleaseResources()
+    {
+        Screens.Changed -= ScreensChanged;
+        _holdTimer.Stop();
+        _captionTimer.Stop();
+        _idleTimer.Stop();
+        _dockFrames.Stop();
+        _departureFrames.Stop();
+        _wheelOrigin = null;
+        _wheelDrag = null;
+        _wheelDragMoved = _pressed = _longPressed = false;
+        var host = ClassroomHost;
+        ClassroomHost = null;
+        AppLog.TryCleanup("Cancel Banban video booth placement", () => _videoBoothPlacement?.Cancel());
+        AppLog.TryCleanup("Dispose Banban classroom host", () => host?.Dispose());
+        AppLog.TryCleanup("Dispose Banban waveform", _waveform.Dispose);
+        AppLog.TryCleanup("Dispose Banban mascot", _mascot.Dispose);
     }
 
     internal void Present(BanbanVoiceEvent value)
@@ -666,6 +668,7 @@ internal sealed partial class BanbanPetWindow : Window
     }
     private void FinishDrag()
     {
+        if (!HasWindow) return;
         if (ClassroomExpanded)
         {
             var anchor = this.PointToScreen(new Point(Canvas.GetLeft(_talk)+_talk.Width/2, Canvas.GetTop(_talk)+_mascot.Height/2));
@@ -754,7 +757,8 @@ internal sealed partial class BanbanPetWindow : Window
     }
     private void ScreensChanged(object? sender, EventArgs e)
     {
-        _videoBoothPlacement?.Close();
+        if (!HasWindow || _shutdown) return;
+        _videoBoothPlacement?.Cancel();
         if (!_positioned) return;
         if (ClassroomExpanded) { RefitClassroom(); return; }
         var screen = Screens.ScreenFromPoint(Position);
@@ -766,6 +770,7 @@ internal sealed partial class BanbanPetWindow : Window
     }
     private void Fit(bool snap)
     {
+        if (!HasWindow) return;
         if (ClassroomExpanded)
         {
             var display = Screens.ScreenFromWindow(this) ?? Screens.Primary;
@@ -837,7 +842,7 @@ internal sealed partial class BanbanPetWindow : Window
     }
     private void SavePreference()
     {
-        if (_positioned && !ClassroomExpanded)
+        if (HasWindow && _positioned && !ClassroomExpanded)
         {
             var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
             _preference = _preference with { X = Position.X, Y = Position.Y, Right = _right,
@@ -851,11 +856,11 @@ internal sealed partial class BanbanPetWindow : Window
             var temporary = _preferencePath + ".tmp";
             File.WriteAllText(temporary, JsonSerializer.Serialize(_preference), new UTF8Encoding(false));
             File.Move(temporary, _preferencePath, true);
-            _sizeError.IsVisible = false;
+            if (HasWindow) _sizeError.IsVisible = false;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            _sizeError.Text = "大小未能保存，请重试。"; _sizeError.IsVisible = true;
+            if (HasWindow) { _sizeError.Text = "大小未能保存，请重试。"; _sizeError.IsVisible = true; }
             AppLog.Error("Save Banban companion preference failed", error);
         }
     }

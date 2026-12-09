@@ -219,8 +219,7 @@ class ConnectionTest(ServerTestCase):
         manager = AsyncMock()
         manager.__aenter__.return_value = response
         post = unittest.mock.Mock(return_value=manager)
-        session = AsyncMock()
-        session.__aenter__.return_value = SimpleNamespace(post=post)
+        session = SimpleNamespace(post=post, close=AsyncMock())
         with patch('banban.ClientSession', return_value=session):
             await self.feature.complete(cfg, [])
         args, kwargs = post.call_args
@@ -228,6 +227,7 @@ class ConnectionTest(ServerTestCase):
         self.assertFalse(kwargs['allow_redirects'])
         self.assertEqual(kwargs['json']['model'], cfg['model'])
         self.assertNotIn('thinking', kwargs['json'])
+        self.assertNotIn('response_format', kwargs['json'])
         self.assertEqual(kwargs['headers']['Authorization'], 'Bearer ' + cfg['apiKey'])
         response.status = 302
         with patch('banban.ClientSession', return_value=session), self.assertRaises(ValueError):

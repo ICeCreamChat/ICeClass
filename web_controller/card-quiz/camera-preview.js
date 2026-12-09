@@ -47,12 +47,24 @@
   }
   const validFrame = value => typeof value === 'string' && value.length < 65536 && value.startsWith(prefix);
 
+  function isLanHost(line) {
+    const fields = line.split(/\s+/, 8);
+    if (fields[6] !== 'typ' || fields[7] !== 'host') return false;
+    const address = fields[4];
+    if (!address.includes(':')) return address !== '0.0.0.0' && !address.startsWith('127.') && !/^localhost\.?$/i.test(address);
+    try {
+      const host = new URL(`http://[${address}]/`).hostname;
+      return host !== '[::]' && host !== '[::1]' && !/^\[::ffff:7f[\da-f]{2}:/.test(host);
+    } catch { return false; }
+  }
+
   // The data channel carries visibility, corners, or legacy JPEGs. Video uses the same ICE configuration.
   class Peer {
     constructor(id, {onOpen, onMessage, onClose, onTrack, gatherAll=false}, iceServers = []) {
       this.id = id;
       this.pc = new RTCPeerConnection({iceServers,bundlePolicy:'max-bundle'});
       this.gatherAll = gatherAll;
+      this.hasTurn = iceServers.some(({urls}) => [urls].flat().some(url => /^turns?:/i.test(url)));
       this.videoSender = null;
       if (onTrack) this.pc.ontrack = ({track}) => {
         if (!this.closed && track.kind === 'video') onTrack(track);
@@ -96,26 +108,29 @@
       await this.pc.setLocalDescription(description);
       // Negotiate once. The phone attaches its scanner track when the board sends "show".
       if (transceiver?.currentDirection === 'sendonly') this.videoSender = transceiver.sender;
-      // Video and controls share one transport. Once a relay is available, give
-      // alternate routes a short chance to arrive. A failed connection retries with the full set.
+      // Leave time for other interfaces once a usable LAN or relay candidate arrives.
+      // A failed connection retries with the full set.
       if (!this.closed && this.pc.iceGatheringState !== 'complete') await new Promise(resolve => {
-        let relayGrace;
+        let grace;
         const done = () => {
-          clearTimeout(timer); clearTimeout(relayGrace);
-          this.pc.removeEventListener('icecandidate', checkRelay);
+          clearTimeout(timer); clearTimeout(grace);
+          this.pc.removeEventListener('icecandidate', checkCandidate);
           this.pc.removeEventListener('icegatheringstatechange', checkComplete);
           this.finishGathering = null; resolve();
         };
         const checkComplete = () => { if (this.pc.iceGatheringState === 'complete') done(); };
-        const checkRelay = () => {
-          if (!this.gatherAll && !relayGrace && /^a=candidate:.* typ relay(?:\s|$)/m.test(this.pc.localDescription.sdp))
-            relayGrace = setTimeout(done,250);
+        const checkCandidate = event => {
+          if (this.gatherAll || grace !== undefined) return;
+          const lines = event ? [event.candidate?.candidate || ''] :
+            this.pc.localDescription.sdp.split(/\r?\n/).filter(line => line.startsWith('a=candidate:'));
+          if (lines.some(line => this.hasTurn ? / typ relay(?:\s|$)/.test(line) : isLanHost(line)))
+            grace = setTimeout(done,this.hasTurn ? 250 : 400);
         };
         const timer = setTimeout(done, this.gatherTimeout);
         this.finishGathering = done;
         this.pc.addEventListener('icegatheringstatechange', checkComplete);
-        this.pc.addEventListener('icecandidate', checkRelay);
-        checkRelay(); checkComplete();
+        this.pc.addEventListener('icecandidate', checkCandidate);
+        checkCandidate(); checkComplete();
       });
       if (this.closed) throw new Error('取景连接已结束。');
       if (type === 'answer') this.waitForChannel();

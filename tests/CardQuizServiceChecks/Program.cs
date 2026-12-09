@@ -16,14 +16,20 @@ var endpoint = "http://127.0.0.1:" + ((IPEndPoint)port.LocalEndpoint).Port; port
 using var listener = new HttpListener(); listener.Prefixes.Add(endpoint + "/"); listener.Start();
 using var lifetime = new CancellationTokenSource();
 var bootstrap = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-var received = new ConcurrentQueue<JsonObject>(); var loseReply = false; var failures = new List<string>(); var count = 0;
+var received = new ConcurrentQueue<JsonObject>(); var loseReply = false; var failures = new ConcurrentQueue<string>(); var count = 0;
 var syncedSessions = new ConcurrentDictionary<string, byte>();
-string? heldSyncId = null, unregisteredSessionId = null, timedOutSyncId = null;
+string? heldSyncId = null, unregisteredSessionId = null, timedOutSyncId = null, incompleteReceiptBatchId = null;
 TaskCompletionSource? heldSyncStarted = null, releaseSync = null;
 var bootstrapStatus = 503; var publications = new JsonArray(); var bootstrapCalls = 0; var activeBootstrap = 0; var maximumBootstrap = 0;
 TaskCompletionSource? holdBootstrap = null, bootstrapStarted = null; var relayStatus = 200;
 var localCommandIds = new HashSet<string>();
 var relayed = new List<JsonObject>();
+var publicationImages = new Dictionary<string, string[]>();
+var testImages = new Dictionary<string, (string Mime, int Size, bool Chunked)>();
+var imageRequests = new ConcurrentQueue<string>();
+var imageCounts = new object();
+var activeImages = 0; var peakImages = 0;
+TaskCompletionSource? releaseImages = null, fourImagesStarted = null;
 JsonObject? invitationRequest = null, cancellationRequest = null;
 const string scanPath = "/card-quiz/phone.html#scan=synthetic-test-invitation";
 var handlers = new List<Task>();
@@ -39,6 +45,30 @@ async Task Handle(HttpListenerContext request) {
                 response = status == 200 ? new() { ["classId"] = "c1", ["className"] = "隔离服务检查班", ["students"] = new JsonArray(), ["publications"] = currentPublications } : new() { ["error"] = "isolated device authorization unavailable" };
                 bootstrap.TrySetResult();
             } finally { Interlocked.Decrement(ref activeBootstrap); }
+        } else if (request.Request.Url.AbsolutePath.Contains("/device/publications/", StringComparison.Ordinal)) {
+            var id = request.Request.Url.Segments[^1];
+            response = new() { ["id"] = id, ["questions"] = new JsonArray(publicationImages[id]
+                .Select(imageId => (JsonNode)new JsonObject { ["imageId"] = imageId }).ToArray()) };
+        } else if (request.Request.Url.AbsolutePath.Contains("/images/", StringComparison.Ordinal)) {
+            var id = request.Request.Url.Segments[^1];
+            var (mime, size, chunked) = testImages[id];
+            imageRequests.Enqueue(id);
+            if (request.Request.Headers["Authorization"] != "Bearer isolated-device-token" ||
+                request.Request.Headers["X-ICeClass-Device-Id"] != "d1" || request.Request.Headers["X-ICeClass-Class-Id"] != "c1")
+                failures.Enqueue("native image authentication headers missing");
+            lock (imageCounts) {
+                peakImages = Math.Max(peakImages, ++activeImages);
+                if (activeImages == 4) fourImagesStarted?.TrySetResult();
+            }
+            try {
+                if (releaseImages is { } held) await held.Task.WaitAsync(lifetime.Token);
+            } finally { lock (imageCounts) activeImages--; }
+            request.Response.ContentType = mime;
+            if (chunked) request.Response.SendChunked = true;
+            else request.Response.ContentLength64 = size;
+            await request.Response.OutputStream.WriteAsync(new byte[size], lifetime.Token);
+            request.Response.Close();
+            return;
         } else if (request.Request.Url.AbsolutePath.EndsWith("/relay") && relayStatus != 200) {
             request.Response.StatusCode = relayStatus; response = new() { ["error"] = "isolated authorization unavailable" };
         } else if (request.Request.Url.AbsolutePath.EndsWith("/relay")) {
@@ -69,12 +99,14 @@ async Task Handle(HttpListenerContext request) {
                 heldSyncStarted!.TrySetResult();
                 await releaseSync!.Task.WaitAsync(lifetime.Token);
             }
-            if (request.Request.Headers["Authorization"] != "Bearer isolated-device-token" || request.Request.Headers["X-ICeClass-Class-Id"] != "c1") failures.Add("native authentication headers missing");
+            if (request.Request.Headers["Authorization"] != "Bearer isolated-device-token" || request.Request.Headers["X-ICeClass-Class-Id"] != "c1") failures.Enqueue("native authentication headers missing");
             if (syncedId == timedOutSyncId) {
                 request.Response.StatusCode = 408; response = new() { ["error"] = "本堂课同步超时。" };
             } else {
                 if (!loseReply) syncedSessions.TryAdd(syncedId, 0);
-                response = new() { ["syncedSeq"] = body["session"]!["seq"]!.DeepClone(), ["receiptIds"] = new JsonArray(body["receipts"]!.AsArray().Select(r => r!["id"]!.DeepClone()).ToArray()) };
+                var ids = syncedId == incompleteReceiptBatchId && body["receipts"]!.AsArray().Count == 2
+                    ? new JsonArray() : new JsonArray(body["receipts"]!.AsArray().Select(r => r!["id"]!.DeepClone()).ToArray());
+                response = new() { ["syncedSeq"] = body["session"]!["seq"]!.DeepClone(), ["receiptIds"] = ids };
             }
         }
         var bytes = Encoding.UTF8.GetBytes(response.ToJsonString()); request.Response.ContentType = "application/json";
@@ -228,8 +260,149 @@ async Task CheckArchivePolling() {
     CardQuizService.Stop();
     pauseBootstrap.TrySetResult();
 }
+async Task CheckSyncWakeAndDispose() {
+    var config = new ReceiverConfig { Endpoint = endpoint + "/" + Guid.NewGuid().ToString("N"), ClassId = "c1",
+        ClassName = "合成同步班", DeviceId = "d1", DeviceToken = "isolated-device-token" };
+    var root = Path.Combine(AppContext.BaseDirectory, "CardQuizData", CardQuizService.BindingKey(config));
+    var seed = new CardQuizStore(root, config.ClassId, config.DeviceId);
+    var id = Guid.NewGuid().ToString();
+    var journal = seed.Commit(Initial(id));
+    journal = seed.Commit(Advance(journal, "recover"));
+    bootstrapStatus = 200;
+    var service = CardQuizService.For(config);
+    string ReceiptKey() => "receipt-" + id;
+    async Task WaitForReceiptAsync(int seq, TimeSpan timeout, string error) {
+        using var deadline = new CancellationTokenSource(timeout);
+        try {
+            while (service.Store.LoadCache(ReceiptKey())?["seq"]?.GetValue<int>() != seq)
+                await Task.Delay(10, deadline.Token);
+        } catch (OperationCanceledException) { throw new Exception(error); }
+    }
+    await WaitForReceiptAsync(1, TimeSpan.FromSeconds(5), "首次后台同步未就绪");
+    var latency = Stopwatch.StartNew();
+    journal = service.Commit(Advance(journal, "recover"));
+    await WaitForReceiptAsync(2, TimeSpan.FromSeconds(2), "提交未主动唤醒已空闲的后台同步");
+    Check(true, $"成功落盘唤醒后台同步并收到回执（{latency.ElapsedMilliseconds} ms）");
+
+    // Keep the worker idle and hold the current session in a foreground upload.
+    var closed = Advance(journal, "end_session"); closed["session"]!["endedAt"] = 1003L;
+    service.Store.Commit(closed);
+    using (File.Open(Path.Combine(root, "cache", "sync-" + id + ".json"), FileMode.Open, FileAccess.Read, FileShare.Read)) {
+        try { await service.SyncSessionAsync(id, lifetime.Token); throw new Exception("旁路写入失败后同步仍报告成功"); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        Check(service.Store.Read(id)!["syncedSeq"]!.GetValue<int>() == 2 &&
+            service.Store.LoadCache(ReceiptKey())?["seq"]?.GetValue<int>() == 2, "服务器已确认但同步旁路落盘失败时保持两个本机检查点");
+    }
+    heldSyncId = id;
+    heldSyncStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    releaseSync = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    var uploading = service.SyncSessionAsync(id, lifetime.Token);
+    await heldSyncStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    var waiting = service.SyncSessionAsync(id, lifetime.Token);
+    CardQuizService.Stop();
+    foreach (var call in new[] { uploading, waiting }) {
+        try { await call.WaitAsync(TimeSpan.FromSeconds(2)); throw new Exception("停止后同步请求仍报告成功"); }
+        catch (OperationCanceledException) { }
+    }
+    Check(service.Store.Read(id)!["syncedSeq"]!.GetValue<int>() == 2, "停止取消正在上传及同一课堂排队的操作，保留待传状态");
+    heldSyncId = null;
+    releaseSync.TrySetResult();
+    service = CardQuizService.For(config);
+    await WaitForReceiptAsync(3, TimeSpan.FromSeconds(5), "重建服务未恢复待传记录");
+    Check(service.Store.Read(id)!["syncedSeq"]!.GetValue<int>() == 3, "服务重建后继续上传停止前落盘的记录");
+    CardQuizService.Stop();
+}
+async Task MeasureJournalWrites() {
+    const int samples = 8;
+    var config = new ReceiverConfig { Endpoint = endpoint + "/" + Guid.NewGuid().ToString("N"), ClassId = "c1",
+        ClassName = "合成写入测速班", DeviceId = "d1", DeviceToken = "isolated-device-token" };
+    var root = Path.Combine(AppContext.BaseDirectory, "CardQuizData", CardQuizService.BindingKey(config));
+    var id = Guid.NewGuid().ToString();
+    var journal = Initial(id);
+    var text = new JsonObject { ["text"] = new string('x', 4096) };
+    for (var i = 0; i < 276; i++) Append(journal, "edit_question", content: text);
+    var path = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "sessions")).FullName, id + ".json");
+    File.WriteAllText(path, journal.ToJsonString());
+    var pause = holdBootstrap = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    bootstrapStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    var service = CardQuizService.For(config);
+    await bootstrapStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    try {
+        journal = service.Commit(Advance(journal, "recover"));
+        service.Store.MarkSynced(id, 277);
+        double commitMs = 0, syncMs = 0;
+        long commitBytes = 0, syncBytes = 0;
+        for (var i = 0; i < samples; i++) {
+            var update = Advance(journal, "recover");
+            var start = Stopwatch.GetTimestamp();
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            journal = service.Commit(update);
+            commitBytes += GC.GetAllocatedBytesForCurrentThread() - before;
+            commitMs += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            before = GC.GetAllocatedBytesForCurrentThread();
+            start = Stopwatch.GetTimestamp();
+            service.Store.MarkSynced(id, 278 + i);
+            syncBytes += GC.GetAllocatedBytesForCurrentThread() - before;
+            syncMs += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        }
+        var sidecar = new FileInfo(Path.Combine(root, "cache", "sync-" + id + ".json"));
+        Console.WriteLine($"Journal {new FileInfo(path).Length:N0} B, sync sidecar {(sidecar.Exists ? sidecar.Length : 0):N0} B");
+        Console.WriteLine($"Mean of {samples} writes: commit {commitMs / samples:F2} ms / {commitBytes / samples:N0} B; mark synced {syncMs / samples:F2} ms / {syncBytes / samples:N0} B");
+    } finally {
+        CardQuizService.Stop();
+        pause.TrySetResult();
+    }
+}
+async Task CheckPublicationImages() {
+    var config = new ReceiverConfig { Endpoint = endpoint + "/" + Guid.NewGuid().ToString("N"), ClassId = "c1",
+        ClassName = "合成题图班", DeviceId = "d1", DeviceToken = "isolated-device-token" };
+    const int MiB = 1024 * 1024;
+    string AddPublication(int count, int size, string mime = "image/png", bool chunked = false, bool duplicate = false) {
+        var id = Guid.NewGuid().ToString();
+        var ids = Enumerable.Range(0, count).Select(_ => Guid.NewGuid().ToString()).ToArray();
+        foreach (var imageId in ids) testImages[imageId] = (mime, size, chunked);
+        publicationImages[id] = duplicate ? [..ids, ids[0]] : ids;
+        publications.Add(new JsonObject { ["id"] = id });
+        return id;
+    }
+    publications.Clear();
+    var bounded = AddPublication(9, 2, duplicate: true);
+    var oversize = AddPublication(1, 2 * MiB + 1, chunked: true);
+    var wrongMime = AddPublication(1, 10, "image/gif");
+    var totalOversize = AddPublication(17, 2 * MiB);
+    bootstrapStatus = 200;
+    var service = CardQuizService.For(config);
+    await service.BootstrapAsync(lifetime.Token);
+    fourImagesStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    releaseImages = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    var download = service.PublicationAsync(bounded, lifetime.Token);
+    try {
+        try { await fourImagesStarted.Task.WaitAsync(TimeSpan.FromSeconds(2)); }
+        catch (TimeoutException) { throw new Exception("题图下载未同时发出四个请求"); }
+    } finally { releaseImages.TrySetResult(); }
+    var snapshot = await download;
+    Check(peakImages == 4 && snapshot["images"]!.AsObject().Count == 9 &&
+        imageRequests.Count == 9 && failures.Count == 0, "九张不同题图分批并发且仅下载一次，图片请求携带原设备授权");
+    Check(service.Store.LoadCache("publication-" + bounded)?["images"]?.AsObject().Count == 9 &&
+        service.Status()["context"]!["publications"]!.AsArray().Any(p => p!["id"]!.GetValue<string>() == bounded && p["cached"]!.GetValue<bool>()),
+        "全量下载完成后一次性落盘并显示缓存");
+    var root = Path.Combine(AppContext.BaseDirectory, "CardQuizData", CardQuizService.BindingKey(config));
+    using (File.Open(Path.Combine(root, "cache", "publication-" + bounded + ".json"), FileMode.Open, FileAccess.Read, FileShare.None))
+        Check(service.Status()["context"]!["publications"]!.AsArray()
+            .Any(p => p!["id"]!.GetValue<string>() == bounded && p["cached"]!.GetValue<bool>()), "状态轮询检查缓存存在性且无需打开题图文件");
+    foreach (var (id, message) in new[] { (oversize, "单张流式图片超过 2 MiB"), (wrongMime, "图片类型未经允许"), (totalOversize, "总图片超过 32 MiB") }) {
+        try { await service.PublicationAsync(id, lifetime.Token); throw new Exception(message + "但仍返回成功"); }
+        catch (InvalidDataException) { }
+        Check(service.Store.LoadCache("publication-" + id) is null, message + "时不保存半份题单");
+    }
+    CardQuizService.Stop();
+    publications.Clear();
+}
 try {
     if (args is ["--archive-checks"]) { await CheckArchivePolling(); Console.WriteLine($"{count} checks passed"); return; }
+    if (args is ["--write-bench"]) { await MeasureJournalWrites(); return; }
+    if (args is ["--wake-checks"]) { await CheckSyncWakeAndDispose(); Console.WriteLine($"{count} checks passed"); return; }
+    if (args is ["--publication-checks"]) { await CheckPublicationImages(); Console.WriteLine($"{count} checks passed"); return; }
     var config = new ReceiverConfig { Endpoint = endpoint, ClassId = "c1", ClassName = "隔离服务检查班", DeviceId = "d1", DeviceToken = "isolated-device-token" };
     var service = CardQuizService.For(config); await bootstrap.Task.WaitAsync(TimeSpan.FromSeconds(5));
     Check(service.Matches(config) && ReferenceEquals(service, CardQuizService.For(config)), "运行时绑定复用不使用磁盘DPAPI保护副本");
@@ -304,10 +477,24 @@ try {
     service.Store.SaveCache("receipt-" + sid, receiptProgress); await service.SyncAsync(false, lifetime.Token);
     Check(received.Last()["events"]!.AsArray().Count == 0 && received.Last()["fromSeq"]!.GetValue<int>() == 3 && received.Last()["receipts"]!.AsArray().Count == 1, "事件已同步时仍补传缺少确认的历史手机回执");
     for (var i = 0; i < 130; i++) { j = Advance(j, "recover"); service.Store.Commit(j); }
+    var beforeBatch = received.Count;
     await service.SyncAsync(false, lifetime.Token);
-    Check(received.Last()["receipts"]!.AsArray().Count == 128 && service.Store.LoadCache("receipt-" + sid)!["seq"]!.GetValue<int>() == 130, "历史回执每批最多128条并保存有界进度");
+    var batch = received.Skip(beforeBatch).ToArray();
+    Check(batch.Length == 2 && batch[0]["events"]!.AsArray().Count == 130 && batch[0]["receipts"]!.AsArray().Count == 128 &&
+        batch[1]["fromSeq"]!.GetValue<int>() == 133 && batch[1]["events"]!.AsArray().Count == 0 && batch[1]["receipts"]!.AsArray().Count == 2 &&
+        service.Store.LoadCache("receipt-" + sid)!["seq"]!.GetValue<int>() == 132, "130 份回执在一轮分两批补齐，后一批不重发已确认事件");
+    receiptProgress["seq"] = 2;
+    service.Store.SaveCache("receipt-" + sid, receiptProgress);
+    incompleteReceiptBatchId = sid;
+    try { await service.SyncAsync(false, lifetime.Token); throw new Exception("缺少手机回执确认的批次被接受"); }
+    catch (InvalidDataException) { }
+    Check(service.Store.LoadCache("receipt-" + sid)!["seq"]!.GetValue<int>() == 130, "第二批未获完整确认时保留第一批检查点");
+    incompleteReceiptBatchId = null;
+    var beforeRetryBatch = received.Count;
     await service.SyncAsync(false, lifetime.Token);
-    Check(received.Last()["events"]!.AsArray().Count == 0 && received.Last()["receipts"]!.AsArray().Count == 2 && service.Store.LoadCache("receipt-" + sid)!["seq"]!.GetValue<int>() == 132, "批量已同步后继续补齐剩余两条回执");
+    Check(received.Count == beforeRetryBatch + 1 && service.Store.LoadCache("receipt-" + sid)!["seq"]!.GetValue<int>() == 132 &&
+        JsonNode.DeepEquals(batch[1]["receipts"], received.Last()["receipts"]),
+        "重试使用原回执并补齐剩余批次");
     Check(failures.Count == 0, "设备认证保留在原生请求头");
     var relaySid = Guid.NewGuid().ToString(); var relayJournal = Initial(relaySid); service.Store.Commit(relayJournal);
     relayJournal = Advance(relayJournal, "set_source", Guid.NewGuid().ToString()); service.Store.Commit(relayJournal);
@@ -352,7 +539,7 @@ try {
         Check(revokedEvents == before + 2, "已置内存撤权后重试仍可通知停机而不丢失通知");
     }
     bootstrapStatus = 200; await service.BootstrapAsync(lifetime.Token);
-    using (var locked = new FileStream(Path.Combine(root, "sessions", sid + ".json"), FileMode.Open, FileAccess.Read, FileShare.Read)) {
+    using (var locked = new FileStream(Path.Combine(root, "cache", "sync-" + sid + ".json"), FileMode.Open, FileAccess.Read, FileShare.Read)) {
         bootstrapStatus = 401; var before = revokedEvents;
         try { await service.BootstrapAsync(lifetime.Token); } catch (InvalidOperationException) { }
         Check(service.IsRevoked && revokedEvents == before + 1 && service.Load()["error"]!.GetValue<string>().Contains("未能保存"), "历史待核对标记写入失败仍到达停机通知");
@@ -442,6 +629,8 @@ try {
     Refuses(() => service.Commit(Advance(multi, "set_multi_option", content: new JsonObject { ["option"] = "A" })), "设备撤权仍拒绝多选换项动作");
     CardQuizService.Stop();
     bootstrapStatus = 503; await CheckArchivePolling();
+    await CheckSyncWakeAndDispose();
+    await CheckPublicationImages();
     Console.WriteLine($"{count} checks passed");
 } catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
 finally { CardQuizService.Stop(); lifetime.Cancel(); listener.Stop(); await serving; await Task.WhenAll(handlers); }

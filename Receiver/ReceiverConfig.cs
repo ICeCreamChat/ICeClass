@@ -14,8 +14,12 @@ public sealed class ReceiverConfig
     public string DeviceName { get; set; } = "教室电脑";
     public bool StartWithWindows { get; set; } = true;
 
-    private static ReceiverConfigStore Store => new(AppContext.BaseDirectory,
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver"));
+    internal static bool UsesAcceptanceProfile => Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") == "1";
+    internal static string InstallationProfileDirectory(string installation) => UsesAcceptanceProfile
+        ? Path.Combine(installation, "AcceptanceProfile") : installation;
+    private static ReceiverConfigStore Store => new(InstallationProfileDirectory(AppContext.BaseDirectory),
+        UsesAcceptanceProfile ? InstallationProfileDirectory(AppContext.BaseDirectory) :
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver"));
 
     public static string? TryLoadDefaultEndpoint()
     {
@@ -58,7 +62,7 @@ public sealed class ReceiverConfig
     public static void Save(ReceiverConfig config, bool updateStartup = true)
     {
         Store.Save(config);
-        if (updateStartup) StartupManager.SetEnabled(config);
+        if (updateStartup && !UsesAcceptanceProfile) StartupManager.SetEnabled(config);
     }
 
     public static string NormalizeEndpoint(string endpoint) => endpoint.Trim().TrimEnd('/');
@@ -74,7 +78,8 @@ public sealed class ReceiverConfig
         StartWithWindows = config.StartWithWindows,
     };
 
-    internal static bool IsPreview(ReceiverConfig config) => Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback;
+    internal static bool IsPreview(ReceiverConfig config) => UsesAcceptanceProfile ||
+        Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback;
 
     internal static bool TryRead(string path, out ReceiverConfig config)
     {

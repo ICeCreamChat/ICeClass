@@ -6,14 +6,15 @@
   <meta name="referrer" content="no-referrer">
   <title>纸卡收答 · 班班课堂</title>
   <link rel="stylesheet" href="../assets/typography.css">
-  <link rel="stylesheet" href="phone.css?v=3">
+  <link rel="stylesheet" href="phone.css?v=4">
   <link rel="stylesheet" href="../assets/control-focus.css">
+  <script src="card-code-list.js" defer></script>
   <script src="vendor/cv.js" defer></script>
-  <script src="vendor/aruco.js?v=2" defer></script>
-  <script src="scanner.js?v=8" defer></script>
-  <script src="camera-preview.js?v=5" defer></script>
+  <script src="vendor/aruco.js?v=3" defer></script>
+  <script src="scanner.js?v=9" defer></script>
+  <script src="camera-preview.js?v=6" defer></script>
   <script src="subjects.js?v=1" defer></script>
-  <script src="phone.js?v=20" defer></script>
+  <script src="phone.js?v=21" defer></script>
 </head>
 <body class="relay">
   <main class="relay-shell">
@@ -89,12 +90,20 @@
         <div id="camera-panel" hidden>
           <div id="viewfinder" class="viewfinder">
             <video id="camera" autoplay muted playsinline aria-label="手机相机预览" hidden></video>
+            <canvas id="card-overlay" aria-hidden="true" width="1" height="1"></canvas>
             <div class="camera-idle" id="camera-idle" aria-hidden="true">
               <span class="glyph scan-glyph"></span><span>对准举起的纸卡</span>
             </div>
             <div class="sight-marks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
             <span id="on-board" role="status" hidden>白板可见</span>
           </div>
+          <div id="camera-controls" class="camera-controls" role="group" aria-label="相机控制" hidden>
+            <button id="camera-torch" type="button" aria-pressed="false" hidden>补光灯</button>
+            <label id="camera-zoom-label" hidden>
+              变焦<input id="camera-zoom" type="range"><span id="camera-zoom-value" aria-hidden="true"></span>
+            </label>
+          </div>
+          <p id="camera-control-status" class="notice" data-kind="warning" role="status"></p>
           <p id="camera-status" class="notice" role="status" aria-atomic="true"></p>
           <p id="preview-status" class="notice" role="status" aria-atomic="true"></p>
         </div>

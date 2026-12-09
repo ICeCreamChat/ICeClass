@@ -20,6 +20,8 @@ from teacher_capabilities import teacher_action, teacher_read
 
 DEFAULT_SCHOOL = 'mas22'
 DEFAULT_SCHOOL_NAME = '马鞍山市第二十二中学'
+PAPER_CARD_SCHOOL = 'maslg'
+PAPER_CARD_SCHOOL_NO = 2
 DEFAULT_CLASSES = (('高一', 16), ('高二', 14), ('高三', 14))
 SCHOOL_CODE = re.compile(r'[a-z0-9]{1,24}')
 PLATFORM_KEY = web.AppKey('schools')
@@ -80,8 +82,14 @@ class SchoolPlatform:
         self.password_workers = PasswordWorkers()
         with self.db.transaction():
             now = service.now_ms()
-            added = self.db.run('INSERT OR IGNORE INTO schools VALUES(?,?,?)',
+            added = self.db.run('INSERT OR IGNORE INTO schools(code,name,created_at) VALUES(?,?,?)',
                                 (DEFAULT_SCHOOL, DEFAULT_SCHOOL_NAME, now)).rowcount
+            if 'school_no' not in {column['name'] for column in self.db.all('PRAGMA table_info(schools)')}:
+                self.db.run('ALTER TABLE schools ADD COLUMN school_no INTEGER CHECK(school_no BETWEEN 1 AND 99)')
+            if not self.db.one("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_schools_number'"):
+                self.db.run('CREATE UNIQUE INDEX idx_schools_number ON schools(school_no)')
+            if self.db.one('SELECT 1 FROM schools WHERE code=? AND school_no IS NULL', (PAPER_CARD_SCHOOL,)):
+                self.db.run('UPDATE schools SET school_no=? WHERE code=?', (PAPER_CARD_SCHOOL_NO, PAPER_CARD_SCHOOL))
             if added and self.db.one('SELECT 1 FROM users LIMIT 1'):
                 seed_default_classes(self.db, now)
 
@@ -99,7 +107,15 @@ class SchoolPlatform:
         app.router.add_put('/api/schools/current', self.switch_school)
 
     def school(self, code):
-        return self.db.one('SELECT code,name FROM schools WHERE code=?', (code,))
+        row = self.db.one('SELECT code,name,school_no FROM schools WHERE code=?', (code,))
+        return self.school_payload(row) if row else None
+
+    @staticmethod
+    def school_payload(row):
+        data = {'code': row['code'], 'name': row['name']}
+        if row['code'] == PAPER_CARD_SCHOOL:
+            data.update(schoolName=row['name'], schoolNo=row['school_no'])
+        return data
 
     def save_banban_handoff(self, operation_id, user, school_code, csrf, task):
         scope = self.service.sha256(csrf)
@@ -275,7 +291,8 @@ class SchoolPlatform:
     @teacher_read('schools', '查看学校名称和学校编码', roles=('superadmin',))
     async def list_schools(self, _request):
         return self.service.json_response({
-            'schools': self.db.all('SELECT code,name FROM schools ORDER BY created_at,code'),
+            'schools': [self.school_payload(row) for row in
+                        self.db.all('SELECT code,name,school_no FROM schools ORDER BY created_at,code')],
         })
 
     def administrator(self, request):
@@ -316,13 +333,14 @@ class SchoolPlatform:
                     await runner.cleanup()
                     return self.service.json_response({'error': '该编码正用作白板绑定码，请更换学校编码。'}, 409)
                 with self.db.transaction():
-                    self.db.run('INSERT INTO schools VALUES(?,?,?)', (code, name, self.service.now_ms()))
+                    self.db.run('INSERT INTO schools(code,name,created_at,school_no) VALUES(?,?,?,?)',
+                                (code, name, self.service.now_ms(), PAPER_CARD_SCHOOL_NO if code == PAPER_CARD_SCHOOL else None))
                     self.service.audit(self.db, user['id'], 'school.create', 'school', code, name)
             except BaseException:
                 await runner.cleanup()
                 raise
             self.runners[code] = runner
-        return self.service.json_response({'school': {'code': code, 'name': name}}, 201)
+        return self.service.json_response({'school': self.school(code)}, 201)
 
     @teacher_action('school.switch', '切换当前学校', fields='schoolCode continueTask', roles=('superadmin',),
                     impact='将切换当前账号进入的学校。确认列出的后续任务后，班班会在目标学校继续处理。')

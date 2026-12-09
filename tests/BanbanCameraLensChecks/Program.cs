@@ -14,6 +14,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using ICeClass.Receiver;
 using SkiaSharp;
+using System.Runtime.InteropServices;
 using Pointer = Avalonia.Input.Pointer;
 
 AppBuilder.Configure<Application>().UseSkia()
@@ -40,11 +41,13 @@ try
         var image = lens.GetVisualDescendants().OfType<Image>().Single();
         var device = phone ? "手机" : "电脑";
         var other = phone ? "电脑" : "手机";
+        var deviceLabel = phone ? "手机" : "本机";
+        var otherLabel = phone ? "本机" : "手机";
         var source = ButtonNamed(device + "取景，选择相机来源");
         var fold = ButtonNamed("收起取景，继续扫码");
         var stop = ButtonNamed("关闭当前相机");
-        Require(IconFace(source, 2) && IconFace(fold, 1) && IconFace(stop, 1),
-            device + "取景栏仅显示设备、展开指示和操作图标，各自保留中文提示");
+        Require(IconFace(source, 2, deviceLabel) && IconFace(fold, 1) && IconFace(stop, 1),
+            device + "取景栏保留设备短标签，收起与关闭只显示图标，各自保留中文提示和触控区");
         var video = BanbanCameraLens.VideoSize;
         Require(video.Width > BanbanClassroomWheel.Diameter && video.Width * 9 == video.Height * 16 &&
             lens.Width == video.Width && lens.Height >= video.Height + 44 &&
@@ -68,15 +71,17 @@ try
         Layout();
         CheckPicture(lens, wide: true);
         var raw = new byte[BanbanCameraLens.PixelBytes];
-        using (var stream = new MemoryStream(raw, writable:false))
+        var pinned = GCHandle.Alloc(raw, GCHandleType.Pinned);
+        try
         {
-            lens.ShowPixels("old",stream);
-            Require(stream.Position == 0 && ReferenceEquals(image.Source,firstFrame), "过期视频不能替换当前画面");
+            lens.ShowPixels("old", IntPtr.Zero);
+            Require(ReferenceEquals(image.Source, firstFrame), "过期视频不能替换当前画面");
+            var pixels = pinned.AddrOfPinnedObject();
             foreach (byte red in new byte[] { 220, 37 })
             {
                 for (var pixel=0; pixel<raw.Length; pixel+=4)
                 { raw[pixel]=red; raw[pixel+1]=72; raw[pixel+2]=116; raw[pixel+3]=255; }
-                stream.Position=0; lens.ShowPixels(state.Key,stream); Layout();
+                lens.ShowPixels(state.Key, pixels); Layout();
                 using var scene=new RenderTargetBitmap(new PixelSize(352,242));
                 scene.Render(lens);
                 using var png=new MemoryStream(); scene.Save(png); png.Position=0;
@@ -85,13 +90,14 @@ try
                 Require(center.Red==red && center.Green==72 && center.Blue==116,"连续更新后原生窗口绘制了正确颜色的新帧");
             }
         }
+        finally { pinned.Free(); }
 
         Touch(source);
         var alternative = ButtonNamed("暂停本轮，改用" + other + "扫码");
         var selected = ButtonNamed(device + "，当前来源");
         var back = ButtonNamed("返回取景");
-        Require(IconFace(alternative, 1) && IconFace(selected, 2) && IconFace(back, 1) && ToolTip.GetShowOnDisabled(selected),
-            device + "选择器保留两个设备图标，仅当前来源显示勾号");
+        Require(IconFace(alternative, 1, otherLabel) && IconFace(selected, 2, deviceLabel) && IconFace(back, 1) && ToolTip.GetShowOnDisabled(selected),
+            device + "选择器保留两个设备的图标和短标签，仅当前来源显示勾号");
         Require(alternative.IsFocused && !selected.IsEnabled && AutomationProperties.GetItemStatus(selected) == "当前来源" &&
             alternative.Bounds.Y == selected.Bounds.Y && alternative.Bounds.Y == back.Bounds.Y, "单行来源选择及焦点");
         Require(ButtonBounds(back).Right <= ButtonBounds(fold).Left && ButtonBounds(selected).Top >= video.Height,
@@ -160,11 +166,12 @@ void Layout()
 Button ButtonNamed(string name) => lens.GetVisualDescendants().OfType<Button>()
     .Single(b => b.IsEffectivelyVisible && AutomationProperties.GetName(b) == name);
 
-static bool IconFace(Button button, int glyphs)
+static bool IconFace(Button button, int glyphs, params string[] labels)
 {
     var visible = button.GetVisualDescendants().Where(v => v.IsEffectivelyVisible).ToList();
     return visible.OfType<Viewbox>().Count() == glyphs &&
-        !visible.OfType<TextBlock>().Any(t => !string.IsNullOrWhiteSpace(t.Text)) &&
+        visible.OfType<TextBlock>().Select(t => t.Text).Where(text => !string.IsNullOrWhiteSpace(text)).SequenceEqual(labels) &&
+        button.Bounds.Width >= 44 && button.Bounds.Height >= 44 &&
         Equals(ToolTip.GetTip(button), AutomationProperties.GetName(button));
 }
 

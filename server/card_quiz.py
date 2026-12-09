@@ -8,6 +8,7 @@ import math
 import os
 import re
 import uuid
+from collections import OrderedDict
 
 from aiohttp import web
 
@@ -24,6 +25,23 @@ from teacher_capabilities import teacher_action, teacher_manual, teacher_read
 
 # identifier() rejects data: IDs at the question and classroom image boundaries.
 IMAGE_DRAFT_PREFIX = 'data:card-quiz-draft:'
+JSON_SURROGATE = re.compile('[\\ud800-\\udfff]')
+
+
+def validate_json_strings(value):
+    if isinstance(value, str) and JSON_SURROGATE.search(value):
+        fail('请求 JSON 格式不正确。')
+    if isinstance(value, dict):
+        for key, item in value.items():
+            validate_json_strings(key)
+            validate_json_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            validate_json_strings(item)
+
+
+class CardQuizImageResponse(web.Response):
+    """An authorized question image that can be privately revalidated."""
 
 
 def creation_id(user, kind, body):
@@ -51,12 +69,41 @@ def migrate_schema_v2(db):
         db.run('ALTER TABLE card_quiz_commands ADD COLUMN rejection_origin TEXT')
 
 
+def migrate_schema_v4(db):
+    columns = {row['name'] for row in db.all('PRAGMA table_info(card_quiz_sessions)')}
+    for name, definition in (
+        ('attendance_mode', "TEXT NOT NULL DEFAULT 'roster'"),
+        ('question_count', 'INTEGER NOT NULL DEFAULT 0'),
+        ('student_count', 'INTEGER NOT NULL DEFAULT 0'),
+        ('public_state', 'TEXT'),
+    ):
+        if name not in columns:
+            db.run(f'ALTER TABLE card_quiz_sessions ADD COLUMN {name} {definition}')
+    db.run_schema_script('''
+        CREATE INDEX IF NOT EXISTS idx_card_quiz_session_device ON card_quiz_sessions(device_id,id);
+        CREATE INDEX IF NOT EXISTS idx_card_quiz_commands_pending ON card_quiz_commands(pair_id,created_at) WHERE status='pending';
+        CREATE INDEX IF NOT EXISTS idx_card_quiz_pairs_device_active ON card_quiz_pairs(device_id) WHERE revoked=0;
+        CREATE INDEX IF NOT EXISTS idx_card_quiz_decks_owner ON card_quiz_decks(owner_id);
+        CREATE INDEX IF NOT EXISTS idx_audit_target_time ON audit_events(target_type,target_id,created_at);
+        UPDATE card_quiz_sessions SET attendance_mode=COALESCE(json_extract(value,'$.attendanceMode'),'roster'),
+            question_count=COALESCE(json_array_length(value,'$.questions'),0),
+            student_count=COALESCE(json_array_length(value,'$.roster'),0)
+            WHERE json_valid(value);
+        INSERT OR IGNORE INTO card_quiz_image_refs(image_id,kind,ref_id,class_id)
+            SELECT i.id,'session',s.id,s.class_id
+            FROM card_quiz_sessions s
+            JOIN json_each(CASE WHEN json_valid(s.value) THEN s.value ELSE '{}' END,'$.questions') q
+            JOIN card_quiz_images i ON i.id=json_extract(CASE WHEN q.type='object' THEN q.value ELSE '{}' END,'$.imageId');
+    ''')
+
+
 class CardQuiz(SessionHandlers, RelayHandlers):
     def __init__(self, app, service):
         self.service = service
         self.platform = app[PLATFORM_KEY]
         self.db = app[service.STORE_KEY]
         self.preview_offers = {}
+        self._report_cache = OrderedDict()
         self.preview_turn = PreviewTurn(os.environ.get('ICECLASS_VIDEOBOOTH_CONNECT_URL', ''))
 
     def reply(self, value, status=200):
@@ -79,7 +126,9 @@ class CardQuiz(SessionHandlers, RelayHandlers):
                 return number
 
             value = json.loads(raw, parse_float=finite_float, parse_constant=lambda _: fail('JSON 数字无效。'))
-            dumps(value).encode('utf-8')
+            # Escapes, UTF-16/32 input and literal UTF-8 surrogate bytes may produce unpaired code units.
+            if b'\\u' in raw or b'\0' in raw or b'\xed' in raw:
+                validate_json_strings(value)
             return obj(value)
         except QuizError:
             raise
@@ -362,11 +411,8 @@ class CardQuiz(SessionHandlers, RelayHandlers):
                 self.audit(user, 'card-quiz.image.abandon', 'card-quiz-image', iid, '放弃未引用的草稿配图')
         return self.reply({'draftKey': draft_key, 'abandoned': True})
 
-    def image_allowed(self, iid, *, user=None, device=None):
-        row = self.db.one('SELECT owner_id FROM card_quiz_images WHERE id=?', (iid,))
-        if not row:
-            return False
-        if user and row['owner_id'] == user['id']:
+    def image_allowed(self, iid, owner_id, *, user=None, device=None):
+        if user and owner_id == user['id']:
             return True
         refs = self.db.all('''SELECT DISTINCT r.class_id FROM card_quiz_image_refs r
             WHERE r.image_id=? AND ((r.kind='publication' AND EXISTS(
@@ -381,12 +427,23 @@ class CardQuiz(SessionHandlers, RelayHandlers):
         device = self.device(request) if is_device else None
         user = None if is_device else self.staff(request)
         iid = identifier(request.match_info['id'])
+        row = self.db.one('SELECT owner_id FROM card_quiz_images WHERE id=?', (iid,))
+        if not row:
+            fail('图片不存在。', 404)
+        if not self.image_allowed(iid, row['owner_id'], user=user, device=device):
+            fail('没有查看这张图片的权限。', 403)
+        return self.image_response(request, iid)
+
+    def image_response(self, request, iid):
+        # Published IDs are immutable. Authorization and existence are checked by each caller.
+        etag = self.service.sha256(f'{self.db.school_code}:{iid}')
+        headers = {'ETag': '"' + etag + '"', 'Vary': 'Cookie, Authorization'}
+        if any(tag.value in ('*', etag) for tag in request.if_none_match or ()):
+            return CardQuizImageResponse(status=304, headers=headers)
         row = self.db.one('SELECT mime,data FROM card_quiz_images WHERE id=?', (iid,))
         if not row:
             fail('图片不存在。', 404)
-        if not self.image_allowed(iid, user=user, device=device):
-            fail('没有查看这张图片的权限。', 403)
-        return web.Response(body=row['data'], content_type=row['mime'])
+        return CardQuizImageResponse(body=row['data'], content_type=row['mime'], headers=headers)
 
     def deck_value(self, row):
         return {'id': row['id'], 'revision': row['revision'], 'title': row['title'],
@@ -491,12 +548,15 @@ class CardQuiz(SessionHandlers, RelayHandlers):
         device = self.device(request)
         cid = device['class_id']
         room = self.db.one('SELECT name FROM classes WHERE id=?', (cid,))
-        cards = self.cards_payload(cid)
-        roster_version, _ = self.roster(cid)
-        publications = self.publications(cid)
+        roster_version, roster = self.roster(cid)
+        card_revision, cards = self.cards(cid)
+        publications = self.limited('''SELECT id,json_extract(value,'$.title') AS title,
+            json_array_length(value,'$.questions') AS questionCount FROM card_quiz_publications
+            WHERE class_id=? AND withdrawn=0 ORDER BY created_at,id''', (cid,))
         return self.reply({'classId': cid, 'className': room['name'], 'rosterRevision': roster_version,
-                           'cardRevision': cards['revision'], 'students': cards['students'],
-                           'publications': [{'id': p['id'], 'title': p['title'], 'questionCount': len(p['questions'])} for p in publications]})
+                           'cardRevision': card_revision,
+                           'students': [{**s, 'cardNumber': cards['bindings'].get(s['id'])} for s in roster],
+                           'publications': publications})
 
     @teacher_manual(DEVICE_REASON)
     async def device_publication(self, request):
@@ -514,7 +574,7 @@ def install(app, service, banban):
     feature = CardQuiz(app, service)
     recognition = CardQuizRecognition(feature, banban)
     app.on_cleanup.append(recognition.close)
-    app.on_cleanup.append(feature.preview_turn.close)
+    app.on_cleanup.append(feature.close_relay)
 
     @web.middleware
     async def errors(request, handler):

@@ -1,4 +1,5 @@
 using System.IO.Pipes;
+using System.Net;
 using ICeClass.VideoBooth;
 using ICeClass.VideoBooth.Transport;
 using Microsoft.Web.WebView2.Core;
@@ -59,7 +60,8 @@ internal static class CameraPermissionChecks
                 // Reproduce a previous version persisting Deny in this exact profile/origin.
                 using var seed = new WebView2();
                 owner.Controls.Add(seed);
-                var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(directory, "browser-profile"));
+                var options = WorkbenchForm.CreateBrowserOptions(AppContext.BaseDirectory, HttpClient.DefaultProxy);
+                var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(directory, "browser-profile"), options);
                 await seed.EnsureCoreWebView2Async(environment);
                 await seed.CoreWebView2.Profile.SetPermissionStateAsync(CoreWebView2PermissionKind.Camera,
                     new Uri(server.DesktopUrl).GetLeftPart(UriPartial.Authority), CoreWebView2PermissionState.Deny);

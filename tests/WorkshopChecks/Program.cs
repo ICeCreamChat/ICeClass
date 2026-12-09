@@ -163,8 +163,9 @@ try { using var candidate=ClassroomPluginPackage.Open(valid);await package.Insta
 var personal = Path.Combine(root,"profile","personal.txt"); File.WriteAllText(personal,"keep");
 package.Uninstall();
 Check(package.Read() is null && File.ReadAllText(personal)=="keep", "uninstall scope");
-var wire = new MemoryStream();
+using var wire = new CountingWriteStream();
 await ClassroomPluginProtocol.WriteAsync(wire, "freeze_frame", "12345678901234567890123456789012", new{}, CancellationToken.None);
+Check(wire.Writes == 1, "pipe header and payload are sent in one write");
 wire.Position=0;
 var message=await ClassroomPluginProtocol.ReadAsync(wire,CancellationToken.None);
 Check(message.Type=="freeze_frame" && message.RequestId.Length==32,"pipe framing round trip");
@@ -180,3 +181,14 @@ using(var imageDoc=JsonDocument.Parse("{\"dataUrl\":\"data:image/png;base64,iVBO
     try {ClassroomMathImage.ValidatePair(frame,frame,long.MaxValue,held: null);throw new Exception("accepted stale frame");}catch(InvalidOperationException){count++;}
 }
 Console.WriteLine($"PASS {count} workshop package/protocol/image checks");
+
+sealed class CountingWriteStream : MemoryStream
+{
+    internal int Writes { get; private set; }
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Writes++;
+        return base.WriteAsync(buffer, cancellationToken);
+    }
+}

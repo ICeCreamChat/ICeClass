@@ -42,6 +42,8 @@ internal sealed class ClassroomAgentService : IDisposable
     }
 
     internal ClassroomAgentPolicy LoadLocalPolicy() => _policyLoader();
+    internal bool HasBoothReviewConsent(ReceiverConfig? binding) => ClassroomAgentPolicy.LoadBoothReview(_stateRoot).CanShareWindows(binding);
+    internal void RevokeBoothReview(ReceiverConfig binding) => ClassroomAgentPolicy.RevokeBoothReview(_stateRoot, binding);
 
     internal void SaveLocalPolicy(ClassroomAgentPolicy policy, ReceiverConfig? binding)
     {

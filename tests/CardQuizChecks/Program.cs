@@ -50,6 +50,51 @@ try{
     store.MarkReview(id,"服务端拒绝，保留待核对");Check(store.Read(id)!["reviewError"]!.GetValue<string>().Contains("待核对"),"拒收记录保留需核对状态");
     store.SaveCache("context",new JsonObject{["classId"]="c1",["students"]=new JsonArray()});Check(store.LoadCache("context")!["classId"]!.GetValue<string>()=="c1","缓存落盘可重新读取");
 
+    var legacySyncId = Guid.NewGuid().ToString();
+    var legacySync = Advance(Advance(Journal(legacySyncId)));
+    legacySync["syncedSeq"] = 1; legacySync["reviewError"] = "旧格式待核对";
+    var legacySyncPath = Path.Combine(root, "sessions", legacySyncId + ".json");
+    var legacyBytes = legacySync.ToJsonString();
+    File.WriteAllText(legacySyncPath, legacyBytes);
+    JsonNode SyncStatus(CardQuizStore source) => source.LoadStatus(legacySyncId)["journals"]!.AsArray()
+        .Single(j => j!["session"]!["id"]!.GetValue<string>() == legacySyncId)!;
+    Check(SyncStatus(store)["syncedSeq"]!.GetValue<int>() == 1 && store.Read(legacySyncId)!["reviewError"]!.GetValue<string>() == "旧格式待核对",
+        "没有旁路文件时恢复旧日志内联同步进度和待核对原因");
+    using (File.Open(legacySyncPath, FileMode.Open, FileAccess.Read, FileShare.Read)) store.MarkSynced(legacySyncId, 2);
+    Check(File.ReadAllText(legacySyncPath) == legacyBytes && reopened.Read(legacySyncId)!["syncedSeq"]!.GetValue<int>() == 2 &&
+        SyncStatus(store)["reviewError"] is null, "同步确认旁路落盘，旧日志字节不变且重启后可见");
+    var syncPath = Path.Combine(root, "cache", "sync-" + legacySyncId + ".json");
+    using (File.Open(syncPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        Refuses(() => store.MarkReview(legacySyncId, "未写入的原因"), "旁路落盘失败拒绝虚报待核对原因");
+    Check(SyncStatus(store)["reviewError"] is null && new CardQuizStore(root, "c1", "d1").Read(legacySyncId)!["syncedSeq"]!.GetValue<int>() == 2,
+        "旁路写入失败保留热状态和磁盘上的上一份有效进度");
+    store.MarkReview(legacySyncId, "补传需核对");
+    Check(SyncStatus(reopened)["reviewError"]!.GetValue<string>() == "补传需核对" && File.ReadAllText(legacySyncPath) == legacyBytes,
+        "另一个存储实例的热状态会发现旁路更新");
+    var savedAfterSync = store.Commit(Advance(legacySync));
+    savedAfterSync["events"]!.AsArray().Clear();
+    Check(store.Read(legacySyncId)!["events"]!.AsArray().Count == 3 && SyncStatus(store)["syncedSeq"]!.GetValue<int>() == 2 &&
+        store.ReadJournal(legacySyncId)["reviewError"]!.GetValue<string>() == "补传需核对", "追加旧快照保留旁路进度且返回值与缓存隔离");
+    File.WriteAllText(legacySyncPath, legacyBytes);
+    Check(store.Read(legacySyncId)!["events"]!.AsArray().Count == 2 && SyncStatus(store)["session"]!["seq"]!.GetValue<int>() == 2,
+        "外部替换日志后热缓存读取实际落盘内容");
+
+    using (File.Open(Path.Combine(root, "cache", "context.json"), FileMode.Open, FileAccess.Read, FileShare.Read)) {
+        store.SaveCache("context", new JsonObject { ["students"] = new JsonArray(), ["classId"] = "c1" });
+        Refuses(() => store.SaveCache("context", new JsonObject { ["classId"] = "c1", ["revoked"] = true }), "名单内容变化仍须成功落盘");
+    }
+    Check(store.LoadCache("context")!["students"] is JsonArray, "名单内容恒等时跳过写盘且保留现有文件");
+
+    var blockedId = Guid.NewGuid().ToString();
+    var blockedPath = Path.Combine(root, "sessions", blockedId + ".json");
+    Directory.CreateDirectory(blockedPath);
+    Refuses(() => store.Commit(Journal(blockedId)), "首写原子替换失败不会确认新课堂");
+    Check(store.Read(blockedId) is null && store.LoadStatus(blockedId)["journals"]!.AsArray()
+        .All(j => j!["session"]!["id"]!.GetValue<string>() != blockedId), "首次落盘失败不留下活动课堂或虚构进度");
+    Directory.Move(blockedPath, blockedPath + ".held");
+    Check(store.Commit(Journal(blockedId))["session"]!["seq"]!.GetValue<int>() == 0 && reopened.Read(blockedId) is not null,
+        "清除首写阻碍后相同课堂可以正常重试");
+
     var identityInitial=Journal(Guid.NewGuid().ToString());store.Commit(identityInitial);
     (string Name,Action<JsonObject> Corrupt)[] corruptions=[
         ("事件缺少请求回执",j=>j["receipts"]!.AsObject().Clear()),

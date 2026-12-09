@@ -81,6 +81,26 @@ class DatabaseBackupTests(unittest.TestCase):
         self.sql(self.school, 'ALTER TABLE homework_records DROP COLUMN value')
         self.assertIn('Existing schema removed: iceclass.db.schools', self.helper('verify', ok=False).stderr)
 
+    def test_upgrade_preserves_paper_class_number_reservations(self):
+        self.register_school()
+        self.init_db(self.school, '职普融通2班')
+        self.sql(self.school, '''CREATE TABLE student_paper_class_numbers (
+            entry_year INTEGER, class_no INTEGER, class_id TEXT, PRIMARY KEY(entry_year,class_no))''')
+        self.sql(self.school, "INSERT INTO student_paper_class_numbers VALUES (2026,2,'old-class')")
+        self.helper('snapshot')
+        self.helper('verify')
+        self.sql(self.school, 'UPDATE student_paper_class_numbers SET class_no=3')
+        self.assertIn('(student_paper_class_numbers)', self.helper('verify', ok=False).stderr)
+
+    def test_current_number_card_prefix_supports_both_layouts_and_card_lengths(self):
+        for login, number, expected in (
+            ('26110901', 1, '261109'), ('261109157', 157, '261109'),
+            ('022610201', 1, '0226102'), ('0226102157', 157, '0226102'),
+            ('022620201', 1, None), ('022610202', 1, None), ('0226102170', 170, None),
+        ):
+            with self.subTest(login=login, number=number):
+                self.assertEqual(backup_helper.current_number_card_prefix(login, number), expected)
+
     def test_upgrade_preserves_banban_messages_and_quota_policy(self):
         self.register_school()
         self.init_db(self.school, '汽修一班')
@@ -95,6 +115,49 @@ class DatabaseBackupTests(unittest.TestCase):
         self.sql(self.school, 'UPDATE banban_quota_policy SET device_limit=120')
         self.sql(self.school, 'DELETE FROM banban_conversation_messages')
         self.assertIn('(banban_conversation_messages)', self.helper('verify', ok=False).stderr)
+
+    def test_v4_backfill_accepts_only_references_from_the_archived_sessions(self):
+        self.sql(self.database, 'PRAGMA user_version=3')
+        self.sql(self.database, "INSERT INTO classes VALUES ('other-class', '另一个班级', 1)")
+        self.sql(self.database, 'CREATE TABLE card_quiz_images (id TEXT PRIMARY KEY)')
+        self.sql(self.database, "INSERT INTO card_quiz_images VALUES ('lesson-image'),('bank-image')")
+        self.sql(self.database, '''CREATE TABLE card_quiz_sessions (
+            id TEXT PRIMARY KEY, class_id TEXT, value TEXT)''')
+        self.sql(self.database, 'INSERT INTO card_quiz_sessions VALUES (?,?,?),(?,?,?)', (
+            'lesson', 'old-class', '{"questions":[{"imageId":"lesson-image"},"bank-image"]}',
+            'malformed', 'old-class', 'invalid JSON'))
+        self.sql(self.database, '''CREATE TABLE card_quiz_image_refs (
+            image_id TEXT NOT NULL REFERENCES card_quiz_images(id), kind TEXT NOT NULL,
+            ref_id TEXT NOT NULL, class_id TEXT NOT NULL REFERENCES classes(id),
+            PRIMARY KEY(image_id,kind,ref_id))''')
+        insert_ref = 'INSERT INTO card_quiz_image_refs VALUES (?,?,?,?)'
+        self.sql(self.database, insert_ref, ('bank-image', 'question', 'bank', 'old-class'))
+        self.helper('snapshot')
+
+        legitimate = ('lesson-image', 'session', 'lesson', 'old-class')
+        self.sql(self.database, insert_ref, legitimate)
+        self.assertIn('(card_quiz_image_refs)', self.helper('verify', ok=False).stderr)
+        self.sql(self.database, 'PRAGMA user_version=4')
+        self.helper('verify')
+
+        remove_session_refs = "DELETE FROM card_quiz_image_refs WHERE ref_id<>'bank'"
+        for forged in (
+            ('lesson-image', 'session', 'missing-lesson', 'old-class'),
+            ('lesson-image', 'session', 'lesson', 'other-class'),
+            ('lesson-image', 'session', 'malformed', 'old-class'),
+            ('bank-image', 'session', 'lesson', 'old-class'),
+            ('lesson-image', 'question', 'lesson', 'old-class'),
+        ):
+            with self.subTest(forged=forged):
+                self.sql(self.database, remove_session_refs)
+                self.sql(self.database, insert_ref, forged)
+                self.assertIn('(card_quiz_image_refs)', self.helper('verify', ok=False).stderr)
+        self.sql(self.database, remove_session_refs)
+        self.sql(self.database, insert_ref, legitimate)
+        self.sql(self.database, "UPDATE card_quiz_image_refs SET class_id='other-class' WHERE ref_id='bank'")
+        self.assertIn('(card_quiz_image_refs)', self.helper('verify', ok=False).stderr)
+        self.sql(self.database, "DELETE FROM card_quiz_image_refs WHERE ref_id='bank'")
+        self.assertIn('(card_quiz_image_refs)', self.helper('verify', ok=False).stderr)
 
     def test_upgrade_rejects_missing_trigger_and_a_lower_schema_version(self):
         self.sql(self.database, 'PRAGMA user_version=1')

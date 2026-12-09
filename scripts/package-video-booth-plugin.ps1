@@ -5,9 +5,9 @@ param(
     [string]$OutputRoot,
     [string]$BrowserX64,
     [string]$BrowserX86,
-    [string]$PreparationService = 'https://icecreamchat.top/videobooth-preparation/',
+    [string]$PreparationService = '',
     [string]$CameraDomain = 'camera.icecreamchat.top',
-    [string]$OnlineService = 'https://icecreamchat.top/videobooth-connect',
+    [string]$OnlineService = 'https://iceclass.icecreamchat.top/videobooth-connect',
     [switch]$PrepareOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -56,12 +56,13 @@ function Assert-Executable([IO.Stream]$Stream, [string]$Rid) {
 
 Assert-NoLinks $OutputRoot
 foreach ($endpoint in @($PreparationService, $OnlineService)) {
+    if (!$endpoint) { continue }
     $uri = [uri]$endpoint
     if (!$uri.IsAbsoluteUri -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
         throw '公共服务配置必须为无凭据的 HTTPS 地址。'
     }
 }
-if ([uri]::CheckHostName($CameraDomain) -ne 'Dns') { throw 'CameraDomain 必须为域名。' }
+if ($PreparationService -and [uri]::CheckHostName($CameraDomain) -ne 'Dns') { throw 'CameraDomain 必须为域名。' }
 $version = ([xml](Get-Content -LiteralPath $project -Raw)).Project.PropertyGroup.Version
 if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw '插件版本必须为三段非负整数。' }
 foreach ($notice in @('README.md', 'NOTICE.md', 'licenses')) {
@@ -97,10 +98,14 @@ try {
         Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $package
         @{schemaVersion = 1; id = 'iceclass.video-booth'; name = '视频展台'; version = $version; hostApiVersion = 1; runtime = $rid; entryPoint = 'ICeClass.VideoBooth.exe'; webView2 = 'host'} |
             ConvertTo-Json | Set-Content -LiteralPath (Join-Path $package 'plugin.json') -Encoding utf8NoBOM
-        @{url = $PreparationService; cameraDomain = $CameraDomain} | ConvertTo-Json |
-            Set-Content -LiteralPath (Join-Path $package 'preparation-service.json') -Encoding utf8NoBOM
-        @{url = $OnlineService} | ConvertTo-Json |
-            Set-Content -LiteralPath (Join-Path $package 'online-service.json') -Encoding utf8NoBOM
+        if ($PreparationService) {
+            @{url = $PreparationService; cameraDomain = $CameraDomain} | ConvertTo-Json |
+                Set-Content -LiteralPath (Join-Path $package 'preparation-service.json') -Encoding utf8NoBOM
+        }
+        if ($OnlineService) {
+            @{url = $OnlineService} | ConvertTo-Json |
+                Set-Content -LiteralPath (Join-Path $package 'online-service.json') -Encoding utf8NoBOM
+        }
         Assert-PublicFiles $package
         if (Test-Path -LiteralPath (Join-Path $package 'browser')) { throw '展台发布包使用教室端准备的 WebView2。' }
         $fileHashes = [ordered]@{}

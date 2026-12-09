@@ -12,6 +12,7 @@ internal sealed partial class BanbanPetWindow
 {
     private readonly BanbanClassroomWheel _classroomWheel = new();
     private readonly BanbanCameraLens _cameraLens = new();
+    private readonly ScaleTransform _wheelTransform = new();
     private Point _wheelOffset, _lensOffset;
     private readonly DispatcherTimer _holdTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
     private (PixelPoint Position, bool Engaged)? _wheelOrigin;
@@ -20,7 +21,7 @@ internal sealed partial class BanbanPetWindow
     private readonly ReceiverConfig? _classroomBinding;
     internal CardQuizHost? ClassroomHost { get; private set; }
     internal CardQuizWheelSelection? ClassroomSetupSelection => _classroomWheel.SetupSelection;
-    internal bool ClassroomExpanded => _classroomWheel.IsVisible;
+    internal bool ClassroomExpanded => HasWindow && _classroomWheel.IsVisible;
 
     private void InitializeClassroomWheel()
     {
@@ -67,12 +68,11 @@ internal sealed partial class BanbanPetWindow
             if (e.Property == IsVisibleProperty || e.Property == WindowStateProperty)
                 UpdateClassroomVisibility();
         };
-        Closed += (_, _) => { _holdTimer.Stop(); ClassroomHost?.Dispose(); };
     }
 
     private void OpenClassroomHost(bool reload = false)
     {
-        if (_classroomBinding is null) return;
+        if (!HasWindow || _shutdown || _classroomBinding is null) return;
         if (ClassroomHost is { } previous)
         {
             if (!reload) return;
@@ -82,6 +82,7 @@ internal sealed partial class BanbanPetWindow
         ClassroomHost = host;
         host.CompanionStateChanged += state =>
         {
+            if (!HasWindow || _shutdown || !ReferenceEquals(ClassroomHost, host)) return;
             _classroomWheel.Update(state);
             UpdateCameraLens(ClassroomExpanded && IsVisible && WindowState != WindowState.Minimized &&
                 state.Lesson.Phase == "collect" ? state.Preview : null);
@@ -92,7 +93,12 @@ internal sealed partial class BanbanPetWindow
         host.PreviewPixels += _cameraLens.ShowPixels;
         host.FailedToLoad += message => { UpdateCameraLens(null); _classroomWheel.ShowError(message); };
         host.CollapseRequested += () => SetClassroomExpanded(false);
-        host.Browser.FocusOutside += _ => { if (_classroomWheel.DetailVisible) _classroomWheel.FocusDetailBack(); else _talk.Focus(); };
+        host.Browser.FocusOutside += _ =>
+        {
+            if (!HasWindow || _shutdown || !ReferenceEquals(ClassroomHost, host)) return;
+            if (_classroomWheel.DetailVisible) _classroomWheel.FocusDetailBack();
+            else _talk.Focus();
+        };
         _layout.Children.Add(host.Browser);
         ArrangeClassroomBrowser();
         UpdateClassroomVisibility();
@@ -101,6 +107,7 @@ internal sealed partial class BanbanPetWindow
 
     private void UpdateClassroomVisibility()
     {
+        if (!HasWindow) return;
         var visible = ClassroomExpanded && IsVisible && WindowState != WindowState.Minimized;
         if (!visible) UpdateCameraLens(null);
         ClassroomHost?.SetVisible(visible);
@@ -118,7 +125,7 @@ internal sealed partial class BanbanPetWindow
 
     private void ArrangeClassroomBrowser()
     {
-        if (ClassroomHost?.Browser is not { } browser) return;
+        if (!HasWindow || ClassroomHost?.Browser is not { } browser) return;
         var detail = ClassroomExpanded && _classroomWheel.BrowserDetailVisible;
         // Keep the same camera document attached while switching tasks. Only its viewport changes.
         var body = _classroomWheel.BrowserDetailBounds;
@@ -134,7 +141,7 @@ internal sealed partial class BanbanPetWindow
 
     internal void SetClassroomExpanded(bool expanded)
     {
-        if (_shutdown || _suspended || _classroomBinding is null) return;
+        if (!HasWindow || (_shutdown && expanded) || _suspended || _classroomBinding is null) return;
         if (expanded == ClassroomExpanded) { if (expanded) Activate(); return; }
         _holdTimer.Stop();
         if (expanded)
@@ -259,7 +266,8 @@ internal sealed partial class BanbanPetWindow
         Canvas.SetLeft(_talk, _wheelOffset.X + (_right ? BanbanClassroomWheel.Diameter * _wheelScale : -_talk.Width));
         Canvas.SetTop(_talk,_wheelPetTop);
         _classroomWheel.RenderTransformOrigin = RelativePoint.TopLeft;
-        _classroomWheel.RenderTransform = _wheelScale == 1 ? null : new ScaleTransform(_wheelScale,_wheelScale);
+        _wheelTransform.ScaleX = _wheelTransform.ScaleY = _wheelScale;
+        _classroomWheel.RenderTransform = _wheelScale == 1 ? null : _wheelTransform;
         Canvas.SetLeft(_classroomWheel,_wheelOffset.X); Canvas.SetTop(_classroomWheel,_wheelOffset.Y);
         Canvas.SetLeft(_cameraLens,_lensOffset.X); Canvas.SetTop(_cameraLens,_lensOffset.Y);
         ArrangeResizeGrip();

@@ -11,15 +11,16 @@ after(async()=>{await browser?.close();});
 const copy=x=>JSON.parse(JSON.stringify(x));
 const scanInvite='T'.repeat(32);
 async function open({unknown=false,status='pending',roundStatus='collecting',questionType='single',optionCount=4,
-  previousPair=false,manualLogin=false,linkedSchool='', activeSchool='',setupCamera,scan,withoutQuerySize=false}={}){
-  const context=await browser.newContext({viewport:{width:390,height:844},reducedMotion:'reduce'}),page=await context.newPage();
+  previousPair=false,manualLogin=false,linkedSchool='', activeSchool='',setupCamera,setup,scan,withoutQuerySize=false,reducedMotion='reduce'}={}){
+  const context=await browser.newContext({viewport:{width:390,height:844},reducedMotion}),page=await context.newPage();
   const fixture={unknown,status,pollStatus:200,commands:[],receipts:[],errors:[],claims:[],state:{sessionId:'session-1',className:'测试班',subjectId:'math',questionId:'question-1',questionNumber:1,questionType:'single',optionCount:4,roundId:'round-1',roundStatus:'collecting',source:'phone',sourceId:'pair-1',generation:2,seq:3,received:0,expected:2,ended:false}};
   fixture.state.roundStatus=roundStatus;
   fixture.state.questionType=questionType;fixture.state.optionCount=optionCount;
   fixture.sessionChecks=0;fixture.scanKeys=[];fixture.scanClaims=[];fixture.waiting=scan?.waiting;
-  fixture.logins=[];fixture.pairSchools=[];
+  fixture.logins=[];fixture.pairSchools=[];fixture.receiptQueries=[];
   if(questionType==='multiple'){fixture.state.activeOption='A';fixture.state.optionReceived=0;}
   if(withoutQuerySize)await page.addInitScript(()=>{delete URLSearchParams.prototype.size;});
+  if(setup)await page.addInitScript(setup);
   if(setupCamera)await page.addInitScript(setupCamera);
   else await page.addInitScript(()=>{window.CardQuizScanner=class{
     constructor(options){window.testScanner=this;this.options=options;this.running=false;this.starts=0;}
@@ -63,7 +64,9 @@ async function open({unknown=false,status='pending',roundStatus='collecting',que
     if(url.pathname==='/api/card-quiz/pairs/old-pair')return fulfill({error:'旧配对已失效'},403);
     if(url.pathname==='/api/card-quiz/pairs/pair-1'){
       const hold=fixture.holdPoll;fixture.holdPoll=null;if(hold){fixture.pollStarted?.();await hold;}
+      fixture.receiptQueries.push(url.searchParams.getAll('commandId'));
       if(fixture.pollStatus===0)return route.abort('failed');
+      if(fixture.pollStatus===429)return route.fulfill({status:429,json:{error:'轮询过快'},headers:fixture.pollRetryAfter ? {'Retry-After':fixture.pollRetryAfter} : {}});
       const connected=fixture.boardOnline!==false && fixture.state.source==='phone' &&
         fixture.state.sourceId==='pair-1' && !fixture.state.ended;
       const requested=url.searchParams.get('preview');
@@ -78,6 +81,7 @@ async function open({unknown=false,status='pending',roundStatus='collecting',que
     }
     if(url.pathname.endsWith('/commands')){
       const command=route.request().postDataJSON();fixture.commands.push(command);
+      if(fixture.commandResponse)return fixture.commandResponse(command,route);
       if(fixture.unknown)return route.abort('failed');
       return fulfill({status:fixture.status,id:command.id,error:fixture.status==='rejected'?'这次操作被拒绝':undefined});
     }
@@ -483,8 +487,9 @@ function previewCamera(){
   navigator.mediaDevices.getUserMedia=async()=>{
     window.cameraOpens++;
     const canvas=document.createElement('canvas');
-    canvas.width=320;canvas.height=180;
+    canvas.width=window.previewWidth || 320;canvas.height=canvas.width*9/16;
     const ctx=canvas.getContext('2d');
+    ctx.scale(canvas.width/320,canvas.height/180);
     let tick=0;
     function paint(){
       ctx.fillStyle='white';ctx.fillRect(0,0,320,180);
@@ -545,6 +550,7 @@ test('扫码手机短时断网后复用镜头和取景，丢失的发送回执�
   const {page,context,fixture}=await open({scan:{},setupCamera:previewCamera,withoutQuerySize:true});
   try{
     await page.getByRole('button',{name:'关闭相机'}).waitFor();
+    assert.equal(await page.locator('#camera-controls').isVisible(),false);
     await connectPreviewBoard(page,fixture,{video:true});
     await page.evaluate(()=>{
       window.scannerTrack=document.getElementById('camera').srcObject.getVideoTracks()[0];
@@ -573,15 +579,398 @@ test('扫码手机短时断网后复用镜头和取景，丢失的发送回执�
   }finally{await context.close();}
 });
 
+function controllableWakeLocks(){
+  window.wakeRequests=[];
+  window.wakeReleases=[];
+  Object.defineProperty(navigator,'wakeLock',{value:{request(kind){
+    const index=wakeRequests.length;
+    const lock=new EventTarget();
+    lock.released=false;
+    lock.release=async()=>{
+      if (lock.released) return;
+      lock.released=true;
+      wakeReleases.push(index);
+    };
+    return new Promise((resolve,reject)=>wakeRequests.push({
+      kind,
+      grant:()=>resolve(lock),
+      deny:()=>reject(new DOMException('Permission denied','NotAllowedError')),
+      notifyReleased(){
+        lock.released=true;
+        lock.dispatchEvent(new Event('release'));
+      }
+    }));
+  }}});
+}
+
+test('手机增强：Wake Lock 在后台释放迟到的锁，回前台重新申请，封存后释放',async()=>{
+  const {page,context,fixture}=await open({scan:{},setup:controllableWakeLocks});
+  let release;
+  try{
+    await page.getByRole('button',{name:'关闭相机'}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>wakeRequests.map(r=>r.kind)),['screen']);
+    fixture.holdPoll=new Promise(resolve=>release=resolve);
+    await new Promise(resolve=>fixture.pollStarted=resolve);
+    await page.evaluate(()=>{
+      Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+      document.dispatchEvent(new Event('visibilitychange'));
+      wakeRequests[0].grant();
+    });
+    await page.waitForFunction(()=>wakeReleases.length===1);
+    const backgroundPoll=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/pairs/pair-1'));
+    release();
+    await (await backgroundPoll).finished();
+    assert.deepEqual(await page.evaluate(()=>[testScanner.running,wakeRequests.length,...wakeReleases]),[false,1,0]);
+
+    await page.evaluate(()=>{delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));});
+    await page.waitForFunction(()=>wakeRequests.length===2);
+    await page.evaluate(()=>wakeRequests[1].grant());
+    assert.deepEqual(await page.evaluate(()=>[testScanner.running,testScanner.starts]),[false,1]);
+    Object.assign(fixture.state,{roundStatus:'closed',seq:4});
+    await page.waitForFunction(()=>wakeReleases.length===2);
+    assert.deepEqual(await page.evaluate(()=>[wakeRequests.map(r=>r.kind),wakeReleases]),[['screen','screen'],[0,1]]);
+    assert.deepEqual(fixture.errors,[]);
+  }finally{release?.();await context.close();}
+});
+
+test('手机增强：Wake Lock 拒绝或系统释放后可重试，迟到回执不影响新锁',async t=>{
+  const {page,context,fixture}=await open({scan:{},setup:controllableWakeLocks});
+  t.after(()=>context.close());
+  const close=page.getByRole('button',{name:'关闭相机'});
+  const reopen=page.getByRole('button',{name:'开启相机'});
+  const viewfinder=page.locator('#viewfinder');
+  const waitRequests=count=>page.waitForFunction(count=>wakeRequests.length===count,count);
+  await close.waitFor();
+  await page.evaluate(()=>wakeRequests[0].deny());
+  Object.assign(fixture.state,{className:'仍在收答的班级',seq:4});
+  await page.getByText('仍在收答的班级 · 数学',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>wakeRequests.length),1);
+  await viewfinder.click();
+  await waitRequests(2);
+  await page.evaluate(async()=>{
+    wakeRequests[1].grant();
+    await Promise.resolve();
+    wakeRequests[1].notifyReleased();
+  });
+  await viewfinder.click();
+  await waitRequests(3);
+
+  await close.click();
+  await reopen.click();
+  await waitRequests(4);
+  await page.evaluate(()=>wakeRequests[2].deny());
+  await viewfinder.click();
+  assert.equal(await page.evaluate(()=>wakeRequests.length),4);
+  await page.evaluate(()=>wakeRequests[3].grant());
+  await close.click();
+  await reopen.click();
+  await waitRequests(5);
+  await page.evaluate(async()=>{
+    wakeRequests[4].grant();
+    await Promise.resolve();
+    wakeRequests[3].notifyReleased();
+  });
+  await viewfinder.click();
+  assert.equal(await page.evaluate(()=>wakeRequests.length),5);
+  Object.assign(fixture.state,{roundStatus:'closed',seq:5});
+  await page.waitForFunction(()=>wakeReleases.length===2);
+  assert.deepEqual(await page.evaluate(()=>wakeReleases),[3,4]);
+  assert.deepEqual(fixture.errors,[]);
+});
+
+test('手机增强：60 张卡最多并发六个 POST，同卡改答保持顺序',{timeout:15000},async()=>{
+  const {page,context,fixture}=await open({scan:{}});
+  let release;
+  try{
+    await page.getByRole('button',{name:'关闭相机'}).waitFor();
+    const held=new Promise(resolve=>release=resolve);
+    let arrive, received=0, active=0, peak=0;
+    const saturated=new Promise(resolve=>arrive=resolve);
+    fixture.commandResponse=async(command,route)=>{
+      peak=Math.max(peak,++active);
+      if(++received===6)arrive();
+      await held;
+      await new Promise(resolve=>setTimeout(resolve,20));
+      active--;
+      await route.fulfill({json:{status:'pending',id:command.id}});
+    };
+    await page.evaluate(()=>{
+      const submit=(cardNumber,option)=>testScanner.options.onRead({cardNumber,option});
+      window.burst=Promise.allSettled([submit(1,'A'),submit(1,'B'),
+        ...Array.from({length:59},(_,i)=>submit(i+2,'A'))]);
+    });
+    await saturated;
+    await page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/pairs/pair-1'));
+    assert.equal(fixture.commands.length,6);
+    assert.deepEqual(fixture.commands.filter(c=>c.payload.cardNumber===1).map(c=>c.payload.option),['A']);
+    const finalPost=page.waitForResponse(r=>r.url().endsWith('/commands') && r.request().postDataJSON().payload.cardNumber===60);
+    release();
+    await finalPost;
+    assert.equal(fixture.commands.length,61);
+    assert.equal(peak,6);
+    assert.equal(new Set(fixture.commands.map(c=>c.id)).size,61);
+    assert.deepEqual(fixture.commands.filter(c=>c.payload.cardNumber===1).map(c=>c.payload.option),['A','B']);
+    assert.equal(await page.locator('#received').innerText(),'0');
+    Object.assign(fixture.state,{received:60,expected:60,seq:64});
+    fixture.receipts=fixture.commands.map(c=>({id:c.id,status:'confirmed',result:{state:copy(fixture.state)}}));
+    assert.deepEqual(await page.evaluate(async()=>[...new Set((await burst).map(r=>r.status))]),['fulfilled']);
+    await page.waitForFunction(()=>document.getElementById('received').textContent==='60');
+    assert.deepEqual(fixture.errors,[]);
+  }finally{release?.();await context.close();}
+});
+
+for(const policy of ['seconds','date','backoff'])test('手机增强：429 保留相同命令及回执 · '+policy,{timeout:15000},async()=>{
+  const {page,context,fixture}=await open({scan:{}});
+  try{
+    await page.getByRole('button',{name:'关闭相机'}).waitFor();
+    const attempts=[], deadlines=[];
+    fixture.commandResponse=(command,route)=>{
+      attempts.push(Date.now());
+      if(attempts.length<=(policy==='backoff'?2:1)){
+        const date=Math.ceil(Date.now()/1000)*1000+1000;
+        const header=policy==='seconds'?'2':policy==='date'?new Date(date).toUTCString():undefined;
+        deadlines.push(policy==='date'?date:Date.now()+(policy==='seconds'?2000:1200*attempts.length));
+        return route.fulfill({status:429,headers:header?{'Retry-After':header}:{},json:{error:'重试'}});
+      }
+      return route.fulfill({json:{status:'pending',id:command.id}});
+    };
+    const accepted=page.waitForResponse(r=>r.url().endsWith('/commands') && r.status()===200);
+    await page.evaluate(()=>{window.retryAnswer=testScanner.options.onRead({cardNumber:7,option:'A'});});
+    await accepted;
+    assert.equal(attempts.length,deadlines.length+1);
+    for(const [i,deadline] of deadlines.entries())assert.ok(attempts[i+1]>=deadline);
+    const [command]=fixture.commands;
+    assert.deepEqual(fixture.commands,attempts.map(()=>command));
+    assert.ok(fixture.receiptQueries.every(ids=>!ids.includes(command.id)),'排队重试还未注册时不查回执');
+    Object.assign(fixture.state,{received:1,seq:4});
+    fixture.receipts=[{id:command.id,status:'confirmed',result:{state:copy(fixture.state)}}];
+    await page.evaluate(()=>retryAnswer);
+    assert.deepEqual(fixture.errors,[]);
+  }finally{await context.close();}
+});
+
+for(const transition of ['option','round'])test('手机增强：轮询与 POST 同时 429 后丢弃过期作答 · '+transition,async()=>{
+  const {page,context,fixture}=await open({scan:{},questionType:'multiple'});
+  try{
+    await page.getByRole('button',{name:'关闭相机'}).waitFor();
+    const limitedPoll=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/pairs/pair-1') && r.status()===429);
+    fixture.pollStatus=429;
+    fixture.pollRetryAfter='3';
+    fixture.commandResponse=(command,route)=>route.fulfill({status:429,headers:{'Retry-After':'1'},json:{error:'重试'}});
+    const limitedPost=page.waitForResponse(r=>r.url().endsWith('/commands') && r.status()===429);
+    await page.evaluate(()=>{
+      window.staleAnswer=testScanner.options.onRead({cardNumber:7,option:'A'}).then(()=>'',error=>error.message);
+    });
+    const [pollResponse]=await Promise.all([limitedPoll,limitedPost]);
+    const limitedAt=pollResponse.request().timing().startTime;
+    fixture.pollStatus=200;
+    const change=transition==='option'?{activeOption:'B'}:{roundId:'round-2'};
+    Object.assign(fixture.state,change,{generation:3,seq:4});
+    const recovered=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/pairs/pair-1') && r.ok());
+    await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+    assert.ok((await recovered).request().timing().startTime>=limitedAt+3000);
+    assert.match(await page.evaluate(()=>staleAnswer),/题目或收答项已变化/);
+    assert.equal(fixture.commands.length,1);
+    assert.deepEqual(fixture.commands[0].payload,{cardNumber:7,option:'A',targetOption:'A'});
+    assert.deepEqual(fixture.errors,[]);
+  }finally{await context.close();}
+});
+
+test('手机增强：70 条回执分批查询，第二批丢失发送回执时能恢复',{timeout:15000},async()=>{
+  const {page,context,fixture}=await open({scan:{}});
+  let release;
+  try{
+    await page.getByRole('button',{name:'关闭相机'}).waitFor();
+    // Finish the burst while the previous poll is still in flight with no command IDs.
+    fixture.holdPoll=new Promise(resolve=>release=resolve);
+    await new Promise(resolve=>fixture.pollStarted=resolve);
+    fixture.commandResponse=(command,route)=>command.payload.cardNumber===70
+      ? route.abort('failed') : route.fulfill({json:{status:'pending',id:command.id}});
+    const polled=()=>page.waitForResponse(r=>new URL(r.url()).searchParams.has('commandId') && r.ok());
+    const firstPoll=polled();
+    await page.evaluate(()=>{
+      window.batch=Promise.allSettled(Array.from({length:70},(_,i)=>testScanner.options.onRead({cardNumber:i+1,option:'A'})));
+    });
+    await page.getByText('正在重连',{exact:true}).waitFor();
+    release();
+    const first=new URL((await firstPoll).url()).searchParams.getAll('commandId');
+    const id=fixture.commands.find(c=>c.payload.cardNumber===70)?.id;
+    assert.ok(id);
+    assert.equal(first.length,64);
+    assert.ok(!first.includes(id));
+    const second=new URL((await polled()).url()).searchParams.getAll('commandId');
+    assert.ok(second.includes(id));
+    assert.equal(new Set([...first,...second]).size,70);
+    assert.doesNotMatch(await page.locator('#submission-status').innerText(),/未确认/);
+    assert.equal(await page.evaluate(()=>testScanner.running),true);
+    Object.assign(fixture.state,{received:70,expected:70,seq:73});
+    fixture.receipts=fixture.commands.map(c=>({id:c.id,status:'confirmed',result:{state:copy(fixture.state)}}));
+    assert.deepEqual(await page.evaluate(async()=>[...new Set((await batch).map(r=>r.status))]),['fulfilled']);
+    assert.ok(fixture.receiptQueries.every(ids=>ids.length<=64));
+    assert.equal(fixture.commands.length,70);
+    assert.deepEqual(fixture.errors,[]);
+  }finally{release?.();await context.close();}
+});
+
+test('手机增强：真实浏览器加载码表，键盘补光变焦及匿名角标随白板回执更新',async()=>{
+  const {page,context,fixture}=await open({setupCamera:previewCamera,reducedMotion:'no-preference',setup:()=>{
+    window.vibrations=[];
+    navigator.vibrate=duration=>{vibrations.push(duration);return true;};
+    window.hardwareCalls=[];
+    const settings=new WeakMap(), original=MediaStreamTrack.prototype.getSettings;
+    MediaStreamTrack.prototype.getCapabilities=()=>({
+      torch:true,zoom:{min:1,max:3,step:.25},focusMode:['continuous'],exposureMode:['continuous']
+    });
+    MediaStreamTrack.prototype.getSettings=function(){
+      return {...original.call(this),torch:false,zoom:1,...settings.get(this)};
+    };
+    MediaStreamTrack.prototype.applyConstraints=async function({advanced}){
+      const values=Object.assign({},...advanced);
+      hardwareCalls.push(values);
+      if(window.rejectHardware)throw new Error('device error');
+      settings.set(this,values);
+    };
+  }});
+  try{
+    const scripts=await page.evaluate(()=>{
+      const loaded=performance.getEntriesByType('resource').map(e=>new URL(e.name).pathname);
+      return {
+        order:[...document.scripts].filter(e=>e.defer).map(e=>new URL(e.src).pathname.split('/').at(-1)).slice(0,4),
+        loaded:loaded.includes('/card-quiz/card-code-list.js'),
+        codes:window.CardQuizCodeList?.length
+      };
+    });
+    assert.deepEqual(scripts,{order:['card-code-list.js','cv.js','aruco.js','scanner.js'],loaded:true,codes:157});
+    await page.setViewportSize({width:320,height:568});
+    await page.addScriptTag({url:origin+'/card-quiz/cards.js'});
+    await page.getByRole('button',{name:'开启相机'}).click();
+    const torch=page.getByRole('button',{name:'补光灯'}),zoom=page.getByRole('slider',{name:'变焦',exact:true});
+    await torch.press('Space');
+    await page.waitForFunction(()=>document.getElementById('camera-torch').getAttribute('aria-pressed')==='true');
+    await zoom.press('ArrowRight');
+    await page.waitForFunction(()=>hardwareCalls.at(-1)?.zoom===1.25);
+    assert.equal(await zoom.getAttribute('aria-valuetext'),'1.25 倍');
+    assert.equal(await page.locator('#camera-zoom-value').innerText(),'1.25×');
+    assert.deepEqual(await page.evaluate(()=>hardwareCalls.at(-1)),{focusMode:'continuous',exposureMode:'continuous',torch:true,zoom:1.25});
+    assert.ok((await torch.boundingBox()).height>=44);
+    const zoomTarget=await zoom.boundingBox();
+    assert.ok(zoomTarget.height>=44 && zoomTarget.width>=44);
+    assert.ok(await page.evaluate(()=>document.activeElement.id==='camera-zoom' && document.documentElement.scrollWidth<=innerWidth));
+    await page.evaluate(()=>{window.rejectHardware=true;});
+    await torch.press('Space');
+    await page.getByRole('status').filter({hasText:'相机设置未应用，请重试。'}).waitFor();
+    assert.equal(await torch.getAttribute('aria-pressed'),'true');
+    await page.setViewportSize({width:700,height:390});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+
+    assert.equal(await page.locator('#card-overlay').getAttribute('aria-hidden'),'true');
+    const worker=page.workers().find(worker=>worker.url().endsWith('/scanner-worker.js'));
+    assert.ok(worker);
+    assert.equal(await worker.evaluate(()=>self.CardQuizCodeList.length),157);
+    const hasColor=(green)=>page.waitForFunction(green=>{
+      const canvas=document.getElementById('card-overlay');
+      const {data}=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height);
+      for(let i=0;i<data.length;i+=4)
+        if(data[i]===(green?164:255) && data[i+1]===255 && data[i+2]===(green?211:255) && data[i+3]===255)return true;
+      return false;
+    },green);
+    async function present(cardNumber){
+      const posted=page.waitForResponse(r=>r.url().endsWith('/commands') && r.request().postDataJSON().payload.cardNumber===cardNumber);
+      await page.evaluate(cardNumber=>{window.previewCard=cardNumber;},cardNumber);
+      const {id}=(await posted).request().postDataJSON();
+      await hasColor(false);
+      Object.assign(fixture.state,{received:cardNumber,seq:3+cardNumber});
+      fixture.receipts.push({id,status:'confirmed',result:{state:copy(fixture.state)}});
+      await hasColor(true);
+    }
+    await present(1);
+    assert.deepEqual(await page.evaluate(()=>vibrations),[15]);
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await present(2);
+    assert.deepEqual(await page.evaluate(()=>vibrations),[15]);
+    await page.getByRole('button',{name:'关闭相机'}).click();
+    assert.equal(await torch.isVisible(),false);
+    assert.equal(await zoom.isVisible(),false);
+    assert.equal(await page.locator('#card-overlay').evaluate(canvas=>
+      canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data.some(Boolean)),false);
+    assert.deepEqual(fixture.errors,[]);
+  }finally{await context.close();}
+});
+
+test('手机增强：拖动变焦合并写入，松手提交最新值，旧镜头的设置回执不回写',async t=>{
+  const {page,context,fixture}=await open({setupCamera:previewCamera,setup:()=>{
+    window.zoomWrites=[];
+    const applied=new WeakMap();
+    MediaStreamTrack.prototype.getCapabilities=()=>({zoom:{min:1,max:4,step:.25}});
+    MediaStreamTrack.prototype.getSettings=function(){return {zoom:applied.get(this) ?? 1};};
+    MediaStreamTrack.prototype.applyConstraints=function({advanced}){
+      const zoom=Object.assign({},...advanced).zoom;
+      return new Promise(resolve=>zoomWrites.push({
+        trackId:this.id,zoom,accept:()=>{applied.set(this,zoom);resolve();}
+      }));
+    };
+    window.dragZoom=(values,flush=false)=>{
+      const slider=document.getElementById('camera-zoom');
+      for(const value of values){slider.value=value;slider.dispatchEvent(new Event('input'));}
+      if(flush)slider.dispatchEvent(new Event('change'));
+    };
+  }});
+  t.after(()=>context.close());
+  const reopen=page.getByRole('button',{name:'开启相机'});
+  const zoom=page.getByRole('slider',{name:'变焦',exact:true});
+  const multiplier=page.locator('#camera-zoom-value');
+  await reopen.click();
+  await zoom.waitFor();
+  assert.equal(await multiplier.innerText(),'1×');
+  assert.equal(await page.evaluate(()=>{dragZoom([1.25,1.5,1.75]);return zoomWrites.length;}),0);
+  await page.waitForFunction(()=>zoomWrites.length===1);
+  assert.equal(await multiplier.innerText(),'1.75×');
+  assert.deepEqual(await page.evaluate(async()=>{
+    dragZoom([2]);
+    zoomWrites[0].accept();
+    await Promise.resolve();
+    const draft=document.getElementById('camera-zoom-value').textContent;
+    dragZoom([2.25,2.5],true);
+    return [draft,zoomWrites.map(w=>w.zoom)];
+  }),['2×',[1.75,2.5]]);
+
+  await page.evaluate(()=>{
+    dragZoom([3]);
+    document.getElementById('camera-toggle').click();
+  });
+  await reopen.click();
+  await zoom.waitFor();
+  assert.equal(await multiplier.innerText(),'1×');
+  await page.evaluate(async()=>{
+    dragZoom([1.5],true);
+    zoomWrites[1].accept();
+    await Promise.resolve();
+  });
+  assert.equal(await multiplier.innerText(),'1.5×');
+  assert.equal(await zoom.getAttribute('aria-valuetext'),'1.5 倍');
+  await page.evaluate(()=>zoomWrites[2].accept());
+  await page.waitForTimeout(150);
+  const writes=await page.evaluate(()=>zoomWrites.map(w=>[w.trackId,w.zoom]));
+  assert.deepEqual(writes.map(([,value])=>value),[1.75,2.5,1.5]);
+  assert.equal(writes[0][0],writes[1][0]);
+  assert.notEqual(writes[1][0],writes[2][0]);
+  assert.deepEqual(fixture.errors,[]);
+});
+
 test('手机 WebRTC 连续传原镜头和匿名角点，收起停发视频仍能识卡，再展开复用轨道',async()=>{
   const {page,context,fixture}=await open({setupCamera:previewCamera});
   try{
+    await page.evaluate(()=>{window.previewWidth=1280;});
     const {offer,answer}=await connectPreviewBoard(page,fixture,{video:true});
     assert.match(offer,/^a=recvonly\r?$/m);assert.match(answer,/^a=sendonly\r?$/m);
     assert.deepEqual(await page.evaluate(()=>board.pc.getTransceivers().map(t=>[t.receiver.track.kind,t.currentDirection])),[['video','recvonly']]);
     assert.equal(await page.evaluate(()=>phonePeer.videoSender.track),null);
     await page.evaluate(()=>{window.scannerTrack=document.getElementById('camera').srcObject.getVideoTracks()[0];window.previewCard=1;board.send('show');});
     await page.waitForFunction(()=>phonePeer.videoSender.track===scannerTrack && previewMessages.some(m=>JSON.parse(m).corners.length));
+    await page.waitForFunction(()=>{
+      const encoding=phonePeer.videoSender.getParameters().encodings[0];
+      return encoding?.maxBitrate===450000 && encoding.maxFramerate===15 && encoding.scaleResolutionDownBy===2;
+    });
     await page.waitForFunction(async()=>{
       const stats=[...(await board.pc.getStats()).values()];
       const video=stats.find(r=>r.type==='inbound-rtp' && r.kind==='video');
@@ -597,6 +986,9 @@ test('手机 WebRTC 连续传原镜头和匿名角点，收起停发视频仍能
     assert.ok(Math.abs(Math.min(...ys)-32/180)<.02 && Math.abs(Math.max(...ys)-127/180)<.02);
     await page.evaluate(()=>{window.previewCard=0;});
     await page.waitForFunction(()=>JSON.parse(previewMessages.at(-1)).corners.length===0);
+    const emptyAt=await page.evaluate(()=>boardVideo.currentTime);
+    await page.waitForFunction(time=>boardVideo.currentTime>time+.6,emptyAt);
+    assert.equal(await page.evaluate(()=>previewMessages.length-previewMessages.findLastIndex(m=>JSON.parse(m).corners.length)-1),1);
 
     await page.evaluate(()=>board.send('hide'));
     await page.waitForFunction(()=>document.getElementById('on-board').hidden && phonePeer.videoSender.track===null);

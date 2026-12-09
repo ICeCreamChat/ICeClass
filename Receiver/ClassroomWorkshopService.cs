@@ -2,9 +2,11 @@ using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
+using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using ICeClass.Updates;
@@ -16,6 +18,24 @@ namespace ICeClass.Receiver;
 /// <summary>Application-owned local plugin. Page navigation never owns its camera lifetime.</summary>
 internal sealed class ClassroomWorkshopService : IAsyncDisposable
 {
+    private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(45);
+    private const string ReadyTimeoutMessage = "展台启动超时，请重新打开。";
+    private const string PhoneSummaryNumber = @"(?:-|[0-9]{1,10}(?:\.[0-9]{1,3})?)";
+    private const string PhoneSummaryInteger = @"(?:-|[0-9]{1,10})";
+    private static readonly Regex PhoneSummaryFormat = new(
+        @"\AVideoBooth phone (?:periodic|stop|phone-off|source-switch|disconnect|close) route=(?:lan|wan|relay|-) resolution=(?:[0-9]{1,5}x[0-9]{1,5}|-)" +
+        $" fpsAvg={PhoneSummaryNumber} fpsMin={PhoneSummaryNumber}(?: sourceFps={PhoneSummaryNumber} senderFps={PhoneSummaryNumber})? mbps={PhoneSummaryNumber}" +
+        $" freezes={PhoneSummaryInteger} freezeSeconds={PhoneSummaryNumber} limit=(?:none|bandwidth|cpu|other|-)" +
+        $"(?: availKbps={PhoneSummaryNumber})?(?: recoveries={PhoneSummaryInteger})?\\z",
+        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+
+    internal static bool IsPhoneSummary(string line)
+    {
+        if (line.Length > 256) return false;
+        try { return PhoneSummaryFormat.IsMatch(line); }
+        catch (RegexMatchTimeoutException) { return false; }
+    }
+
     private readonly ClassroomPluginPackage _package;
     private readonly string _boothData;
     private readonly string? _installedBrowserFolder;
@@ -28,10 +48,16 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     private NamedPipeServerStream? _pipe;
     private CancellationTokenSource? _run;
     private ClassroomPluginInstallation? _installation;
-    private (NamedPipeServerStream Pipe, string? Id, VideoBoothCamera Camera)? _localCapture;
+    private sealed record BoothCapture(NamedPipeServerStream Pipe, string? Id, VideoBoothCamera Camera)
+    {
+        internal Task? Stopping { get; set; }
+    }
+    private BoothCapture? _localCapture;
     internal CardQuizHost? BoardCameraHost { get; set; }
     private string _message = "导入本机插件包，开始课堂展示。", _scope = "";
-    private bool _starting, _ready, _waitingForPlacement, _busy, _stopping, _disposed, _damaged, _blocked, _needsAttention;
+    private bool _starting, _ready, _waitingForPlacement, _closingChild, _busy, _disposed, _damaged, _blocked, _needsAttention;
+    private int _stopRequests;
+    private bool IsStopping => _stopRequests != 0;
     internal event Action? Changed;
     internal event Action<string, JsonElement>? ActionRequested;
     internal event Action? ReviewInvalidated;
@@ -70,34 +96,79 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         needsAttention = _needsAttention || _blocked || _damaged,
         name = "视频展台", version = _installation?.Manifest.Version };
 
-    internal string? GetVideoBoothPlacementError()
+    private VideoBoothPlacementWindow? _placement;
+
+    private string? GetVideoBoothPlacementError()
     {
         if (_disposed) return "创意工坊已关闭。";
         if (!_package.HasApprovedBuild) return ClassroomPluginPackage.Unapproved;
-        if (_busy || _starting || _stopping) return "正在处理视频展台，请稍后再试。";
+        if (_placement is not null || _busy || _starting || IsStopping) return "正在处理视频展台，请稍后再试。";
         if (_damaged) return "展台安装无法读取，请在教室设置中卸载后重新安装。";
         if (_installation?.Enabled != true) return "请在教室端的创意工坊安装并启用视频展台。";
         return null;
     }
 
+    internal async Task<PixelRect?> PlaceVideoBoothAsync(Window owner, Screen screen, ReceiverConfig binding,
+        CancellationToken token, Action? beforeShow = null, Action? selectionConfirmed = null)
+    {
+        token.ThrowIfCancellationRequested();
+        if (GetVideoBoothPlacementError() is { } reason) throw new InvalidOperationException(reason);
+
+        using var opening = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var overlay = _placement = new VideoBoothPlacementWindow(screen);
+        var closed = false;
+        void OnClosed(object? sender, EventArgs args)
+        {
+            closed = true;
+            opening.Cancel();
+        }
+        overlay.Closed += OnClosed;
+
+        async Task<PixelRect?> SelectAsync()
+        {
+            var selection = await overlay.Result;
+            if (selection is not null && !opening.IsCancellationRequested) selectionConfirmed?.Invoke();
+            return selection;
+        }
+
+        try
+        {
+            if (beforeShow is null) overlay.Show(owner);
+            else { beforeShow(); overlay.Show(); }
+            overlay.Activate();
+
+            var selection = SelectAsync();
+            await HandleAsync("open", owner, binding, opening.Token, selection);
+            opening.Token.ThrowIfCancellationRequested();
+            return await selection;
+        }
+        catch (OperationCanceledException) when (closed && !token.IsCancellationRequested) { return null; }
+        finally
+        {
+            _placement = null;
+            overlay.Closed -= OnClosed;
+            if (!closed) overlay.Close();
+        }
+    }
+
     private async Task PrepareBundledAsync()
     {
+        // Wait out the executable's rollback window before taking the workshop operation lock.
+        if (UpdateInstaller.IsUpdateLaunch)
+        {
+            var applying = IncrementalUpdates.SafePath(AppContext.BaseDirectory, ".updates/applying.json");
+            while (!_disposed && File.Exists(applying)) await Task.Delay(250);
+        }
         await _operations.WaitAsync();
         try
         {
             if (_disposed || _damaged || !_package.NeedsBundledProvision(_installation)) return;
             _busy = true;
             Publish();
-            // Wait out the executable's rollback window before replacing an existing plugin.
-            if (UpdateInstaller.IsUpdateLaunch)
-            {
-                var applying = IncrementalUpdates.SafePath(AppContext.BaseDirectory, ".updates/applying.json");
-                while (!_disposed && File.Exists(applying)) await Task.Delay(250);
-                if (_disposed) return;
-            }
             if (await Task.Run(() => _package.ProvisionBundledAsync(CancellationToken.None)))
             {
                 _installation = _package.Read();
+                _blocked = !_package.HasApprovedBuild;
                 SetMessage(_installation?.Enabled == true ? "已启用，可以打开视频展台。" : "已安装，启用后即可使用。");
             }
         }
@@ -118,11 +189,11 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         // A new selection over a running window must not lock out Stop while the teacher is drawing.
         if (operation == "open" && IsRunning && placement is { IsCompleted: false }) await placement.WaitAsync(token);
         var stopping = operation is "stop" or "disable" or "uninstall";
-        if (stopping) { _stopping = true; InvalidateReview(); if (_starting) _run?.Cancel(); }
         if (stopping)
         {
+            BeginStop();
             try { await _operations.WaitAsync(token); }
-            catch { _stopping = false; throw; }
+            catch { _stopRequests--; Publish(); throw; }
         }
         else if (!await _operations.WaitAsync(0, token)) throw new InvalidOperationException("正在处理插件，请稍候。停止操作仍可使用。");
         _busy = true; Publish();
@@ -144,12 +215,13 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                     if (!await ConfirmInstall(owner, manifest, token)) break;
                     SetMessage("正在安装视频展台…");
                     await Task.Run(() => _package.InstallAsync(candidate, token), token);
-                    _installation = _package.Read(); SetMessage("已安装，启用后即可使用。"); break;
+                    _installation = _package.Read(); _blocked = !_package.HasApprovedBuild;
+                    SetMessage("已安装，启用后即可使用。"); break;
                 }
                 case "enable":
                 {
-                    using var verified = await Task.Run(() => _package.VerifyLaunchAsync(requireEnabled: false, token), token);
-                    _package.SetEnabled(true); _installation = _package.Read(); _blocked = false;
+                    using var verified = await VerifyLaunchAsync(requireEnabled: false, token);
+                    _package.SetEnabled(true); _installation = _package.Read();
                     SetMessage("已启用，可以打开视频展台。"); break;
                 }
                 case "disable":
@@ -159,6 +231,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                 case "uninstall":
                     await StopCoreAsync();
                     await Task.Run(_package.Uninstall, token); _installation = null; _damaged = false;
+                    _blocked = !_package.HasApprovedBuild;
                     SetMessage("已卸载，展台配对和连接资料已保留。"); break;
                 case "open":
                     await StartCoreAsync(binding, token, placement);
@@ -168,13 +241,11 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            if ((operation is "open" or "enable") && error is InvalidDataException or IOException or UnauthorizedAccessException)
-                _blocked = true;
             SetMessage(error is OperationCanceledException ? "操作已取消，可重新尝试。" : error.Message,
                 needsAttention: error is not OperationCanceledException);
             throw;
         }
-        finally { _busy = false; if (stopping) _stopping = false; _operations.Release(); Publish(); }
+        finally { _busy = false; if (stopping) _stopRequests--; _operations.Release(); Publish(); }
         return Snapshot();
     }
 
@@ -185,6 +256,21 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         _scope = scope;
     }
     private static string Scope(ReceiverConfig binding) => ReceiverConfig.NormalizeEndpoint(binding.Endpoint) + "\n" + binding.DeviceId + "\n" + binding.ClassId + "\n" + binding.DeviceToken;
+
+    private async Task<ClassroomPluginLaunchFiles> VerifyLaunchAsync(bool requireEnabled, CancellationToken token)
+    {
+        try
+        {
+            var verified = await Task.Run(() => _package.VerifyLaunchAsync(requireEnabled, token, _installedBrowserFolder), token);
+            _blocked = false;
+            return verified;
+        }
+        catch (Exception error) when (error is InvalidDataException or JsonException or KeyNotFoundException)
+        {
+            _blocked = true;
+            throw;
+        }
+    }
 
     private async Task StartCoreAsync(ReceiverConfig binding, CancellationToken token, Task<PixelRect?>? placement)
     {
@@ -200,16 +286,15 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             else if (placement is not null) throw new InvalidOperationException("展台正在启动，请稍后再打开。");
             return;
         }
-        _child?.Dispose(); _child = null;
-        _pipe?.Dispose(); _pipe = null;
-        _run?.Dispose(); _run = new CancellationTokenSource();
+        await EndRunAsync();
+        var run = _run = new CancellationTokenSource();
         _waitingForPlacement = placement is not null;
-        _starting = true; _ready = false; _stopping = false; SetMessage("正在打开视频展台…");
-        using var opening = CancellationTokenSource.CreateLinkedTokenSource(token, _run.Token);
+        _starting = true; SetMessage("正在打开视频展台…");
+        using var opening = CancellationTokenSource.CreateLinkedTokenSource(token, run.Token);
         ClassroomPluginLaunchFiles? files = null;
         try
         {
-            files = await Task.Run(() => _package.VerifyLaunchAsync(requireEnabled: true, opening.Token, _installedBrowserFolder), opening.Token);
+            files = await VerifyLaunchAsync(requireEnabled: true, opening.Token);
             opening.Token.ThrowIfCancellationRequested();
             if (_scope != Scope(binding)) throw new InvalidOperationException("教室绑定已变化，请重新打开工坊。");
             var name = "ICeClass.VideoBooth." + Guid.NewGuid().ToString("N");
@@ -224,45 +309,60 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             files = null; // Transferred to the managed process.
             var hello = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var ready = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _ = ListenAsync(pipe, child, hello, ready, _run.Token);
+            _ = ListenAsync(pipe, child, hello, ready, prepare, run.Token);
             await hello.Task.WaitAsync(TimeSpan.FromSeconds(15), opening.Token);
-            _ = PrepareBoothCameraAsync(pipe, _run.Token);
-            if (placement is not null)
+            if (placement is null) _ = WatchReadinessAsync(pipe, ready.Task, run.Token);
+            else
             {
                 string? failure;
-                try { failure = await ready.Task.WaitAsync(TimeSpan.FromSeconds(45), opening.Token); }
-                catch (TimeoutException error) { throw new InvalidOperationException("展台启动超时，请重新打开。", error); }
+                try { failure = await ready.Task.WaitAsync(ReadyTimeout, opening.Token); }
+                catch (TimeoutException error) { throw new InvalidOperationException(ReadyTimeoutMessage, error); }
                 opening.Token.ThrowIfCancellationRequested();
                 if (failure is not null) throw new InvalidOperationException(failure);
                 await ActivateBoothAsync(placement, opening.Token);
+                opening.Token.ThrowIfCancellationRequested();
                 _starting = false;
                 SetMessage("视频展台已打开。");
             }
-            _blocked = false;
         }
         catch
         {
-            _stopping = true;
-            try { await EndRunAsync(); }
-            finally { _starting = false; _ready = false; _stopping = false; }
+            await EndRunAsync();
             throw;
         }
         finally { _waitingForPlacement = false; files?.Dispose(); }
     }
 
+    private async Task WatchReadinessAsync(NamedPipeServerStream pipe, Task<string?> ready, CancellationToken token)
+    {
+        try { await ready.WaitAsync(ReadyTimeout, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (TimeoutException)
+        {
+            await _operations.WaitAsync();
+            try
+            {
+                if (!ReferenceEquals(_pipe, pipe) || ready.IsCompleted || IsStopping) return;
+                _busy = true; Publish();
+                await EndRunAsync();
+                SetMessage(ReadyTimeoutMessage, needsAttention: true);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            { SetMessage(error.Message, needsAttention: true); }
+            finally { _busy = false; _operations.Release(); Publish(); }
+        }
+    }
+
     private async Task ActivateBoothAsync(Task<PixelRect?>? placement, CancellationToken token)
     {
-        if (placement is null)
-        {
-            await CommandAsync("activate", new { }, token);
-            return;
-        }
-        if (await placement.WaitAsync(token) is not { } bounds) throw new OperationCanceledException(token);
+        var selection = placement is null ? null : await placement.WaitAsync(token);
+        if (placement is not null && selection is null) throw new OperationCanceledException(token);
         token.ThrowIfCancellationRequested();
         var process = _child?.Process;
-        if (process is not null) AllowSetForegroundWindow(process.Id);
+        if (process is { HasExited: false }) AllowSetForegroundWindow(process.Id);
         _waitingForPlacement = false;
-        await CommandAsync("activate", new { x = bounds.X, y = bounds.Y, width = bounds.Width, height = bounds.Height }, token);
+        var target = selection is { } bounds ? (object)new { x = bounds.X, y = bounds.Y, width = bounds.Width, height = bounds.Height } : new { };
+        await CommandAsync("activate", target, token);
         // The host can position the verified AppContainer window above other desktop windows.
         if (process is not null && !process.HasExited)
         {
@@ -272,7 +372,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     }
 
     private async Task ListenAsync(NamedPipeServerStream pipe, ClassroomPluginProcess child, TaskCompletionSource helloCompletion,
-        TaskCompletionSource<string?> readiness, CancellationToken token)
+        TaskCompletionSource<string?> readiness, bool prepared, CancellationToken token)
     {
         var process = child.Process;
         string? startupFailure = null;
@@ -304,29 +404,37 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             {
                 var message = await ClassroomPluginProtocol.ReadAsync(pipe, token);
                 if (!ReferenceEquals(_pipe, pipe)) return;
-                if (_pending.TryRemove(message.RequestId, out var response))
+                if (_pending.TryGetValue(message.RequestId, out var response))
                 {
                     if (message.Type is not ("ack" or "frame" or "error")) throw new InvalidDataException("插件返回了错误的消息类型。");
-                    response.TrySetResult(message); continue;
+                    if (_pending.TryRemove(message.RequestId, out _)) response.TrySetResult(message);
+                    continue;
                 }
                 switch (message.Type)
                 {
                     case "ready":
                         Dispatcher.UIThread.Post(() => {
-                            if (!ReferenceEquals(_pipe, pipe) || _stopping) return;
+                            if (!ReferenceEquals(_pipe, pipe) || _ready || IsStopping) return;
+                            if (!readiness.TrySetResult(null)) return;
                             _ready = true;
                             if (!_waitingForPlacement) { _starting = false; SetMessage("视频展台已打开。"); }
-                            readiness.TrySetResult(null);
+                            Dispatcher.UIThread.Post(() => _ = PrepareBoothCameraAsync(pipe, token), DispatcherPriority.Background);
                         }); break;
                     case "state":
+                        if (message.Payload.TryGetProperty("phoneSummary", out var summary))
+                        {
+                            if (summary.ValueKind == JsonValueKind.String && summary.GetString() is { } line &&
+                                IsPhoneSummary(line)) AppLog.Info(line);
+                            break;
+                        }
                         var text = message.Payload.GetProperty("message").GetString();
                         if (text is not { Length: <= 200 }) throw new InvalidDataException("插件状态无效。");
                         var reportsLaunchFailure = text.StartsWith("展台启动失败：", StringComparison.Ordinal);
                         if (reportsLaunchFailure) startupFailure = text;
                         Dispatcher.UIThread.Post(() => { if (ReferenceEquals(_pipe, pipe)) SetMessage(text, needsAttention: reportsLaunchFailure); }); break;
-                    case "review_requested": case "resume_requested": case "review_invalidated": case "question_requested": case "open_workshop":
+                    case "review_requested": case "resume_requested": case "review_invalidated": case "question_requested": case "compare_review_requested": case "open_workshop":
                         Dispatcher.UIThread.Post(() => {
-                            if (!ReferenceEquals(_pipe, pipe) || _stopping) return;
+                            if (!ReferenceEquals(_pipe, pipe) || IsStopping) return;
                             if (message.Type != "open_workshop" && _installation?.Enabled != true) return;
                             ActionRequested?.Invoke(message.Type, message.Payload);
                         }); break;
@@ -343,12 +451,19 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                                 FinishCameraOpen(pipe, cameraId!);
                                 await stopped;
                             }
-                            else if (_ready && !_stopping && !_waitingForPlacement)
+                            else if (_ready && !IsStopping && !_waitingForPlacement)
                             {
                                 if (message.Type == "list_cameras") _ = ListBoothCamerasAsync(pipe, cameraId!, token);
                                 else _ = OpenBoothCameraAsync(pipe, cameraId!, label, message.Payload, token);
                             }
                         }); break;
+                    case "camera_stats":
+                        var captureId = message.Payload.GetProperty("id").GetString();
+                        var sampleId = message.Payload.GetProperty("sampleId").GetString();
+                        if (!Guid.TryParseExact(captureId, "N", out _) || !Guid.TryParseExact(sampleId, "N", out _))
+                            throw new InvalidDataException("展台相机诊断请求无效。");
+                        Dispatcher.UIThread.Post(() => _ = SampleBoothCameraAsync(pipe, captureId!, sampleId!, token));
+                        break;
                     // A late reply belongs to a cancelled command and is deliberately discarded.
                     case "ack": case "frame": case "error": break;
                     default: throw new InvalidDataException("视频展台发送了未知消息。");
@@ -357,32 +472,55 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            var authenticated = helloCompletion.Task.IsCompletedSuccessfully;
             helloCompletion.TrySetException(new InvalidOperationException(startupFailure ?? "视频展台连接中断，请关闭展台后重新打开。"));
             var failure = startupFailure ?? "视频展台已停止或连接中断，请重新打开。";
-            readiness.TrySetResult(failure);
-            if (!ReferenceEquals(_pipe, pipe)) return;
-            foreach (var pending in _pending.Values) pending.TrySetException(new IOException("视频展台连接已结束。"));
-            _pending.Clear();
-            Dispatcher.UIThread.Post(() => {
-                if (!ReferenceEquals(_pipe, pipe)) return;
-                _ready = false; _starting = false; InvalidateReview();
-                if (!_stopping)
-                {
-                    child.EndJob();
-                    SetMessage(error is OperationCanceledException && startupFailure is null ? "视频展台连接已结束。" : failure, needsAttention: true);
-                }
-            });
-        }
-        finally
-        {
-            pipe.Dispose();
-            Dispatcher.UIThread.Post(() =>
+            var hadReady = !readiness.TrySetResult(failure);
+            await Dispatcher.UIThread.InvokeAsync(async () =>
             {
-                CloseBoothCamera(pipe);
-                foreach (var entry in _cameraOpenings.Where(entry => ReferenceEquals(entry.Key.Owner, pipe)).ToArray())
-                    entry.Value.Cancel();
+                if (!ReferenceEquals(_pipe, pipe)) return;
+                _ready = false;
+                CancelCameraOpenings(pipe);
+                // A pending command can hold the operation lock while waiting for its reply.
+                foreach (var pending in _pending.Values) pending.TrySetException(new IOException("视频展台连接已结束。"));
+                _pending.Clear();
+
+                // StartCoreAsync owns a failed handshake and a placement that hasn't finished opening.
+                if (!authenticated || token.IsCancellationRequested || _closingChild) return;
+                if (prepared && _starting)
+                {
+                    if (hadReady) _run?.Cancel();
+                    return;
+                }
+
+                await _operations.WaitAsync();
+                try
+                {
+                    if (!ReferenceEquals(_pipe, pipe)) return;
+                    CloseBoothCamera(pipe);
+                    InvalidateReview();
+                    // The workbench closes its end of the pipe just before the process returns.
+                    var closedNormally = false;
+                    if (startupFailure is null && error is EndOfStreamException && !IsStopping)
+                    {
+                        try
+                        {
+                            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2));
+                            closedNormally = process.ExitCode == 0;
+                        }
+                        catch (TimeoutException) { }
+                    }
+                    await EndRunAsync();
+                    if (!IsStopping) SetMessage(closedNormally ? "视频展台已关闭，可以重新打开。" : failure, needsAttention: !closedNormally);
+                }
+                catch (Exception cleanupError) when (cleanupError is not OutOfMemoryException)
+                {
+                    SetMessage(cleanupError.Message, needsAttention: true);
+                }
+                finally { _operations.Release(); }
             });
         }
+        finally { await pipe.DisposeAsync(); }
     }
 
     internal async Task<ClassroomPluginMessage> CommandAsync(string type, object payload, CancellationToken token)
@@ -410,24 +548,36 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     internal static string ReadCameraLabel(string? label) => label is { Length: <= 256 }
         ? label.Trim() : throw new InvalidDataException("摄像头名称无效。");
 
-    internal async Task AuthorizeCameraOpenAsync(object owner, string id, Func<Task<bool>> releaseOther, Func<bool, Task> allow, CancellationToken lifetime)
+    internal Task AuthorizeCameraOpenAsync(object owner, string id, Func<Task<bool>> releaseOther, Func<bool, Task> allow, CancellationToken lifetime) =>
+        AuthorizeCameraOpenAsync(owner, id, _ => releaseOther(), (released, _) => allow(released), lifetime);
+
+    internal async Task AuthorizeCameraOpenAsync(object owner, string id, Func<CancellationToken, Task<bool>> releaseOther,
+        Func<bool, CancellationToken, Task> allow, CancellationToken lifetime)
     {
-        using var opening = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var opening = CancellationTokenSource.CreateLinkedTokenSource(lifetime, deadline.Token);
         var key = (owner, id);
         if (!_cameraOpenings.TryAdd(key, opening)) throw new InvalidOperationException("相机请求已在处理。");
         var entered = false;
+        var granted = false;
+        var cancellation = opening.Token;
         try
         {
-            entered = await _cameraStarts.WaitAsync(TimeSpan.FromSeconds(8), opening.Token);
+            entered = await _cameraStarts.WaitAsync(TimeSpan.FromSeconds(8), cancellation);
             if (!entered) throw new InvalidOperationException("另一相机仍在开启，请关闭它后重试。");
-            opening.Token.ThrowIfCancellationRequested();
-            var released = await releaseOther();
-            opening.Token.ThrowIfCancellationRequested();
-            await allow(released);
+            cancellation.ThrowIfCancellationRequested();
+            var released = await releaseOther(cancellation).WaitAsync(cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            await allow(released, cancellation).WaitAsync(cancellation);
+            granted = true;
             // Wait until getUserMedia settles. A cancelled UI may still receive a track it needs to stop.
-            await Task.Delay(Timeout.InfiniteTimeSpan, opening.Token);
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
         }
-        catch (OperationCanceledException) when (opening.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (!granted && deadline.IsCancellationRequested && !lifetime.IsCancellationRequested)
+                throw new InvalidOperationException("开启摄像头超时，请重试。");
+        }
         finally
         {
             _cameraOpenings.Remove(key);
@@ -440,10 +590,16 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         if (_cameraOpenings.TryGetValue((owner, id), out var opening)) opening.Cancel();
     }
 
+    private void CancelCameraOpenings(NamedPipeServerStream pipe)
+    {
+        foreach (var entry in _cameraOpenings.Where(entry => ReferenceEquals(entry.Key.Owner, pipe)).ToArray())
+            entry.Value.Cancel();
+    }
+
     internal async Task<bool> ReleaseBoothCameraAsync(string label, CancellationToken token)
     {
         if (_child?.Process is not { HasExited: false } process) return false;
-        if (_stopping)
+        if (IsStopping)
         {
             try { await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(5), token); }
             catch (TimeoutException) { throw new InvalidOperationException("视频展台正在关闭摄像头，请稍后恢复收答。"); }
@@ -457,17 +613,22 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         return true;
     }
 
-    private async Task StopBoothCaptureAsync(NamedPipeServerStream pipe, string id, CancellationToken token)
+    private Task StopBoothCaptureAsync(NamedPipeServerStream pipe, string id, CancellationToken token)
     {
-        if (_localCapture is not { } active || !ReferenceEquals(active.Pipe, pipe) || active.Id != id) return;
+        if (_localCapture is not { } active || !ReferenceEquals(active.Pipe, pipe) || active.Id != id) return Task.CompletedTask;
+        return active.Stopping ??= StopBoothCaptureCoreAsync(active, token);
+    }
+
+    private async Task StopBoothCaptureCoreAsync(BoothCapture active, CancellationToken token)
+    {
         try { await active.Camera.StopAsync(token); }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             active.Camera.Dispose();
             if (!token.IsCancellationRequested) AppLog.Error("Stop booth camera", error);
         }
-        if (_localCapture == active)
-            _localCapture = active.Camera.IsDisposed ? null : (pipe, null, active.Camera);
+        if (ReferenceEquals(_localCapture, active))
+            _localCapture = active.Camera.IsDisposed ? null : new(active.Pipe, null, active.Camera);
     }
 
     private void CloseBoothCamera(NamedPipeServerStream? pipe = null, string? id = null)
@@ -497,7 +658,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             FinishCameraOpen(pipe, id);
             await ReplyBoothCameraErrorAsync(pipe, id, message, token);
         }), CameraEnvironmentOptions);
-        _localCapture = (pipe, null, camera);
+        _localCapture = new(pipe, null, camera);
         return camera;
     }
 
@@ -514,7 +675,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         }
         try
         {
-            if (ReferenceEquals(_pipe, pipe) && !_stopping && !token.IsCancellationRequested)
+            if (ReferenceEquals(_pipe, pipe) && !IsStopping && !token.IsCancellationRequested)
                 await CommandAsync("camera_devices", new { id, devices, error = message }, token);
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or ObjectDisposedException)
@@ -523,17 +684,32 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
 
     private async Task PrepareBoothCameraAsync(NamedPipeServerStream pipe, CancellationToken token)
     {
-        if (token.IsCancellationRequested || !ReferenceEquals(_pipe, pipe) || _stopping) return;
+        if (token.IsCancellationRequested || !ReferenceEquals(_pipe, pipe) || !_ready || IsStopping) return;
         try { await GetBoothCamera(pipe, token).PrepareAsync(BoothCameraProfile, token); }
         catch (OperationCanceledException) { }
         catch (Exception error) when (error is not OutOfMemoryException) { AppLog.Error("Prepare booth camera", error); }
+    }
+
+    private async Task SampleBoothCameraAsync(NamedPipeServerStream pipe, string id, string sampleId, CancellationToken token)
+    {
+        if (!_ready || IsStopping || token.IsCancellationRequested || !ReferenceEquals(_pipe, pipe) ||
+            _localCapture is not { Id: var captureId } active || captureId != id || !ReferenceEquals(active.Pipe, pipe)) return;
+        try
+        {
+            var stats = await active.Camera.SampleAsync(token);
+            if (ReferenceEquals(_localCapture, active) && ReferenceEquals(_pipe, pipe) && !IsStopping)
+                await CommandAsync("camera_stats", new { id, sampleId, stats }, token);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error) when (error is IOException or InvalidOperationException or ObjectDisposedException or System.Runtime.InteropServices.COMException)
+        { AppLog.Error("Read booth camera statistics", error); }
     }
 
     private async Task ReplyBoothCameraErrorAsync(NamedPipeServerStream pipe, string id, string error, CancellationToken token)
     {
         try
         {
-            if (ReferenceEquals(_pipe, pipe) && !_stopping && !token.IsCancellationRequested)
+            if (ReferenceEquals(_pipe, pipe) && !IsStopping && !token.IsCancellationRequested)
                 await CommandAsync("camera_access", new { id, released = false, error }, token);
         }
         catch (Exception failure) when (failure is IOException or InvalidOperationException or OperationCanceledException or ObjectDisposedException)
@@ -542,9 +718,11 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
 
     private async Task OpenBoothCameraAsync(NamedPipeServerStream pipe, string id, string label, JsonElement request, CancellationToken token)
     {
-        async Task Reply(bool released, JsonElement? capture = null)
+        async Task Reply(bool released, CancellationToken cancellation, JsonElement? capture = null)
         {
-            if (ReferenceEquals(_pipe, pipe) && !_stopping && !token.IsCancellationRequested)
+            cancellation.ThrowIfCancellationRequested();
+            // The page can settle the camera request before its command acknowledgment arrives.
+            if (ReferenceEquals(_pipe, pipe) && !IsStopping && !token.IsCancellationRequested)
                 await CommandAsync("camera_access", new { id, released, capture }, token);
         }
         try
@@ -555,23 +733,26 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                 ? device.GetString()! : "";
             if (deviceId.Length > 256) throw new InvalidDataException("摄像头选择无效。");
             await AuthorizeCameraOpenAsync(pipe, id,
-                () => BoardCameraHost?.ReleaseCameraAsync(label, token) ?? Task.FromResult(false),
-                async released =>
+                cancellation => BoardCameraHost?.ReleaseCameraAsync(label, cancellation) ?? Task.FromResult(false),
+                async (released, cancellation) =>
                 {
-                    if (offer is null) { await Reply(released); return; }
-                    if (_localCapture is { Id: not null }) CloseBoothCamera();
+                    if (offer is null) { await Reply(released, cancellation); return; }
+                    if (_localCapture is { Id: not null } previous)
+                        await StopBoothCaptureAsync(previous.Pipe, previous.Id, cancellation);
+                    cancellation.ThrowIfCancellationRequested();
                     var camera = GetBoothCamera(pipe, token);
-                    _localCapture = (pipe, id, camera);
+                    _localCapture = new(pipe, id, camera);
                     try
                     {
-                        var capture = await camera.StartAsync(BoothCameraProfile, offer, deviceId, token);
-                        await Reply(released, capture);
+                        var capture = await camera.StartAsync(BoothCameraProfile, offer, deviceId, cancellation);
+                        await Reply(released, cancellation, capture);
                     }
                     catch { CloseBoothCamera(pipe, id); throw; }
                 }, token);
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            CloseBoothCamera(pipe, id);
             await ReplyBoothCameraErrorAsync(pipe, id, error is OperationCanceledException ? "摄像头切换已中断，请重试。" : error.Message, token);
         }
     }
@@ -591,19 +772,29 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException)
         { SetMessage("停止展示未完成，请关闭展台后重试。", needsAttention: true); }
     }
-    internal async Task StopAsync()
+    private void BeginStop()
     {
+        _stopRequests++;
         InvalidateReview();
         if (_starting) _run?.Cancel();
+        Publish();
+    }
+
+    internal async Task StopAsync()
+    {
+        BeginStop();
         await _operations.WaitAsync();
+        _busy = true; Publish();
         try { await StopCoreAsync(); }
-        finally { _operations.Release(); }
+        finally { _busy = false; _stopRequests--; _operations.Release(); Publish(); }
     }
     private async Task StopCoreAsync()
     {
-        _stopping = true; InvalidateReview();
+        _closingChild = true;
         try
         {
+            CloseBoothCamera();
+            if (_pipe is { } pipe) CancelCameraOpenings(pipe);
             if (_child?.Process is { HasExited: false } process)
             {
                 SetMessage("正在停止视频展台…");
@@ -615,18 +806,27 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             }
             await EndRunAsync();
         }
-        finally { _starting = false; _ready = false; _stopping = false; Publish(); }
+        finally { _closingChild = false; _starting = false; _ready = false; Publish(); }
     }
 
     private async Task EndRunAsync()
     {
+        var run = _run;
+        var pipe = _pipe;
+        _pipe = null;
+        _run = null;
+        _starting = _ready = _waitingForPlacement = false;
+        run?.Cancel();
+        run?.Dispose();
+        pipe?.Dispose();
+        if (pipe is not null) CancelCameraOpenings(pipe);
         CloseBoothCamera();
-        _run?.Cancel(); _pipe?.Dispose(); _pipe = null;
-        if (_child is null) return;
-        _child.EndJob();
-        try { await _child.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+        if (_child is not { } child) return;
+        child.EndJob();
+        try { await child.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (TimeoutException) { throw new InvalidOperationException("视频展台尚未停止，文件已保留。请关闭展台后重试。"); }
-        _child.Dispose(); _child = null;
+        _child = null;
+        child.Dispose();
     }
 
     private void SessionSwitch(object sender, SessionSwitchEventArgs args) { if (args.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff) Suspend(); }
@@ -653,7 +853,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     {
         if (_disposed) return; _disposed = true;
         SystemEvents.SessionSwitch -= SessionSwitch; SystemEvents.PowerModeChanged -= PowerChanged;
-        await StopAsync(); _run?.Dispose();
+        await StopAsync();
     }
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

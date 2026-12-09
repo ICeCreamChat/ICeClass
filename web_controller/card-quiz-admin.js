@@ -18,25 +18,43 @@
   const rate = value => value === null || value === undefined ? '未判定' : (value*100).toFixed(1) + '%';
   const date = at => new Date(at).toLocaleString('zh-CN',{hour12:false});
   let owner = '', cid = '', tab = 'cards', subject = '', generation = 0, busy = false, changed = false, conflict = false;
-  let subjects, names;
-  let cards, cardsDraft, bank = [], decks = [], publications = [], report, detail, editor, message = '', failed = false;
+  let subjects = [], names = {};
+  let cards, cardsDraft, bank = new Map(), decks = [], publications = [], report, detail, editor, message = '', failed = false;
+  let bankSubject = '', detailQuestions = new Map();
   let reportCursors = [null];
   let accounts, accountsError = '', accountsConflict = false, credentials = [], accountSelection = new Set();
   const entryYear = String(new Date().getFullYear());
+  const defaultAccountYear = plan => String(plan?.entryYear ?? entryYear);
   let accountClassCode = '', accountDraft = newAccountDraft();
-  function newAccountDraft() { return {entryYear,classCode:accountClassCode,studentId:'',username:'',firstNumber:'1',lastNumber:'60'}; }
+  function newAccountDraft() {
+    const plan = accounts?.numberCardPlan;
+    return {entryYear:defaultAccountYear(plan),classCode:accountClassCode,classNo:plan?.classNo||'',personalClassNo:plan?.personalClassNo||'',
+      studentId:'',username:'',firstNumber:'1',lastNumber:'60'};
+  }
   const ui = window.ICeClassUI, draftLabel = '纸卡答题', credentialsLabel = '纸卡学生密码发放表';
   let workEpoch = 0;
+  function resetCardDraft() {
+    cardsDraft = cards && new Map(cards.students.map(student => [student.id, {...student}]));
+  }
+  function acceptDetail(value) {
+    detail = value;
+    detailQuestions = new Map(value?.session.questions.map(question => [question.id, question]));
+  }
   function discard() {
     if (editor?.kind === 'import') { editor.dispose(); notify(); }
-    editor = undefined; changed = conflict = false; cardsDraft = cards && clone(cards.students);
+    editor = undefined; changed = conflict = false; resetCardDraft();
     accountDraft = newAccountDraft();
     accountSelection.clear();
     credentials = []; root.querySelector('.cq-credentials')?.remove();
   }
   const confirm = (title, message, acceptLabel, danger = false) => ui.ask({title,message,acceptLabel,danger});
   function notify(text='',error=false) { message=text;failed=error;const node=root.querySelector('.cq-feedback');if(node){node.textContent=text;node.hidden=!text;node.classList.toggle('cq-error',error);node.setAttribute('role',error?'alert':'status');} }
-  const draftFields = () => accountDraft.classCode.trim() !== accountClassCode || accountDraft.studentId || accountDraft.username.trim() || accountDraft.entryYear !== entryYear;
+  const draftFields = () => {
+    const plan = accounts?.numberCardPlan;
+    return accountDraft.classCode.trim() !== accountClassCode || accountDraft.studentId || accountDraft.username.trim() ||
+      accountDraft.entryYear !== defaultAccountYear(plan) || (plan &&
+        (accountDraft.classNo !== plan.classNo || accountDraft.personalClassNo !== personalClassPlan(plan, accountDraft.entryYear).classNo));
+  };
   const allowReplace = action => ui.confirmLeave(action, {only:[draftLabel, credentialsLabel]});
   async function canLeave(action = '离开纸卡答题') {
     if (!await allowReplace(action)) return false;
@@ -48,8 +66,8 @@
   async function work(task, accountWrite=false) {
     if (busy) return false;
     const epoch = workEpoch;
-    busy = true; render();
-    try { await task(); return epoch === workEpoch; }
+    busy = true;
+    try { render(); await task(); return epoch === workEpoch; }
     catch(error) {
       if(epoch!==workEpoch)return false;
       if(accountWrite && error.status===409)accountsConflict=true;
@@ -65,39 +83,177 @@
       }
     }
   }
-  function markChanged() { changed=true;const node=root.querySelector('.cq-dirty');if(node)node.textContent='尚未保存';const save=root.querySelector('[data-cq-action^="save-"]');if(save)save.disabled=busy||conflict;if(tab==='cards'){root.querySelectorAll('.cq-account-form input,.cq-account-form select,.cq-account-form button,[data-account-student],#cq-accounts-all,[data-cq-action="reset-accounts"]').forEach(n=>n.disabled=true);} }
+  function markChanged() {
+    if (changed) return;
+    changed = true;
+    const node = root.querySelector('.cq-dirty');
+    if (node) node.textContent = tab === 'cards' ? '尚未保存，账号操作前请先保存卡号。' : '尚未保存';
+    if (tab === 'cards') {
+      root.querySelector('.cq-issued-frame')?.remove();
+      root.querySelectorAll('.cq-account-form input,.cq-account-form select,.cq-account-form button,[data-account-student],#cq-accounts-all,[data-cq-action="reset-accounts"]').forEach(input => input.disabled = true);
+    }
+  }
+  function cardErrors() {
+    const errors = new Map(), seen = new Map();
+    for (const [id, student] of cardsDraft) {
+      const {cardNumber, invalidValue} = student;
+      if (invalidValue !== undefined) {
+        errors.set(id, '请输入 1-157 的整数，或留空解绑。');
+      } else if (cardNumber != null) {
+        if (seen.has(cardNumber)) {
+          const message = cardNumber + ' 号卡已被重复分配。';
+          errors.set(seen.get(cardNumber), message);
+          errors.set(id, message);
+        } else seen.set(cardNumber, id);
+      }
+    }
+    return errors;
+  }
+  function changeCardNumber(input) {
+    const student = cardsDraft.get(input.dataset.cardStudent);
+    const number = input.valueAsNumber;
+    if (input.validity.badInput || (input.value !== '' && (!Number.isInteger(number) || number < 1 || number > 157))) {
+      student.invalidValue = input.value;
+    } else {
+      delete student.invalidValue;
+      student.cardNumber = input.value === '' ? null : number;
+    }
+    markChanged();
+    const errors = cardErrors();
+    for (const field of root.querySelectorAll('[data-card-student]')) {
+      const error = errors.get(field.dataset.cardStudent);
+      if (error) field.setAttribute('aria-invalid', 'true');
+      else field.removeAttribute('aria-invalid');
+      const description = document.getElementById(field.getAttribute('aria-describedby'));
+      if (description.textContent !== (error || '')) description.textContent = error || '';
+    }
+    root.querySelector('[data-cq-action="save-cards"]').disabled = busy || conflict || errors.size > 0;
+  }
   function table(headings,rows,label,tableClass='') { return `<div class="cq-table-wrap" role="region" aria-label="${esc(label)}" tabindex="0"><table class="cq-table ${tableClass}"><thead><tr>${headings.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.length?rows.join(''):`<tr><td colspan="${headings.length}">暂无记录</td></tr>`}</tbody></table></div>`; }
   function renderCards() {
     if (!cards) return '<p class="cq-empty">请选择班级并载入名单。</p>';
     const canPrint=cards.canEdit&&accounts?.canEdit;
-    const rows=(cardsDraft||cards.students).map(s=>{
-      const account=accounts?.students.find(a=>a.studentId===s.id), printable=canPrint&&account?.accountId&&account.activeHere&&s.cardNumber;
-      return `<tr><td>${esc(s.name)}</td><td>${cards.canEdit?`<input type="number" min="1" max="157" aria-label="${esc(s.name)}的卡号" data-card-student="${esc(s.id)}" value="${s.cardNumber??''}"${busy?' disabled':''}>`:s.cardNumber??'未分配'}</td><td>${printable?button('print-one','代印此卡（重置密码）',false,`data-card="${s.cardNumber}"`):!s.cardNumber?'未分配':canPrint?'请先生成或关联账号':'仅名单管理员可代印'}</td></tr>`;
+    const accountStudents = new Map(accounts?.students.map(student => [student.studentId, student]));
+    const errors = cardErrors();
+    const rows=[...cardsDraft.values()].map((s, index)=>{
+      const account=accountStudents.get(s.id), printable=canPrint&&account?.accountId&&account.activeHere&&s.cardNumber;
+      const error = errors.get(s.id), errorId = 'cq-card-error-' + index;
+      return `<tr><td>${esc(s.name)}</td><td>${cards.canEdit?`<input type="number" min="1" max="157" step="1" inputmode="numeric" aria-label="${esc(s.name)}的卡号" aria-describedby="${errorId}"${error?' aria-invalid="true"':''} data-card-student="${esc(s.id)}" value="${esc(s.invalidValue ?? s.cardNumber ?? '')}"${busy?' disabled':''}><p id="${errorId}" class="cq-note cq-error cq-card-error" aria-live="polite">${esc(error || '')}</p>`:s.cardNumber??'未分配'}</td><td>${printable?button('print-one','代印此卡（重置密码）',false,`data-card="${s.cardNumber}"`):!s.cardNumber?'未分配':canPrint?'请先生成或关联账号':'仅名单管理员可代印'}</td></tr>`;
     });
-    return `<section class="cq-panel"><div class="cq-item-head"><h2>本班纸卡</h2><div class="cq-actions">${cards.canEdit?button('initialize','分配缺失卡号')+button('save-cards','保存卡号',true,(!changed||conflict)?'disabled':''):''}${canPrint?button('print-all','代印全班（重置密码）'):''}</div></div><p class="cq-note">沿用作业登记中的班级名单，支持 1-157 号。换号保留历史，旧号不会自动分给其他同学。${cards.canEdit?'教师代印需明确重置密码；学生可用当前密码自行补印。':'当前为只读权限，名单管理员可以修改卡号、管理账号和代印。'}</p><p class="cq-dirty">${changed?'尚未保存，账号操作前请先保存卡号。':''}</p>${table(['学生','卡号（留空解绑）','教师代印'],rows,'本班学生纸卡编号')}</section>${renderAccounts()}`;
+    return `<section class="cq-panel"><div class="cq-item-head"><h2>本班纸卡</h2><div class="cq-actions">${cards.canEdit?button('initialize','分配缺失卡号')+button('save-cards','保存卡号',true,(!changed||conflict||errors.size)?'disabled':''):''}${canPrint?button('print-all','代印全班（重置密码）'):''}</div></div><p class="cq-note">沿用作业登记中的班级名单，支持 1-157 号。换号保留历史，旧号不会自动分给其他同学。${cards.canEdit?'教师代印需明确重置密码；学生可用当前密码自行补印。':'当前为只读权限，名单管理员可以修改卡号、管理账号和代印。'}</p><p class="cq-dirty">${changed?'尚未保存，账号操作前请先保存卡号。':''}</p>${table(['学生','卡号（留空解绑）','教师代印'],rows,'本班学生纸卡编号')}</section>${renderAccounts(accountStudents)}`;
   }
-  function renderAccounts() {
+  const credentialName = (card, students) => students.get(card.studentId)?.name || (card.numberCard ? card.cardNumber + ' 号卡' : '');
+  const paperLoginHeading = () => accounts.schoolNo === 2 ? '纸卡登录号' : '';
+  function classNoField(field, writable, readOnly = false, help = '') {
+    return `<label>两位班号<input name="classNo" data-account-field="${field}" inputmode="numeric" pattern="0[1-9]|[1-9][0-9]"
+      maxlength="2" autocomplete="off" ${readOnly?'readonly':'required'} value="${esc(accountDraft[field])}"
+      ${help?'aria-describedby="'+help+'"':''}${!writable?' disabled':''}></label>`;
+  }
+  function availableClassNo(requested, taken) {
+    if (!/^(?:0[1-9]|[1-9][0-9])$/.test(requested)) return '';
+    const start = Number(requested);
+    for (let offset = 0; offset < 99; offset++) {
+      const candidate = (start + offset - 1) % 99 + 1;
+      if (!taken.includes(candidate)) return String(candidate).padStart(2, '0');
+    }
+    return '';
+  }
+  function personalClassPlan(plan, value) {
+    const year = Number(value);
+    if (!plan || !Number.isInteger(year) || year < 2000 || year > 2099) return {classNo:'',assigned:false,taken:[]};
+    const {assigned, taken = []} = plan.classNosByYear?.[year] || {};
+    const classNo = assigned ? String(assigned).padStart(2, '0') :
+      year === plan.entryYear ? plan.personalClassNo : availableClassNo(plan.suggestedClassNo ?? plan.personalClassNo, taken);
+    return {year, classNo, assigned: Boolean(assigned), taken};
+  }
+  function personalClassFeedback({year, classNo, assigned, taken}) {
+    if (!year) return '请输入 2000-2099 的入学年份。';
+    if (assigned) return `${year} 年入学沿用已分配班号 ${classNo}。`;
+    if (taken.length === 99) return `${year} 年入学的 01-99 班号已用完。`;
+    const requested = accountDraft.personalClassNo, available = availableClassNo(requested, taken);
+    if (!available) return '请输入 01-99 的两位班号。';
+    return requested === available ? `${year} 年入学将使用班号 ${available}。` :
+      `班号 ${requested} 已占用，将顺延至 ${available}。`;
+  }
+  function numberCardPreview() {
+    const plan = accounts?.numberCardPlan;
+    if (!plan) return '';
+    const first = Number(accountDraft.firstNumber), last = Number(accountDraft.lastNumber);
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last > 157 || last < first) return '请输入 1-157 内的有效卡号范围。';
+    let prefix = plan.prefix;
+    let adjusted = '';
+    if (!prefix) {
+      if (!/^(?:0[1-9]|[1-9][0-9])$/.test(accountDraft.classNo)) return '请输入 01-99 的两位班号。';
+      const classNo = availableClassNo(accountDraft.classNo, plan.unavailableClassNos);
+      if (!classNo) return '该入学年份的两位班号已用完。';
+      prefix = plan.stem + classNo;
+      if (accountDraft.classNo !== classNo) adjusted = ` · 班号顺延至 ${classNo}`;
+    }
+    const formatted = number => prefix + String(number).padStart(2, '0');
+    return formatted(first) + (last === first ? '' : ' - ' + formatted(last)) + adjusted;
+  }
+  function updateAccountDraft(input) {
+    const field = input.dataset.accountField, previous = accountDraft[field];
+    accountDraft[field] = input.value;
+    const plan = accounts?.numberCardPlan;
+    if (plan && (field === 'entryYear' || field === 'personalClassNo')) {
+      const personal = personalClassPlan(plan, accountDraft.entryYear);
+      const classNo = root.querySelector('#cq-generate-form [name="classNo"]');
+      if (field === 'entryYear' && Number(previous) !== Number(input.value)) {
+        accountDraft.personalClassNo = personal.classNo;
+        classNo.value = personal.classNo;
+      }
+      classNo.readOnly = personal.assigned;
+      classNo.required = !personal.assigned;
+      const feedback = root.querySelector('#cq-personal-class-status'), next = personalClassFeedback(personal);
+      if (feedback.textContent !== next) feedback.textContent = next;
+      return;
+    }
+    const preview = root.querySelector('#cq-number-preview');
+    if (preview) {
+      const next = numberCardPreview();
+      if (preview.textContent !== next) preview.textContent = next;
+    }
+  }
+  function adoptAccountPlan(result) {
+    const previous = accounts?.numberCardPlan, next = result.numberCardPlan;
+    if (!next) return;
+    if (!previous || next.prefix || next.assigned || accountDraft.classNo === previous.classNo) accountDraft.classNo = next.classNo;
+    const oldYear = accountDraft.entryYear;
+    if (oldYear === defaultAccountYear(previous)) accountDraft.entryYear = defaultAccountYear(next);
+    const personal = personalClassPlan(next, accountDraft.entryYear);
+    if (!previous || personal.assigned || oldYear !== accountDraft.entryYear ||
+        accountDraft.personalClassNo === personalClassPlan(previous, oldYear).classNo) {
+      accountDraft.personalClassNo = personal.classNo;
+    }
+  }
+  function renderAccounts(accountStudents) {
     if(!accounts)return `<section class="cq-panel"><h2>学生账号</h2><p class="cq-note${accountsError?' cq-error':''}" role="${accountsError?'alert':'status'}">${esc(accountsError||'正在读取账号信息…')}</p>${accountsError?button('retry-accounts','重试读取账号'):''}</section>`;
     const writable=accounts.canEdit&&!changed&&!accountsConflict&&!conflict&&!busy;
     const available=accounts.students.filter(s=>s.accountId&&s.activeHere);
     const eligible=accounts.students.filter(s=>!s.accountId&&s.cardNumber!=null);
     const unlinked=accounts.students.filter(s=>!s.accountId);
+    const plan = accounts.numberCardPlan;
+    const personal = personalClassPlan(plan, accountDraft.entryYear);
+    const personalClass = plan ? classNoField('personalClassNo', writable, personal.assigned, 'cq-class-code-help') :
+      `<label>首次发放班级编码<input name="classCode" data-account-field="classCode" inputmode="numeric" pattern="[123](0[1-9]|[1-9][0-9])" maxlength="3" minlength="3" required value="${esc(accountDraft.classCode)}" aria-describedby="cq-class-code-help"${!writable?' disabled':''}></label>`;
     const rows=accounts.students.map(s=>`<tr><td>${accounts.canEdit&&s.accountId&&s.activeHere?`<input type="checkbox" data-account-student="${esc(s.studentId)}" aria-label="选择${esc(s.name)}的账号 ${esc(s.username)}"${accountSelection.has(s.studentId)?' checked':''}${!writable?' disabled':''}>`:'-'}</td><td>${esc(s.name)}</td><td>${s.cardNumber??'未分配'}</td><td class="cq-account-number">${esc(s.username||(accounts.canEdit?'尚未关联':'仅管理员可查看'))}</td><td>${!accounts.canEdit?'只读':s.accountId?s.activeHere?'当前关联':'保留历史关联':'待生成或关联'}</td></tr>`);
     return `${accounts.canEdit ? `<section class="cq-panel"><h2>按号发通用卡</h2>
       <p class="cq-note">每张卡有固定编号和密码，可重复发放。持卡人可查本班最近一节通用卡课堂中该号的报告。</p>
       <form id="cq-number-form" class="cq-account-form" data-account-form="issue-number-cards"><div class="cq-fields">
         ${[['firstNumber','起始卡号'],['lastNumber','结束卡号']].map(([key,label])=>`<label>${label}<input name="${key}" data-account-field="${key}" type="number" inputmode="numeric" min="1" max="157" step="1" autocomplete="off" required value="${esc(accountDraft[key])}"${!writable?' disabled':''}></label>`).join('')}
-      </div><div class="cq-actions"><button type="submit" class="btn primary"${!writable?' disabled':''}>生成缺失号卡</button>
+        ${plan && (!plan.prefix || plan.classNo) ? classNoField('classNo', writable, Boolean(plan.prefix || plan.assigned), 'cq-number-preview') : ''}
+      </div>${plan ? `<p class="cq-note">纸卡登录号 <output id="cq-number-preview" aria-live="polite">${esc(numberCardPreview())}</output></p>` : ''}<div class="cq-actions"><button type="submit" class="btn primary"${!writable?' disabled':''}>生成缺失号卡</button>
       ${(accounts.numberCards||[]).length?button('reset-number-cards','补印所选号段（重置密码）',false,!writable?'disabled':''):''}</div></form></section>`:''}
     <section class="cq-panel" aria-labelledby="cq-accounts-title">
       <h2 id="cq-accounts-title">学生账号</h2>
       <p class="cq-note">编号长期保留，升班、转班或换卡不重新生成。密码为独立六位数字，生成和重置时仅返回一次。</p>
       ${accountsConflict?'<p class="cq-note cq-error" role="alert">名单、卡号或账号版本已变化。请重新载入核对后再操作。</p>':''}
-      ${accounts.canEdit?`<form id="cq-generate-form" class="cq-account-form" data-account-form="generate-accounts"><div class="cq-fields"><label>入学年份<input name="entryYear" data-account-field="entryYear" inputmode="numeric" type="number" min="2000" max="2099" step="1" required value="${esc(accountDraft.entryYear)}"${!writable?' disabled':''}></label><label>首次发放班级编码<input name="classCode" data-account-field="classCode" inputmode="numeric" pattern="[123](0[1-9]|[1-9][0-9])" maxlength="3" minlength="3" required value="${esc(accountDraft.classCode)}" aria-describedby="cq-class-code-help"${!writable?' disabled':''}></label></div><p id="cq-class-code-help" class="cq-note">三位编码：年级 1/2/3 + 班号 01-99，例如高一（9）班为 109。仅为有卡号且未关联的 ${eligible.length} 人生成，已有账号不覆盖。</p><button type="submit" class="btn primary" data-cq-action="generate-accounts"${!writable||!eligible.length?' disabled':''}>批量生成账号和初始密码</button></form>`:'<p class="cq-note">当前为只读权限，账号发放、关联、重置和代印由名单管理员操作。</p>'}
+      ${accounts.canEdit?`<form id="cq-generate-form" class="cq-account-form" data-account-form="generate-accounts"><div class="cq-fields"><label>入学年份<input name="entryYear" data-account-field="entryYear" inputmode="numeric" type="number" min="2000" max="2099" step="1" required value="${esc(accountDraft.entryYear)}"${!writable?' disabled':''}></label>${personalClass}</div><p id="cq-class-code-help" class="cq-note">${plan ? '<output id="cq-personal-class-status" aria-live="polite">'+esc(personalClassFeedback(personal))+'</output>' : '三位编码：年级 1/2/3 + 班号 01-99，例如高一（9）班为 109。'}仅为有卡号且未关联的 ${eligible.length} 人生成，已有账号不覆盖。</p><button type="submit" class="btn primary" data-cq-action="generate-accounts"${!writable||!eligible.length?' disabled':''}>批量生成账号和初始密码</button></form>`:'<p class="cq-note">当前为只读权限，账号发放、关联、重置和代印由名单管理员操作。</p>'}
       <div class="cq-account-tools">${accounts.canEdit?`<label class="cq-choice"><input type="checkbox" id="cq-accounts-all"${available.length&&available.every(s=>accountSelection.has(s.studentId))?' checked':''}${!writable||!available.length?' disabled':''}><span>选择本班已关联账号</span></label><div class="cq-actions"><span id="cq-selected-count">已选 ${accountSelection.size} 人</span>${button('reset-accounts','重置所选密码',false,!writable||!accountSelection.size?'disabled':'')}</div>`:''}</div>
-      ${table(['选择','学生','卡号','编号（学生账号）','关联状态'],rows,'本班学生账号')}
+      ${table(['选择','学生','卡号',paperLoginHeading()||'编号（学生账号）','关联状态'],rows,'本班学生账号')}
       ${accounts.canEdit&&unlinked.length?`<details class="cq-link-account"><summary>转班或升班：关联已有账号</summary><p class="cq-note">明确选择本班学生并输入其原账号编号，不按姓名或卡号猜测身份。需要同时管理原班与本班；关联后保留原历史，密码不变。</p><form id="cq-link-form" class="cq-account-form" data-account-form="link-account"><div class="cq-fields"><label>本班学生<select name="studentId" data-account-field="studentId" required${!writable?' disabled':''}><option value="">请选择学生</option>${option(unlinked.map(s=>[s.studentId,s.name+' · '+(s.cardNumber==null?'未分配卡号':s.cardNumber+' 号卡')]),accountDraft.studentId)}</select></label><label>原学生账号编号<input name="username" data-account-field="username" inputmode="numeric" pattern="[0-9]+" maxlength="32" autocomplete="off" required value="${esc(accountDraft.username)}"${!writable?' disabled':''}></label></div><button type="submit" class="btn" data-cq-action="link-account"${!writable?' disabled':''}>关联原账号并保留历史</button></form></details>`:''}
-    </section>${credentials.length?`<section class="cq-panel cq-credentials" aria-labelledby="cq-credentials-title"><div class="cq-item-head"><h2 tabindex="-1" id="cq-credentials-title">本次发放表 · ${credentials.length} ${credentials[0]?.numberCard?'张':'人'}</h2><div class="cq-actions">${button('print-issued','打印本次纸卡',true,credentials.some(c=>c.cardNumber!=null)?'':'disabled')}${button('download-credentials','下载发放表 CSV')}${button('clear-credentials','清除本次密码')}</div></div><p class="cq-note">有卡号的学生可直接打印本次密码。离开后无法找回，请在发放完毕后清除。</p>${table(['学生','班级','编号','卡号','六位密码'],credentials.map(c=>`<tr><td>${esc(accounts.students.find(s=>s.studentId===c.studentId)?.name||(c.numberCard?c.cardNumber+' 号卡':''))}</td><td>${esc(c.className)}</td><td>${esc(c.username)}</td><td>${c.cardNumber??'未分配'}</td><td class="cq-password">${esc(c.password)}</td></tr>`),'本次一次性账号密码发放表')}</section>`:''}`;
+    </section>${credentials.length?`<section class="cq-panel cq-credentials" aria-labelledby="cq-credentials-title"><div class="cq-item-head"><h2 tabindex="-1" id="cq-credentials-title">本次发放表 · ${credentials.length} ${credentials[0]?.numberCard?'张':'人'}</h2><div class="cq-actions">${button('print-issued','打印本次纸卡',true,credentials.some(c=>c.cardNumber!=null)?'':'disabled')}${button('download-credentials','下载发放表 CSV')}${button('clear-credentials','清除本次密码')}</div></div><p class="cq-note">有卡号的学生可直接打印本次密码。离开后无法找回，请在发放完毕后清除。</p>${table(['学生','班级',paperLoginHeading()||'编号','卡号','六位密码'],credentials.map(c=>`<tr><td>${esc(credentialName(c, accountStudents))}</td><td>${esc(c.className)}</td><td>${esc(c.username)}</td><td>${c.cardNumber??'未分配'}</td><td class="cq-password">${esc(c.password)}</td></tr>`),'本次一次性账号密码发放表')}</section>`:''}`;
   }
   function syncAccountSelection() {
     const all=root.querySelector('#cq-accounts-all'), count=root.querySelector('#cq-selected-count');
@@ -108,7 +264,7 @@
   }
   async function readAccounts() {
     const classAt=cid, userAt=owner, request=generation;
-    const current=()=>request===generation&&classAt===cid&&userAt===owner&&userAt===userScope();
+    const current=()=>request===generation&&classAt===cid&&userAt===owner&&userAt===userScope()&&!app().state.sessionExpired;
     try {
       const result=await api('/classes/'+encodeURIComponent(classAt)+'/students');
       if(!current())return;
@@ -116,6 +272,7 @@
       const followsSuggestion=accountDraft.classCode===accountClassCode;
       accountClassCode=result.classCode||'';
       if(followsSuggestion)accountDraft.classCode=accountClassCode;
+      adoptAccountPlan(result);
       accounts=result;accountsError='';accountsConflict=false;accountSelection.clear();
     } catch(error) { if(current()){accounts=undefined;accountsError=error.message;} }
   }
@@ -123,10 +280,11 @@
   function printIssued() {
     const panel=root.querySelector('.cq-credentials');
     if(!panel || !accounts?.canEdit || !credentials.length || app().state.sessionExpired || owner!==userScope())return;
-    const batch=credentials.filter(card=>card.cardNumber!=null).sort((a,b)=>a.cardNumber-b.cardNumber);
+    const batch=credentials.filter(card=>card.cardNumber!=null);
     if(!batch.length)return;
-    const current=accounts.students;
-    const matches=card=>card.numberCard ? accounts.numberCards?.some(s=>s.accountId===card.accountId && s.cardNumber===card.cardNumber) : current.some(s=>s.activeHere && s.accountId===card.accountId && s.cardNumber===card.cardNumber);
+    const named = new Map(accounts.students.filter(s => s.activeHere).map(s => [s.accountId, s.cardNumber]));
+    const numbered = new Map(accounts.numberCards?.map(s => [s.accountId, s.cardNumber]));
+    const matches=card=>(card.numberCard ? numbered : named).get(card.accountId)===card.cardNumber;
     if(changed || batch.some(card=>card.classId!==cid || !matches(card))){
       notify('卡号已变化，请先核对名单，再为对应学生打印。',true);return;
     }
@@ -145,15 +303,16 @@
   }
   function downloadCredentials() {
     const cell=(value,text=false)=>{let s=String(value??'');if(text||/^[\s\u0000-\u001f]*[=+@-]/.test(s)||/^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"';};
-    const rows=[['班级','学生','编号','卡号','密码'].map(v=>cell(v)).join(',')];
-    for(const c of credentials)rows.push([cell(c.className),cell(accounts.students.find(s=>s.studentId===c.studentId)?.name),cell(c.username,true),cell(c.cardNumber),cell(c.password,true)].join(','));
+    const rows=[['班级','学生',paperLoginHeading()||'编号','卡号','密码'].map(v=>cell(v)).join(',')];
+    const students = new Map(accounts.students.map(student => [student.studentId, student]));
+    for(const c of credentials)rows.push([cell(c.className),cell(credentialName(c, students)),cell(c.username,true),cell(c.cardNumber),cell(c.password,true)].join(','));
     const url=URL.createObjectURL(new Blob(['\ufeff',rows.join('\r\n')],{type:'text/csv;charset=utf-8'})), link=document.createElement('a');
     link.href=url;link.download='学生账号发放表.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
     notify('发放表已生成。请妥善保管，完成发放后清除本次密码。');
   }
   function accountAction(action) {
     if(action==='print-issued'){printIssued();return;}
-    if(action==='download-credentials'){if(credentials.length)downloadCredentials();return;}
+    if(action==='download-credentials'){if(credentials.length&&accounts?.canEdit&&owner===userScope()&&!app().state.sessionExpired)downloadCredentials();return;}
     if(action==='clear-credentials'){credentials=[];render();notify('本次密码已从页面清除。');return;}
     if(!accounts?.canEdit){notify('只有名单管理员可以管理学生账号。',true);return;}
     if(changed||accountsConflict||conflict){notify('请先保存卡号，或重新载入核对版本后再管理账号。',true);return;}
@@ -163,6 +322,10 @@
     const versions=accountVersions(), classAt=cid, userAt=owner, generationAt=generation;
     const body=numberCards?{...versions,firstNumber:Number(accountDraft.firstNumber),lastNumber:Number(accountDraft.lastNumber)}:action==='generate-accounts'?{...versions,entryYear:Number(accountDraft.entryYear),classCode:accountDraft.classCode}:
       action==='reset-accounts'?{...versions,studentIds:[...accountSelection]}:{...versions,studentId:accountDraft.studentId,username:accountDraft.username.trim()};
+    if(accounts.numberCardPlan){
+      if(action==='issue-number-cards' && accountDraft.classNo) body.classNo=accountDraft.classNo;
+      if(action==='generate-accounts'){delete body.classCode;body.classNo=accountDraft.personalClassNo;}
+    }
     if(numberCards && body.lastNumber < body.firstNumber){notify('结束卡号须大于或等于起始卡号。',true);form.elements.lastNumber.focus();return;}
     if(action==='reset-accounts'&&!body.studentIds.length)return;
     void work(async()=>{
@@ -173,10 +336,11 @@
       const data=await api('/classes/'+encodeURIComponent(classAt)+'/students'+(numberCards?(action==='reset-number-cards'?'/number-cards/reset':'/number-cards'):action==='reset-accounts'?'/reset':action==='link-account'?'/link':''),'POST',body);
       if(generationAt!==generation||classAt!==cid||userAt!==owner||userAt!==userScope()||app()?.state.sessionExpired)return;
       const issued=data.credentials||[];
+      adoptAccountPlan(data);
       accounts={...data};delete accounts.credentials;
       credentials=issued;accountSelection=new Set();accountsConflict=false;accountsError='';
       if(action==='link-account')accountDraft.studentId=accountDraft.username='';
-      if(action==='generate-accounts'){accountDraft.entryYear=entryYear;accountDraft.classCode=accountClassCode;}
+      if(action==='generate-accounts'){accountDraft.entryYear=defaultAccountYear(data.numberCardPlan);accountDraft.classCode=accountClassCode;accountDraft.personalClassNo=data.numberCardPlan?.personalClassNo||'';}
       if(numberCards){
         if(issued.length){notify(`已准备 ${issued.length} 张通用卡，可打印本次纸卡。`);return;}
         const range=(data.numberCards||[]).filter(card=>card.cardNumber>=body.firstNumber&&card.cardNumber<=body.lastNumber);
@@ -227,18 +391,20 @@
     const image=q.imageId||editor.sourceImageId;
     const importing = editor.kind === 'import';
     const file = !review && !importing && editor.file;
+    const matches = review ? [...bank.values()].filter(b => b.subjectId === q.subjectId && b.type === q.type &&
+      b.options.length === count && b.options.every((text, i) => text === q.options[i])) : [];
     const form = `<form class="cq-form" id="cq-question-form"><div class="cq-fields">
       <label>学科<select name="subjectId"${review||busy?' disabled':''}>${option(subjects,q.subjectId)}</select></label>
       <label>题型<select name="type"${review||busy?' disabled':''}>${option([['single','单选'],['boolean','判断（A 正确，B 错误）'],['multiple','多选']],q.type)}</select></label></div>
       <label>题干<textarea name="text" rows="4" maxlength="40000">${esc(q.text)}</textarea></label>
-      ${image&&!importing&&!file?`<img class="cq-image" src="${imageUrl(image)}" alt="题目配图">`:''}
+      ${image&&!importing&&!file?`<img class="cq-image" src="${imageUrl(image)}" alt="题目配图" loading="lazy">`:''}
       ${!review&&!importing?`<label>题目图片（PNG、JPEG、WebP，最多 2 MiB）<input type="file" name="image" accept="image/png,image/jpeg,image/webp"></label>${file?`<p class="cq-note" role="status">待保存的配图 ${esc(file.name)}</p>`:''}${image||file?button('remove-image','移除配图'):''}`:''}
       ${!review?`<label>选项数量<select name="count"${boolean||busy?' disabled':''}>${option([['2','2'],['3','3'],['4','4']],String(count))}</select></label>`:''}
       <div class="cq-fields">${q.options.map((text,i)=>`<label>选项 ${'ABCD'[i]}${!review&&!boolean&&(importing||/[\r\n]/.test(text))
         ? `<textarea name="option-${i}" rows="2" maxlength="4000">${esc(text)}</textarea>`
         : `<input name="option-${i}" maxlength="4000" value="${esc(text)}"${review||boolean?' readonly':''}>`}</label>`).join('')}</div>
       <div class="cq-fields">${answerControl(q)}<label>知识点（逗号分隔）<input name="tags" maxlength="8049" value="${esc(q.tags.join('，'))}"></label></div>
-      ${review?`<label>关联本人题库版本<select name="bankLink"><option value="">${q.bankId?'保留原关联':'独立临时题'}</option><option value="clear">取消题库关联</option>${bank.filter(b=>b.subjectId===q.subjectId&&b.type===q.type&&JSON.stringify(b.options)===JSON.stringify(q.options)).map(b=>`<option value="${esc(b.id)}">${esc(b.text||'无题干')} · v${b.revision}</option>`).join('')}</select></label>`:''}
+      ${review?`<label>关联本人题库版本<select name="bankLink"><option value="">${q.bankId?'保留原关联':'独立临时题'}</option><option value="clear">取消题库关联</option>${matches.map(b=>`<option value="${esc(b.id)}">${esc(b.text||'无题干')} · v${b.revision}</option>`).join('')}</select></label>`:''}
       <p class="cq-dirty">${conflict?'版本有冲突，请重新载入核对':changed?'尚未保存':''}</p>
       <div class="cq-form-footer"><div class="cq-actions">${importing?button('skip-import','跳过此题'):button('cancel-editor','返回')}
         ${button(review?'save-review':'save-question',importing?'确认保存此题':'保存',true,conflict?'disabled':'')}</div></div></form>`;
@@ -249,15 +415,33 @@
       <div>${importPreview(editor)}<label class="cq-choice cq-import-attach"><input id="cq-import-attach" type="checkbox"${draft.attach?' checked':''}${busy?' disabled':''}>保留本题截图作配图</label>
       ${draft.note?`<p class="cq-note cq-import-note">${esc(draft.note)}</p>`:''}</div>${form}</div></section>`;
   }
+  const subjectFilter = (id, current) => `<label>学科<select id="${id}"${busy?' disabled':''}>${option([['','全部学科'],...subjects],current)}</select></label>`;
+  const bankQuestions = subjectId => [...bank.values()].filter(question => !subjectId || question.subjectId === subjectId);
+  function renderBankQuestions() {
+    const questions = bankQuestions(bankSubject);
+    return questions.length ? questions.map(q=>`<article class="cq-item"><div class="cq-item-head"><p>${esc(q.text||'图片或课件题')}</p><div class="cq-actions">${button('edit-question','编辑',false,`data-id="${esc(q.id)}"`)}${button('delete-question','删除',false,`data-id="${esc(q.id)}"`)}</div></div><small>${esc(names[q.subjectId]||q.subjectId)} · ${q.type==='boolean'?'判断':q.type==='multiple'?'多选':q.options.length+'选一'} · v${q.revision} · ${q.answer?'答案 '+q.answer:'未设答案'}${q.tags.length?' · '+esc(q.tags.join('、')):''}</small></article>`).join('') :
+      `<p class="cq-empty">${bank.size ? '这个学科暂无题目。' : '创建文字或图片题，加入题单后发布到班级。'}</p>`;
+  }
   function renderBank() {
     if(editor?.kind==='import')return editor.current?renderQuestionEditor():renderImportSource(editor);
     if(editor?.kind==='question')return renderQuestionEditor();
-    return `<section class="cq-panel"><div class="cq-item-head"><h2>我的私有题库</h2><div class="cq-actions">${button('open-import','截图录题')}${button('new-question','新建题目',true)}</div></div>${bank.length?'<div class="cq-list">'+bank.map(q=>`<article class="cq-item"><div class="cq-item-head"><p>${esc(q.text||'图片或课件题')}</p><div class="cq-actions">${button('edit-question','编辑',false,`data-id="${esc(q.id)}"`)}${button('delete-question','删除',false,`data-id="${esc(q.id)}"`)}</div></div><small>${esc(names[q.subjectId]||q.subjectId)} · ${q.type==='boolean'?'判断':q.type==='multiple'?'多选':q.options.length+'选一'} · v${q.revision} · ${q.answer?'答案 '+q.answer:'未设答案'}${q.tags.length?' · '+esc(q.tags.join('、')):''}</small></article>`).join('')+'</div>':'<p class="cq-empty">创建文字或图片题，加入题单后发布到班级。</p>'}</section>`;
+    return `<section class="cq-panel"><div class="cq-item-head"><h2>我的私有题库</h2><div class="cq-actions">${button('open-import','截图录题')}${button('new-question','新建题目',true)}</div></div><div class="cq-toolbar">${subjectFilter('cq-bank-subject', bankSubject)}</div><div id="cq-bank-questions" class="cq-list">${renderBankQuestions()}</div></section>`;
+  }
+  function renderDeckOrder(ids) {
+    return ids.map((id, i) => {
+      const q = bank.get(id);
+      return `<li><div class="cq-item-head"><p>${esc(q?.text || '图片或课件题（已删除的题目请移除）')}</p><div class="cq-actions">${button('deck-up','上移',false,`data-index="${i}"${i===0?' disabled':''}`)}${button('deck-down','下移',false,`data-index="${i}"${i===ids.length-1?' disabled':''}`)}</div></div></li>`;
+    }).join('');
+  }
+  function renderDeckPicker() {
+    const selected = new Set(editor.value.questionIds);
+    return bankQuestions(editor.subjectId).map(q => `<label class="cq-choice"><input type="checkbox" data-deck-question="${esc(q.id)}"${selected.has(q.id)?' checked':''}><span>${esc(names[q.subjectId]||q.subjectId)} · ${esc(q.text||'图片或课件题')}</span></label>`).join('') ||
+      `<p class="cq-note">${bank.size ? '这个学科暂无题目。' : '请先在我的题库中创建题目。'}</p>`;
   }
   function renderDecks() {
     if(editor?.kind==='deck') {
       const d=editor.value;
-      return `<section class="cq-panel"><h2>${d.id?'编辑题单':'新建题单'}</h2><form class="cq-form" id="cq-deck-form"><label>题单名称<input name="title" maxlength="120" value="${esc(d.title)}" required></label><h3>题目顺序</h3><ol class="cq-deck-order">${d.questionIds.map((id,i)=>{const q=bank.find(q=>q.id===id);return`<li><div class="cq-item-head"><p>${esc(q?.text||'图片或课件题（已删除的题目请移除）')}</p><div class="cq-actions">${button('deck-up','上移',false,`data-index="${i}"${i===0?' disabled':''}`)}${button('deck-down','下移',false,`data-index="${i}"${i===d.questionIds.length-1?' disabled':''}`)}</div></div></li>`;}).join('')}</ol><h3>选择本人题库题目</h3>${bank.map(q=>`<label class="cq-choice"><input type="checkbox" data-deck-question="${esc(q.id)}"${d.questionIds.includes(q.id)?' checked':''}><span>${esc(names[q.subjectId])} · ${esc(q.text||'图片或课件题')}</span></label>`).join('')||'<p class="cq-note">请先在我的题库中创建题目。</p>'}<p class="cq-dirty">${changed?'尚未保存':''}</p><div class="cq-actions">${button('cancel-editor','返回')}${button('save-deck','保存题单',true,conflict?'disabled':'')}</div></form></section>`;
+      return `<section class="cq-panel"><h2>${d.id?'编辑题单':'新建题单'}</h2><form class="cq-form" id="cq-deck-form"><label>题单名称<input name="title" maxlength="120" value="${esc(d.title)}" required></label><h3>题目顺序</h3><ol class="cq-deck-order">${renderDeckOrder(d.questionIds)}</ol><h3>选择本人题库题目</h3><div class="cq-fields">${subjectFilter('cq-deck-subject', editor.subjectId)}</div><div id="cq-deck-choices">${renderDeckPicker()}</div><p class="cq-dirty">${changed?'尚未保存':''}</p><div class="cq-actions">${button('cancel-editor','返回')}${button('save-deck','保存题单',true,conflict?'disabled':'')}</div></form></section>`;
     }
     return `<section class="cq-panel"><div class="cq-item-head"><h2>我的题单</h2>${button('new-deck','新建题单',true)}</div><div class="cq-list">${decks.map(d=>`<article class="cq-item"><div class="cq-item-head"><p>${esc(d.title)} · ${d.questionIds.length} 题</p><div class="cq-actions">${button('edit-deck','编辑',false,`data-id="${esc(d.id)}"`)}${button('publish','发布到当前班',true,`data-id="${esc(d.id)}"${!cid?' disabled':''}`)}</div></div></article>`).join('')||'<p class="cq-empty">按授课顺序组织题目，再发布固定快照到班级。</p>'}</div></section><section class="cq-panel"><h2>本班已发布题单</h2><p class="cq-note">使用快照不会改动作者的源题；修改源题后需要重新发布。</p>${publications.map(p=>`<details class="cq-item"><summary>${esc(p.title)} · ${p.questions.length} 题</summary><div class="cq-actions">${button('withdraw','撤回此题单',false,`data-id="${esc(p.id)}"`)}</div>${p.questions.map((q,i)=>`<div class="cq-item-head cq-item"><p>${i+1}. ${esc(q.text||'图片题')}</p>${button('copy-publication','另存为我的题目',false,`data-id="${esc(p.id)}" data-question="${i}"`)}</div>`).join('')}</details>`).join('')||'<p class="cq-empty">当前班级暂无已发布题单。</p>'}</section>`;
   }
@@ -281,7 +465,13 @@
   }
   root.addEventListener('toggle', event => {
     const section = event.target;
-    if (!section.matches('details[data-cq-topic]') || !section.open || section.querySelector('table')) return;
+    if (!detail || !section.open || section.children.length !== 1 || !root.contains(section)) return;
+    if (section.matches('details[data-cq-round]')) {
+      const question = detail.report.questions[Number(section.dataset.cqQuestion)];
+      section.insertAdjacentHTML('beforeend', renderClosedRound(question, question.rounds[Number(section.dataset.cqRound)]));
+      return;
+    }
+    if (!section.matches('details[data-cq-topic]')) return;
     const topic = detail.report.knowledge[Number(section.dataset.cqTopic)];
     const cards = new Map(detail.session.roster.map(student => [student.id, student.cardNumber]));
     const rows = topic.students.map(student => {
@@ -295,16 +485,8 @@
     });
     section.insertAdjacentHTML('beforeend', table(['学生','正确 / 已判定','错误','错题题号','未计入判分'], rows, topic.tag + '的学生明细'));
   }, true);
-  function renderDetail() {
-    if(editor?.kind==='review')return renderQuestionEditor();
-    const s=detail.session, totals=detail.report.totals;
-    const hasNewRounds = s.questions.some(q => q.rounds?.some(r => r.noCardPolicy === 'abstain'));
-    return `<section class="cq-panel"><div class="cq-item-head"><h2>${esc(names[s.subjectId]||s.subjectId)} · ${date(s.startedAt)}</h2><div class="cq-actions">${button('close-detail','返回报告')}${s.endedAt?button('claim','认领此课',false):''}</div></div><p class="cq-note">${s.endedAt?'课堂已结束并同步，可以补录题干、标准答案和知识点。':'课堂尚未结束，修订由教室端确认。'}${s.teacherId?' 已认领。':''}</p><div class="cq-summary wb-metrics" role="group" aria-label="本课答题汇总">${ui.metric('判定样本',totals.samples,'clipboard')}${ui.metric('已答正确率',rate(totals.accuracy),'chart',{bar:ui.meter(totals.accuracy)})}${!hasNewRounds || totals.incomplete ? ui.metric('未完成',totals.incomplete||0,'clock') : ''}${!hasNewRounds || totals.unanswered ? ui.metric('未答',totals.unanswered||0,'inbox') : ''}${hasNewRounds ? ui.metric('弃权',totals.abstained||0,'inbox') : ''}</div></section>
-      ${renderSessionKnowledge(detail.report.knowledge)}
-      <section class="cq-panel"><h2>逐题记录与修订</h2>${detail.report.questions.map((q,i)=>{
-      const snapshot=s.questions.find(value=>value.id===q.id), options=snapshot?.options||[];
-      return `<article class="cq-item"><div class="cq-item-head"><h3>第 ${i+1} 题</h3><div class="cq-actions">${s.endedAt?button('review-question','课后修订',false,`data-id="${esc(q.id)}"`):''}${button('copy-session','另存为我的题目',false,`data-id="${esc(q.id)}"`)}</div></div><p class="cq-question-preview">${esc(q.text|| (snapshot?.imageId?'图片题':'课件临时题'))}</p>${snapshot?.imageId?`<img class="cq-image" src="${imageUrl(snapshot.imageId)}" alt="本题配图">`:''}<ol type="A">${options.map(text=>`<li>${esc(text||'选项无文字')}</li>`).join('')}</ol><p class="cq-note">${q.answer?'标准答案 '+q.answer:'未设置答案'}${q.tags.length?' · '+esc(q.tags.join('、')):''}</p>${q.rounds.map((r,index)=>{
-      if(r.status!=='closed')return `<details class="cq-round"><summary>第 ${index+1} 轮 · ${r.purpose==='practice'?'练习':'正式'} · ${r.status==='paused'?'已暂停':'收答中'}</summary><p class="cq-note">本轮尚未封存，结束后显示作答结果。</p></details>`;
+  function renderClosedRound(q, r) {
+    const s = detail.session, snapshot = detailQuestions.get(q.id), options = snapshot?.options || [];
       const round=snapshot?.rounds?.find(item=>item.id===r.id);
       const multiple=snapshot?.type==='multiple', participants=r.students.filter(x=>x.status!=='exempt');
       const complete=participants.filter(x=>CardQuizModel.completeAnswer(snapshot,x,round));
@@ -325,8 +507,23 @@
         if (n) participation.push(label+' '+n);
       }
       participation.push(r.purpose==='practice'?'练习不计入正式正确率':'已答正确率 '+(q.answer && received ? rate(r.correct/received) : '未判定'));
-      return `<details class="cq-round"><summary>第 ${index+1} 轮 · ${r.purpose==='practice'?'练习':'正式'} · 已封存</summary><p class="cq-note">${participation.join(' · ')}</p>${chart}${table(['学生','作答','状态'],r.students.map(x=>`<tr><td>${esc(x.studentName)}</td><td>${esc(responseText(x,snapshot,round))}</td><td>${esc(statuses[x.status]||x.status)}</td></tr>`),'本题作答明细')}</details>`;
-    }).join('')}</article>`;}).join('')}</section><section class="cq-panel"><h2>本课学生汇总</h2>${statistics(detail.report.students,'学生')}</section>`;
+      return `<p class="cq-note">${participation.join(' · ')}</p>${chart}${table(['学生','作答','状态'],r.students.map(x=>`<tr><td>${esc(x.studentName)}</td><td>${esc(responseText(x,snapshot,round))}</td><td>${esc(statuses[x.status]||x.status)}</td></tr>`),'本题作答明细')}`;
+  }
+  function renderDetail() {
+    if(editor?.kind==='review')return renderQuestionEditor();
+    const s=detail.session, totals=detail.report.totals;
+    const hasNewRounds = s.questions.some(q => q.rounds?.some(r => r.noCardPolicy === 'abstain'));
+    return `<section class="cq-panel"><div class="cq-item-head"><h2>${esc(names[s.subjectId]||s.subjectId)} · ${date(s.startedAt)}</h2><div class="cq-actions">${button('close-detail','返回报告')}${s.endedAt?button('claim','认领此课',false):''}</div></div><p class="cq-note">${s.endedAt?'课堂已结束并同步，可以补录题干、标准答案和知识点。':'课堂尚未结束，修订由教室端确认。'}${s.teacherId?' 已认领。':''}</p><div class="cq-summary wb-metrics" role="group" aria-label="本课答题汇总">${ui.metric('判定样本',totals.samples,'clipboard')}${ui.metric('已答正确率',rate(totals.accuracy),'chart',{bar:ui.meter(totals.accuracy)})}${!hasNewRounds || totals.incomplete ? ui.metric('未完成',totals.incomplete||0,'clock') : ''}${!hasNewRounds || totals.unanswered ? ui.metric('未答',totals.unanswered||0,'inbox') : ''}${hasNewRounds ? ui.metric('弃权',totals.abstained||0,'inbox') : ''}</div></section>
+      ${renderSessionKnowledge(detail.report.knowledge)}
+      <section class="cq-panel"><h2>逐题记录与修订</h2>${detail.report.questions.map((q,i)=>{
+      const snapshot=detailQuestions.get(q.id), options=snapshot?.options||[];
+      const rounds = q.rounds.map((r, index) => {
+        const label = `第 ${index+1} 轮 · ${r.purpose==='practice'?'练习':'正式'}`;
+        if (r.status === 'closed') return `<details class="cq-round" data-cq-question="${i}" data-cq-round="${index}"><summary>${label} · 已封存</summary></details>`;
+        return `<details class="cq-round"><summary>${label} · ${r.status==='paused'?'已暂停':'收答中'}</summary><p class="cq-note">本轮尚未封存，结束后显示作答结果。</p></details>`;
+      }).join('');
+      return `<article class="cq-item"><div class="cq-item-head"><h3>第 ${i+1} 题</h3><div class="cq-actions">${s.endedAt?button('review-question','课后修订',false,`data-id="${esc(q.id)}"`):''}${button('copy-session','另存为我的题目',false,`data-id="${esc(q.id)}"`)}</div></div><p class="cq-question-preview">${esc(q.text|| (snapshot?.imageId?'图片题':'课件临时题'))}</p>${snapshot?.imageId?`<img class="cq-image" src="${imageUrl(snapshot.imageId)}" alt="本题配图" loading="lazy">`:''}<ol type="A">${options.map(text=>`<li>${esc(text||'选项无文字')}</li>`).join('')}</ol><p class="cq-note">${q.answer?'标准答案 '+q.answer:'未设置答案'}${q.tags.length?' · '+esc(q.tags.join('、')):''}</p>${rounds}</article>`;
+    }).join('')}</section><section class="cq-panel"><h2>本课学生汇总</h2>${statistics(detail.report.students,'学生')}</section>`;
   }
   function reportQuery(classId, subjectId, cursor) {
     return new URLSearchParams({classId, ...(subjectId ? {subjectId} : {}), limit: '20', ...cursor});
@@ -344,10 +541,10 @@
     const next = action === 'next-sessions';
     if (!report || (next ? !report.nextCursor : reportCursors.length < 2)) return;
     const cursors = next ? [...reportCursors, report.nextCursor] : reportCursors.slice(0, -1);
-    const current = ++generation;
+    const current = ++generation, scope = owner;
     const success = await work(async () => {
       const page = await api('/sessions?' + reportQuery(cid, subject, cursors[cursors.length - 1]));
-      if (current !== generation) return;
+      if (current !== generation || scope !== userScope() || app().state.sessionExpired) return;
       report = {...report, ...page};
       reportCursors = cursors;
       notify();
@@ -375,23 +572,33 @@
   }
   async function fetchTab({classId=cid, nextTab=tab, nextSubject=subject, replace=false}={}) {
     if (replace && editor?.kind === 'import') editor.cancelRequest();
-    const current=++generation, base='/classes/'+encodeURIComponent(classId);
+    const current=++generation, scope=owner, base='/classes/'+encodeURIComponent(classId);
     const cursors = classId === cid && nextTab === tab && nextSubject === subject ? reportCursors : [null];
     const [questions, lists, published, freshCards, freshReport] = await Promise.all([
-      api('/questions'), api('/decks'), classId?api(base+'/publications'):null,
+      nextTab==='bank'?api('/questions'):null,
+      nextTab==='decks'?api('/decks'):null,
+      classId&&nextTab==='decks'?api(base+'/publications'):null,
       classId&&nextTab==='cards'?api(base+'/cards'):null,
       classId&&nextTab==='reports'?api('/report?'+reportQuery(classId,nextSubject,cursors[cursors.length-1])):null,
       window.CardQuizSubjects || window.ICeClassAssets.script('/card-quiz/subjects.js?v=1')
     ]);
-    if(current!==generation)return;
+    if(current!==generation||scope!==userScope()||app().state.sessionExpired)return;
     ({options: subjects, names} = window.CardQuizSubjects);
     if(classId!==cid){cards=cardsDraft=accounts=undefined;accountClassCode='';accountsConflict=false;accountsError='';}
-    if(replace || classId!==cid){discard();detail=undefined;}
+    if(replace || classId!==cid){discard();acceptDetail();}
     cid=classId;tab=nextTab;subject=nextSubject;
-    bank=questions.questions;decks=lists.decks;publications=published?.publications||[];
+    if(questions)bank=new Map(questions.questions.map(q=>[q.id,q]));
+    if(lists){decks=lists.decks;publications=published?.publications||[];}
     if(nextTab==='reports'){report=freshReport;reportCursors=cursors;}
-    if(nextTab==='cards'&&freshCards){cards=freshCards;cardsDraft=clone(cards.students);await readAccounts();}
+    if(nextTab==='cards'&&freshCards){cards=freshCards;resetCardDraft();await readAccounts();}
     conflict=false;
+  }
+  async function readBank() {
+    const current = generation, scope = owner;
+    const {questions} = await api('/questions');
+    if (current !== generation || scope !== userScope() || app().state.sessionExpired) return false;
+    bank = new Map(questions.map(q => [q.id, q]));
+    return true;
   }
   async function load() {
     const scope=userScope();if(!scope)return;
@@ -424,7 +631,11 @@
       notify('发放表已就绪，可以打印本次纸卡或下载发放表。');
     }, true);
   }
-  function editQuestion(value,kind='question',sourceImageId=null) {editor={kind,value:clone(value),sourceImageId};changed=false;conflict=false;render();root.querySelector('textarea')?.focus();}
+  function editQuestion(value,kind='question',sourceImageId=null) {
+    editor={kind,value:clone(value),sourceImageId};changed=false;conflict=false;render();
+    root.querySelector('.cq-tabs')?.scrollIntoView({block:'start',inline:'nearest'});
+    root.querySelector('textarea[name="text"]')?.focus();
+  }
   function syncEditor() {
     if(!editor?.value)return;
     const form=root.querySelector('.cq-form');if(!form)return;
@@ -435,7 +646,7 @@
     const answer=form.querySelector('select[name=answer]');
     q.answer=(answer?answer.value:Array.from(form.querySelectorAll('input[name=answer]:checked'),input=>input.value).sort().join(''))||null;
     q.tags=[...new Set(form.elements.tags.value.split(/[,，]/).map(t=>t.trim()).filter(Boolean))];
-    if(editor.kind==='review'&&form.elements.bankLink.value){const id=form.elements.bankLink.value,b=bank.find(q=>q.id===id);q.bankId=b?.id||null;q.bankVersion=b?.revision||null;}
+    if(editor.kind==='review'&&form.elements.bankLink.value){const id=form.elements.bankLink.value,b=bank.get(id);q.bankId=b?.id||null;q.bankVersion=b?.revision||null;}
   }
   const fileData = file => new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('图片未能读取，请重新选择。'));reader.readAsDataURL(file);});
   function currentBankEditor(target) {
@@ -529,7 +740,7 @@
     });
     if (!currentBankEditor(target)) return;
     if (draft) {
-      bank.push(saved);
+      bank.set(saved.id, saved);
       finishImportQuestion(target, true);
       return;
     }
@@ -563,11 +774,15 @@
     if (school) params.set('school', school);
     window.open('/card-quiz/print.html?'+params, '_blank', 'noopener');
   }
-  function copyQuestion(q) {tab='bank';const value={...q};delete value.id;delete value.ownerId;delete value.bankId;delete value.bankVersion;value.revision=1;const image=value.imageId;value.imageId=null;editQuestion(value,'question',image);changed=true;render();}
+  async function copyQuestion(q) {
+    if (!await readBank()) return;
+    tab='bank';acceptDetail();const value={...q};delete value.id;delete value.ownerId;delete value.bankId;delete value.bankVersion;value.revision=1;
+    const image=value.imageId;value.imageId=null;editor={kind:'question',value,sourceImageId:image};changed=true;conflict=false;
+  }
   root.addEventListener('input',event=>{
-    if(event.target.dataset.accountField){accountDraft[event.target.dataset.accountField]=event.target.value;return;}
+    if(event.target.dataset.accountField){updateAccountDraft(event.target);return;}
     if(event.target.matches('.cq-form input:not([type=file]),.cq-form textarea')){syncEditor();markChanged();}
-    if(event.target.dataset.cardStudent){const s=cardsDraft.find(s=>s.id===event.target.dataset.cardStudent);s.cardNumber=event.target.value===''?null:Number(event.target.value);markChanged();}
+    if(event.target.dataset.cardStudent)changeCardNumber(event.target);
   });
   root.addEventListener('change',event=>{
     const input=event.target;
@@ -583,9 +798,19 @@
       });
       return;
     }
-    if(input.dataset.accountField){accountDraft[input.dataset.accountField]=input.value;return;}
+    if(input.dataset.accountField){updateAccountDraft(input);return;}
     if(input.dataset.accountStudent){if(input.checked)accountSelection.add(input.dataset.accountStudent);else accountSelection.delete(input.dataset.accountStudent);syncAccountSelection();return;}
     if(input.id==='cq-accounts-all'){accountSelection=new Set(input.checked?accounts.students.filter(s=>s.accountId&&s.activeHere).map(s=>s.studentId):[]);root.querySelectorAll('[data-account-student]').forEach(n=>n.checked=accountSelection.has(n.dataset.accountStudent));syncAccountSelection();return;}
+    if (input.id === 'cq-bank-subject') {
+      bankSubject = input.value;
+      root.querySelector('#cq-bank-questions').innerHTML = renderBankQuestions();
+      return;
+    }
+    if (input.id === 'cq-deck-subject') {
+      editor.subjectId = input.value;
+      root.querySelector('#cq-deck-choices').innerHTML = renderDeckPicker();
+      return;
+    }
     if(input.id==='cq-class'||input.id==='cq-subject'){
       const classChange=input.id==='cq-class', next=input.value;
       input.value=classChange?cid:subject;
@@ -595,7 +820,13 @@
       })();return;
     }
     if(input.name==='image'){selectQuestionImage(input);return;}
-    if(input.dataset.deckQuestion){syncEditor();const ids=editor.value.questionIds;editor.value.questionIds=input.checked?[...ids,input.dataset.deckQuestion]:ids.filter(id=>id!==input.dataset.deckQuestion);changed=true;render();root.querySelector(`[data-deck-question="${CSS.escape(input.dataset.deckQuestion)}"]`)?.focus();return;}
+    if(input.dataset.deckQuestion){
+      const ids=editor.value.questionIds, id=input.dataset.deckQuestion;
+      if(input.checked && !ids.includes(id))ids.push(id);
+      else if(!input.checked)editor.value.questionIds=ids.filter(value=>value!==id);
+      root.querySelector('.cq-deck-order').innerHTML=renderDeckOrder(editor.value.questionIds);
+      markChanged();return;
+    }
     if(input.closest('.cq-form')){
       syncEditor();
       if(input.name==='type'||input.name==='count'){
@@ -628,7 +859,7 @@
     if(!action)return;
     if(action==='previous-sessions'||action==='next-sessions'){await turnReportPage(action);return;}
     if (action === 'open-import') {
-      editor = new window.ICeClassQuestionImport(subject || 'math', fileData);
+      editor = new window.ICeClassQuestionImport(bankSubject || subject || 'math', fileData);
       changed = conflict = false; notify(); render(); focusImport('[data-cq-action="choose-screenshot"]'); return;
     }
     if (editor?.kind === 'import') {
@@ -664,20 +895,26 @@
     if(action==='cancel-editor'){await afterLeave(async()=>{editor=undefined;render();},'关闭编辑');return;}
     if(editor && ['new-question','edit-question','new-deck','edit-deck','copy-publication','copy-session','review-question','close-detail','open-session','claim'].includes(action)){
       if(!await ui.confirmLeave('更换当前编辑内容', {only:draftLabel}))return;
-      if(action==='open-session'||action==='claim'){
-        await work(async()=>{
-          detail=action==='open-session'?await api('/sessions/'+encodeURIComponent(id)):
-            await api('/sessions/'+encodeURIComponent(detail.session.id),'PUT',{revision:detail.revision,questions:[],teacherId:app().state.user.id});
-          editor=undefined;changed=conflict=false;
-          if(action==='claim')notify('已以当前教师账号认领。');
-        });return;
-      }
-      if(action!=='close-detail'){editor=undefined;changed=conflict=false;}
+      if(!['close-detail','open-session','claim'].includes(action)){editor=undefined;changed=conflict=false;}
     }
-    if(action==='new-question'){editQuestion({subjectId:subject||'math',type:'single',text:'',imageId:null,options:['','','',''],answer:null,tags:[]});return;}
-    if(action==='edit-question'){editQuestion(bank.find(q=>q.id===id));return;}
-    if(action==='new-deck'||action==='edit-deck'){editor={kind:'deck',value:action==='new-deck'?{title:'',questionIds:[]}:clone(decks.find(d=>d.id===id))};changed=conflict=false;render();return;}
-    if(action==='deck-up'||action==='deck-down'){syncEditor();const ids=editor.value.questionIds,i=Number(control.dataset.index),j=i+(action==='deck-up'?-1:1);[ids[i],ids[j]]=[ids[j],ids[i]];changed=true;render();const same=root.querySelector(`[data-cq-action="${action}"][data-index="${j}"]`);(same&&!same.disabled?same:root.querySelector(`[data-cq-action="${action==='deck-up'?'deck-down':'deck-up'}"][data-index="${j}"]`))?.focus();return;}
+    if(action==='new-question'){editQuestion({subjectId:bankSubject||subject||'math',type:'single',text:'',imageId:null,options:['','','',''],answer:null,tags:[]});return;}
+    if(action==='edit-question'){editQuestion(bank.get(id));return;}
+    if(action==='new-deck'||action==='edit-deck'){
+      if(await work(async()=>{
+        if(!await readBank())return;
+        editor={kind:'deck',subjectId:'',value:action==='new-deck'?{title:'',questionIds:[]}:clone(decks.find(d=>d.id===id))};
+        changed=conflict=false;
+      }))focusImport('#cq-deck-form [name=title]');
+      return;
+    }
+    if(action==='deck-up'||action==='deck-down'){
+      const ids=editor.value.questionIds,i=Number(control.dataset.index),j=i+(action==='deck-up'?-1:1);
+      [ids[i],ids[j]]=[ids[j],ids[i]];markChanged();
+      const order=root.querySelector('.cq-deck-order');
+      order.innerHTML=renderDeckOrder(ids);
+      const same=order.querySelector(`[data-cq-action="${action}"][data-index="${j}"]:enabled`);
+      (same||order.querySelector(`[data-cq-action="${action==='deck-up'?'deck-down':'deck-up'}"][data-index="${j}"]`))?.focus();return;
+    }
     if(action==='remove-image'){
       const target = editor;
       await work(async () => {
@@ -687,23 +924,55 @@
       });
       return;
     }
-    if(action==='copy-publication'){copyQuestion(publications.find(p=>p.id===id).questions[Number(control.dataset.question)]);return;}
-    if(action==='copy-session'){copyQuestion(detail.session.questions.find(q=>q.id===id));return;}
-    if(action==='review-question'){editQuestion(detail.session.questions.find(q=>q.id===id),'review');return;}
+    if(action==='copy-publication'||action==='copy-session'){
+      const question=action==='copy-session'?detailQuestions.get(id):publications.find(p=>p.id===id).questions[Number(control.dataset.question)];
+      if(await work(()=>copyQuestion(question)))focusImport('#cq-question-form textarea');
+      return;
+    }
+    if(action==='review-question'){
+      const question=detailQuestions.get(id);
+      if(await work(async()=>{
+        if(!await readBank())return;
+        editor={kind:'review',value:clone(question)};changed=conflict=false;
+      }))focusImport('#cq-question-form textarea');
+      return;
+    }
     if(action==='close-detail'){await work(()=>fetchTab({replace:true}));return;}
     if(action==='print-one'||action==='print-all'){try{openPrint(control.dataset.card);}catch(error){notify(error.message,true);}return;}
     syncEditor();
+    if(['open-session','claim','save-review'].includes(action)){
+      await work(async()=>{
+        const current=generation, scope=owner;
+        const path='/sessions/'+encodeURIComponent(action==='open-session'?id:detail.session.id);
+        const q=editor?.value;
+        const value=action==='open-session'?await api(path):await api(path,'PUT',{
+          revision:detail.revision,
+          ...(action==='claim'?{teacherId:app().state.user.id,questions:[]}:{questions:[{id:q.id,text:q.text,answer:q.answer,tags:q.tags,bankId:q.bankId||null,bankVersion:q.bankVersion||null}]})
+        });
+        if(current!==generation||scope!==userScope()||app().state.sessionExpired)return;
+        acceptDetail(value);editor=undefined;changed=conflict=false;
+        if(action==='claim')notify('已以当前教师账号认领。');
+        if(action==='save-review')notify('课后修订已保存，统计已重新计算。');
+      });
+      return;
+    }
     void work(async()=>{
       if(action==='save-question')await saveQuestion();
-      else if(action==='save-cards'){cards=await api('/classes/'+encodeURIComponent(cid)+'/cards','PUT',{revision:cards.revision,bindings:cardsDraft.map(s=>({studentId:s.id,cardNumber:s.cardNumber}))});cardsDraft=clone(cards.students);changed=false;await readAccounts();notify('本班卡号已保存。请联网刷新教室端名单。');}
-      else if(action==='initialize'){if(changed)throw new Error('请先保存或重新载入当前卡号修改。');cards=await api('/classes/'+encodeURIComponent(cid)+'/cards','PUT',{revision:cards.revision,initialize:true});cardsDraft=clone(cards.students);await readAccounts();notify('缺失卡号已分配。生成或关联学生账号后可以代印。');}
-      else if(action==='delete-question'){const q=bank.find(q=>q.id===id);if(editor?.value.id===id&&changed)throw new Error('请先保存或关闭正在编辑的题目。');if(await confirm('删除这道私有题目？','已发布题单和已开始课堂保留原快照。','删除题目',true)){await api('/questions/'+encodeURIComponent(id),'DELETE',{revision:q.revision});if(editor?.value.id===id)editor=undefined;await fetchTab();notify('题目已从我的题库删除。');}}
+      else if(action==='save-cards'||action==='initialize'){
+        const initialize=action==='initialize';
+        if(initialize&&changed)throw new Error('请先保存或重新载入当前卡号修改。');
+        if(!initialize&&cardErrors().size)throw new Error('请先更正标出的卡号。');
+        const current=generation, scope=owner;
+        const bindings=initialize?{initialize:true}:{bindings:[...cardsDraft.values()].map(s=>({studentId:s.id,cardNumber:s.cardNumber}))};
+        const saved=await api('/classes/'+encodeURIComponent(cid)+'/cards','PUT',{revision:cards.revision,...bindings});
+        if(current!==generation||scope!==userScope()||app().state.sessionExpired)return;
+        cards=saved;resetCardDraft();changed=false;await readAccounts();
+        if(current===generation&&scope===userScope())notify(initialize?'缺失卡号已分配。生成或关联学生账号后可以代印。':'本班卡号已保存。请联网刷新教室端名单。');
+      }
+      else if(action==='delete-question'){const q=bank.get(id);if(editor?.value.id===id&&changed)throw new Error('请先保存或关闭正在编辑的题目。');if(await confirm('删除这道私有题目？','已发布题单和已开始课堂保留原快照。','删除题目',true)){await api('/questions/'+encodeURIComponent(id),'DELETE',{revision:q.revision});if(editor?.value.id===id)editor=undefined;await fetchTab();notify('题目已从我的题库删除。');}}
       else if(action==='save-deck'){const d=editor.value;await api('/decks'+(d.id?'/'+encodeURIComponent(d.id):''),d.id?'PUT':'POST',{...(d.id?{revision:d.revision}:{}),title:d.title,questionIds:d.questionIds});editor=undefined;changed=false;await fetchTab();notify('题单已保存。');}
       else if(action==='publish'){const d=decks.find(d=>d.id===id);if(!cid)throw new Error('请选择发布班级。');if(await confirm('发布到当前班级？',(app().state.classes.find(c=>c.id===cid)?.name||cid)+' · '+d.title,'发布题单')){await api('/decks/'+encodeURIComponent(id)+'/publish','POST',{revision:d.revision,classId:cid});await fetchTab();notify('已发布固定题单快照，教室端联网后可以缓存。');}}
       else if(action==='withdraw'){if(await confirm('撤回这份已发布题单？','仅题单作者可以撤回；已开始的课堂保留快照。','撤回题单',true)){await api('/publications/'+encodeURIComponent(id),'DELETE',{});await fetchTab();notify('题单已撤回未来使用。');}}
-      else if(action==='open-session'){detail=await api('/sessions/'+encodeURIComponent(id));}
-      else if(action==='save-review'){const q=editor.value;detail=await api('/sessions/'+encodeURIComponent(detail.session.id),'PUT',{revision:detail.revision,questions:[{id:q.id,text:q.text,answer:q.answer,tags:q.tags,bankId:q.bankId||null,bankVersion:q.bankVersion||null}]});editor=undefined;changed=false;notify('课后修订已保存，统计已重新计算。');}
-      else if(action==='claim'){detail=await api('/sessions/'+encodeURIComponent(detail.session.id),'PUT',{revision:detail.revision,questions:[],teacherId:app().state.user.id});notify('已以当前教师账号认领。');}
       else if(action==='export'){const csv=await api('/export?'+new URLSearchParams({classId:cid,...(subject?{subjectId:subject}:{})}));const url=URL.createObjectURL(new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}));const link=document.createElement('a');link.href=url;link.download='纸卡答题明细.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);notify('CSV 明细已生成。');}
     });
   });
@@ -711,13 +980,13 @@
     workEpoch++;
     reportCursors = [null];
     if (editor?.kind === 'import') editor.dispose();
-    generation++;owner=cid='';tab='cards';subject='';cards=cardsDraft=report=detail=editor=accounts=undefined;credentials=[];accountSelection=new Set();accountsError='';accountsConflict=false;accountClassCode='';accountDraft=newAccountDraft();bank=[];decks=[];publications=[];changed=conflict=busy=failed=false;message='';root.replaceChildren();
+    generation++;owner=cid='';tab='cards';subject=bankSubject='';cards=cardsDraft=report=editor=accounts=undefined;acceptDetail();credentials=[];accountSelection=new Set();accountsError='';accountsConflict=false;accountClassCode='';accountDraft=newAccountDraft();bank.clear();decks=[];publications=[];changed=conflict=busy=failed=false;message='';root.replaceChildren();
   }
   ui.registerDraft(draftLabel, () => ({dirty:changed || draftFields() || !!(editor?.kind==='import' && (editor.source || editor.pending)), busy, onDiscard:abandonConfirmedImage}));
   ui.registerDraft(credentialsLabel, () => ({dirty:credentials.length > 0}));
   window.addEventListener('iceclass-logout', destroy);
   window.addEventListener('iceclass-session-expired',()=>{
-    credentials=[];root.querySelector('.cq-credentials')?.remove();
+    generation++;credentials=[];root.querySelector('.cq-credentials')?.remove();
     if (editor?.kind === 'import') { editor.cancelRequest(); render(); }
   });
   window.addEventListener('pagehide',()=>{

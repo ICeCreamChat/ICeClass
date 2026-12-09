@@ -57,11 +57,20 @@ export class VideoOrientation {
   rotate() { this.state.rotation = quarter(this.state.rotation + 90); this.refresh(true); }
   refresh(changed = false) {
     const width = this.video.videoWidth, height = this.video.videoHeight;
-    const size = this.dimensions(), bounds = this.video.parentElement.getBoundingClientRect();
-    if (width && height && bounds.width && bounds.height) {
-      const scale = Math.min(bounds.width / size.width, bounds.height / size.height);
-      Object.assign(this.video.style, { position: 'absolute', left: '50%', top: '50%', width: width * scale + 'px', height: height * scale + 'px',
-        transform: `translate(-50%, -50%) rotate(${this.angle}deg) scaleX(${this.mirror ? -1 : 1})` });
+    if (width && height) {
+      const size = this.dimensions(), bounds = this.video.parentElement;
+      const scale = Math.min(bounds.clientWidth / size.width, bounds.clientHeight / size.height);
+      const angle = this.angle;
+      const layout = [width * scale, height * scale, angle, this.mirror];
+      if (scale > 0 && !layout.every((value, i) => value === this.layout?.[i])) {
+        this.layout = layout;
+        this.video.style.setProperty('--video-width', layout[0] + 'px');
+        this.video.style.setProperty('--video-height', layout[1] + 'px');
+        this.video.style.setProperty('--video-angle', angle + 'deg');
+        this.video.style.setProperty('--video-mirror', this.mirror ? '-1' : '1');
+        this.video.toggleAttribute('data-quarter-turn', angle % 180 !== 0);
+        this.video.toggleAttribute('data-oriented', angle !== 0 || this.mirror);
+      }
     }
     this.onChange?.({ ...this.state }, changed);
   }
@@ -69,5 +78,26 @@ export class VideoOrientation {
     this.observer.disconnect(); this.video.removeEventListener('resize', this.resize); this.video.removeEventListener('loadedmetadata', this.resize);
     window.screen.orientation?.removeEventListener('change', this.turn);
     window.removeEventListener('orientationchange', this.turn); window.removeEventListener('resize', this.turn);
+  }
+}
+
+export class PictureViewport {
+  constructor(element) {
+    this.element = element;
+    this.scale = 1;
+    this.x = this.y = 0;
+  }
+  update(scale, x, y, size) {
+    const width = this.element.clientWidth, height = this.element.clientHeight;
+    const fit = size.width && size.height ? Math.min(width / size.width, height / size.height) : 0;
+    this.scale = Math.max(1, Math.min(4, scale));
+    const limit = (image, view) => Math.max(0, (image * fit * this.scale - view) / 2);
+    const clamp = (value, bound) => Math.min(bound, Math.max(-bound, value));
+    this.x = clamp(x, limit(size.width, width));
+    this.y = clamp(y, limit(size.height, height));
+    this.element.style.transform = this.scale === 1 ? '' : `translate(${this.x}px, ${this.y}px) scale(${this.scale})`;
+    // The native window rounds to whole physical pixels. Fill that last pixel without cropping.
+    const rounding = 2 / window.devicePixelRatio;
+    return fit > 0 && width - size.width * fit <= rounding && height - size.height * fit <= rounding;
   }
 }

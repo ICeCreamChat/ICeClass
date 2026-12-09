@@ -50,7 +50,7 @@ public sealed class PhoneConnection
     public bool ReportBrowser(string userAgent, PhoneBrowserReport report, bool localComputer = false)
     {
         if (report.Stage is not ("entry" or "connect-error" or "phone-opened" or "unsupported"
-            or "camera-requested" or "camera-ready" or "camera-error" or "live" or "transport-error" or "stopped" or "background")) return false;
+            or "camera-requested" or "camera-ready" or "camera-error" or "live" or "switching" or "transport-error" or "stopped" or "background")) return false;
         var error = report.ErrorName is "NotAllowedError" or "SecurityError" or "NotFoundError" or "NotReadableError"
             or "OverconstrainedError" or "CameraUnavailableError" or "WebRtcUnavailableError" or "InsecureContextError" ? report.ErrorName : null;
         lock (sync) browser = new(localComputer ? "电脑本机浏览器" : userAgent.Contains("MicroMessenger", StringComparison.OrdinalIgnoreCase) ? "微信" : "手机浏览器",
@@ -86,8 +86,7 @@ public sealed class PhoneConnection
     public PhoneConnectionState Snapshot(TrustedEndpoint certificate)
     {
         lock (sync)
-            return certificate.IsReady ? state : state with { Status = "needs-preparation", Ready = false,
-                Error = "请让电脑临时联网，软件会自动准备手机连接。准备好后会显示二维码。" };
+            return certificate.IsReady ? state : state with { Status = "setup", Ready = false, Joined = false, Error = null };
     }
 
     public string? WifiPayload()

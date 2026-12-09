@@ -70,9 +70,7 @@ internal static class ClassroomWebViewRuntime
         {
             token.ThrowIfCancellationRequested();
             if (InstalledCandidate(architecture, installedBrowserFolder) is { } system) return system;
-            var bundled = await ClassroomWebViewPackage.EnsureAsync(AppContext.BaseDirectory, null, token);
-            ClassroomWebViewPackage.LockForPlugin(bundled, architecture, files, token);
-            return bundled;
+            return await ClassroomWebViewPackage.EnsureAsync(AppContext.BaseDirectory, null, token, files, architecture);
         }
         catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
         { throw new RuntimeException("视频展台无法使用所需的 WebView2 运行组件。" + Repair + CheckPolicy, error); }

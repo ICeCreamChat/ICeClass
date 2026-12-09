@@ -94,6 +94,19 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'update-ubuntu.sh') -Destination (Join-Path $serverRoot 'scripts\update-ubuntu.sh')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'create-client-archives.py') -Destination (Join-Path $serverRoot 'scripts')
     Copy-Item -LiteralPath (Join-Path $projectRoot 'web_controller') -Destination $serverRoot -Recurse
+    $boothSite = Join-Path $serverRoot 'plugins\VideoBooth\Site'
+    New-Item -ItemType Directory -Path $boothSite -Force | Out-Null
+    $boothRuntimeFiles = [ordered]@{}
+    foreach ($name in @('phone.html', 'phone.js', 'phone-camera.js', 'shared.js', 'orientation.js', 'preparation-client.js', 'styles.css', 'control-focus.css')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot "plugins\VideoBooth\Site\$name") -Destination $boothSite
+        $boothRuntimeFiles["plugins/VideoBooth/Site/$name"] = (Get-FileHash -LiteralPath (Join-Path $boothSite $name)).Hash.ToLowerInvariant()
+    }
+    $portrait = 'web_controller/assets/banban/portrait.webp'
+    $boothRuntimeFiles[$portrait] = (Get-FileHash -LiteralPath (Join-Path $serverRoot $portrait)).Hash.ToLowerInvariant()
+    $boothRuntimeManifest = Join-Path $boothSite 'runtime-manifest.json'
+    [IO.File]::WriteAllText($boothRuntimeManifest, ($boothRuntimeFiles | ConvertTo-Json) + "`n")
+    $boothRuntimeHash = (Get-FileHash -LiteralPath $boothRuntimeManifest).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $boothSite 'runtime-manifest.sha256'), "$boothRuntimeHash  runtime-manifest.json`n")
     Get-ChildItem -LiteralPath (Join-Path $projectRoot 'cloud\migrations') -Filter '*.sql' -File |
         Copy-Item -Destination (Join-Path $serverRoot 'cloud\migrations')
     Copy-Item -LiteralPath (Join-Path $windowsRoot 'docs') -Destination $serverRoot -Recurse

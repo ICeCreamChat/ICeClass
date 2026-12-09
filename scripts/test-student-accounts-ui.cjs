@@ -134,6 +134,7 @@ async function setup(t,{width=1280,student=false,authenticated=false,canEdit=tru
           }
           return reply(404,{error:'未知纸卡接口。'});
         }
+        if(url.pathname==='/api/schools' && state.schools)return reply(200,{schools:state.schools});
         const generic=teacherFixture(url);
         return generic===undefined?reply(503,{error:'隔离测试未提供此接口。'}):reply(200,generic);
       }
@@ -141,7 +142,7 @@ async function setup(t,{width=1280,student=false,authenticated=false,canEdit=tru
       const relative=url.pathname==='/'?'index.html':decodeURIComponent(url.pathname.slice(1));
       const file=path.resolve(root,relative);
       if(!file.startsWith(root+path.sep)||!fs.existsSync(file)||!fs.statSync(file).isFile())return reply(404,'Not found','text/plain');
-      const ext=path.extname(file),type={'.html':'text/html; charset=utf-8','.js':'application/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml','.ico':'image/x-icon'}[ext]||'application/octet-stream';
+      const ext=path.extname(file),type={'.html':'text/html; charset=utf-8','.js':'application/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.png':'image/png','.jpg':'image/jpeg','.webp':'image/webp','.svg':'image/svg+xml','.ico':'image/x-icon'}[ext]||'application/octet-stream';
       const own=relative.startsWith('card-quiz/'),source=own?"'self' 'nonce-fixture'":"'nonce-fixture'";
       const headers={'Content-Type':type,'Cache-Control':'no-store'};
       if(ext==='.html')headers['Content-Security-Policy']=`default-src 'self'; script-src ${source}; style-src ${source}; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'`;
@@ -184,6 +185,105 @@ function logarithmLesson(state, {numberCard = false, id = 'lesson', revision = 7
   return session;
 }
 const callsForAnalysis = state => state.requests.filter(r => r.path.endsWith('/analysis'));
+test('maslg class number preview updates by keyboard and agrees with a forward allocation',async t=>{
+  const {page}=await setup(t,{width:390,prepare(state){
+    state.accounts.schoolName='马鞍山理工学校';
+    state.accounts.schoolNo=2;
+    state.accounts.className='职普融通2班';
+    state.accounts.numberCardPlan={stem:'02261',entryYear:2026,classNo:'02',personalClassNo:'02',suggestedClassNo:'02',
+      unavailableClassNos:[1,4],assigned:false,classNosByYear:{2026:{taken:[1,4]}}};
+  }});
+  const preview=page.locator('#cq-number-preview');
+  await preview.waitFor();
+  assert.equal(await preview.textContent(),'022610201 - 022610260');
+  const classNo=page.locator('#cq-number-form [name=classNo]');
+  await classNo.press('Control+a');await classNo.pressSequentially('04');
+  assert.equal(await preview.textContent(),'022610501 - 022610560 · 班号顺延至 05');
+  await page.locator('#cq-number-form [name=lastNumber]').fill('157');
+  assert.match(await preview.textContent(),/0226105157/);
+  await classNo.press('Tab');
+  assert.ok(await page.locator('#cq-number-form button[type=submit]').evaluate(el=>el===document.activeElement));
+  await noOverflow(page);
+});
+
+test('maslg personal class number follows the selected year and locked reservations are read-only',async t=>{
+  const {page,state}=await setup(t,{width:390,prepare(state){
+    state.accounts.schoolNo=2;
+    state.accounts.numberCardPlan={prefix:'0226102',entryYear:2026,classNo:'02',personalClassNo:'02',suggestedClassNo:'02',
+      classNosByYear:{2026:{assigned:2,taken:[]},2025:{assigned:7,taken:[2]},2024:{taken:[2,3]}}};
+  }});
+  const form=page.locator('#cq-generate-form');
+  const year=form.locator('[name=entryYear]'), classNo=form.locator('[name=classNo]');
+  const status=form.locator('#cq-personal-class-status');
+  await status.waitFor();
+  assert.equal(await year.inputValue(),'2026');
+  assert.equal(await classNo.inputValue(),'02');
+  assert.equal(await classNo.evaluate(input=>input.readOnly),true);
+  await year.fill('2024');
+  assert.equal(await classNo.inputValue(),'04');
+  assert.equal(await classNo.isEditable(),true);
+  await classNo.fill('03');
+  assert.match(await status.textContent(),/班号 03 已占用，将顺延至 04/);
+  await year.fill('2025');
+  assert.equal(await classNo.inputValue(),'07');
+  assert.equal(await classNo.evaluate(input=>input.readOnly),true);
+  await classNo.press('8');
+  assert.equal(await classNo.inputValue(),'07');
+  assert.match(await status.textContent(),/2025 年入学沿用已分配班号 07/);
+  assert.equal(await page.getByRole('region',{name:'本班学生账号'}).getByRole('columnheader',{name:'纸卡登录号'}).count(),1);
+  await form.getByRole('button',{name:'批量生成账号和初始密码'}).click();
+  await page.locator('.cq-credentials').waitFor();
+  assert.equal(state.writes[0].body.entryYear,2025);
+  assert.equal(state.writes[0].body.classNo,'07');
+  assert.equal('classCode' in state.writes[0].body,false);
+  assert.equal(await page.locator('.cq-credentials').getByRole('columnheader',{name:'纸卡登录号'}).count(),1);
+  const downloadEvent=page.waitForEvent('download');
+  await page.getByRole('button',{name:'下载发放表 CSV'}).click();
+  const csv=fs.readFileSync(await (await downloadEvent).path(),'utf8');
+  assert.match(csv.split('\r\n')[0],/"纸卡登录号"/);
+  await noOverflow(page);
+});
+
+test('maslg login accepts a grouped ten-digit number and self-print waits for all nine assets',async t=>{
+  const {page,state}=await setup(t,{student:true,width:390,prepare(state){
+    const school={schoolName:'马鞍山理工学校',schoolNo:2,schoolCode:'maslg'};
+    state.schools=[{name:'马鞍山理工学校',code:'maslg'},{name:'含山县第三中学',code:'mashs3'}];
+    state.accounts.className='职普融通2班';
+    Object.assign(state.student,school,{username:'0226102157',className:state.accounts.className,cardNumber:157,numberCard:true});
+    state.credential=()=>({...school,accountId:state.student.id,username:state.student.username,password,
+      classId:state.student.classId,className:state.student.className,cardNumber:157,numberCard:true});
+  }});
+  await page.locator('#loginSchool').selectOption('mashs3');
+  assert.equal(await page.locator('#loginUsernameLabel').textContent(),'学生编号');
+  assert.equal(await page.locator('#loginUsername').getAttribute('placeholder'),null);
+  await page.locator('#loginSchool').selectOption('maslg');
+  assert.equal(await page.locator('#loginUsernameLabel').textContent(),'纸卡登录号');
+  assert.equal(await page.locator('#loginUsername').getAttribute('placeholder'),'请输入纸卡左上角数字登录号');
+  assert.equal(await page.locator('#loginUsername').getAttribute('maxlength'),'14');
+  await page.locator('#loginUsername').fill('02 26102-157');
+  await page.locator('#loginPassword').fill(password);
+  await page.locator('#loginPassword').press('Enter');
+  await page.locator('#student-workspace:not([hidden])').waitFor();
+  const login=state.writes.find(r=>r.path==='/api/student/login');
+  assert.equal(login.body.username,'0226102157');
+  assert.equal(login.body.schoolCode,'maslg');
+  await page.locator('#card-password').fill(password);
+  await page.locator('#student-card-form button').click();
+  await page.locator('#student-print:not([disabled])').waitFor();
+  await noOverflow(page);
+  await page.evaluate(()=>{window.print=()=>document.body.dataset.printed='true';});
+  await page.locator('#student-print').press('Enter');
+  await page.locator('body[data-printed]').waitFor();
+  const sheet=page.locator('.card-sheet-v2');
+  assert.equal(await sheet.locator('.card-class').textContent(),'马鞍山理工学校 · 职普融通2班');
+  assert.equal(await sheet.locator('.card-login-number').innerText(),state.student.username);
+  assert.equal(await sheet.locator('.card-password').innerText(),password);
+  assert.equal(await sheet.locator('.card-credentials-v2 p').innerText(),'纸卡查报告专用，登录连续输入数字');
+  assert.equal(await sheet.locator('.card-portal').getAttribute('href'),'https://iceclass.icecreamchat.top/student?school=maslg');
+  assert.equal(await sheet.locator('img').evaluateAll(nodes=>new Set(nodes.filter(img=>img.naturalWidth && img.getAttribute('src').startsWith('icons/')).map(img=>img.src)).size),9);
+  assert.doesNotMatch(page.url(),new RegExp(password));
+});
+
 test('扫码登录遇到资源中断仍可使用学生身份，教师管理和纸卡打印均按需载入', async t => {
   const requested = [];
   const {page,state} = await setup(t, {student:true, async beforeOpen(page) {
@@ -207,9 +307,11 @@ test('扫码登录遇到资源中断仍可使用学生身份，教师管理和�
   assert.equal(requested.includes('/api/session'), false);
 });
 test('补印依赖中断后可重试，只有核验成功的本人纸卡能打印', async t => {
-  const {page} = await setup(t, {student:true, authenticated:true});
+  const {page, state} = await setup(t, {student:true, authenticated:true});
   assert.equal(await page.evaluate(() => Boolean(window.CardQuizPrintCard)), false);
-  await page.route('**/vendor/aruco.js', route => route.abort(), {times:1});
+  const requested = [];
+  page.on('request', request => requested.push(new URL(request.url()).pathname));
+  await page.route('**/card-code-list.js?*', route => route.abort(), {times:1});
   const submit = page.locator('#student-card-form button');
   await page.locator('#card-password').fill(password);
   await submit.press('Enter');
@@ -219,8 +321,10 @@ test('补印依赖中断后可重试，只有核验成功的本人纸卡能打�
   await page.locator('#card-password').fill(password);
   await submit.press('Enter');
   await page.locator('#cards .card-sheet').waitFor();
-  assert.equal(await page.locator('#student-print').isEnabled(), true);
-  assert.equal(await page.locator('#cards .card-credentials').innerText().then(t => t.includes('2610901')), true);
+  await page.locator('#student-print:enabled').waitFor();
+  assert.equal(await page.locator('#cards .card-credentials strong').first().textContent(), state.student.username);
+  assert.equal(requested.filter(path => path.endsWith('/card-code-list.js')).length, 2);
+  assert.deepEqual(requested.filter(path => /\/vendor\/(?:cv|aruco)\.js$/.test(path)), []);
 });
 test('补印加载器下载失败后重新核验密码，原页重试只生成本人的纸卡', async t => {
   let attempts = 0;
@@ -246,6 +350,7 @@ test('补印加载器下载失败后重新核验密码，原页重试只生成�
   await field.fill(password);
   await field.press('Enter');
   await card.waitFor({timeout:5000});
+  await page.locator('#student-print:enabled').waitFor();
   assert.match(resourceError, /载入.*重试/);
   assert.equal(await error.innerText(), '');
   assert.equal(await field.inputValue(), '');
@@ -316,6 +421,18 @@ for (const numberCard of [true, false]) {
     await noOverflow(page);
   });
 }
+test('学生报告将括号内的幂与外层分数指数渲染为嵌套 MathML', async t => {
+  const {page} = await setup(t, {student:true, authenticated:true});
+  const result = await page.evaluate(() => {
+    const div = document.createElement('div');
+    div.innerHTML = window.StudentReportText.math('2026-12-06 计算 (3^2)^(1/3)，写出结果。');
+    const outer = div.querySelector('math > msup');
+    return {before:div.firstChild.textContent, after:div.lastChild.textContent,
+      inner:outer?.querySelector(':scope > mrow > msup')?.textContent,
+      exponent:outer?.querySelector(':scope > mfrac')?.textContent};
+  });
+  assert.deepEqual(result, {before:'2026-12-06 计算 ', after:'，写出结果。', inner:'32', exponent:'13'});
+});
 test('202 按间隔续查，只有主动重试携带 retry，返回分析保留焦点与教师原文', async t => {
   const gate = deferred(), times = [], id = '数学/第 2 节';
   const {page,state} = await setup(t,{student:true,authenticated:true,prepare(state) {
@@ -680,9 +797,13 @@ test('optional account metadata failure keeps card editing and all three questio
 test('teacher reset confirmation prints the foldable account strip and a 170 mm marker on one A4 page',async t=>{
   const{context,origin,state}=await setup(t,{width:390,linked:true});state.accounts.className='高一年级国际课程实验班'.repeat(8);
   const page=await openPrint(context,origin);
+  const statuses=page.locator('#metadata tbody td:nth-child(3)');
+  const unlinked='请在教师工作台生成或关联账号';
+  assert.deepEqual(await statuses.allTextContents(),['待准备','待准备',unlinked]);
   assert.equal(state.writes.length,0);assert.equal(await page.locator('.card-sheet').count(),0);assert.equal(await page.locator('#print').isDisabled(),true);
   await page.locator('#prepare').click();await page.locator('#cancel-reset').click();assert.equal(state.writes.length,0);
   await page.locator('#prepare').click();await page.locator('#confirm-reset').click();await page.locator('#print:not([disabled])').waitFor();
+  assert.deepEqual(await statuses.allTextContents(),['已准备','已准备',unlinked]);
   assert.equal(state.writes.length,1);assert.deepEqual(state.writes[0].body.studentIds,['s1','s2']);
   await noOverflow(page);await noPersistentPassword(page);await page.emulateMedia({media:'print'});
   const dimensions=await page.locator('.card-sheet').evaluateAll(nodes=>nodes.map(sheet=>{
@@ -712,6 +833,7 @@ test('teacher reset confirmation prints the foldable account strip and a 170 mm 
   }
   const pdf=await page.pdf({preferCSSPageSize:true});assert.equal([...pdf.toString('latin1').matchAll(/\/Type\s*\/Page\b/g)].length,2);
   await page.emulateMedia({media:'screen'});await page.locator('#clear').click();assert.equal(await page.locator('.card-sheet').count(),0);assert.equal(await page.locator('#print').isDisabled(),true);
+  assert.deepEqual(await statuses.allTextContents(),['待准备','待准备',unlinked]);
 });
 test('read-only metadata cannot expose password actions or prepare teacher print',async t=>{
   const{page,context,state,origin}=await setup(t,{canEdit:false,linked:true,width:390});

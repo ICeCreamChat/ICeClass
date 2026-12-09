@@ -44,8 +44,7 @@ CV.grayscale = function (imageSrc, imageDst) {
       i = 0, j = 0;
 
   for (; i < len; i += 4){
-    dst[j ++] =
-      (src[i] * 0.299 + src[i + 1] * 0.587 + src[i + 2] * 0.114 + 0.5) & 0xff;
+    dst[j ++] = (77 * src[i] + 150 * src[i + 1] + 29 * src[i + 2] + 128) >> 8;
   }
 
   imageDst.width = imageSrc.width;
@@ -98,7 +97,7 @@ CV.adaptiveThreshold = function(imageSrc, imageDst, kernelSize, threshold){
 
 // Same two integer-rounded box averages as stackBoxBlur. Read contiguous rows
 // in both passes and apply the threshold as the vertical average becomes ready.
-function adaptiveBoxThreshold(imageSrc, imageDst, radius, tab){
+function adaptiveBoxThreshold(imageSrc, imageDst, radius, tab, bordered = false){
   const {width, height, data:src} = imageSrc, dst = imageDst.data;
   const mult = CV.stackBoxBlurMult[radius], shift = CV.stackBoxBlurShift[radius];
   let horizontal = imageDst.horizontal;
@@ -114,21 +113,28 @@ function adaptiveBoxThreshold(imageSrc, imageDst, radius, tab){
       sum += src[Math.min(end, i + radius + 1)] - src[Math.max(start, i - radius)];
     }
   }
+  const stride = width + (bordered ? 2 : 0), bitShift = bordered ? 7 : 0;
+  if (bordered){
+    dst.fill(0, 0, stride);
+    dst.fill(0, (height + 1) * stride);
+  }
   for (let y = 0; y < height; y++){
     const row = y * width;
+    const out = bordered ? (y + 1) * stride + 1 : row;
+    if (bordered) dst[out - 1] = dst[out + width] = 0;
     const a = Math.max(0, y - 2) * width, b = Math.max(0, y - 1) * width;
     const d = Math.min(height - 1, y + 1) * width, e = Math.min(height - 1, y + 2) * width;
     if (radius === 2){
       for (let x = 0; x < width; x++){
         const sum = horizontal[a+x] + horizontal[b+x] + horizontal[row+x] + horizontal[d+x] + horizontal[e+x];
-        dst[row+x] = tab[255 + src[row+x] - ((sum * mult) >>> shift)];
+        dst[out+x] = tab[255 + src[row+x] - ((sum * mult) >>> shift)] >> bitShift;
       }
     } else {
       const top = Math.max(0, y - 3) * width, bottom = Math.min(height - 1, y + 3) * width;
       for (let x = 0; x < width; x++){
         const sum = horizontal[top+x] + horizontal[a+x] + horizontal[b+x] + horizontal[row+x] +
           horizontal[d+x] + horizontal[e+x] + horizontal[bottom+x];
-        dst[row+x] = tab[255 + src[row+x] - ((sum * mult) >>> shift)];
+        dst[out+x] = tab[255 + src[row+x] - ((sum * mult) >>> shift)] >> bitShift;
       }
     }
   }
@@ -137,14 +143,18 @@ function adaptiveBoxThreshold(imageSrc, imageDst, radius, tab){
   return imageDst;
 }
 
+const contourThreshold = Uint8Array.from({length: 768}, (_, i) => i <= 255 - 7 ? 255 : 0);
+CV.adaptiveContourMask = function(imageSrc, imageDst, radius){
+  return adaptiveBoxThreshold(imageSrc, imageDst, radius, contourThreshold, true);
+};
+
+const otsuHistogram = new Uint32Array(256);
 CV.otsu = function(imageSrc){
-  var src = imageSrc.data, len = src.length, hist = [],
+  var src = imageSrc.data, len = src.length, hist = otsuHistogram,
       threshold = 0, sum = 0, sumB = 0, wB = 0, wF = 0, max = 0,
       mu, between, i;
 
-  for (i = 0; i < 256; ++ i){
-    hist[i] = 0;
-  }
+  hist.fill(0);
 
   for (i = 0; i < len; ++ i){
     hist[ src[i] ] ++;
@@ -359,13 +369,15 @@ CV.gaussianKernel = function(kernelSize){
   return kernel;
 };
 
-CV.findContours = function(imageSrc, binary){
-  var width = imageSrc.width, height = imageSrc.height, contours = [],
-      src, deltas, pos, pix, nbd, outer, hole, i, j;
+CV.findContours = function(imageSrc, binary, minSize, scratch){
+  return CV.findBinaryContours(CV.binaryBorder(imageSrc, binary), imageSrc.width, imageSrc.height, minSize, scratch);
+};
 
-  src = CV.binaryBorder(imageSrc, binary);
+CV.findBinaryContours = function(src, width, height, minSize = 1, scratch = {points: new Int32Array(512)}){
+  var contours = [], stride = width + 2,
+      deltas, pos, pix, nbd, outer, hole, i, j;
 
-  deltas = CV.neighborhoodDeltas(width + 2);
+  deltas = CV.neighborhoodDeltas(stride);
 
   pos = width + 3;
   nbd = 1;
@@ -388,7 +400,8 @@ CV.findContours = function(imageSrc, binary){
         if (outer || hole){
           ++ nbd;
 
-          contours.push( CV.borderFollowing(src, pos, nbd, {x: j, y: i}, hole, deltas) );
+          const contour = borderFollowing(src, pos, nbd, hole, deltas, stride, minSize, scratch);
+          if (contour) contours.push(contour);
         }
       }
     }
@@ -397,10 +410,8 @@ CV.findContours = function(imageSrc, binary){
   return contours;
 };
 
-CV.borderFollowing = function(src, pos, nbd, point, hole, deltas){
-  var contour = [], pos1, pos3, pos4, s, s_end, s_prev;
-
-  contour.hole = hole;
+function borderFollowing(src, pos, nbd, hole, deltas, stride, minSize, scratch){
+  var pos1, pos3, pos4, s, s_end;
 
   s = s_end = hole? 0: 4;
   do{
@@ -413,46 +424,47 @@ CV.borderFollowing = function(src, pos, nbd, point, hole, deltas){
 
   if (s === s_end){
     src[pos] = -nbd;
-    contour.push( {x: point.x, y: point.y} );
-
-  }else{
-    pos3 = pos;
-    s_prev = s ^ 4;
-
-    while(true){
-      s_end = s;
-
-      do{
-        pos4 = pos3 + deltas[++ s];
-      }while(src[pos4] === 0);
-
-      s &= 7;
-
-      if ( ( (s - 1) >>> 0) < (s_end >>> 0) ){
-        src[pos3] = -nbd;
-      }
-      else if (src[pos3] === 1){
-        src[pos3] = nbd;
-      }
-
-      contour.push( {x: point.x, y: point.y} );
-
-      s_prev = s;
-
-      point.x += CV.neighborhood[s][0];
-      point.y += CV.neighborhood[s][1];
-
-      if ( (pos4 === pos) && (pos3 === pos1) ){
-        break;
-      }
-
-      pos3 = pos4;
-      s = (s + 4) & 7;
-    }
+    if (minSize > 1) return null;
+    const contour = [{x: pos % stride - 1, y: (pos / stride | 0) - 1}];
+    contour.hole = hole;
+    return contour;
   }
 
+  let points = scratch.points, length = 0;
+  pos3 = pos;
+
+  while(true){
+    s_end = s;
+
+    do{
+      pos4 = pos3 + deltas[++ s];
+    }while(src[pos4] === 0);
+
+    s &= 7;
+    if (((s - 1) >>> 0) < s_end) src[pos3] = -nbd;
+    else if (src[pos3] === 1) src[pos3] = nbd;
+
+    if (length === points.length){
+      const bigger = new Int32Array(points.length * 2);
+      bigger.set(points);
+      points = scratch.points = bigger;
+    }
+    points[length++] = pos3;
+    if (pos4 === pos && pos3 === pos1) break;
+
+    pos3 = pos4;
+    s = (s + 4) & 7;
+  }
+
+  if (length < minSize) return null;
+  const contour = new Array(length);
+  contour.hole = hole;
+  for (let i = 0; i < length; ++i){
+    const point = points[i];
+    contour[i] = {x: point % stride - 1, y: (point / stride | 0) - 1};
+  }
   return contour;
-};
+}
 
 CV.neighborhood =
   [ [1, 0], [1, -1], [0, -1], [-1, -1], [-1, 0], [-1, 1], [0, 1], [1, 1] ];
@@ -590,8 +602,8 @@ CV.warp = function(imageSrc, imageDst, contour, warpSize){
       v += m[0];
       w += m[3];
 
-      x = v / u;
-      y = w / u;
+      x = Math.min(width - 1, Math.max(0, v / u));
+      y = Math.min(height - 1, Math.max(0, w / u));
 
       sx1 = x >>> 0;
       sx2 = (sx1 === width - 1)? sx1: sx1 + 1;

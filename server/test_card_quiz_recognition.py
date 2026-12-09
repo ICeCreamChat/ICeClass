@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import struct
+import threading
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
@@ -484,14 +485,42 @@ class RecognitionTests(CardQuizHttpCase):
         await self.recognize({**self.body, 'requestKey': 'new-selection'})
         self.assertEqual((len(self.calls), await self.quota()), (2, 2))
 
-    async def test_full_replay_cache_preserves_other_teachers_results_and_expiry_preserves_the_receipt(self):
+    async def test_full_replay_cache_evicts_oldest_completion_and_preserves_the_receipt(self):
         _, other = await self.account('cache-teacher', teaching=[self.cid])
-        with patch.object(recognition, 'MAX_RECENT', 1):
+        second_body = {**self.body, 'requestKey': 'quiz-2'}
+        handler = next(route.handler.__self__ for route in self.app.router.routes()
+                       if route.resource.canonical == ROUTE)
+        with patch.object(recognition, 'MAX_RECENT', 2):
             first = await self.recognize()
-            await self.recognize(headers=other, status=429)
-            self.assertEqual(await self.recognize(), first)
+            second = await self.recognize(second_body)
+            oldest_timer = handler.recent[self.uid, self.body['requestKey']][1]
+            with self.paused_model() as entered:
+                third = asyncio.create_task(self.recognize(headers=other))
+                await asyncio.wait_for(entered.wait(), 5)
+                self.assertEqual(await self.recognize(), first)
+            self.assertEqual(await self.recognize(headers=other), await third)
+            self.assertTrue(oldest_timer.cancelled())
+            self.assertEqual((await self.recognize(status=410))['code'], 'recognition_expired')
+            await self.recognize({**self.body, 'subjectId': 'physics'}, status=409)
+            self.assertEqual(await self.recognize(second_body), second)
+            self.assertEqual((len(self.calls), await self.quota(), await self.quota(other)), (3, 2, 1))
         with patch.object(recognition, 'REPLAY_SECONDS', 0):
-            await self.recognize(headers=other)
-        self.assertEqual((await self.recognize(headers=other, status=410))['code'], 'recognition_expired')
-        self.assertEqual(await self.recognize(), first)
-        self.assertEqual((len(self.calls), await self.quota(), await self.quota(other)), (2, 1, 1))
+            await self.recognize(second_body, headers=other)
+        self.assertEqual((await self.recognize(second_body, headers=other, status=410))['code'], 'recognition_expired')
+        self.assertEqual((len(self.calls), await self.quota(), await self.quota(other)), (4, 2, 2))
+
+    async def test_model_request_json_is_encoded_off_event_loop(self):
+        loop_thread = threading.get_ident()
+        encoding_threads = []
+
+        def encode(value, **kwargs):
+            encoding_threads.append(threading.get_ident())
+            return json.dumps(value, **kwargs)
+
+        with patch.object(recognition, 'json', wraps=json) as codec:
+            codec.dumps.side_effect = encode
+            await self.recognize()
+
+        self.assertEqual(len(encoding_threads), 1)
+        self.assertNotEqual(encoding_threads[0], loop_thread)
+        self.assertEqual(self.calls[0][2]['messages'][1]['content'][1]['image_url']['url'], self.body['dataUrl'])

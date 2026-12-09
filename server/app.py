@@ -47,13 +47,14 @@ from feedback import install_feedback
 from client_diagnostics import install_client_diagnostics, cleanup_client_diagnostics
 from ideas import IDEAS_KEY, install_ideas
 from homework import install_homework
-from card_quiz import install as install_card_quiz
+from card_quiz import CardQuizImageResponse, install as install_card_quiz
 from student_accounts import install as install_student_accounts
 from acknowledgements import install_acknowledgements
 from teacher_capabilities import teacher_action, teacher_read, teacher_manual
 from self_study import install_self_study
 from schools import DEFAULT_SCHOOL, PLATFORM_KEY, PLATFORM_PATHS, PLATFORM_SESSION_PATHS, SchoolPlatform, class_name_key, seed_default_classes, token_school
 from login_security import DUMMY_PASSWORD_HASH, LOGIN_FAILURE_LIMIT, LoginThrottle, PasswordWorkersBusy
+from videobooth_connect import install as install_videobooth_connect
 from version import SERVER_VERSION
 
 
@@ -62,7 +63,7 @@ WEB_ROOT = ROOT / "web_controller"
 RECEIVER_RELEASE_ROOT = ROOT / "receiver_release"
 RECEIVER_EXECUTABLE_NAME = "ICeClass.exe"
 SCHEMA_PATH = ROOT / "cloud" / "migrations" / "0001_initial.sql"
-CORE_SCHEMA_VERSION = 2
+CORE_SCHEMA_VERSION = 4
 DATABASE_PATH = Path(os.environ.get("ICECLASS_DATABASE_PATH", ROOT / "data" / "iceclass.db"))
 BOOTSTRAP_TOKEN = os.environ.get("ICECLASS_BOOTSTRAP_TOKEN", "").strip()
 SESSION_DAYS = max(1, min(30, int(os.environ.get("ICECLASS_SESSION_DAYS", "14"))))
@@ -224,7 +225,8 @@ class Store:
             raise
 
     def _migrate_core_schema(self) -> None:
-        migrations = {1: self._upgrade_legacy_schema, 2: self._upgrade_module_schema}
+        migrations = {1: self._upgrade_legacy_schema, 2: self._upgrade_module_schema,
+                      3: self._upgrade_review_indexes, 4: self._upgrade_card_quiz_schema}
         # SQLite must suspend foreign keys before opening a transaction that can rebuild a parent table.
         self.db.execute('PRAGMA foreign_keys=OFF')
         try:
@@ -319,6 +321,19 @@ class Store:
         self.run_schema_script(student_report_demo.SCHEMA)
         self.run_schema_script(student_lesson_analysis.SCHEMA)
         self.run_schema_script(acknowledgements.SCHEMA)
+
+    def _upgrade_review_indexes(self) -> None:
+        self.run_schema_script('''
+            CREATE INDEX IF NOT EXISTS idx_teacher_classes_class ON teacher_classes(class_id);
+            CREATE INDEX IF NOT EXISTS idx_banban_quota_usage_month ON banban_quota_usage(month);
+        ''')
+
+    def _upgrade_card_quiz_schema(self) -> None:
+        from card_quiz import migrate_schema_v4
+        from student_lesson_analysis import SHARED_SCHEMA
+
+        migrate_schema_v4(self)
+        self.run_schema_script(SHARED_SCHEMA)
 
     def _table_definition(self, table: str) -> str:
         return self.db.execute("""SELECT sql FROM main.sqlite_master
@@ -2102,6 +2117,8 @@ async def error_and_security_middleware(request: web.Request, handler):
         response = json_response({"error": "服务器处理请求时发生错误。"}, 500)
     if request.path.startswith("/api/"):
         response.headers.update(SECURITY_HEADERS)
+        if isinstance(response, CardQuizImageResponse):
+            response.headers["Cache-Control"] = "private, no-cache"
     return response
 
 
@@ -2295,6 +2312,7 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
         app.on_startup.append(web_voice.start)
         app.on_shutdown.append(web_voice.shutdown)
         app[PLATFORM_KEY].install()
+        install_videobooth_connect(app)
     app.router.add_get("/{path:.*}", static_file)
     app.on_startup.append(on_startup)
     app.on_shutdown.append(close_device_sockets)

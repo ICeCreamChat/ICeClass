@@ -74,9 +74,9 @@ public sealed class PublicPhonePairing
         }
     }
 
-    public CameraDescription? Answer(string expectedGeneration)
+    public (bool Current, CameraDescription? Description) ReadAnswer(string expectedGeneration)
     {
-        lock (sync) return generation == expectedGeneration ? answer : null;
+        lock (sync) return generation == expectedGeneration ? (true, answer) : (false, null);
     }
 
     public (int Status, string? Nonce) Accept(string payload, string signature)

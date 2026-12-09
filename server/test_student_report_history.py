@@ -1,7 +1,11 @@
 """Student history through the installed HTTP handlers and an isolated school database."""
+import asyncio
 import base64
 import json
+from unittest.mock import patch
 
+import app as service
+from schools import PLATFORM_KEY
 from test_card_quiz import CardQuizHttpCase, PNG, STAMP, question
 
 
@@ -21,8 +25,9 @@ class StudentHistoryTests(CardQuizHttpCase):
             result = await self.api('POST', path, {**versions, 'entryYear': 2026, 'classCode': '101'})
         return result['credentials']
 
-    async def signin(self, card):
-        async with self.client.post('/api/student/login', json={k: card[k] for k in ('username', 'password')}) as response:
+    async def signin(self, card, school='mas22'):
+        async with self.client.post('/api/student/login', json={'schoolCode': school, **{
+                k: card[k] for k in ('username', 'password')}}) as response:
             self.assertEqual(response.status, 200)
             return {'Cookie': response.headers['Set-Cookie'].split(';', 1)[0],
                     'X-CSRF-Token': (await response.json())['student']['csrfToken']}
@@ -41,13 +46,18 @@ class StudentHistoryTests(CardQuizHttpCase):
         image = await self.api('POST', '/images', {'dataUrl': 'data:image/png;base64,' + base64.b64encode(PNG).decode()})
         return image['id']
 
-    def insert_lesson(self, sid, source, *, cid=None):
+    def insert_lesson(self, sid, source, *, cid=None, image_refs=True, db=None):
+        db = self.db if db is None else db
         value = {**source, 'id': sid, 'classId': cid or self.cid}
         encoded = json.dumps(value)
-        self.db.run('''INSERT INTO card_quiz_sessions
-            (id,class_id,device_id,subject_id,started_at,ended_at,seq,revision,raw_value,value,updated_at)
-            VALUES(?,?,?,?,?,?,?,1,?,?,?)''', (sid, value['classId'], value['deviceId'], value['subjectId'],
-                                              value['startedAt'], value['endedAt'], value['seq'], encoded, encoded, STAMP))
+        db.run('''INSERT INTO card_quiz_sessions
+            (id,class_id,device_id,subject_id,started_at,ended_at,seq,revision,raw_value,value,updated_at,attendance_mode)
+            VALUES(?,?,?,?,?,?,?,1,?,?,?,?)''', (sid, value['classId'], value['deviceId'], value['subjectId'],
+                                                value['startedAt'], value['endedAt'], value['seq'], encoded, encoded, STAMP,
+                                                value.get('attendanceMode', 'roster')))
+        if image_refs:
+            for iid in {q['imageId'] for q in value['questions'] if q['imageId']}:
+                db.run("INSERT INTO card_quiz_image_refs VALUES(?,'session',?,?)", (iid, sid, value['classId']))
 
     async def test_1001_named_lessons_across_linked_classes_keep_only_own_outcomes(self):
         one, two, *_ = await self.credentials()
@@ -93,6 +103,7 @@ class StudentHistoryTests(CardQuizHttpCase):
     async def test_named_image_after_1000_respects_class_roster_and_closed_lesson(self):
         own = await self.signin((await self.credentials())[0])
         oldest, newest, private = await self.image_id(), await self.image_id(), await self.image_id()
+        unindexed, stale, mismatch = await self.image_id(), await self.image_id(), await self.image_id()
 
         def with_image(iid):
             return {**self.lesson, 'questions': [{**self.lesson['questions'][0], 'imageId': iid}]}
@@ -106,9 +117,15 @@ class StudentHistoryTests(CardQuizHttpCase):
         self.insert_lesson('foreign', with_image(private), cid=other)
         self.insert_lesson('classmate', {**with_image(private), 'roster': self.lesson['roster'][1:]})
         self.insert_lesson('open', {**with_image(private), 'endedAt': None})
+        self.insert_lesson('unindexed', with_image(unindexed), image_refs=False)
+        self.insert_lesson('stale-ref', self.lesson)
+        self.insert_lesson('wrong-class-ref', with_image(mismatch), image_refs=False)
+        self.db.run("INSERT INTO card_quiz_image_refs VALUES(?,'session','stale-ref',?)", (stale, self.cid))
+        self.db.run("INSERT INTO card_quiz_image_refs VALUES(?,'session','wrong-class-ref',?)", (mismatch, other))
         for iid in (oldest, newest):
             self.assertEqual(await self.request('GET', '/images/' + iid, own), PNG)
-        await self.request('GET', '/images/' + private, own, 403)
+        for iid in (private, unindexed, stale, mismatch):
+            await self.request('GET', '/images/' + iid, {**own, 'If-None-Match': '*'}, 403)
         await self.request('GET', '/images/' + oldest, self.dh, 401)
 
     async def test_number_card_images_reports_and_analysis_follow_latest_participation(self):
@@ -145,6 +162,56 @@ class StudentHistoryTests(CardQuizHttpCase):
         self.assertEqual((await self.request('GET', '/report?subjectId=math', two))['sessions'], [])
         await self.request('GET', '/images/' + second, two, 403)
         await self.request('POST', '/report/current/analysis', two, 404, {})
+
+    async def test_identical_school_resource_ids_keep_image_validators_and_ai_results_separate(self):
+        card = (await self.credentials())[0]
+        primary = await self.signin(card)
+        iid = await self.image_id()
+        image = self.db.one('SELECT * FROM card_quiz_images WHERE id=?', (iid,))
+        value = {**self.lesson, 'questions': [{**self.lesson['questions'][0], 'imageId': iid}]}
+        self.insert_lesson('shared-id', value)
+        async with self.client.get('/api/student/images/' + iid, headers=primary) as response:
+            self.assertEqual(response.status, 200)
+            primary_tag = response.headers['ETag']
+            self.assertEqual(await response.read(), PNG)
+
+        response = await self.client.post('/api/schools', json={'code': 'reportqa', 'name': '回归测试学校'}, headers=self.admin)
+        self.assertEqual(response.status, 201, await response.text())
+        school_app = self.app[PLATFORM_KEY].runners['reportqa'].app
+        secondary_db = school_app[service.STORE_KEY]
+        secondary_db.run('INSERT INTO classes(id,name,created_at,updated_at) VALUES(?,?,?,?)',
+                         (self.cid, '回归班', STAMP, STAMP))
+        secondary_db.run('INSERT INTO devices(id,class_id,name,token_hash,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+                         (self.device['deviceId'], self.cid, '回归白板', 'secondary-test-token-hash', STAMP, STAMP))
+        account = self.db.one('SELECT * FROM student_accounts WHERE id=?', (card['accountId'],))
+        secondary_db.run('''INSERT INTO student_accounts(id,username,password_hash,class_id,student_id,created_at,updated_at)
+            VALUES(:id,:username,:password_hash,:class_id,:student_id,:created_at,:updated_at)''', account)
+        secondary_db.run('INSERT INTO student_account_links(class_id,student_id,account_id) VALUES(?,?,?)',
+                         (self.cid, account['student_id'], account['id']))
+        secondary_db.run('INSERT INTO card_quiz_images VALUES(:id,:owner_id,:mime,:data,:created_at)', image)
+        self.insert_lesson('shared-id', value, db=secondary_db)
+        secondary = await self.signin(card, 'reportqa')
+
+        async with self.client.get('/api/student/images/' + iid, headers={**secondary, 'If-None-Match': primary_tag}) as response:
+            self.assertEqual(response.status, 200)
+            self.assertNotEqual(response.headers['ETag'], primary_tag)
+            self.assertEqual(await response.read(), PNG)
+
+        async def complete(cfg, messages):
+            return json.dumps({'strengths': cfg['model'], 'review': '复习', 'nextStep': '练习'})
+
+        cfg = {'enabled': True, 'baseUrl': 'https://api.deepseek.com', 'apiKey': 'fixture'}
+        with patch('banban.Banban.config', lambda banban: {**cfg, 'model': banban.db.school_code}), \
+                patch('banban.Banban.complete', side_effect=complete) as model:
+            endpoint = '/report/shared-id/analysis'
+            first, second = await asyncio.gather(*(self.request('POST', endpoint, headers, body={})
+                                                   for headers in (primary, secondary)))
+            self.assertEqual((first['analysis']['strengths'], second['analysis']['strengths']), ('mas22', 'reportqa'))
+            self.assertEqual(model.await_count, 2)
+            self.assertEqual(await self.request('POST', endpoint, secondary, body={}), second)
+            self.assertEqual(model.await_count, 2)
+        for db in (self.db, secondary_db):
+            self.assertEqual(db.one('SELECT used FROM banban_quota_usage')['used'], 1)
 
     async def test_personal_answer_limit_accepts_100000_and_rejects_100001(self):
         own = await self.signin((await self.credentials())[0])

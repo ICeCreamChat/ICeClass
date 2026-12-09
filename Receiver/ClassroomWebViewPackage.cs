@@ -26,15 +26,24 @@ internal static class ClassroomWebViewPackage
         return JsonSerializer.Deserialize<Cabinet>(manifest!, IncrementalUpdates.Json)!;
     }
 
-    internal static async Task<string> EnsureAsync(string installDirectory, string? installerCab, CancellationToken token)
+    internal static async Task<string> EnsureAsync(string installDirectory, string? installerCab, CancellationToken token,
+        ClassroomPluginLaunchFiles? pluginFiles = null, Architecture pluginArchitecture = Architecture.X64)
     {
         var target = IncrementalUpdates.SafePath(installDirectory, "WebView2/" + Package.Version);
-        if (installerCab is null && Ready(target, token)) return target;
+        bool TryUsePreparedRuntime()
+        {
+            if (!HasPreparedRuntime(target)) return false;
+            if (pluginFiles is null) VerifyTree(target, token);
+            else LockForPlugin(target, pluginArchitecture, pluginFiles, token);
+            return true;
+        }
+
+        if (installerCab is null && TryUsePreparedRuntime()) return target;
 
         await Installation.WaitAsync(token);
         try
         {
-            if (installerCab is null && Ready(target, token)) return target;
+            if (installerCab is null && TryUsePreparedRuntime()) return target;
             var cab = installerCab is null ? IncrementalUpdates.SafePath(installDirectory, UpdatePath) : Path.GetFullPath(installerCab);
             if (!File.Exists(cab))
                 throw new FileNotFoundException("找不到白板网页组件。", cab);
@@ -53,12 +62,12 @@ internal static class ClassroomWebViewPackage
                 if (cabinet.Length != Package.Size ||
                     !Convert.ToHexString(await SHA256.HashDataAsync(cabinet, token)).Equals(Package.Sha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("白板网页组件缺失或未通过完整性检查。");
-                if (Ready(target, token)) return target;
+                if (TryUsePreparedRuntime()) return target;
 
                 Directory.CreateDirectory(root);
                 var lockFile = IncrementalUpdates.SafePath(root, ".install.lock");
                 using var installLock = await WaitForInstallLockAsync(lockFile, token);
-                if (Ready(target, token)) return target;
+                if (TryUsePreparedRuntime()) return target;
                 token.ThrowIfCancellationRequested();
                 if (Directory.Exists(target)) VerifyTree(target, token);
 
@@ -92,6 +101,7 @@ internal static class ClassroomWebViewPackage
                     throw;
                 }
                 DeleteStage(previous);
+                if (pluginFiles is not null) LockForPlugin(target, pluginArchitecture, pluginFiles, token);
                 return target;
             }
             finally { DeleteStage(incoming); }
@@ -104,15 +114,13 @@ internal static class ClassroomWebViewPackage
         ClassroomWebViewBrowser.IsCompatible(directory, Architecture.X64) &&
         FileVersionInfo.GetVersionInfo(IncrementalUpdates.SafePath(directory, ClassroomWebViewBrowser.Executable)).ProductVersion == Package.Version;
 
-    private static bool Ready(string directory, CancellationToken token)
+    private static bool HasPreparedRuntime(string directory)
     {
         var marker = IncrementalUpdates.SafePath(directory, Marker);
         if (!File.Exists(marker)) return false;
         using var file = ClassroomPluginLaunchFiles.OpenSingleFile(marker);
         using var reader = new StreamReader(file);
-        if (file.Length != Package.Sha256.Length || reader.ReadToEnd() != Package.Sha256 || !Complete(directory)) return false;
-        VerifyTree(directory, token);
-        return true;
+        return file.Length == Package.Sha256.Length && reader.ReadToEnd() == Package.Sha256 && Complete(directory);
     }
 
     private static async Task<FileStream> WaitForInstallLockAsync(string path, CancellationToken token)
@@ -132,13 +140,15 @@ internal static class ClassroomWebViewPackage
         }
     }
 
-    internal static void LockForPlugin(string directory, Architecture architecture, ClassroomPluginLaunchFiles files, CancellationToken token)
+    private static void LockForPlugin(string directory, Architecture architecture, ClassroomPluginLaunchFiles files, CancellationToken token)
     {
         var root = Path.GetDirectoryName(directory)!;
         ClassroomPluginPackage.AssertNoLinks(root);
         files.LockDirectory(Path.GetDirectoryName(root)!);
         files.LockDirectory(root);
         VerifyTree(directory, token, files);
+        if (!HasPreparedRuntime(directory))
+            throw new InvalidDataException("白板网页组件内容与锁定版本不符。");
         if (!ClassroomWebViewBrowser.IsCompatible(directory, architecture))
             throw new InvalidDataException("教室端 WebView2 运行组件与展台架构不兼容。");
         files.FixedRuntimeFolder = directory;

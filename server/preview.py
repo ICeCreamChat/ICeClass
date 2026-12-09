@@ -19,7 +19,7 @@ import app as service
 import homework
 import island
 import self_study
-from card_quiz_events import initial_session, replay
+from card_quiz_events import initial_session, public_state, replay
 from card_quiz_models import dumps, fingerprint, new_id, validate_events, validate_question, validate_session
 from reading import DEFAULT, SHANGHAI, local_day
 
@@ -208,9 +208,11 @@ def seed_quiz_session(db, room, roster_revision, roster, questions, now):
     events = validate_events(events, 1, session['seq'])
     replay(session, events)
     value = dumps(session)
-    db.run('''INSERT INTO card_quiz_sessions(id,class_id,device_id,subject_id,started_at,ended_at,seq,revision,raw_value,value,teacher_id,updated_at)
-              VALUES(?,?,?,?,?,?,?,1,?,?,?,?)''',
-           (session['id'], room['id'], room['device_id'], 'math', started, session['endedAt'], session['seq'], value, value, ADMIN, now))
+    db.run('''INSERT INTO card_quiz_sessions(id,class_id,device_id,subject_id,started_at,ended_at,seq,revision,raw_value,value,
+                 teacher_id,updated_at,question_count,student_count,public_state)
+              VALUES(?,?,?,?,?,?,?,1,?,?,?,?,?,?,?)''',
+           (session['id'], room['id'], room['device_id'], 'math', started, session['endedAt'], session['seq'], value, value, ADMIN, now,
+            len(session['questions']), len(session['roster']), dumps(public_state(session, ''))))
     db.db.executemany('INSERT INTO card_quiz_events(session_id,seq,id,value) VALUES(?,?,?,?)',
                       [(session['id'], e['seq'], e['id'], dumps(e)) for e in events])
     db.run('INSERT INTO card_quiz_batches(session_id,seq,fingerprint) VALUES(?,?,?)',

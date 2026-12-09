@@ -46,6 +46,12 @@
   }
 
   function encode(canvas, type) {
+    if (type === 'image/jpeg') {
+      const context = canvas.getContext('2d');
+      context.globalCompositeOperation = 'destination-over';
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+    }
     return new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) :
       reject(new Error('未能生成本题配图，可取消保留配图后保存。')), type, 0.92));
   }
@@ -67,6 +73,11 @@
         if (blob.size <= maxBytes) return blob;
         if (format === 'image/png') {
           format = 'image/webp';
+          blob = await encode(canvas, format);
+          if (blob.size <= maxBytes) return blob;
+        }
+        if (format === 'image/webp' && blob.type === 'image/png') {
+          format = 'image/jpeg';
           blob = await encode(canvas, format);
           if (blob.size <= maxBytes) return blob;
         }

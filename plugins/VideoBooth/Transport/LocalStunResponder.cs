@@ -34,11 +34,18 @@ public sealed class LocalStunResponder : IAsyncDisposable
             {
                 UdpReceiveResult request;
                 try { request = await socket.ReceiveAsync(stopping.Token).ConfigureAwait(false); }
-                catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionReset) { continue; }
+                catch (SocketException) when (!stopping.IsCancellationRequested)
+                {
+                    // An adapter can briefly disappear while Windows changes routes.
+                    await Task.Delay(100, stopping.Token).ConfigureAwait(false);
+                    continue;
+                }
                 if (!IPAddress.IsLoopback(request.RemoteEndPoint.Address)
                     && !ManagedPreparation.IsLocalAddress(request.RemoteEndPoint.Address.ToString())) continue;
                 var response = Answer(request.Buffer, request.RemoteEndPoint);
-                if (response is not null) await socket.SendAsync(response, request.RemoteEndPoint, stopping.Token).ConfigureAwait(false);
+                if (response is null) continue;
+                try { await socket.SendAsync(response, request.RemoteEndPoint, stopping.Token).ConfigureAwait(false); }
+                catch (SocketException) when (!stopping.IsCancellationRequested) { /* The next request can use a new route. */ }
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }

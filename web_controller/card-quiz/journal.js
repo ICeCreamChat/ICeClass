@@ -10,12 +10,19 @@
   class Controller{
     constructor(journal,persist){this.journal=clone(journal);this.persist=persist;this.queue=Promise.resolve();this.pending=null;}
     get session(){return this.journal.session;}
+    updateSync(syncedSeq,reviewError){
+      const journal=this.journal;
+      if(!Number.isSafeInteger(syncedSeq)||syncedSeq<journal.syncedSeq||syncedSeq>journal.session.seq||
+          (syncedSeq===journal.syncedSeq&&reviewError===journal.reviewError))return false;
+      this.journal={...journal,syncedSeq,reviewError};return true;
+    }
     dispatch(command){
       const captured=clone(command),operation=this.queue.then(()=>this.process(captured));
       this.queue=operation.catch(()=>{});return operation;
     }
     async process(command){
-      const fingerprint=canonical(command),previous=this.journal.receipts[command.id];
+      const fingerprint=canonical(command),receipts=this.journal.receipts;
+      const previous=Object.hasOwn(receipts,command.id)&&receipts[command.id];
       if(previous){
         let stored;try{stored=canonical(JSON.parse(previous.fingerprint));}catch{}
         if(stored!==fingerprint)throw new Error('请求编号已用于不同内容，请重新操作。');return clone(previous.result);
@@ -26,25 +33,26 @@
       }else{
         if(new TextEncoder().encode(canonical(command.payload||{})).byteLength>64*1024)
           throw new Error('题干、选项和知识点的合计内容超过 64 KiB，请缩短后再保存。');
-        const at=Date.now(),session=Model.apply(this.session,command,at),journal=clone(this.journal);
-        journal.session=session;
-        const event={seq:session.seq,id:command.id,action:command.action,at,payload:clone(command.payload||{}),questionId:command.questionId||null,roundId:command.roundId||null,generation:command.generation,sourceId:command.sourceId};
+        const at=Date.now(),session=Model.apply(this.session,command,at);
+        const event={seq:session.seq,id:command.id,action:command.action,at,payload:command.payload||{},questionId:command.questionId||null,roundId:command.roundId||null,generation:command.generation,sourceId:command.sourceId};
         // The board chooses the rule when it opens the round, including for an older phone command.
         if (command.action === 'start_round') event.noCardPolicy = Model.activeRound(session).noCardPolicy;
-        journal.events.push(event);
         const result={seq:session.seq,state:Model.publicState(session),status:'confirmed'};
-        journal.receipts[command.id]={fingerprint,result};
+        const journal={...this.journal,session,events:[...this.journal.events,event],receipts:{...receipts,[command.id]:{fingerprint,result}}};
         // A rejected bridge reply can follow a successful durable write. Never recompute this proposal.
         this.pending={id:command.id,fingerprint,journal,result};
       }
-      const pending=this.pending,persisted=await this.persist(clone(pending.journal));
+      // The WebView bridge serializes the proposal and gives us a separate acknowledgement.
+      const pending=this.pending,before=this.journal,persisted=await this.persist(pending.journal);
       if(!persisted||typeof persisted!=='object'||Array.isArray(persisted))throw new Error('保存回执缺失，请重新打开核对本机记录。');
-      const saved=clone(persisted);
-      const receipt=saved.receipts?.[command.id];
+      const receipt=persisted.receipts?.[command.id];
       if(receipt?.fingerprint!==fingerprint||canonical(receipt.result)!==canonical(pending.result)||
-          saved.session?.id!==pending.journal.session.id||saved.session?.seq!==pending.result.seq)
+          persisted.session?.id!==pending.journal.session.id||persisted.session.seq!==pending.result.seq)
         throw new Error('保存回执与请求不匹配，请重新打开核对本机记录。');
-      this.journal=saved;this.pending=null;return clone(receipt.result);
+      const latest=this.journal;
+      this.journal={...pending.journal,syncedSeq:latest.syncedSeq,reviewError:latest.reviewError};
+      if(latest===before||persisted.syncedSeq>latest.syncedSeq)this.updateSync(persisted.syncedSeq,persisted.reviewError);
+      this.pending=null;return clone(pending.result);
     }
   }
   return{create,Controller,canonical};

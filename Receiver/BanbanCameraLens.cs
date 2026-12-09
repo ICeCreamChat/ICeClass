@@ -10,7 +10,6 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using SkiaSharp;
-using System.Runtime.InteropServices;
 using static ICeClass.Receiver.BanbanClassroomStyle;
 
 namespace ICeClass.Receiver;
@@ -21,8 +20,9 @@ internal sealed class BanbanCameraLens : Grid
 {
     internal static readonly Size VideoSize = new(352, 198);
     private const int PixelWidth = 640, PixelHeight = 360;
+    private const int StaleAfterMs = 3000;
     internal const int PixelBytes = PixelWidth * PixelHeight * 4;
-    private byte[]? _pixels;
+    private long _lastFrameAt;
     internal const double ToolbarHeight = 44;
     private const double SourceButtonWidth = 70;
     internal static readonly Size PreviewSize = new(VideoSize.Width, VideoSize.Height + ToolbarHeight);
@@ -38,7 +38,7 @@ internal sealed class BanbanCameraLens : Grid
     // Both the wide preview and an older sender's square crop include the detected card corners.
     private readonly Image _frame = new() { Stretch = Stretch.Uniform, IsHitTestVisible = false };
     private readonly Border _waiting;
-    private readonly DispatcherTimer _staleFrame = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly DispatcherTimer _staleFrame = new();
     private readonly Button _source, _fold, _dock, _phone, _board;
     private readonly ContentControl _sourceFace = new() { IsHitTestVisible = false };
     private readonly Viewbox _phoneCheck, _boardCheck;
@@ -116,7 +116,12 @@ internal sealed class BanbanCameraLens : Grid
         _dock = LensButton("展开取景，正在扫码", Glyph("scan-line", 22, ActionBlue), DockSize.Width, () => Request("open"), dock: true);
         _dock.Clip = new RectangleGeometry(new Rect(DockSize), DockSize.Height / 2, DockSize.Height / 2);
         Children.Add(new Viewbox { StretchDirection = StretchDirection.DownOnly, Child = _dock });
-        _staleFrame.Tick += (_, _) => ClearFrame();
+        _staleFrame.Tick += (_, _) =>
+        {
+            var remaining = StaleAfterMs - (Environment.TickCount64 - _lastFrameAt);
+            if (remaining <= 0) ClearFrame();
+            else _staleFrame.Interval = TimeSpan.FromMilliseconds(remaining);
+        };
         DetachedFromVisualTree += (_, _) => ClearFrame();
     }
 
@@ -168,7 +173,7 @@ internal sealed class BanbanCameraLens : Grid
         void PaintSkin()
         {
             skin.BorderBrush = button.IsFocused ? FocusEdge(button) : button.IsPressed || button.IsPointerOver ? ActionBlue : edge;
-            skin.BoxShadow = button.IsFocused && !HighContrast ? BoxShadows.Parse("0 0 0 2 #1C005ED6") : default;
+            skin.BoxShadow = button.IsFocused && !HighContrast ? ButtonFocusGlow : default;
             skin.Background = !button.IsEnabled ? ToolDisabled : button.IsPressed ? ToolPressed : button.IsPointerOver ? hover : normal;
         }
         button.PropertyChanged += (_, e) =>
@@ -289,42 +294,56 @@ internal sealed class BanbanCameraLens : Grid
             var next = new Bitmap(stream);
             var old = _frame.Source as Bitmap;
             _frame.Source = next; old?.Dispose();
-            _waiting.IsVisible = false;
-            _staleFrame.Stop(); _staleFrame.Start();
+            FrameReceived();
         }
         catch (Exception e) when (e is FormatException or ArgumentException or InvalidDataException) { }
     }
-    internal void ShowPixels(string key, Stream rgba)
+    internal unsafe void ShowPixels(string key, IntPtr rgba)
     {
         if (_state is not { Folded:false } view || view.Key != key) return;
-        _pixels ??= new byte[PixelBytes];
-        rgba.ReadExactly(_pixels, 0, _pixels.Length);
+        if (rgba == IntPtr.Zero) throw new InvalidDataException("取景共享缓冲区不可用。");
         var bitmap = _frame.Source as WriteableBitmap;
-        if (bitmap == null)
-            bitmap = new WriteableBitmap(new PixelSize(PixelWidth, PixelHeight), new Vector(96,96), PixelFormat.Rgba8888, AlphaFormat.Opaque);
-        using (var target = bitmap.Lock())
+        var created = bitmap is null;
+        bitmap ??= new WriteableBitmap(new PixelSize(PixelWidth, PixelHeight), new Vector(96,96), PixelFormat.Rgba8888, AlphaFormat.Opaque);
+        try
         {
-            // RGBA rows in the shared buffer are packed. Honour any platform stride.
-            const int row = PixelWidth * 4;
-            if (target.RowBytes == row) Marshal.Copy(_pixels, 0, target.Address, PixelBytes);
-            else for (var y=0; y<PixelHeight; y++)
-                Marshal.Copy(_pixels, y*row, target.Address+y*target.RowBytes, row);
+            // The host holds the shared buffer until this synchronous copy and acknowledges the frame afterwards.
+            using var target = bitmap.Lock();
+            const int rowBytes = PixelWidth * 4;
+            if (target.RowBytes == rowBytes)
+                Buffer.MemoryCopy(rgba.ToPointer(), target.Address.ToPointer(), PixelBytes, PixelBytes);
+            else
+                for (var y = 0; y < PixelHeight; y++)
+                    Buffer.MemoryCopy((rgba + y * rowBytes).ToPointer(), (target.Address + y * target.RowBytes).ToPointer(),
+                        target.RowBytes, rowBytes);
         }
-        if (!ReferenceEquals(_frame.Source, bitmap))
+        catch
+        {
+            if (created) bitmap.Dispose();
+            throw;
+        }
+        if (created)
         {
             var old = _frame.Source as Bitmap;
             _frame.Source = bitmap; old?.Dispose();
         }
         _frame.InvalidateVisual();
+        FrameReceived();
+    }
+
+    private void FrameReceived()
+    {
         _waiting.IsVisible = false;
-        _staleFrame.Stop(); _staleFrame.Start();
+        _lastFrameAt = Environment.TickCount64;
+        if (_staleFrame.IsEnabled) return;
+        _staleFrame.Interval = TimeSpan.FromMilliseconds(StaleAfterMs);
+        _staleFrame.Start();
     }
     private void ClearFrame()
     {
         _staleFrame.Stop();
         var old = _frame.Source as Bitmap;
         _frame.Source = null; old?.Dispose();
-        _pixels = null;
         _waiting.IsVisible = true;
     }
 }

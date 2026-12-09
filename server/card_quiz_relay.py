@@ -5,6 +5,8 @@ import asyncio
 import json
 import re
 import secrets
+from collections import OrderedDict
+from functools import cached_property
 from urllib.parse import urlencode
 
 from card_quiz_events import public_state, replay
@@ -17,6 +19,8 @@ from teacher_capabilities import teacher_manual
 PAIR_CODE_MS = 5 * 60 * 1000
 PAIR_SESSION_MS = 4 * 60 * 60 * 1000
 CONNECTED_MS = 15000
+PHONE_POLL_MS = 1000
+MAX_PHONE_POLLS = 4096
 STATE_KEYS = {'sessionId', 'className', 'subjectId', 'questionId', 'questionNumber', 'questionType',
               'optionCount', 'roundId', 'roundStatus', 'source', 'sourceId', 'generation', 'seq',
               'received', 'expected', 'ended'}
@@ -88,6 +92,28 @@ def command_receipt_size(command, state):
 
 
 class RelayHandlers:
+    @cached_property
+    def _phone_polls(self):
+        return OrderedDict()
+
+    def drop_relay_pairs(self, pair_ids):
+        if not pair_ids:
+            return
+        for pair_id in pair_ids:
+            self._phone_polls.pop(pair_id, None)
+            self.preview_turn.discard(pair_id)
+        for sid, entry in list(self.preview_offers.items()):
+            if entry['scope'][1] in pair_ids:
+                entry['timer'].cancel()
+                del self.preview_offers[sid]
+
+    async def close_relay(self, app):
+        for entry in self.preview_offers.values():
+            entry['timer'].cancel()
+        self.preview_offers.clear()
+        self._phone_polls.clear()
+        await self.preview_turn.close(app)
+
     @staticmethod
     def preview_scope(state):
         return (state['sessionId'], state['sourceId'], state['roundId'], state['generation'])
@@ -177,7 +203,9 @@ class RelayHandlers:
     @teacher_manual(PHONE_REASON)
     async def answer_preview(self, request):
         body = await self.body(request, 20 * 1024)
-        pair, state, connected = self.pair_context(request)
+        stamp = self.service.now_ms()
+        pair, row = self.pair_session(request, stamp)
+        state, _, connected = self.pair_context(pair, row, stamp)
         entry = self.preview_offers.get(pair['session_id'])
         if (not connected or state['roundStatus'] != 'collecting' or not entry
                 or entry['scope'] != self.preview_scope(state) or entry['id'] != body.get('id')):
@@ -219,20 +247,32 @@ class RelayHandlers:
         self.db.run("UPDATE card_quiz_commands SET status='rejected',error=?,rejection_origin='transport' WHERE pair_id=? AND status='pending'",
                     (error, pair_id))
 
-    def effective_state(self, row):
-        saved = self.public_from_session(json.loads(row['raw_value']))
+    def saved_public_state(self, row, *, session=None):
+        if row.get('public_state') is not None:
+            saved = json.loads(row['public_state'])
+            saved['className'] = self.class_name(row['class_id'])
+            return saved
+        if session is None:
+            session = json.loads(row['raw_value'])
+        return self.public_from_session(session)
+
+    def effective_state(self, row, *, session=None):
+        saved = self.saved_public_state(row, session=session)
         relay = self.relay_state(row['id'])
         if not relay:
             return saved, None
-        live = json.loads(relay['state'])
+        return self.merge_public_state(saved, json.loads(relay['state'])), relay
+
+    @staticmethod
+    def merge_public_state(saved, live):
         if live['seq'] == saved['seq']:
             if business_state(live) != business_state(saved):
                 fail('相同序号的同步与中转状态不一致。', 409)
-            return saved, relay
+            return saved
         newer, older = (live, saved) if live['seq'] > saved['seq'] else (saved, live)
         if newer['generation'] < older['generation'] or older['ended'] and not newer['ended']:
             fail('同步与中转状态的采集许可冲突。', 409)
-        return {**newer, 'className': saved['className']}, relay
+        return {**newer, 'className': saved['className']}
 
     @teacher_manual(DEVICE_REASON)
     async def device_pair(self, request):
@@ -248,14 +288,17 @@ class RelayHandlers:
                 fail('课堂已经结束。', 409)
             if state['source'] == 'phone' and state['roundStatus'] not in (None, 'closed'):
                 fail('请先封存当前轮次，再更换手机。', 409)
-            for old in self.db.all('SELECT id FROM card_quiz_pairs WHERE device_id=? AND revoked=0', (device['id'],)):
-                self.db.run('UPDATE card_quiz_pairs SET revoked=1 WHERE id=?', (old['id'],))
-                self.reject_pending(old['id'], '设备已更换手机配对。')
+            replaced = {old['id'] for old in self.db.all(
+                'SELECT id FROM card_quiz_pairs WHERE device_id=? AND revoked=0', (device['id'],))}
+            for old in replaced:
+                self.db.run('UPDATE card_quiz_pairs SET revoked=1 WHERE id=?', (old,))
+                self.reject_pending(old, '设备已更换手机配对。')
             pid = new_id()
             code = secrets.token_urlsafe(24) if quick else secrets.token_hex(6).upper()
             digest = self.service.sha256(('scan:' if quick else '') + code)
             self.db.run('''INSERT INTO card_quiz_pairs(id,code_hash,session_id,class_id,device_id,code_expires_at)
                 VALUES(?,?,?,?,?,?)''', (pid, digest, sid, device['class_id'], device['id'], stamp + PAIR_CODE_MS))
+        self.drop_relay_pairs(replaced)
         school = {'school': self.db.school_code} if self.db.school_code != DEFAULT_SCHOOL else {}
         if quick:
             # The QR secret stays in the fragment, out of HTTP access logs and redirects.
@@ -279,10 +322,14 @@ class RelayHandlers:
         with self.db.transaction():
             pair = self.db.one('SELECT * FROM card_quiz_pairs WHERE code_hash=?',
                                (self.service.sha256('scan:' + invite),))
-            if not pair or pair['revoked'] or pair['user_id'] is not None:
+            if not pair or pair['user_id'] is not None:
+                fail('二维码已失效，请重新扫描白板上的新码。', 410, 'pair_invalid')
+            if pair['revoked']:
+                self.drop_relay_pairs({pair['id']})
                 fail('二维码已失效，请重新扫描白板上的新码。', 410, 'pair_invalid')
             if (pair['code_expires_at'] <= stamp and not pair['activated']
                     or pair['expires_at'] is not None and pair['expires_at'] <= stamp):
+                self.drop_relay_pairs({pair['id']})
                 fail('二维码已过期，请在白板重新打开扫码。', 410, 'pair_invalid')
             if pair['scan_key_hash'] and not secrets.compare_digest(pair['scan_key_hash'], key_hash):
                 fail('已有手机连接，请在白板重新打开扫码。', 409, 'pair_invalid')
@@ -303,14 +350,17 @@ class RelayHandlers:
     async def cancel_pair(self, request):
         device = self.device(request)
         body = await self.body(request, 1024)
+        cancelled = False
         with self.db.transaction():
             session = self.device_session(identifier(body.get('sessionId')), device)
             pid = identifier(body.get('pairId'))
             state, _ = self.effective_state(session)
             if state['sourceId'] != pid:
-                self.db.run('''UPDATE card_quiz_pairs SET revoked=1
-                    WHERE id=? AND session_id=? AND device_id=? AND activated=0''',
-                            (pid, session['id'], device['id']))
+                cancelled = self.db.run('''UPDATE card_quiz_pairs SET revoked=1
+                    WHERE id=? AND session_id=? AND device_id=? AND class_id=? AND activated=0 AND revoked=0''',
+                                        (pid, session['id'], device['id'], device['class_id'])).rowcount
+        if cancelled:
+            self.drop_relay_pairs({pid})
         return self.reply({'ok': True})
 
     def pair_device(self, pair):
@@ -352,39 +402,62 @@ class RelayHandlers:
                         (user['id'], login_hash, expires, pair['id']))
         return self.reply({'pairId': pair['id'], 'classId': pair['class_id'], 'sessionId': pair['session_id'], 'expiresAt': expires})
 
-    def pair_context(self, request):
+    def authorized_pair(self, request, stamp):
         pair = self.db.one('SELECT * FROM card_quiz_pairs WHERE id=?', (identifier(request.match_info['pair_id']),))
         if not pair:
             fail('配对不存在。', 404)
         if pair['scan_key_hash']:
             if not secrets.compare_digest(pair['scan_key_hash'], self.scan_key_hash(request)):
                 fail('请用已扫码的手机连接。', 403, 'pair_invalid')
-            if not pair['activated'] and pair['code_expires_at'] <= self.service.now_ms():
+            if not pair['activated'] and pair['code_expires_at'] <= stamp:
+                self.drop_relay_pairs({pair['id']})
                 fail('本次连接已过期，请重新扫码。', 403, 'pair_invalid')
         else:
             user = self.staff(request)
             if pair['user_id'] != user['id'] or pair['login_hash'] != self.login_hash(request):
                 fail('配对仅限领取配对码的本人登录会话。', 403, 'pair_invalid')
-            self.access(user, pair['class_id'])
-        if pair['revoked'] or pair['expires_at'] is None or pair['expires_at'] <= self.service.now_ms():
+            try:
+                self.access(user, pair['class_id'])
+            except QuizError:
+                self.drop_relay_pairs({pair['id']})
+                raise
+        if pair['revoked'] or pair['expires_at'] is None or pair['expires_at'] <= stamp:
+            self.drop_relay_pairs({pair['id']})
             fail('配对已撤回或过期。', 403, 'pair_invalid')
-        session = self.device_session(pair['session_id'], self.pair_device(pair))
-        state, relay = self.effective_state(session)
+        return pair
+
+    def pair_session(self, request, stamp):
+        pair = self.authorized_pair(request, stamp)
+        try:
+            row = self.device_session(pair['session_id'], self.pair_device(pair))
+        except QuizError:
+            self.drop_relay_pairs({pair['id']})
+            raise
+        return pair, row
+
+    def pair_context(self, pair, row, stamp, *, session=None):
+        state, relay = self.effective_state(row, session=session)
         matches = state['source'] == 'phone' and state['sourceId'] == pair['id']
         if pair['activated'] and not matches:
+            self.drop_relay_pairs({pair['id']})
             fail('课堂采集来源已撤回或更换。', 403, 'stale_context')
-        connected = bool(relay and self.service.now_ms() - relay['last_seen'] <= CONNECTED_MS
-                         and matches and not state['ended'] and session['ended_at'] is None)
-        return pair, state, connected
+        connected = bool(relay and stamp - relay['last_seen'] <= CONNECTED_MS
+                         and matches and not state['ended'] and row['ended_at'] is None)
+        return state, relay, connected
+
+    def class_name(self, class_id):
+        return self.db.one('SELECT name FROM classes WHERE id=?', (class_id,))['name']
 
     def public_from_session(self, session):
-        room = self.db.one('SELECT name FROM classes WHERE id=?', (session['classId'],))
-        return public_state(session, room['name'])
+        return public_state(session, self.class_name(session['classId']))
 
     def historical_pair(self, pair_id, session):
+        return self.require_historical_pair(pair_id, session['id'], session['deviceId'], session['classId'])
+
+    def require_historical_pair(self, pair_id, session_id, device_id, class_id):
         pair = self.db.one('SELECT * FROM card_quiz_pairs WHERE id=?', (pair_id,))
-        if (not pair or pair['session_id'] != session['id'] or pair['device_id'] != session['deviceId']
-                or pair['class_id'] != session['classId'] or not (pair['user_id'] or pair['scan_key_hash'])):
+        if (not pair or pair['session_id'] != session_id or pair['device_id'] != device_id
+                or pair['class_id'] != class_id or not (pair['user_id'] or pair['scan_key_hash'])):
             fail('历史来源不属于本设备、本班、已领取的课堂配对。', 409)
         return pair
 
@@ -426,10 +499,11 @@ class RelayHandlers:
             WHERE pair_id=? AND id=?''',
                     (status, encoded, error, 'device' if status == 'rejected' else None, command['pair_id'], command['id']))
 
-    def restore_receipts(self, row, receipts):
+    def restore_receipts(self, row, receipts, *, session=None):
         if not receipts:
             return []
-        session = json.loads(row['raw_value'])
+        if session is None:
+            session = json.loads(row['raw_value'])
         events = [json.loads(e['value']) for e in self.db.all(
             'SELECT value FROM card_quiz_events WHERE session_id=? ORDER BY seq', (row['id'],))]
         by_id = {event['id']: event for event in events}
@@ -438,7 +512,7 @@ class RelayHandlers:
             if receipt['id'] not in by_id:
                 fail('历史回执缺少本课堂的持久化事件证明。', 409)
             wanted.append(by_id[receipt['id']]['seq'])
-        expected = replay(session, events, wanted=wanted, class_name=self.public_from_session(session)['className'],
+        expected = replay(session, events, wanted=wanted, class_name=self.class_name(row['class_id']),
                           check_phone=lambda pid: self.historical_pair(pid, session))
         for receipt in receipts:
             event = by_id[receipt['id']]
@@ -467,17 +541,23 @@ class RelayHandlers:
                 self.finish_command(registered, result=receipt['result'], proven=True)
         return [receipt['id'] for receipt in receipts]
 
-    def pending_commands(self, state, stamp):
+    def pending_commands(self, state, stamp, *, invalidated=None):
+        """The caller clears invalidated pair caches after committing these changes."""
         commands = []
         for pair in self.db.all('SELECT * FROM card_quiz_pairs WHERE session_id=?', (state['sessionId'],)):
-            valid = (not pair['revoked'] and pair['expires_at'] is not None and pair['expires_at'] > stamp
-                     and state['source'] == 'phone' and state['sourceId'] == pair['id'] and not state['ended'])
-            if not valid:
+            matches = state['source'] == 'phone' and state['sourceId'] == pair['id']
+            # A claimed invitation can prewarm TURN while the board still uses its own camera.
+            changed_source = pair['activated'] and not matches
+            live = not state['ended'] and not changed_source and self.live_pair(pair, stamp)
+            if not live or not matches:
                 self.reject_pending(pair['id'], '课堂已结束、手机来源已更换或配对已过期。')
-                if pair['activated'] and (state['source'] != 'phone' or state['sourceId'] != pair['id']):
-                    self.db.run('UPDATE card_quiz_pairs SET revoked=1 WHERE id=?', (pair['id'],))
+                if changed_source and not pair['revoked']:
+                    self.db.run('UPDATE card_quiz_pairs SET revoked=1 WHERE id=? AND revoked=0', (pair['id'],))
+                if not live and invalidated is not None:
+                    invalidated.add(pair['id'])
                 continue
-            self.db.run('UPDATE card_quiz_pairs SET activated=1 WHERE id=?', (pair['id'],))
+            if not pair['activated']:
+                self.db.run('UPDATE card_quiz_pairs SET activated=1 WHERE id=? AND activated=0', (pair['id'],))
             for command in self.db.all("SELECT * FROM card_quiz_commands WHERE pair_id=? AND status='pending' ORDER BY created_at,rowid", (pair['id'],)):
                 value = json.loads(command['value'])
                 stale = value['generation'] != state['generation'] or any(
@@ -494,30 +574,39 @@ class RelayHandlers:
                     commands.append(value)
         return commands
 
-    def phone_poll(self, pair):
-        stamp = self.service.now_ms()
-        if pair['phone_polled_at'] is not None and stamp - pair['phone_polled_at'] < 1000:
+    def phone_poll(self, pair_id, stamp):
+        polls = self._phone_polls
+        if pair_id in polls and stamp - polls[pair_id] < PHONE_POLL_MS:
             fail('手机轮询最多每 1 秒一次，请稍后重试。', 429)
-        self.db.run('UPDATE card_quiz_pairs SET phone_polled_at=? WHERE id=?', (stamp, pair['id']))
+        while polls and stamp - next(iter(polls.values())) >= PHONE_POLL_MS:
+            polls.popitem(last=False)
+        # Retain existing rate limits when many authenticated phones poll at once.
+        if pair_id not in polls and len(polls) >= MAX_PHONE_POLLS:
+            fail('手机轮询较多，请稍后重试。', 429)
+        polls[pair_id] = stamp
+        polls.move_to_end(pair_id)
 
     @teacher_manual(PHONE_REASON)
     async def get_pair(self, request):
-        pair, state, connected = self.pair_context(request)
-        self.phone_poll(pair)
+        stamp = self.service.now_ms()
+        pair, row = self.pair_session(request, stamp)
+        state, relay, connected = self.pair_context(pair, row, stamp)
+        self.phone_poll(pair['id'], stamp)
         if pair['scan_key_hash'] and state['sourceId'] != pair['id']:
             if state['ended']:
                 fail('本堂课已结束，请扫描下一堂课的新码。', 410, 'pair_invalid')
-            relay = self.relay_state(pair['session_id'])
             last_contact = max(pair['code_expires_at'] - PAIR_CODE_MS, relay['last_seen'] if relay else 0)
-            return self.reply({'state': None, 'connected': False, 'boardOnline': self.service.now_ms() - last_contact <= CONNECTED_MS,
+            return self.reply({'state': None, 'connected': False, 'boardOnline': stamp - last_contact <= CONNECTED_MS,
                                'expiresAt': pair['code_expires_at'], 'receipts': []})
-        ids = array(request.query.getall('commandId', []), 128, '待确认命令')
-        unique([identifier(cid) for cid in ids], '待确认命令')
-        receipts = []
-        for cid in ids:
-            command = self.db.one('SELECT * FROM card_quiz_commands WHERE pair_id=? AND id=?', (pair['id'], cid))
-            if command:
-                receipts.append({'id': cid, **self.command_result(command)})
+        ids = [identifier(cid) for cid in array(request.query.getall('commandId', []), 128, '待确认命令')]
+        unique(ids, '待确认命令')
+        commands = {}
+        if ids:
+            placeholders = ','.join('?' for _ in ids)
+            commands = {command['id']: command for command in self.db.all(
+                f'''SELECT id,status,result,error,rejection_origin FROM card_quiz_commands
+                    WHERE pair_id=? AND id IN ({placeholders})''', (pair['id'], *ids))}
+        receipts = [{'id': cid, **self.command_result(commands[cid])} for cid in ids if cid in commands]
         result = {'state': state, 'connected': connected, 'expiresAt': pair['expires_at'], 'receipts': receipts}
         if connected and state['roundStatus'] == 'collecting' and 'preview' in request.query:
             entry = self.preview_offers.get(pair['session_id'])
@@ -541,13 +630,18 @@ class RelayHandlers:
 
     @teacher_manual(PHONE_REASON)
     async def post_command(self, request):
-        pair, state, connected = self.pair_context(request)
+        # Authenticate before reading the body, then recheck after the upload in the write transaction.
+        self.authorized_pair(request, self.service.now_ms())
         body = await self.body(request, 16 * 1024)
-        if pair['scan_key_hash'] and body.get('action') != 'answer':
-            fail('扫码手机只负责收答，请在白板操作课堂。', 403)
-        cid = identifier(body.get('id'))
-        content = fingerprint(body)
         with self.db.transaction():
+            stamp = self.service.now_ms()
+            pair, row = self.pair_session(request, stamp)
+            if pair['scan_key_hash'] and body.get('action') != 'answer':
+                fail('扫码手机只负责收答，请在白板操作课堂。', 403)
+            cid = identifier(body.get('id'))
+            content = fingerprint(body)
+            session = json.loads(row['raw_value']) if row.get('public_state') is None else None
+            state, _, connected = self.pair_context(pair, row, stamp, session=session)
             old = self.db.one('SELECT * FROM card_quiz_commands WHERE pair_id=? AND id=?', (pair['id'], cid))
             # Lost acknowledgements remain retryable after the board advanced its round/generation.
             if old:
@@ -588,9 +682,11 @@ class RelayHandlers:
                     fail('答案选项无效。', 409, 'invalid_command')
                 if multi and payload.get('targetOption') != state['activeOption']:
                     fail('多选收答项已变化，请刷新后重试。', 409)
-                session = json.loads(self.session_row(pair['session_id'])['raw_value'])
-                if session.get('attendanceMode') != 'scanned' and number not in {s['cardNumber'] for s in session['roster']}:
-                    fail('纸卡不在本课堂名单中。')
+                if 'participantCount' not in state:
+                    if session is None:
+                        session = json.loads(row['raw_value'])
+                    if not any(s['cardNumber'] == number for s in session['roster']):
+                        fail('纸卡不在本课堂名单中。')
             elif body['action'] == 'set_multi_option':
                 option = payload.get('option')
                 if state['questionType'] != 'multiple' or state['roundStatus'] != 'collecting':
@@ -605,29 +701,30 @@ class RelayHandlers:
             if self.db.one('SELECT COUNT(*) n FROM card_quiz_commands WHERE pair_id=?', (pair['id'],))['n'] >= MAX_EVENTS:
                 fail('本次手机配对命令数量已达上限。', 429)
             self.db.run('''INSERT INTO card_quiz_commands(pair_id,id,fingerprint,value,status,created_at)
-                VALUES(?,?,?,?,'pending',?)''', (pair['id'], cid, content, dumps(body), self.service.now_ms()))
+                VALUES(?,?,?,?,'pending',?)''', (pair['id'], cid, content, dumps(body), stamp))
         return self.reply({'status': 'pending', 'id': cid})
 
     @teacher_manual(PHONE_REASON)
     async def get_command(self, request):
-        pair, _, _ = self.pair_context(request)
-        row = self.db.one('SELECT * FROM card_quiz_commands WHERE pair_id=? AND id=?',
-                          (pair['id'], identifier(request.match_info['id'])))
-        if not row:
+        stamp = self.service.now_ms()
+        pair, row = self.pair_session(request, stamp)
+        self.pair_context(pair, row, stamp)
+        self.phone_poll(pair['id'], stamp)
+        command = self.db.one('''SELECT id,status,result,error,rejection_origin FROM card_quiz_commands
+            WHERE pair_id=? AND id=?''', (pair['id'], identifier(request.match_info['id'])))
+        if not command:
             fail('命令不存在。', 404)
-        self.phone_poll(pair)
-        return self.reply(self.command_result(row))
+        return self.reply(self.command_result(command))
 
-    def validate_public(self, value, row, *, historical=False, min_seq=0):
+    def validate_public(self, value, row, *, saved, historical=False, min_seq=0):
         obj(value, '匿名课堂状态')
         multi = value.get('questionType') == 'multiple'
         raised_cards = 'noCardPolicy' in value
         if raised_cards and (value['noCardPolicy'] != 'abstain' or not value.get('roundId')):
             fail('匿名状态的未举卡规则无效。')
-        scanned = json.loads(row['raw_value']).get('attendanceMode') == 'scanned'
+        scanned = 'participantCount' in saved
         if set(value) != STATE_KEYS | (MULTIPLE_STATE_KEYS if multi else set()) | ({'noCardPolicy'} if raised_cards else set()) | ({'participantCount'} if scanned else set()):
             fail('匿名课堂状态字段不完整或包含不允许公开的内容。')
-        room = self.db.one('SELECT name FROM classes WHERE id=?', (row['class_id'],))
         string(value['className'], '班级名称', 40)
         if value['sessionId'] != row['id'] or value['subjectId'] != row['subject_id']:
             fail('匿名状态不属于当前班级或课堂。', 403)
@@ -662,16 +759,20 @@ class RelayHandlers:
         identifier(value['sourceId'])
         if value['source'] == 'phone':
             if historical:
-                self.historical_pair(value['sourceId'], json.loads(row['raw_value']))
+                self.require_historical_pair(value['sourceId'], row['id'], row['device_id'], row['class_id'])
                 return value
             pair = self.db.one('SELECT * FROM card_quiz_pairs WHERE id=?', (value['sourceId'],))
             if (not pair or pair['session_id'] != row['id'] or pair['device_id'] != row['device_id']
-                    or pair['class_id'] != row['class_id'] or pair['revoked'] or not pair['expires_at']
-                    or pair['expires_at'] <= self.service.now_ms()):
+                    or pair['class_id'] != row['class_id']):
                 fail('手机来源未配对、已撤回或过期。', 409, 'pair_invalid')
-            if not self.live_pair(pair, self.service.now_ms()):
+            stamp = self.service.now_ms()
+            if pair['revoked'] or not pair['expires_at'] or pair['expires_at'] <= stamp:
+                self.drop_relay_pairs({pair['id']})
+                fail('手机来源未配对、已撤回或过期。', 409, 'pair_invalid')
+            if not self.live_pair(pair, stamp):
+                self.drop_relay_pairs({pair['id']})
                 fail('手机登录或班级授权已撤销。', 403, 'pair_invalid')
-        return value if historical else {**value, 'className': room['name']}
+        return value if historical else {**value, 'className': saved['className']}
 
     @teacher_manual(DEVICE_REASON)
     async def relay(self, request):
@@ -679,11 +780,16 @@ class RelayHandlers:
         body = await self.body(request)
         sid = identifier(body.get('sessionId'))
         stamp = self.service.now_ms()
+        invalidated = set()
         with self.db.transaction():
             row = self.device_session(sid, device)
+            session = json.loads(row['raw_value']) if row.get('public_state') is None else None
+            saved = self.saved_public_state(row, session=session)
             retry_superseded = body.get('retrySuperseded') is True
-            state = self.validate_public(body.get('state'), row, min_seq=0 if retry_superseded else row['seq'])
-            effective, previous = self.effective_state(row)
+            state = self.validate_public(body.get('state'), row, saved=saved, min_seq=0 if retry_superseded else row['seq'])
+            previous = self.relay_state(sid)
+            old_state = json.loads(previous['state']) if previous else None
+            effective = self.merge_public_state(saved, old_state) if old_state is not None else saved
             if retry_superseded and state['seq'] < effective['seq']:
                 # A newer sync overtook this poll. Acknowledge neither receipts nor signalling.
                 return self.reply({'supersededSeq': effective['seq']})
@@ -705,14 +811,12 @@ class RelayHandlers:
                     fail('本轮设备切换须先同步已保存的暂停和切换记录。', 409)
             if row['ended_at'] is not None and not state['ended']:
                 fail('已结束课堂不能恢复采集。', 409)
-            if previous:
-                old_state = json.loads(previous['state'])
+            if old_state is not None:
                 if state['seq'] == old_state['seq'] and business_state(state) != business_state(old_state):
                     fail('相同序号的匿名状态内容不一致。', 409)
                 if state['seq'] < old_state['seq'] or state['generation'] < old_state['generation'] or old_state['ended'] and not state['ended']:
                     fail('匿名课堂状态不能回退。', 409)
                 if (state['source'], state['sourceId']) != (old_state['source'], old_state['sourceId']):
-                    saved = json.loads(row['raw_value'])
                     same_open_round = (state['roundId'] is not None and state['roundId'] == old_state['roundId']
                                        and old_state['roundStatus'] != 'closed')
                     if (old_state['roundStatus'] not in (None, 'closed')
@@ -750,7 +854,7 @@ class RelayHandlers:
                     if set(result) != {'seq', 'status', 'state'} or result['status'] != 'confirmed':
                         fail('成功回执必须包含原序号和匿名确认状态。')
                     integer(result['seq'], '确认序号', 1, state['seq'])
-                    result_state = self.validate_public(result['state'], row, historical=True)
+                    result_state = self.validate_public(result['state'], row, saved=saved, historical=True)
                     if result_state['seq'] != result['seq'] or result_state['generation'] > state['generation']:
                         fail('成功回执序号或采集代次无效。', 409)
                     event = self.db.one('SELECT 1 FROM card_quiz_events WHERE session_id=? AND id=?', (sid, cid))
@@ -761,11 +865,12 @@ class RelayHandlers:
                 else:
                     self.finish_command(command, error=receipt['error'])
             unique(receipt_ids, '回执编号')
-            self.restore_receipts(row, durable)
+            self.restore_receipts(row, durable, session=session)
             self.db.run('''INSERT INTO card_quiz_relay_states(session_id,state,last_seen,polled_at) VALUES(?,?,?,?)
                 ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,last_seen=excluded.last_seen,polled_at=excluded.polled_at''',
                         (sid, dumps(state), stamp, stamp))
-            commands = self.pending_commands(state, stamp)
+            commands = self.pending_commands(state, stamp, invalidated=invalidated)
+        self.drop_relay_pairs(invalidated)
         pairings = []
         for pair in self.db.all('SELECT * FROM card_quiz_pairs WHERE session_id=? AND revoked=0', (sid,)):
             claimed = self.live_pair(pair, stamp)

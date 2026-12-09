@@ -8,9 +8,11 @@ namespace ICeClass.VideoBooth.Transport;
 public sealed class Certificates : IDisposable
 {
     private readonly object sync = new();
+    private readonly object refresh = new();
     private readonly List<X509Certificate2> retiredServers = [];
     private IPAddress[] serverAddresses = [];
     private X509Certificate2? server;
+    private RSA? serverKey;
     private bool disposed;
 
     public X509Certificate2 Authority { get; }
@@ -45,10 +47,13 @@ public sealed class Certificates : IDisposable
             File.WriteAllBytes(path, bytes);
             Authority = new X509Certificate2(bytes, (string?)null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
         }
-        if (Authority.NotAfter.ToUniversalTime() <= DateTime.UtcNow.AddDays(1))
-            throw new InvalidOperationException("展台证书已经过期。请备份 data 文件夹后删除 authority.pfx，重启程序，并在手机上重新设置新证书。");
-
-        RefreshAddresses(addresses);
+        try
+        {
+            if (Authority.NotAfter.ToUniversalTime() <= DateTime.UtcNow.AddDays(1))
+                throw new InvalidOperationException("展台证书已经过期。请备份 data 文件夹后删除 authority.pfx，重启程序，并在手机上重新设置新证书。");
+            RefreshAddresses(addresses);
+        }
+        catch { Dispose(); throw; }
     }
 
     // Existing TLS connections may still be using the old leaf after an address change.
@@ -56,14 +61,21 @@ public sealed class Certificates : IDisposable
     public bool RefreshAddresses(IEnumerable<IPAddress> addresses)
     {
         var updated = addresses.Append(IPAddress.Loopback).Distinct().OrderBy(address => address.ToString(), StringComparer.Ordinal).ToArray();
-        lock (sync)
+        lock (refresh)
         {
-            ObjectDisposedException.ThrowIf(disposed, this);
-            if (server is not null && updated.SequenceEqual(serverAddresses)) return false;
-            var replacement = CreateServer(updated);
-            if (server is not null) retiredServers.Add(server);
-            server = replacement;
-            serverAddresses = updated;
+            lock (sync)
+            {
+                ObjectDisposedException.ThrowIf(disposed, this);
+                if (server is not null && updated.SequenceEqual(serverAddresses)) return false;
+            }
+            // Current TLS handshakes can keep reading the previous leaf while signing.
+            var replacement = CreateServer(updated, serverKey ??= RSA.Create(2048));
+            lock (sync)
+            {
+                if (server is not null) retiredServers.Add(server);
+                server = replacement;
+                serverAddresses = updated;
+            }
             return true;
         }
     }
@@ -82,9 +94,8 @@ public sealed class Certificates : IDisposable
         }
     }
 
-    private X509Certificate2 CreateServer(IEnumerable<IPAddress> addresses)
+    private X509Certificate2 CreateServer(IEnumerable<IPAddress> addresses, RSA serverKey)
     {
-        using var serverKey = RSA.Create(2048);
         var leaf = new CertificateRequest("CN=VideoBooth local camera", serverKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         leaf.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         leaf.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
@@ -131,12 +142,14 @@ public sealed class Certificates : IDisposable
 
     public void Dispose()
     {
+        lock (refresh)
         lock (sync)
         {
             if (disposed) return;
             disposed = true;
             server?.Dispose();
             foreach (var retired in retiredServers) retired.Dispose();
+            serverKey?.Dispose();
             Authority.Dispose();
         }
     }

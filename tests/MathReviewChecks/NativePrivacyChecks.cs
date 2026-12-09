@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using ICeClass.Receiver;
+using SkiaSharp;
 
 internal static class NativePrivacyChecks
 {
@@ -31,6 +32,23 @@ internal static class NativePrivacyChecks
             check(Rejected(hwnd), "an editor caption with slideshow words is not a capture candidate");
         }
         finally { DestroyWindow(hwnd); }
+
+        using var cancellation = new CancellationTokenSource();
+        var (encoded, width, height) = ClassroomAgentWindows.EncodeSyntheticMathCapture(cancellation.Token);
+        using var png = encoded;
+        using var decoded = SKBitmap.Decode(png);
+        check(png.Size <= ClassroomMathImage.MaxPngBytes && width < 1920 &&
+            height == (int)Math.Round(width * 2160d / 3840) && decoded?.Width == width && decoded.Height == height,
+            $"high-entropy 4K DIB backs off to a readable {width}x{height} PNG ({png.Size:N0} bytes)");
+        cancellation.Cancel();
+        var cancelled = false;
+        try
+        {
+            var (unexpected, _, _) = ClassroomAgentWindows.EncodeSyntheticMathCapture(cancellation.Token);
+            unexpected.Dispose();
+        }
+        catch (OperationCanceledException) { cancelled = true; }
+        check(cancelled, "a cancelled native capture cannot encode or return its DIB");
     }
 
     private static bool Rejected(nint hwnd)
@@ -56,5 +74,28 @@ namespace ICeClass.Receiver
     {
         internal static (string Id, string Title) ObserveSyntheticWindow(nint hwnd) => MathWindowIdentity(ReadTarget(hwnd));
         internal static bool IsPowerPointMathWindow(string windowClass, string title) => IsMathSlideShow("powerpoint", windowClass, title);
+
+        internal static (SKData Png, int Width, int Height) EncodeSyntheticMathCapture(CancellationToken token)
+        {
+            const int width = 3840, height = 2160;
+            var info = new BITMAPINFO { size = 40, width = width, height = -height, planes = 1, bitCount = 32 };
+            var bitmap = CreateDIBSection(0, ref info, 0, out var bits, 0, 0);
+            if (bitmap == 0) throw new Win32Exception();
+            try
+            {
+                if (!token.IsCancellationRequested)
+                {
+                    var random = new Random(42);
+                    var row = new byte[width * 4];
+                    for (var y = 0; y < height; y++)
+                    {
+                        random.NextBytes(row);
+                        Marshal.Copy(row, 0, bits + y * row.Length, row.Length);
+                    }
+                }
+                return EncodeMathPng(bits, width, height, token);
+            }
+            finally { DeleteObject(bitmap); }
+        }
     }
 }

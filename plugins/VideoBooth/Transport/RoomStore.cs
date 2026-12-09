@@ -56,6 +56,7 @@ public sealed class Room : IAsyncDisposable
     private Peer? viewer;
     private Peer? sender;
     private DateTime lastActivity = DateTime.UtcNow;
+    internal bool HasPeers { get { lock (sync) return viewer is not null || sender is not null; } }
     public bool IsIdle { get { lock (sync) return viewer is null && sender is null && DateTime.UtcNow - lastActivity > TimeSpan.FromHours(2); } }
     public Room(RoomRegistration registration) => Registration = registration;
     public bool Authorize(string role, string key) => role switch
@@ -76,9 +77,9 @@ public sealed class Room : IAsyncDisposable
             if (role == "viewer") viewer = peer; else sender = peer;
             lastActivity = DateTime.UtcNow;
         }
-        if (replaced is not null) await replaced.Replace();
         try
         {
+            if (replaced is not null) await replaced.Replace();
             await NotifyPeers();
             var buffer = new byte[8192];
             while (socket.State == WebSocketState.Open && !cancellation.IsCancellationRequested)
@@ -98,7 +99,8 @@ public sealed class Room : IAsyncDisposable
                 } while (!result.EndOfMessage);
                 var bytes = message.ToArray();
                 using var json = JsonDocument.Parse(bytes);
-                if (!json.RootElement.TryGetProperty("type", out var typeElement)) continue;
+                if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("type", out var typeElement)
+                    || typeElement.ValueKind != JsonValueKind.String) continue;
                 var type = typeElement.GetString();
                 if (type is not ("offer" or "answer" or "candidate" or "state" or "ready" or "pause" or "ping" or "orientation" or "media-stats")) continue;
                 Peer? target;

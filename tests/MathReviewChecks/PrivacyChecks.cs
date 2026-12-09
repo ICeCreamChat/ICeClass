@@ -10,28 +10,75 @@ internal static class PrivacyChecks
             var legacy = new { Enabled = true, AllowWindowCapture = true, fixture.Policy.Applications };
             File.WriteAllText(Path.Combine(fixture.SettingsRoot, "settings.json"), JsonSerializer.Serialize(legacy));
             await fixture.StartAsync();
-            check(StoppedBeforePreparation(fixture) && ClassroomAgentWorker.Observed == 0, "unversioned legacy permissions require explicit classroom consent");
+            check(SingleWithoutWindowAccess(fixture), "unversioned legacy permissions permit booth-only review without window access");
         }
 
         await using (var fixture = new Fixture())
         {
             fixture.Binding.ClassId = "another-class";
             await fixture.StartAsync();
-            check(StoppedBeforePreparation(fixture) && ClassroomAgentWorker.Observed == 0, "consent for another class cannot inspect or capture a review");
+            check(SingleWithoutWindowAccess(fixture), "consent for another class cannot inspect or capture windows during booth-only review");
         }
 
         await using (var fixture = new Fixture())
         {
             fixture.UpdatePolicy(policy => policy.AllowWindowCapture = false);
             await fixture.StartAsync();
-            check(StoppedBeforePreparation(fixture), "view permission alone cannot capture a review");
+            check(SingleWithoutWindowAccess(fixture), "view permission alone cannot capture windows during booth-only review");
         }
 
         await using (var fixture = new Fixture())
         {
             fixture.UpdatePolicy(policy => policy.Applications.Clear());
             await fixture.StartAsync();
-            check(StoppedBeforePreparation(fixture), "discovered WPS without an explicit app grant cannot be captured");
+            check(SingleWithoutWindowAccess(fixture), "installed presentations without an app grant cannot be observed during booth-only review");
+        }
+
+        await using (var fixture = new Fixture())
+        {
+            var writer = Path.Combine(fixture.SettingsRoot, "winword.exe");
+            File.Copy(typeof(Fixture).Assembly.Location, writer);
+            fixture.UpdatePolicy(policy => { policy.AllowWindowCapture = false; policy.AllowInteraction = true; policy.Applications.Add(writer); });
+            var generalRevision = fixture.Policy.ConsentRevision;
+            var confirmations = 0;
+            ClassroomMathDialogs.Confirming = () => { confirmations++; return confirmations == 2; };
+            await fixture.StartAsync();
+            check(confirmations == 0 && SingleWithoutWindowAccess(fixture), "first click opens a single-image review with zero consent prompts and window probes");
+            var answer = fixture.AnalysisBody!.Value.GetProperty("answer");
+            fixture.Workshop.FrameCapturedAt = answer.GetProperty("capturedAt").GetInt64();
+            await fixture.CompareAsync();
+            check(confirmations == 1 && SingleWithoutWindowAccess(fixture) &&
+                !ClassroomAgentPolicy.LoadBoothReview(fixture.SettingsRoot).Enabled, "keeping booth-only feedback saves no authorization and opens no windows");
+            await fixture.CompareAsync();
+            var granted = ClassroomAgentPolicy.LoadBoothReview(fixture.SettingsRoot);
+            check(granted is { Enabled: true, AllowWindowCapture: true, AllowInteraction: false, AllowAllFolders: false, ConsentVersion: 1 } &&
+                granted.HasConsent(fixture.Binding) && granted.ConsentRevision != Guid.Empty && granted.Folders.Count == 0 &&
+                granted.Applications.Contains(fixture.Policy.Applications[0]) && !granted.Applications.Contains(writer) &&
+                granted.Applications.All(ClassroomAgentPolicy.CanAuthorizeApplication) && fixture.Policy.ConsentRevision == generalRevision &&
+                !fixture.Policy.AllowWindowCapture && fixture.Policy.AllowInteraction, "the one-click grant saves only presentation sharing and preserves general computer settings");
+            check(fixture.AnalysisBody is { } pair && pair.TryGetProperty("question", out _) &&
+                pair.GetProperty("answer").GetRawText() == answer.GetRawText() &&
+                fixture.Workshop.States.Last().GetProperty("hasQuestion").GetBoolean() && ClassroomAgentWorker.Captured.SequenceEqual(["A"]),
+                "allowing comparison continues with the original frozen answer and the authorized slideshow");
+            await fixture.Review.ContinueAsync();
+            fixture.Workshop.FrameCapturedAt = null;
+            await fixture.StartAsync();
+            check(confirmations == 2 && ClassroomAgentWorker.Captured.SequenceEqual(["A", "A"]), "the same binding remembers authorization for the next review");
+            ClassroomAgentPolicy.RevokeBoothReview(fixture.SettingsRoot, fixture.Binding);
+            await fixture.Review.ContinueAsync();
+            int observed = ClassroomAgentWorker.Observed;
+            await fixture.StartAsync();
+            check(fixture.UploadedSingle && ClassroomAgentWorker.Observed == observed, "revoking the booth grant returns to single-image review");
+        }
+
+        await using (var fixture = new Fixture())
+        {
+            fixture.UpdatePolicy(policy => policy.Enabled = false);
+            await fixture.StartAsync();
+            ClassroomMathDialogs.Confirming = () => { fixture.Binding.ClassId = "changed-during-confirmation"; return true; };
+            await fixture.CompareAsync();
+            check(!ClassroomAgentPolicy.LoadBoothReview(fixture.SettingsRoot).Enabled && ClassroomAgentWorker.Observed == 0 && ShowsError(fixture),
+                "changing classroom binding during the consent dialog prevents saving or observing windows");
         }
 
         await using (var fixture = new Fixture())
@@ -63,22 +110,30 @@ internal static class PrivacyChecks
 
         await using (var fixture = new Fixture())
         {
+            var frozen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ClassroomAgentWorker.WaitForCapture = token => frozen.Task.WaitAsync(token);
             fixture.Workshop.OnCommand = (command, _) =>
             {
-                if (command == "freeze_frame") fixture.Binding.DeviceToken = "rotated-token";
+                if (command != "freeze_frame") return;
+                fixture.Binding.DeviceToken = "rotated-token";
+                frozen.TrySetResult();
             };
             await fixture.StartAsync();
-            check(ClassroomAgentWorker.Captured.Count == 0 && StoppedBeforeUpload(fixture), "a binding token change during freeze prevents WPS capture");
+            check(frozen.Task.IsCompleted && StoppedBeforeUpload(fixture), "a binding token change during parallel capture blocks upload");
         }
 
         await using (var fixture = new Fixture())
         {
+            var frozen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ClassroomAgentWorker.WaitForCapture = token => frozen.Task.WaitAsync(token);
             fixture.Workshop.OnCommand = (command, _) =>
             {
-                if (command == "freeze_frame") fixture.Policy.SaveLocal(fixture.SettingsRoot, fixture.Binding);
+                if (command != "freeze_frame") return;
+                fixture.Policy.SaveLocal(fixture.SettingsRoot, fixture.Binding);
+                frozen.TrySetResult();
             };
             await fixture.StartAsync();
-            check(ClassroomAgentWorker.Captured.Count == 0 && StoppedBeforeUpload(fixture), "a new consent revision during freeze requires a new review");
+            check(frozen.Task.IsCompleted && StoppedBeforeUpload(fixture), "a new consent revision during parallel capture blocks upload");
         }
 
         await using (var fixture = new Fixture())
@@ -120,7 +175,7 @@ internal static class PrivacyChecks
         {
             ClassroomAgentWorker.OnDescribe = count =>
             {
-                if (count == 2) fixture.Binding.ClassId = "another-class";
+                if (count == 1) fixture.Binding.ClassId = "another-class";
             };
             await fixture.StartAsync();
             check(ClassroomAgentWorker.Captured.Count == 1 && StoppedBeforeUpload(fixture), "binding is checked again at HTTP send after the final window check");
@@ -139,6 +194,9 @@ internal static class PrivacyChecks
 
     private static bool StoppedBeforePreparation(Fixture fixture) => fixture.Paths.IsEmpty &&
         !fixture.Workshop.Commands.Any(command => command.Type == "freeze_frame") && ClassroomAgentWorker.Captured.Count == 0 && ShowsError(fixture);
+
+    private static bool SingleWithoutWindowAccess(Fixture fixture) => fixture.UploadedSingle && ClassroomAgentWorker.Observed == 0 &&
+        ClassroomAgentWorker.Captured.Count == 0 && !fixture.Workshop.States.Last().GetProperty("hasQuestion").GetBoolean();
 
     private static bool StoppedBeforeUpload(Fixture fixture) => !fixture.Paths.Any(path => path.EndsWith("/analyse", StringComparison.Ordinal)) &&
         fixture.Cancellations.SequenceEqual(fixture.PreparedKeys) && fixture.Cancellations.Count == 1 && ShowsError(fixture);

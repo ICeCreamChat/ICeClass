@@ -1,11 +1,15 @@
-import { gunzipSync, gzipSync, strToU8, strFromU8 } from '/assets/fflate.js';
-import { cameraError, requireCamera, stopTracks, inWeChat, browserOpenHint, tuneVideoSender } from '/assets/shared.js';
-import { gatherIce } from '/assets/public-peer.js';
-import { VideoOrientation, renderOrientationControls } from '/assets/orientation.js';
+import { gunzipSync, gzipSync, strToU8, strFromU8 } from './fflate.js';
+import { cameraError, requireCamera, capturePhoneCamera, stopTracks, inWeChat, browserOpenHint, preferVideoCodecs,
+  clearCameraContentHint, filterIceDescription, RELAY_BITRATE, tuneVideoSender, videoRouteBitrate, videoStats } from './shared.js';
+import { gatherIce, watchConnection } from './public-peer.js';
+import { VideoOrientation, renderOrientationControls } from './orientation.js';
+import { cameraHardware, invalidPair, phoneNotice, screenWakeLock } from './phone-camera.js';
 
 const $ = id => document.getElementById(id), video = $('phoneVideo');
-let config, endpoint, peer, control, sender, stream = null, facing = 'environment';
-let wanted = false, allowed = true, paired = false, busy = false, fatal = false, epoch = 0, wakeLock = null, connectTimer;
+const hardware = cameraHardware(), wake = screenWakeLock();
+let config, endpoint, peer, control, sender, stream = null, pendingStream = null, facing = 'environment';
+let wanted = false, allowed = true, paired = false, busy = false, fatal = false, epoch = 0, connectTimer;
+let stopWatching, pairCancellation, routeTimer;
 const orientation = new VideoOrientation(video, (state, changed) => {
   renderOrientationControls(state, !!stream && !busy && !fatal);
   if (changed) reportOrientation();
@@ -18,6 +22,9 @@ function connection(message, state = 'connecting') {
   badge.textContent = message;
 }
 function render() {
+  $('phoneSheet').hidden = !config || fatal;
+  $('phoneOnBoard').hidden = !paired || !stream;
+  hardware(stream?.getVideoTracks()[0], busy || fatal);
   $('phoneEmpty').hidden = !!stream; video.parentElement.classList.toggle('has-video', !!stream);
   orientation.mirror = facing === 'user'; orientation.refresh();
   $('facingControls').hidden = !stream;
@@ -31,30 +38,25 @@ function render() {
     $(name).classList.toggle('selected', selected); $(name).setAttribute('aria-pressed', String(selected)); $(name).disabled = busy;
   }
 }
-function sendState(stage, message) {
+function sendState(stage, message, error) {
   if (control?.readyState === 'open') control.send(JSON.stringify({ type: 'state', payload: { stage, streaming: !!stream, message,
-    report: { stage, secureContext: isSecureContext, cameraApi: !!navigator.mediaDevices?.getUserMedia, webRtc: !!window.RTCPeerConnection } } }));
+    report: { stage, secureContext: isSecureContext, cameraApi: !!navigator.mediaDevices?.getUserMedia, webRtc: !!window.RTCPeerConnection, errorName: error?.name } } }));
 }
-async function keepAwake() {
-  if (!stream || document.hidden || !navigator.wakeLock || wakeLock) return;
-  const current = epoch;
-  try {
-    const lock = await navigator.wakeLock.request('screen');
-    if (current !== epoch || !stream || document.hidden || fatal) { await lock.release(); return; }
-    wakeLock = lock; lock.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
-  } catch (_) { }
-}
-async function release() {
+function release() {
   ++epoch;
-  const previous = stream, previousSender = sender, previousLock = wakeLock;
-  stream = null; wakeLock = null; video.srcObject = null;
+  const previous = stream;
+  stream = null; video.srcObject = null;
+  stopTracks(pendingStream); pendingStream = null;
   stopTracks(previous);
-  if (previousLock) previousLock.release().catch(() => {});
+  wake(false);
   render();
-  if (previousSender) try { await previousSender.replaceTrack(null); } catch (_) { }
+  sender?.replaceTrack(null).catch(() => {});
 }
 function disposePair() {
   clearTimeout(connectTimer);
+  clearInterval(routeTimer); routeTimer = null;
+  stopWatching?.(); stopWatching = null;
+  pairCancellation?.abort(); pairCancellation = null;
   const previousPeer = peer, previousControl = control;
   peer = null; control = null; sender = null; paired = false;
   $('connectComputer').disabled = true; $('connectComputer').hidden = true;
@@ -69,53 +71,100 @@ function terminate() {
   if (fatal) return;
   fatal = true; wanted = false; allowed = false; busy = false;
   // Invalidate pending capture/wake-lock work and release devices before closing transport.
-  void release(); disposePair();
-  connection('连接已中断', 'error'); status('请在电脑上点“停止”，再点“连接手机”并重新扫码。', true);
+  release(); disposePair();
+  $('browserHelp').hidden = true;
+  connection('连接已中断', 'error'); phoneNotice('请在电脑上点“停止”，再点“连接手机”并重新扫码。', 'error');
+  status('请在电脑上点“停止”，再点“连接手机”并重新扫码。', true);
 }
-async function capture(mode) {
-  requireCamera();
-  return navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: mode }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } } });
-}
-async function resume(rollbackFacing) {
-  if (busy || stream || fatal || !wanted || !allowed || document.hidden) { render(); return; }
-  const current = ++epoch; busy = true; status('正在打开摄像头，请点“允许”…'); render();
-  try {
-    let next;
-    try { next = await capture(facing); }
-    catch (error) { if (!rollbackFacing || current !== epoch) throw error; facing = rollbackFacing; next = await capture(facing); }
-    if (current !== epoch || !wanted || !allowed || document.hidden) { stopTracks(next); return; }
-    stream = next; video.srcObject = next;
-    try { await video.play(); } catch (error) { await release(); throw error; }
-    if (current !== epoch) return;
+async function resume(nextFacing) {
+  if (busy || stream && !nextFacing || fatal || !wanted || !allowed || document.hidden) { render(); return; }
+  const previous = stream, previousTrack = previous?.getVideoTracks()[0], previousEnded = previousTrack?.onended;
+  const current = ++epoch;
+  const isCurrent = () => current === epoch && wanted && allowed && !fatal && !document.hidden;
+  let next, restored = false;
+  busy = true;
+  if (previous) {
+    previousTrack.onended = null;
+    sendState('switching', '正在切换手机摄像头…'); status('正在切换手机摄像头…');
+  } else status('正在打开摄像头，请点“允许”…');
+  render();
+  async function open(mode) {
+    next = await capturePhoneCamera(mode, previousTrack, isCurrent);
+    if (!isCurrent()) return;
+    pendingStream = next;
+    const currentSender = sender;
+    if (!currentSender) return;
     const track = next.getVideoTracks()[0];
-    facing = track.getSettings().facingMode || facing;
-    track.onended = async () => { if (stream !== next) return; wanted = false; await release(); if (fatal) return; status('摄像头已中断，请点“开始展示”恢复。', true); sendState('stopped', '手机摄像头已中断。'); };
-    if (sender) { const currentSender = sender; await currentSender.replaceTrack(track); if (current !== epoch) return; await tuneVideoSender(currentSender); }
-    else await preparePair(next, current);
-    if (current !== epoch) return;
-    render(); await keepAwake();
-    if (current !== epoch) return;
-    status(paired ? '画面正在传送到电脑。请保持此页面在前台。' : '摄像头已打开，请点“连接电脑”。');
+    clearCameraContentHint(track);
+    await currentSender.replaceTrack(track);
+  }
+  try {
+    try { await open(nextFacing || facing); }
+    catch (error) {
+      if (!previous || !isCurrent()) throw error;
+      stopTracks(next); next = null; pendingStream = null;
+      if (previousTrack.readyState === 'live') {
+        status('切换未成功，仍在使用原摄像头。'); sendState('live', '手机正在展示。'); return;
+      }
+      await open(facing);
+      restored = true;
+    }
+    if (!isCurrent()) return;
+    const track = next.getVideoTracks()[0];
+    pendingStream = null;
+    stream = next; video.srcObject = next;
+    if (previousTrack?.readyState === 'live') stopTracks(previous);
+    facing = track.getSettings().facingMode || (restored ? facing : nextFacing || facing);
+    track.onended = () => { if (stream !== next) return; wanted = false; release(); status('摄像头已中断，请点“开始展示”恢复。', true); sendState('stopped', '手机摄像头已中断。'); };
+    await video.play();
+    if (!isCurrent()) return;
+    if (!sender) await preparePair(next, current);
+    if (!isCurrent()) return;
+    render();
+    status(restored ? '切换未成功，已恢复原摄像头。' : paired ? '画面正在传送到电脑。请保持此页面在前台。' : '摄像头已打开，请点“连接电脑”。');
     sendState(paired ? 'live' : 'camera-ready', '手机摄像头已打开。');
+    wake(true);
   } catch (error) {
-    if (current === epoch) { wanted = false; if (!paired) disposePair(); await release(); if (fatal) return; status(cameraError(error), true); sendState('camera-error', cameraError(error)); }
-  } finally { busy = false; render(); if (current !== epoch && wanted && allowed && !stream && !document.hidden) resume(); }
+    if (current === epoch) { wanted = false; if (!paired) disposePair(); release(); status(cameraError(error), true); sendState('camera-error', cameraError(error), error); }
+  } finally {
+    if (pendingStream === next) pendingStream = null;
+    if (next !== stream && next?.getVideoTracks()[0]?.readyState === 'live') stopTracks(next);
+    if (stream === previous && previousTrack?.readyState === 'live') {
+      previousTrack.onended = previousEnded;
+      if (isCurrent()) wake(true);
+    }
+    busy = false; render();
+    if (current !== epoch && wanted && allowed && !stream && !document.hidden) resume();
+  }
 }
 async function preparePair(next, current) {
   if (!window.RTCPeerConnection) throw new Error('此浏览器暂不支持实时视频。' + browserOpenHint());
   const preparing = peer = new RTCPeerConnection({ iceServers: [] });
+  const cancellation = pairCancellation = new AbortController();
   const ownsPeer = () => peer === preparing && !fatal;
   const currentPair = () => {
     if (current === epoch && ownsPeer()) return true;
     if (peer === preparing) disposePair();
     return false;
   };
+  let appliedBitrate, checkingRoute = false;
+  async function applyBitrate(bitrate) {
+    if (ownsPeer() && bitrate !== appliedBitrate && await tuneVideoSender(sender, bitrate)) appliedBitrate = bitrate;
+  }
+  async function updateRoute() {
+    if (!ownsPeer() || !sender?.track || checkingRoute) return;
+    checkingRoute = true;
+    try {
+      const stats = await videoStats(preparing, true);
+      if (preparing.connectionState === 'connected') await applyBitrate(videoRouteBitrate(stats, appliedBitrate));
+    } finally { checkingRoute = false; }
+  }
   $('connectComputer').hidden = false; $('connectComputer').disabled = true;
   preparing.ondatachannel = event => {
     if (!ownsPeer()) { event.channel.close(); return; }
     const channel = control = event.channel;
     const ownsControl = () => ownsPeer() && control === channel;
-    channel.onopen = () => { if (!ownsControl()) return; paired = true; clearTimeout(connectTimer); $('connectComputer').hidden = true; connection('电脑已连接', 'live'); reportOrientation(); sendState(stream ? 'live' : 'stopped', stream ? '手机正在展示。' : '手机尚未开始展示。'); };
+    channel.onopen = () => { if (!ownsControl()) return; paired = true; clearTimeout(connectTimer); $('connectComputer').hidden = true; connection(stream ? '正在展示' : '电脑已连接', stream ? 'live' : 'connected'); render(); reportOrientation(); sendState(stream ? 'live' : 'stopped', stream ? '手机正在展示。' : '手机尚未开始展示。'); };
     channel.onclose = channel.onerror = () => { if (ownsControl()) terminate(); };
     channel.onmessage = async event => {
       if (!ownsControl()) return;
@@ -128,26 +177,40 @@ async function preparePair(next, current) {
       else if (message.type === 'ready') { allowed = true; reportOrientation(); if (wanted) await resume(); else { status('电脑已就绪，点击“开始展示”。'); render(); } }
       else if (message.type === 'pause') {
         allowed = false; if (!message.payload?.resume) wanted = false;
-        await release();
+        release();
         if (!ownsControl()) return;
         status(message.payload?.resume ? '电脑正在使用其他摄像头，切回手机后会恢复。' : '电脑已停止展示，点击“开始展示”可继续。');
         sendState('stopped', '手机摄像头已释放。');
+      } else if (message.type === 'media-stats' && message.payload?.request === true && typeof message.payload.id === 'string') {
+        const stats = await videoStats(preparing, true);
+        if (ownsControl()) channel.send(JSON.stringify({ type: 'media-stats', payload: { id: message.payload.id, stats } }));
       }
     };
   };
-  preparing.onconnectionstatechange = () => {
+  stopWatching = watchConnection(preparing, state => {
     if (!ownsPeer()) return;
-    if (preparing.connectionState === 'connected') { connection('正在展示', 'live'); status('展示时保持此页在前台。'); }
-    else if (['failed', 'disconnected', 'closed'].includes(preparing.connectionState)) terminate();
-  };
+    if (state === 'connected') {
+      void updateRoute();
+      routeTimer ??= setInterval(updateRoute, 3000);
+      if (stream) { connection('正在展示', 'live'); if (!busy) status('展示时保持此页在前台。'); }
+    }
+    else if (['failed', 'disconnected', 'closed'].includes(state)) terminate();
+  });
   await preparing.setRemoteDescription(config.offer);
   if (!currentPair()) return;
-  sender = preparing.addTrack(next.getVideoTracks()[0], next);
-  await preparing.setLocalDescription(await preparing.createAnswer()); await gatherIce(preparing);
+  const track = next.getVideoTracks()[0];
+  clearCameraContentHint(track);
+  sender = preparing.addTrack(track, next);
+  for (const transceiver of preparing.getTransceivers()) preferVideoCodecs(transceiver);
+  await applyBitrate(RELAY_BITRATE);
   if (!currentPair()) return;
-  await tuneVideoSender(sender);
+  await preparing.setLocalDescription(await preparing.createAnswer());
+  await gatherIce(preparing, { localOnly: true, signal: cancellation.signal });
   if (!currentPair()) return;
-  const payload = encode(gzipSync(strToU8(JSON.stringify({ nonce: config.nonce, answer: preparing.localDescription }))));
+  await applyBitrate(RELAY_BITRATE);
+  if (!currentPair()) return;
+  const answer = filterIceDescription(preparing.localDescription);
+  const payload = encode(gzipSync(strToU8(JSON.stringify({ nonce: config.nonce, answer }))));
   const key = await crypto.subtle.importKey('raw', decode(config.key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const signature = encode(new Uint8Array(await crypto.subtle.sign('HMAC', key, strToU8(payload))));
   if (!currentPair()) return;
@@ -173,18 +236,18 @@ $('connectComputer').onclick = () => {
   connectTimer = setTimeout(() => { if (!paired) status('请保持展台 Wi-Fi。若打开了新页面，请返回本摄像头页面；仍无画面时用系统相机重新扫码。', true); }, 12000);
 };
 $('startPhone').onclick = async () => {
-  if (fatal) return;
+  if (fatal || busy || stream) return;
   wanted = true;
   if (paired && !allowed) { control.send(JSON.stringify({ type: 'state', payload: { requestStart: true, streaming: false } })); status('等待电脑切回手机画面…'); }
   else { allowed = true; await resume(); }
 };
-$('stopPhone').onclick = async () => { wanted = false; await release(); if (fatal) return; status('已停止展示，摄像头已释放。'); sendState('stopped', '手机已停止展示。'); };
-async function switchFacing(next) { if (next === facing || busy || fatal) return; const old = facing; facing = next; await release(); if (fatal) return; sendState('switching', '正在切换手机摄像头…'); await resume(old); }
+$('stopPhone').onclick = () => { wanted = false; release(); if (fatal) return; if (paired) connection('电脑已连接', 'connected'); status('已停止展示，摄像头已释放。'); sendState('stopped', '手机已停止展示。'); };
+async function switchFacing(next) { if (stream && next !== facing) await resume(next); }
 $('backCamera').onclick = () => switchFacing('environment'); $('frontCamera').onclick = () => switchFacing('user');
 $('lockOrientation').onclick = () => orientation.toggle(); $('rotateVideo').onclick = () => orientation.rotate();
-document.addEventListener('visibilitychange', async () => {
-  if (document.hidden && stream) { await release(); if (fatal) return; status('回到此页面后继续展示。'); sendState('background', '手机页面已切到后台，回到手机页面后恢复。'); }
-  else if (!document.hidden && wanted && allowed) await resume();
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && (stream || busy)) { release(); if (fatal) return; status('回到此页面后继续展示。'); sendState('background', '手机页面已切到后台，回到手机页面后恢复。'); }
+  else if (!document.hidden && wanted && allowed) resume();
 });
 window.addEventListener('pagehide', () => { orientation.dispose(); sendState('stopped', '手机页面已关闭。'); terminate(); });
 window.phoneBooth = { diagnostics() { return { wanted, viewer: paired, ready: allowed, busy, fatal, live: !!stream, facing, width: video.videoWidth, height: video.videoHeight, secureContext: isSecureContext, orientation: { ...orientation.state }, display: orientation.dimensions() }; } };
@@ -196,6 +259,12 @@ try {
     throw new Error('二维码不完整，请重新扫描。');
   endpoint = validateEndpoint(config.endpoint);
   // Keep the fragment for “open in browser” in WeChat; it is never sent in HTTP requests.
-  $('browserHelp').hidden = !inWeChat(); $('browserHelp').textContent = '微信没有出画面时：' + browserOpenHint();
-  requireCamera(); render(); status('点击“开始展示”，并允许访问摄像头。');
-} catch (error) { fatal = true; wanted = false; await release(); connection('暂时无法连接', 'error'); status(cameraError(error), true); $('connectComputer').hidden = true; }
+  requireCamera();
+  $('browserHelp').hidden = !inWeChat();
+  $('browserHelp').textContent = '微信中无法出画面时，' + browserOpenHint();
+  connection('等待连接', 'waiting'); render(); status('点击“开始展示”，并允许访问摄像头。');
+} catch (error) {
+  fatal = true; wanted = false; release(); connection('未连接', 'waiting');
+  if (/UnavailableError|InsecureContextError/.test(error.name)) phoneNotice(inWeChat() ? browserOpenHint() : cameraError(error), 'error');
+  else invalidPair();
+}

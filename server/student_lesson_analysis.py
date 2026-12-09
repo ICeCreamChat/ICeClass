@@ -6,8 +6,9 @@ from urllib.parse import urlsplit
 from aiohttp import ClientError
 
 from banban_connections import completion_url
+from banban_policy import protect_sentence
 from banban_quota import QuotaExceeded
-from card_quiz_models import SUBJECT_NAMES, dumps, fail, fingerprint, identifier, revision, string
+from card_quiz_models import SUBJECT_NAMES, QuizError, dumps, fail, fingerprint, identifier, revision, string
 from card_quiz_sessions import observations
 from student_reports import REASON
 from teacher_capabilities import teacher_manual
@@ -27,8 +28,7 @@ tags 是教师已确认的知识点，空时只按题目本身说明，不自创
 explanations 的键是原题号的十进制字符串。不要把正确选项字母当作解析，不泄露针对练习的答案。'''
 
 
-def lesson_evidence(row):
-    value = json.loads(row['value'])
+def lesson_evidence(row, value):
     numbers = {q['id']: i for i, q in enumerate(value['questions'], 1)}
     totals, items, material = {}, [], []
     for q, r, _, answer, status in observations(value, selected=True):
@@ -51,6 +51,10 @@ def lesson_evidence(row):
     return {'subject': SUBJECT_NAMES.get(row['subject_id'], '课堂'), 'totals': totals, 'questions': items}
 
 
+def analysis_text(value, label, limit):
+    return protect_sentence(string(value, label, limit).strip())
+
+
 def read_analysis(text, evidence):
     raw = text.strip()
     if raw.startswith('```json\n') and raw.endswith('\n```'):
@@ -59,7 +63,7 @@ def read_analysis(text, evidence):
     if not isinstance(parsed, dict):
         raise ValueError('analysis format')
 
-    sections = {k: string(parsed.get(k), '学情报告', 600).strip() for k in ('strengths', 'review', 'nextStep')}
+    sections = {k: analysis_text(parsed.get(k), '学情报告', 600) for k in ('strengths', 'review', 'nextStep')}
     if not evidence['totals'].get('correct'):
         sections['strengths'] = '本节已判定的题目中，暂时没有答对的题目。'
     if not evidence['totals'].get('wrong'):
@@ -68,7 +72,7 @@ def read_analysis(text, evidence):
     explanations = parsed.get('explanations', {})
     if not isinstance(explanations, dict):
         raise ValueError('analysis explanations')
-    return {'analysis': sections, 'explanations': {k: string(v, '错题解析', 300).strip()
+    return {'analysis': sections, 'explanations': {k: analysis_text(v, '错题解析', 300)
                                                    for k, v in explanations.items() if k in allowed}}
 
 
@@ -80,6 +84,21 @@ CREATE TABLE IF NOT EXISTS student_lesson_analyses (
     PRIMARY KEY(account_id,session_id));
 '''
 
+SHARED_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS student_lesson_analysis_cache (
+    session_id TEXT NOT NULL REFERENCES card_quiz_sessions(id) ON DELETE CASCADE,
+    evidence_hash TEXT NOT NULL, requested_at INTEGER NOT NULL, result TEXT,
+    quota_device_id TEXT, quota_month TEXT,
+    PRIMARY KEY(session_id,evidence_hash));
+CREATE INDEX IF NOT EXISTS idx_student_analysis_reservations
+    ON student_lesson_analysis_cache(quota_device_id,requested_at) WHERE quota_month IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS refund_removed_student_analysis
+    AFTER DELETE ON student_lesson_analysis_cache WHEN OLD.quota_month IS NOT NULL BEGIN
+    UPDATE banban_quota_usage SET used=used-1 WHERE kind='device' AND subject_id=OLD.quota_device_id
+        AND month=OLD.quota_month AND used>0;
+END;
+'''
+
 
 class StudentLessonAnalysis:
     def __init__(self, reports, banban):
@@ -87,26 +106,43 @@ class StudentLessonAnalysis:
         self.running = {}
         self.slots = asyncio.Semaphore(8)
 
-    def context(self, request, sid, expected):
-        account = self.reports.require_student(request)
-        rows = self.reports.personal_rows(account, session_id=sid)
-        if not rows:
+    def context(self, account, sid, expected):
+        lesson = next(self.reports.visible_lessons(account, session_id=sid), None)
+        if lesson is None:
             fail('此课堂已不在当前账号的报告范围内，请重新载入。', 404)
-        row = rows[0]
+        row, value = lesson
         if expected is not None and expected != row['revision']:
             fail('老师已修订本节课堂，请重新载入最新报告。', 409, 'analysis_changed')
-        return account['id'], row
+        return row, lesson_evidence(row, value)
 
-    def recheck(self, request, key, current):
-        aid, sid, digest = key
-        visible_id, row = self.context(request, sid, current)
-        if visible_id != aid or fingerprint([current, lesson_evidence(row)]) != digest:
+    @staticmethod
+    def identity(account):
+        return account['id'], account['class_id'], account.get('holder_card_number')
+
+    def recheck(self, account, identity, key, current):
+        if not account or self.identity(account) != identity:
+            fail('此课堂已不在当前账号的报告范围内，请重新载入。', 404)
+        sid, digest = key
+        row, evidence = self.context(account, sid, current)
+        if fingerprint([current, evidence]) != digest:
             fail('本节可见的作答已变化，请重新载入。', 409, 'analysis_changed')
         return row
 
     def cached(self, key):
-        return self.db.one('''SELECT requested_at,result FROM student_lesson_analyses
-            WHERE account_id=? AND session_id=? AND evidence_hash=?''', key)
+        return self.db.one('''SELECT requested_at,result,quota_device_id,quota_month FROM student_lesson_analysis_cache
+            WHERE session_id=? AND evidence_hash=?''', key)
+
+    def saved_result(self, identity, key):
+        # Keep existing personal reports, including their explicit retry behavior.
+        legacy = self.db.one('''SELECT result FROM student_lesson_analyses
+            WHERE account_id=? AND session_id=? AND evidence_hash=? AND result IS NOT NULL''', (identity[0], *key))
+        old_result = json.loads(legacy['result']) if legacy else None
+        if old_result and 'error' not in old_result:
+            return old_result
+        receipt = self.cached(key)
+        if receipt:
+            return json.loads(receipt['result']) if receipt['result'] else None
+        return old_result
 
     def reply(self, envelope, result):
         if 'error' in result:
@@ -122,41 +158,53 @@ class StudentLessonAnalysis:
         if set(body) - {'revision', 'retry'} or type(retry) is not bool:
             fail('学情报告只接受当前课堂版本。')
         expected = revision(body['revision']) if 'revision' in body else None
-        aid, row = self.context(request, sid, expected)
+        account = self.reports.require_student(request)
+        identity = self.identity(account)
+        row, evidence = self.context(account, sid, expected)
         current = row['revision']
-        envelope = {'accountId': aid, 'sessionId': sid, 'revision': current}
-        evidence = lesson_evidence(row)
+        envelope = {'accountId': identity[0], 'sessionId': sid, 'revision': current}
         if not evidence['questions']:
             return self.reports.quiz.reply({**envelope, 'status': 'insufficient'})
-        key = (aid, sid, fingerprint([current, evidence]))
-        receipt = self.cached(key)
-        if receipt and receipt['result']:
-            result = json.loads(receipt['result'])
-            if not retry or 'error' not in result:
-                return self.reply(envelope, result)
-        task = self.running.get(key)
-        if task is None:
+        key = (sid, fingerprint([current, evidence]))
+        result = self.saved_result(identity, key)
+        if result and (not retry or 'error' not in result):
+            return self.reply(envelope, result)
+        job = self.running.get(key)
+        if job is None or job[0].done():
             if len(self.running) >= 160:
                 fail('正在为其他学生生成报告，请稍后重试。', 429)
-            task = asyncio.create_task(self.generate(request, key, current, evidence, retry))
-            self.running[key] = task
+            participants = {identity}
+            task = asyncio.create_task(self.generate(participants, key, current, evidence, retry))
+            self.running[key] = (task, participants)
             task.add_done_callback(lambda done: self.finished(key, done))
+        else:
+            task, participants = job
+            participants.add(identity)
         # A whole class can open reports together. Release the HTTP connection while the queue drains.
         await asyncio.wait({task}, timeout=POLL_WAIT_SECONDS)
-        self.recheck(request, key, current)
-        result = task.result() if task.done() else None
+        self.recheck(self.reports.require_student(request), identity, key, current)
+        result = task.result() if task.done() and not task.cancelled() else None
         if result is None:
             return self.reports.quiz.reply({**envelope, 'status': 'pending', 'retryAfterMs': 2000}, 202)
         return self.reply(envelope, result)
 
     def finished(self, key, task):
-        self.running.pop(key, None)
+        if self.running.get(key, (None,))[0] is task:
+            del self.running[key]
         if not task.cancelled():
             task.exception()  # The last HTTP waiter may already have disconnected.
 
-    async def generate(self, request, key, current, evidence, retry):
+    def authorized_row(self, participants, key, current):
+        last_error = None
+        for identity in participants:
+            try:
+                return self.recheck(self.reports.active_report_account(*identity), identity, key, current)
+            except QuizError as error:
+                last_error = error
+        raise last_error
+
+    async def generate(self, participants, key, current, evidence, retry):
         async with self.slots:
-            row = self.recheck(request, key, current)
             cfg = self.banban.config()
             if not cfg.get('enabled') or not cfg.get('apiKey') or not cfg.get('model'):
                 fail('学校暂未启用 DeepSeek 连接，请稍后重试。', 503, 'analysis_unavailable')
@@ -168,28 +216,35 @@ class StudentLessonAnalysis:
                 fail('学校当前连接尚未选择 DeepSeek 模型。', 503, 'analysis_unavailable')
             now = self.reports.service.now_ms()
             with self.db.transaction():
+                row = self.authorized_row(participants, key, current)
+                device_id = row['device_id']
+                # Recover durable debits left by an interrupted process before admitting more work.
+                self.db.run('''DELETE FROM student_lesson_analysis_cache
+                    WHERE quota_device_id=? AND quota_month IS NOT NULL AND requested_at<=?''', (device_id, now - 90000))
                 receipt = self.cached(key)
                 if receipt:
                     if receipt['result']:
                         result = json.loads(receipt['result'])
                         if not retry or 'error' not in result:
                             return result
-                    elif receipt['requested_at'] > now - 90000:
+                    else:
                         # Banban.complete times out at 55 s. Leave the running call to its owner.
                         return None
                 try:
-                    self.banban.quotas.consume_in_transaction({'classroom': {'deviceId': row['device_id']}})
+                    quota = self.banban.quotas.consume_in_transaction({'classroom': {'deviceId': device_id}})
                 except QuotaExceeded:
                     fail('本节教室的班班月度次数已用完，请联系老师。', 429, 'banban_quota_exhausted')
-                self.db.run('''INSERT INTO student_lesson_analyses(account_id,session_id,evidence_hash,requested_at,result)
-                    VALUES(?,?,?,?,NULL) ON CONFLICT(account_id,session_id) DO UPDATE SET
-                    evidence_hash=excluded.evidence_hash,requested_at=excluded.requested_at,result=NULL''', (*key, now))
+                self.db.run('''INSERT INTO student_lesson_analysis_cache
+                    (session_id,evidence_hash,requested_at,result,quota_device_id,quota_month)
+                    VALUES(?,?,?,NULL,?,?) ON CONFLICT(session_id,evidence_hash) DO UPDATE SET
+                    requested_at=excluded.requested_at,result=NULL,quota_device_id=excluded.quota_device_id,quota_month=excluded.quota_month''',
+                            (*key, now, device_id, quota['month']))
             try:
                 messages = [{'role': 'system', 'content': RULES}, {'role': 'user', 'content': dumps(evidence)}]
                 wrong = sum(q['status'] == 'wrong' and 'text' in q for q in evidence['questions'])
-                tokens = max(2000, min(8192, 700 + 90 * wrong))
+                tokens = min(8192, 900 + 120 * wrong)
                 try:
-                    raw = await self.banban.complete({**cfg, 'answerTokens': tokens}, messages)
+                    raw = await self.banban.complete({**cfg, 'answerTokens': tokens, 'jsonObject': host == 'api.deepseek.com'}, messages)
                 except (TimeoutError, ClientError):
                     result = {'error': '连接 DeepSeek 超时或中断，请重试。', 'httpStatus': 504, 'code': 'analysis_connection'}
                 except ValueError:
@@ -199,16 +254,26 @@ class StudentLessonAnalysis:
                         result = read_analysis(raw, evidence)
                     except (ValueError, RecursionError):
                         result = {'error': 'DeepSeek 暂未返回完整的学情报告，请重试。', 'httpStatus': 502, 'code': 'analysis_response'}
-                self.recheck(request, key, current)
-                self.db.run('''UPDATE student_lesson_analyses SET result=? WHERE account_id=?
-                    AND session_id=? AND evidence_hash=? AND requested_at=?''', (dumps(result), *key, now))
-                return result
+                return self.finish_reservation(participants, key, current, now, result)
             finally:
-                self.db.run('''UPDATE student_lesson_analyses SET requested_at=0 WHERE account_id=?
-                    AND session_id=? AND evidence_hash=? AND requested_at=? AND result IS NULL''', (*key, now))
+                # A cancelled job or a deleted lesson releases its reservation via the delete trigger.
+                self.db.run('''DELETE FROM student_lesson_analysis_cache WHERE session_id=? AND evidence_hash=?
+                    AND requested_at=? AND quota_month IS NOT NULL''', (*key, now))
+
+    def finish_reservation(self, participants, key, current, now, result):
+        with self.db.transaction():
+            self.authorized_row(participants, key, current)
+            receipt = self.cached(key)
+            if not receipt or receipt['requested_at'] != now or receipt['quota_month'] is None:
+                return None
+            if 'error' in result:
+                self.banban.quotas.refund_in_transaction(('device', receipt['quota_device_id']), receipt['quota_month'])
+            self.db.run('''UPDATE student_lesson_analysis_cache SET result=?,quota_device_id=NULL,quota_month=NULL
+                WHERE session_id=? AND evidence_hash=?''', (dumps(result), *key))
+            return result
 
     async def close(self, app):
-        tasks = list(self.running.values())
+        tasks = [task for task, _ in self.running.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

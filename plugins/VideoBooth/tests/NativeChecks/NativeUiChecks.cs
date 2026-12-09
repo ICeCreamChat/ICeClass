@@ -24,9 +24,16 @@ internal static class NativeUiChecks
         await EarlyProcess("disconnect", browser);
         await EarlyProcess("ready-exit", browser);
         await ColdFloatingWindow(owner);
-        await PreparedHostedWindow(owner);
+        await WindowGestureChecks.Run(owner);
+        await RunHostedWindows(owner);
         await ManagedWindow(owner);
         Console.WriteLine("Isolated native UI artifacts: " + Path.GetFullPath(DirectoryRoot));
+    }
+
+    internal static async Task RunHostedWindows(Form owner)
+    {
+        await HostedWindow(owner, prepared: true);
+        await HostedWindow(owner, prepared: false);
     }
 
     private static async Task EarlyProcess(string mode, string browser)
@@ -91,7 +98,7 @@ internal static class NativeUiChecks
         using var window = new WorkbenchForm(server, floatingBounds: selection);
         window.Show(owner);
         await window.Initialized.WaitAsync(TimeSpan.FromSeconds(35));
-        Program.Expect(window.IsFloating && window.TopMost && window.FormBorderStyle == FormBorderStyle.None && window.Bounds == selection,
+        Program.Expect(window.TopMost && window.FormBorderStyle == FormBorderStyle.None && window.Bounds == selection && window.ClientSize == window.Size,
             "cold launch uses the exact selected screen rectangle for a borderless topmost float");
         Program.Expect(window.Browser.Visible && await window.Browser.CoreWebView2.ExecuteScriptAsync("document.body.classList.contains('floating') && !document.getElementById('video').srcObject") == "true",
             "the first visible booth page is floating and awaits a teacher camera action");
@@ -107,8 +114,27 @@ internal static class NativeUiChecks
         window.Close(); await Wait(() => Task.FromResult(window.IsDisposed));
     }
 
-    private static async Task PreparedHostedWindow(Form owner)
+    private static async Task HostedWindow(Form owner, bool prepared)
     {
+        var directory = Path.Combine(DirectoryRoot, prepared ? "prepared-data" : "hosted-data");
+        string origin;
+        await using (var initialServer = await Task.Run(() => BoothServer.Start(directory)))
+        {
+            origin = new Uri(initialServer.DesktopUrl).GetLeftPart(UriPartial.Authority);
+            using var seed = new WorkbenchForm(initialServer, hostCamera: true);
+            await seed.InitializeBrowser();
+            await seed.Initialized;
+            await seed.Browser.CoreWebView2.ExecuteScriptAsync("""
+                localStorage.setItem('iceclass.video-booth.camera-preferences', JSON.stringify([
+                    {id:'previous-usb',label:'USB 高拍仪',rotation:90,mirrored:true}
+                ]))
+                """);
+            seed.Close();
+            await Wait(() => Task.FromResult(seed.IsDisposed));
+        }
+        await using var server = await Task.Run(() => BoothServer.Start(directory));
+        Program.Expect(new Uri(server.DesktopUrl).GetLeftPart(UriPartial.Authority) == origin,
+            "restarting the server reuses the loopback origin and its saved camera preferences");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55));
         var token = deadline.Token;
         var pipeName = "ICeClass.VideoBooth.Placement." + Guid.NewGuid().ToString("N");
@@ -117,15 +143,24 @@ internal static class NativeUiChecks
         var accepting = host.WaitForConnectionAsync(token);
         var connecting = IceClassPipeClient.Connect(pipeName);
         await accepting;
+        var cameraLists = new Queue<JsonElement>();
         async Task<JsonElement> Read(string type, string? request = null)
         {
+            if (type == "list_cameras" && cameraLists.TryDequeue(out var queued)) return queued;
             while (await IceClassProtocol.ReadAsync(host, token) is { } message)
             {
                 var incoming = message.GetProperty("type").GetString();
                 if (incoming == "camera_requested" && type != incoming)
-                    throw new InvalidOperationException("The placed window requested capture before the teacher started.");
+                    throw new InvalidOperationException("The hosted window requested capture before the teacher started.");
+                if (incoming == "error" && request is not null && message.GetProperty("requestId").GetString() == request)
+                    throw new InvalidOperationException(message.GetProperty("payload").GetProperty("message").GetString());
                 if (incoming == type && (request is null || message.GetProperty("requestId").GetString() == request))
                     return message.GetProperty("payload");
+                if (incoming == "list_cameras")
+                {
+                    if (type == "ready") throw new InvalidOperationException("Camera preference listing preceded readiness.");
+                    cameraLists.Enqueue(message.GetProperty("payload"));
+                }
             }
             throw new InvalidOperationException("The booth closed before sending " + type);
         }
@@ -137,23 +172,74 @@ internal static class NativeUiChecks
         }
         await Read("hello");
         using var client = await connecting;
-        var directory = Path.Combine(DirectoryRoot, "prepared-data");
-        await using var server = await Task.Run(() => BoothServer.Start(directory));
-        using var window = new WorkbenchForm(directory, Task.FromResult(server), client, null, hostCamera: true, prepareFloat: true);
-        var ready = Read("ready");
-        await window.InitializeBrowser();
-        await ready;
-        Program.Expect(!window.Visible, "hosted preparation readies the WebView before placement without showing it");
-
-        var work = Screen.FromControl(owner).WorkingArea;
-        await Command("activate", new { x = work.X + 8, y = work.Y + 8, width = work.Width / 2, height = work.Height * 3 / 4 });
+        using var window = new WorkbenchForm(directory, Task.FromResult(server), client, null, hostCamera: true, prepareFloat: prepared);
         Task<string> Script(string code) => window.Browser.CoreWebView2.ExecuteScriptAsync(code);
-        Program.Expect(window.Visible && window.TopMost && window.FormBorderStyle == FormBorderStyle.None &&
-            await Script("document.activeElement.id === 'startCamera' && !document.activeElement.disabled && !document.getElementById('video').srcObject") == "true",
-            "hosted placement focuses the camera action and waits before requesting capture");
+        var ready = Read("ready");
+        if (prepared) await window.InitializeBrowser();
+        else window.Show(owner);
+        await ready;
+
+        if (prepared)
+        {
+            Program.Expect(!window.Visible && await Script("!document.getElementById('refreshDevices').hasAttribute('aria-disabled')") == "true",
+                "hidden preparation readies the WebView without listing cameras");
+            var work = Screen.FromControl(owner).WorkingArea;
+            await Command("activate", new { x = work.X + 8, y = work.Y + 8, width = work.Width / 2, height = work.Height * 3 / 4 });
+            Program.Expect(window.Visible && window.TopMost && window.FormBorderStyle == FormBorderStyle.None &&
+                await Script("document.activeElement.id === 'startCamera' && !document.activeElement.disabled && !document.getElementById('video').srcObject") == "true",
+                "hosted placement focuses the camera action and waits before requesting capture");
+        }
         var devices = new[] { new { id = "front", label = "内置摄像头" }, new { id = "usb", label = "USB 高拍仪" } };
-        await Script("document.getElementById('chooseCamera').click()");
         var listing = await Read("list_cameras");
+        await Command("camera_devices", new { id = listing.GetProperty("id").GetString(), devices });
+        Program.Expect(await Script("document.getElementById('cameraSelect').value === 'usb' && document.getElementById('startCamera').title === '打开 USB 高拍仪' && !document.getElementById('video').srcObject") == "true",
+            prepared ? "placed window restores the saved USB selection without capture" : "workbench restores the saved USB selection after ready without capture");
+        async Task CheckPhoneSummary(string? command, string reason)
+        {
+            await Script("""
+                (() => {
+                  const originalStop = window.booth.stop;
+                  window.booth.stop = options => {
+                    window.booth.stop = originalStop;
+                    const result = originalStop(options);
+                    return options?.returnPhoneSummary ? { phoneSummary: { event: options.reason, route: 'lan', width: 640, height: 480,
+                      ...(options.reason === 'close' ? { availKbps: 312.5, recoveries: 2, room: 'fixture-private' } : {}) } } : result;
+                  };
+                })();
+                """);
+            var commandId = command is null ? null : Guid.NewGuid().ToString("N");
+            if (command is not null) await host.WriteAsync(IceClassProtocol.Encode(command, new { }, commandId!), token);
+            else window.Close();
+            var reported = false;
+            while (true)
+            {
+                var item = await IceClassProtocol.ReadAsync(host, token)
+                    ?? throw new InvalidOperationException("The booth closed before reporting the phone summary.");
+                var type = item.GetProperty("type").GetString();
+                var payload = item.GetProperty("payload");
+                if (type == "state" && payload.TryGetProperty("phoneSummary", out var summary))
+                {
+                    Program.Expect(!reported && !payload.TryGetProperty("message", out _) && summary.GetString() ==
+                        $"VideoBooth phone {reason} route=lan resolution=640x480 fpsAvg=- fpsMin=- sourceFps=- senderFps=- mbps=- freezes=- freezeSeconds=- limit=-" +
+                        (reason == "close" ? " availKbps=312.5 recoveries=2" : ""),
+                        $"{command ?? "window close"} sends a fixed-format, log-only phone summary");
+                    if (commandId is null) return;
+                    reported = true;
+                }
+                if (item.GetProperty("requestId").GetString() != commandId) continue;
+                Program.Expect(type == "ack" && reported, $"{command} forwards the phone summary before acknowledging (received {type})");
+                return;
+            }
+        }
+        if (!prepared)
+        {
+            await CheckPhoneSummary("stop", "stop");
+            await CheckPhoneSummary("exit", "close");
+            await Wait(() => Task.FromResult(window.IsDisposed));
+            return;
+        }
+        await Script("document.getElementById('chooseCamera').click()");
+        listing = await Read("list_cameras");
         await Command("camera_devices", new { id = listing.GetProperty("id").GetString(), devices });
         await Script("document.getElementById('refreshDevices').click()");
         listing = await Read("list_cameras");
@@ -165,7 +251,10 @@ internal static class NativeUiChecks
         Program.Expect(capture.GetProperty("deviceId").GetString() == "usb" && capture.GetProperty("label").GetString() == "USB 高拍仪" &&
             capture.GetProperty("offer").GetString()!.Contains("a=recvonly", StringComparison.Ordinal),
             "manual start asks the host for the selected USB device");
-        await Command("exit", new { });
+        await Script("window.booth.cameraStats = ({ stats }) => { window.testSenderWidth = stats.frameWidth; return {}; };");
+        await Command("camera_stats", new { id = capture.GetProperty("id").GetString(), sampleId = Guid.NewGuid().ToString("N"), stats = new { frameWidth = 1920 } });
+        Program.Expect(await Script("window.testSenderWidth") == "1920", "native hosted camera stats reach desktop diagnostics");
+        await CheckPhoneSummary(null, "close");
         await Wait(() => Task.FromResult(window.IsDisposed));
     }
 
@@ -228,6 +317,20 @@ internal static class NativeUiChecks
         Program.Expect(Is(await Command("arbitrary_command"), "error"), "unknown native command rejected");
         var duplicate = Guid.NewGuid().ToString("N");
         Program.Expect(Is(await Command("activate", requestId: duplicate), "ack") && Is(await Command("activate", requestId: duplicate), "error"), "native command ID preserved and duplicates rejected");
+        var defaultBounds = window.Bounds;
+        var workArea = Screen.FromControl(window).WorkingArea;
+        var defaultDpi = window.DeviceDpi / 96d;
+        var defaultSize = new Size((int)Math.Round(580 * defaultDpi), (int)Math.Round(440 * defaultDpi));
+        Program.Expect(window.TopMost && defaultBounds == new Rectangle(workArea.X + (workArea.Width - defaultSize.Width) / 2,
+            workArea.Y + (workArea.Height - defaultSize.Height) / 2, defaultSize.Width, defaultSize.Height),
+            "managed launch without a selection centers a 580 by 440 DIP topmost float");
+        Program.Expect(await Script("document.activeElement?.id === 'startCamera' && !document.querySelector('#floatWindow,#restoreWindow') && !window.booth.setFloating") == "true",
+            "the float focuses Start and has no window mode switch");
+        await Script("document.getElementById('minimizeWindow').click()");
+        await Wait(() => Task.FromResult(window.WindowState == FormWindowState.Minimized));
+        Program.Expect(Is(await Command("activate"), "ack") && window.WindowState == FormWindowState.Normal && window.TopMost &&
+            window.Bounds == defaultBounds && await Script("document.activeElement?.id === 'startCamera'") == "true",
+            "recalling the minimized float preserves its default bounds and Start focus");
         await Script("""
             (()=>{
               const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;
@@ -246,6 +349,39 @@ internal static class NativeUiChecks
         Program.Expect(Is(await Command("camera_access", new { id = cameraRequest.GetProperty("payload").GetProperty("id").GetString(), released = true }), "ack"),
             "the exact managed camera request can be granted");
         await Wait(async () => await Script("document.getElementById('video').videoWidth===320 && !document.getElementById('requestReview').disabled") == "true");
+        foreach (var width in new[] { 580, 360 })
+        {
+            var physicalWidth = (int)Math.Round(width * defaultDpi);
+            var placementSize = new { x = defaultBounds.X, y = defaultBounds.Y, width = physicalWidth, height = defaultBounds.Height };
+            Program.Expect(Is(await Command("activate", placementSize), "ack") && window.Width == physicalWidth,
+                $"real WebView2 places the {width} DIP fixture");
+            var pictureBounds = window.Bounds;
+            await Script("document.getElementById('sourceButton').click()");
+            await Wait(async () => await Script($$"""
+                (() => {
+                  const stats = document.getElementById('sourceStats');
+                  const rect = stats.getBoundingClientRect(), panel = stats.parentElement.getBoundingClientRect();
+                  const style = getComputedStyle(stats);
+                  return !stats.hidden && /^电脑 \/ USB · 320×180 · [\d.]+\s+fps$/.test(stats.textContent) &&
+                    innerWidth === {{width}} && devicePixelRatio * 96 === {{window.DeviceDpi}} &&
+                    rect.bottom <= Math.min(panel.bottom, innerHeight) && rect.right <= Math.min(panel.right, innerWidth) &&
+                    style.fontFamily === getComputedStyle(document.documentElement).fontFamily && style.fontWeight === '400' &&
+                    style.fontSize === '12px' && style.whiteSpace === 'nowrap';
+                })()
+                """) == "true");
+            await WaitForWebViewSize(window);
+            Program.Expect(window.Width == pictureBounds.Width,
+                $"{window.DeviceDpi} DPI native WebView2 shows the source stats within the {width} DIP window ({window.ClientSize})");
+            await Script("document.getElementById('closeSource').click()");
+            await Wait(() => Task.FromResult(window.Bounds == pictureBounds));
+        }
+        Program.Expect(Is(await Command("activate"), "ack"), "the fixture restores the original placement after checking source stats");
+        await CheckLivePictureEdges(window);
+        await Script("document.getElementById('rotateVideo').click()");
+        await CheckLivePictureEdges(window, quarterTurn: true);
+        await Script("for (let turn = 0; turn < 3; turn++) document.getElementById('rotateVideo').click()");
+        await Wait(() => Task.FromResult(MatchesAspect(window.Size, 16d / 9)));
+        await Script("document.getElementById('toggleControls').click()");
         await Script("document.getElementById('requestReview').click()");
         await Event("review_requested");
         var frame = await Command("freeze_frame");
@@ -263,71 +399,75 @@ internal static class NativeUiChecks
         Program.Expect(true, "displayed fixed image exactly matches pipe PNG");
         Program.Expect(Is(await Command("review_state", new { state="complete", verdict="incorrect", strength="步骤清晰。", nextStep="请检查定义域。", knowledgePoints=new[]{"定义域"} }), "ack")
             && JsonSerializer.Deserialize<string>(await Script("document.getElementById('reviewTitle').textContent")) == "有需修正的地方", "native review result updates actual page");
-        var normal = window.Bounds;
         var area = Screen.FromControl(owner).WorkingArea;
         var placement = new { x = area.Left + 32, y = area.Top + 56, width = area.Width / 2, height = area.Height * 2 / 3 };
         Program.Expect(Is(await Command("activate", placement), "ack"), "the host can open a live booth as a float from the ring");
-        await Wait(async () => window.IsFloating && await Script("document.body.classList.contains('floating')") == "true");
-        Program.Expect(window.Bounds == new Rectangle(placement.x, placement.y, placement.width, placement.height),
-            "a running booth moves and resizes to the selected rectangle");
+        await Wait(async () => window.TopMost && await Script("document.body.classList.contains('floating')") == "true");
+        Program.Expect(FitsWithin(window.Bounds, new Rectangle(placement.x, placement.y, placement.width, placement.height), 16d / 9),
+            "a running booth centers the fitted picture within the new selection");
         await Script("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))");
         await Wait(() => Task.FromResult(window.WindowState == FormWindowState.Minimized));
         // Stay minimized past the visible frame-stall threshold.
         await Task.Delay(TimeSpan.FromSeconds(3));
         var resized = new { x = placement.x + 12, y = placement.y, width = placement.width + 30, height = placement.height - 24 };
         Program.Expect(Is(await Command("activate", resized), "ack") && window.WindowState == FormWindowState.Normal && window.TopMost
-            && window.Bounds == new Rectangle(resized.x, resized.y, resized.width, resized.height)
+            && FitsWithin(window.Bounds, new Rectangle(resized.x, resized.y, resized.width, resized.height), 16d / 9)
             && await Script("document.getElementById('video').srcObject === window.__synthetic && window.__synthetic.active && !document.getElementById('frozenFrame').hidden") == "true",
             "the ring recalls the same minimized window, camera and review frame");
-        Program.Expect(Is(await Command("activate"), "ack") && !window.IsFloating && window.Bounds == normal,
-            "the workshop still recalls the workbench and its original bounds");
-        await Script("document.getElementById('floatWindow').click()");
-        await Wait(() => Task.FromResult(window.IsFloating));
+        Program.Expect(Is(await Command("activate"), "ack") && window.TopMost && FitsWithin(window.Bounds, defaultBounds, 16d / 9),
+            "activate without placement fits the retained frame within the centered default bounds");
         var dpiScale = window.DeviceDpi / 96d;
-        Program.Expect(window.TopMost && window.ClientSize.Width == (int)Math.Round(580*dpiScale) && window.MinimumSize == new Size((int)Math.Round(360*dpiScale),(int)Math.Round(280*dpiScale)), "page window message creates actual topmost float with DPI-aware minimum client area");
+        Program.Expect(window.TopMost && window.ClientSize == window.Size && MatchesAspect(window.Size, 16d / 9),
+            "the topmost window client occupies the entire native picture frame");
         var widthBeforeResize = window.Width;
         await Script("document.getElementById('resizeGrip').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft'}))");
         await Wait(() => Task.FromResult(window.Width == widthBeforeResize - (int)Math.Round(16 * dpiScale)));
-        Program.Expect(window.Width < widthBeforeResize, "the WebView resize handle changes the native window size");
-        window.ClientSize = window.MinimumSize;
-        await Wait(async () => await Script("innerWidth === 360 && innerHeight === 280") == "true");
+        Program.Expect(MatchesAspect(window.Size, 16d / 9), "the WebView keyboard resize keeps the native picture proportion");
+        // Keep the physical pointer checks away from floating tools near the screen center.
+        Program.Expect(Is(await Command("activate", new { x = area.Left + 92, y = area.Top + 100, width = window.Width, height = window.Height }), "ack"),
+            "the native resize fixture uses the same picture size near the upper left");
+        await CheckNativeResize(owner, window, 16d / 9);
+        await WaitForWebViewSize(window);
+        await Wait(async () => await Script("document.getElementById('stage').classList.contains('fills-picture')") == "true");
         Console.WriteLine("DPI/layout: " + window.DeviceDpi + ", " + window.ClientSize + ", " + await Script("({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})"));
-        Program.Expect(await Script("""
+        const string narrowLayout = """
             (() => {
                 const stage = document.getElementById('stage'), bounds = stage.getBoundingClientRect();
-                const style = getComputedStyle(stage);
-                return bounds.x === 0 && bounds.y === 0 && bounds.width === innerWidth && bounds.height === innerHeight
-                    && style.borderWidth === '0px' && style.borderRadius === '0px'
-                    && ['restoreWindow', 'minimizeWindow', 'closeWindow', 'resumeReview', 'stopVideo', 'resizeGrip'].every(id => {
-                        const control = document.getElementById(id), rect = control.getBoundingClientRect();
-                        return !control.hidden && rect.width >= 44 && rect.height >= 44 &&
-                            rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
-                    });
+                const style = getComputedStyle(stage), tolerance = 1 / devicePixelRatio;
+                const controls = ['minimizeWindow', 'closeWindow', 'resumeReview', 'stopVideo', 'resizeGrip'].map(id => {
+                    const control = document.getElementById(id), rect = control.getBoundingClientRect();
+                    return { id, hidden: control.hidden, rect: rect.toJSON() };
+                });
+                const valid = controls.every(({hidden, rect}) => !hidden && rect.width >= 44 && rect.height >= 44 &&
+                    rect.left >= 0 && rect.right <= innerWidth + tolerance && rect.top >= 0 && rect.bottom <= innerHeight + tolerance);
+                return bounds.x === 0 && bounds.y === 0 && Math.abs(bounds.width - innerWidth) <= tolerance
+                    && Math.abs(bounds.height - innerHeight) <= tolerance
+                    && style.borderWidth === '0px' && style.borderRadius === '0px' && valid
+                    ? true : { bounds: bounds.toJSON(), border: style.borderWidth, radius: style.borderRadius, controls };
             })()
-            """) == "true", "360x280 native WebView stays borderless and keeps 44px window, resume, stop and resize targets");
-        await Script("document.getElementById('restoreWindow').click()");
-        await Wait(async () => !window.IsFloating && await Script("!document.body.classList.contains('floating')") == "true");
-        Console.WriteLine("Restore bounds: before=" + normal + ", after=" + window.Bounds + ", minimum=" + window.MinimumSize);
-        Program.Expect(!window.TopMost && window.Bounds == normal && await Script("!document.body.classList.contains('floating')") == "true", "native restore returns prior workbench bounds and DOM state");
+            """;
+        var layout = await Script(narrowLayout);
+        Program.Expect(layout == "true", "the fitted native WebView stays borderless and keeps its 44px controls: " + layout);
         await Script("document.getElementById('resumeReview').click()"); await Event("resume_requested");
         Program.Expect(Is(await Command("resume"),"ack"), "native host resume after teacher resume is idempotent");
-        await Script("document.getElementById('floatWindow').click()");
-        await Wait(async () => window.IsFloating && await Script("document.body.classList.contains('controls-collapsed')") == "true");
-        Program.Expect(await Script("""
+        await Script("document.activeElement?.blur()");
+        Cursor.Position = new Point(window.Right + 8, window.Bottom + 8);
+        await Wait(async () => await Script("document.body.classList.contains('controls-collapsed')") == "true");
+        await Wait(async () => await Script("""
             (() => {
                 const toggle = document.getElementById('toggleControls'), rect = toggle.getBoundingClientRect();
                 const hint = getComputedStyle(toggle, '::before');
-                return rect.width >= 44 && rect.height >= 44 && rect.x + rect.width / 2 === innerWidth / 2
-                    && hint.width === '36px' && hint.height === '4px'
+                return rect.width >= 44 && rect.height >= 44 && Math.abs(rect.x + rect.width / 2 - innerWidth / 2) <= 1
+                    && hint.width === '36px' && hint.height === '4px' && hint.opacity === '0'
                     && toggle.getAttribute('aria-label') === '显示展台工具栏'
                     && document.getElementById('toolbar').inert;
             })()
-            """) == "true", "live native float starts clean with a centered, accessible 44px wake target");
+            """) == "true");
+        Program.Expect(true, "live native float starts clean with a centered, accessible 44px wake target");
+        await CheckLivePictureEdges(window);
         await Script("document.getElementById('video').click()");
         Program.Expect(await Script("!document.body.classList.contains('controls-collapsed') && !document.getElementById('toolbar').inert") == "true",
             "tapping the native canvas restores the full tool layer");
-        await Script("document.getElementById('restoreWindow').click()");
-        await Wait(async () => !window.IsFloating && await Script("!document.body.classList.contains('floating')") == "true");
         await Script("document.getElementById('requestReview').click()"); await Event("review_requested");
         Program.Expect(Is(await Command("freeze_frame",new { generation=firstGeneration }),"error")
             && Is(await Command("review_state",new { generation=firstGeneration,state="complete",verdict="correct",strength="旧结论",knowledgePoints=new[]{"定义域"} }),"error")
@@ -353,6 +493,293 @@ internal static class NativeUiChecks
         Program.Expect(window.IsDisposed, "managed exit disposes actual window");
         await DisconnectedWindow(owner);
     }
+
+    private static bool MatchesAspect(Size size, double aspect) =>
+        Math.Min(Math.Abs(size.Width - size.Height * aspect), Math.Abs(size.Height - size.Width / aspect)) <= 1;
+
+    private static bool FitsWithin(Rectangle bounds, Rectangle selection, double aspect) =>
+        selection.Contains(bounds) && MatchesAspect(bounds.Size, aspect) &&
+        Math.Abs((bounds.Left + bounds.Right) - (selection.Left + selection.Right)) <= 2 &&
+        Math.Abs((bounds.Top + bounds.Bottom) - (selection.Top + selection.Bottom)) <= 2;
+
+    private static Task WaitForWebViewSize(WorkbenchForm window) => Wait(async () =>
+        await window.Browser.CoreWebView2.ExecuteScriptAsync(
+            $"Math.abs(visualViewport.width * devicePixelRatio - {window.ClientSize.Width}) <= 1 && " +
+            $"Math.abs(visualViewport.height * devicePixelRatio - {window.ClientSize.Height}) <= 1") == "true");
+
+    private static async Task CheckLivePictureEdges(WorkbenchForm window, bool quarterTurn = false)
+    {
+        var core = window.Browser.CoreWebView2;
+        await Wait(() => Task.FromResult(MatchesAspect(window.Size, quarterTurn ? 9d / 16 : 16d / 9)));
+        await WaitForWebViewSize(window);
+        var savedCursor = Cursor.Position;
+        try
+        {
+            Cursor.Position = new Point(window.Right + 8, window.Bottom + 8);
+            await core.ExecuteScriptAsync("document.activeElement?.blur()");
+            await Wait(async () => await core.ExecuteScriptAsync(
+                "document.body.classList.contains('controls-collapsed') && document.getElementById('stage').classList.contains('fills-picture')") == "true");
+            string edgeSample = "";
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (true)
+            {
+                using var pixels = new Bitmap(window.Width, window.Height);
+                using (var graphics = Graphics.FromImage(pixels))
+                    graphics.CopyFromScreen(window.Location, Point.Empty, window.Size);
+                var left = pixels.GetPixel(0, quarterTurn ? pixels.Height / 4 : pixels.Height / 2);
+                var right = pixels.GetPixel(pixels.Width - 1, quarterTurn ? pixels.Height * 3 / 4 : pixels.Height / 2);
+                var top = pixels.GetPixel(pixels.Width / 4, 0);
+                var bottom = pixels.GetPixel(pixels.Width * 3 / 4, pixels.Height - 1);
+                edgeSample = $"{left}, {right}, {top}, {bottom}, center {pixels.GetPixel(pixels.Width / 4, pixels.Height / 2)}";
+                if (left.R > 185 && right.B > 185 && top.R > 185 && bottom.B > 185 &&
+                    Math.Max(Math.Max(left.B, right.R), Math.Max(top.B, bottom.R)) < 80) break;
+                if (DateTime.UtcNow >= deadline)
+                    throw new InvalidOperationException($"Composed Windows picture edges at {window.DeviceDpi} DPI (rotated={quarterTurn}) did not settle: {edgeSample}");
+                await Task.Delay(80);
+            }
+            Program.Expect(true, $"actual composed Windows pixels reach all four client edges at {window.DeviceDpi} DPI (rotated={quarterTurn}): {edgeSample}");
+        }
+        finally { Cursor.Position = savedCursor; }
+    }
+
+    private static async Task CheckNativeResize(Form owner, WorkbenchForm window, double aspect)
+    {
+        var bounds = window.Bounds;
+        var middleX = bounds.Left + bounds.Width / 2;
+        var middleY = bounds.Top + bounds.Height / 2;
+        (int Hit, string Name, int X, int Y)[] edges =
+        [
+            (10, "left edge", -1, 0), (11, "right edge", 1, 0),
+            (12, "top edge", 0, -1), (15, "bottom edge", 0, 1),
+            (13, "top-left corner", -1, -1), (14, "top-right corner", 1, -1),
+            (16, "bottom-left corner", -1, 1), (17, "bottom-right corner", 1, 1),
+        ];
+        Point EdgePoint(int x, int y) => new(x < 0 ? bounds.Left : x > 0 ? bounds.Right - 1 : middleX,
+            y < 0 ? bounds.Top : y > 0 ? bounds.Bottom - 1 : middleY);
+        foreach (var (hit, _, x, y) in edges)
+        {
+            var point = EdgePoint(x, y);
+            var packed = (point.Y << 16) | (point.X & 0xffff);
+            Program.Expect(SendMessage(window.Handle, 0x84, 0, packed) == hit, $"native borderless hit test returns {hit}");
+        }
+
+        var screen = Screen.FromControl(window).Bounds;
+        var scale = window.DeviceDpi / 96d;
+        var minimum = new Size((int)Math.Round(360 * scale), (int)Math.Round(200 * scale));
+        Rectangle Constrain(Rectangle value, int edge) => WorkbenchForm.ConstrainPictureResize(value, screen, minimum, edge, aspect);
+        var constrained = Constrain(Rectangle.FromLTRB(screen.Left - 100, screen.Top - 80, bounds.Right, bounds.Bottom), 4);
+        Program.Expect(screen.Contains(constrained) && constrained.Right == bounds.Right && constrained.Bottom == bounds.Bottom &&
+            MatchesAspect(constrained.Size, aspect), "native picture resize clamps at monitor edges and holds the opposite corner");
+        var floor = Constrain(new Rectangle(bounds.X, bounds.Y, 1, 1), 8);
+        Program.Expect(floor.Width >= minimum.Width && floor.Height >= minimum.Height && MatchesAspect(floor.Size, aspect),
+            "the picture resize enforces the DPI-scaled minimum");
+
+        var savedCursor = Cursor.Position;
+        using var native = new NativeResizeProbe(window.Handle);
+        async Task Drag(string label, Point from, int dx, int dy, Rectangle expected, bool move = false, bool exact = false)
+        {
+            var before = window.Bounds;
+            var handle = window.Handle;
+            var foreground = GetForegroundWindow();
+            var target = WindowFromPoint(from);
+            if (GetAncestor(target, 2) != handle)
+                throw new InvalidOperationException($"{label}: mouse starts outside the booth at {from}, hit 0x{target:X}.");
+            native.Observe(new Point(from.X + dx, from.Y + dy), move);
+            await Task.Run(async () =>
+            {
+                Cursor.Position = from;
+                MouseEvent(2, 0, 0, 0, 0);
+                try
+                {
+                    if (move)
+                    {
+                        // The caption move starts after crossing the Windows drag threshold.
+                        await Task.Delay(100);
+                        if (!native.Entered.Task.IsCompleted)
+                        {
+                            var threshold = SystemInformation.DragSize.Width + 2;
+                            Cursor.Position = new Point(from.X + Math.Sign(dx) * threshold, from.Y);
+                        }
+                    }
+                    await native.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    for (var index = 1; index <= 4; index++)
+                    {
+                        await Task.Delay(18);
+                        Cursor.Position = new Point(from.X + dx * index / 4, from.Y + dy * index / 4);
+                    }
+                    await native.Changed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                }
+                catch (TimeoutException) { }
+                finally { MouseEvent(4, 0, 0, 0, 0); }
+            });
+            if (native.Entered.Task.IsCompletedSuccessfully)
+                await native.Exited.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            // Win32 can round a moving edge by one physical pixel at fractional DPI.
+            bool HitTarget(int actual, int targetEdge, int original) =>
+                Math.Abs(actual - targetEdge) <= (exact || targetEdge == original ? 0 : 2);
+            var after = window.Bounds;
+            Program.Expect(native.Changed.Task.IsCompletedSuccessfully &&
+                HitTarget(after.Left, expected.Left, before.Left) && HitTarget(after.Top, expected.Top, before.Top) &&
+                HitTarget(after.Right, expected.Right, before.Right) && HitTarget(after.Bottom, expected.Bottom, before.Bottom),
+                $"{label}: {before} -> {window.Bounds}; expected {expected}, started active={foreground == handle}, entered={native.Entered.Task.IsCompletedSuccessfully}" +
+                (native.Changed.Task.IsCompletedSuccessfully && after == expected ? "" : $"; native input: {string.Join(" | ", native.Trace)}"));
+        }
+        try
+        {
+            var core = window.Browser.CoreWebView2;
+            // Give the test window the foreground through a real click, even if the test runner started in the background.
+            Cursor.Position = new Point(middleX, bounds.Top + (int)Math.Round(95 * window.DeviceDpi / 96d));
+            MouseEvent(2, 0, 0, 0, 0);
+            MouseEvent(4, 0, 0, 0, 0);
+            await Wait(() => Task.FromResult(GetForegroundWindow() == window.Handle));
+            await core.ExecuteScriptAsync("""
+                window.__resizeTestPointerReleased = false;
+                window.addEventListener('pointerup', () => window.__resizeTestPointerReleased = true, { once: true });
+                """);
+            MouseEvent(2, 0, 0, 0, 0);
+            await Task.Delay(50);
+            MouseEvent(4, 0, 0, 0, 0);
+            await Wait(async () => await core.ExecuteScriptAsync("window.__resizeTestPointerReleased") == "true");
+            await Drag("active left edge resizes the native frame", EdgePoint(-1, 0), -20, 0,
+                Constrain(Rectangle.FromLTRB(bounds.Left - 20, bounds.Top, bounds.Right, bounds.Bottom), 1));
+
+            // Edge sizing must work even when Chromium never delivers the press to JavaScript.
+            await core.ExecuteScriptAsync("""
+                window.__blockEdgeResize = e => {
+                    if (e.pointerType === 'mouse') { e.preventDefault(); e.stopImmediatePropagation(); }
+                };
+                window.addEventListener('pointerdown', window.__blockEdgeResize, true);
+                """);
+            foreach (var (hit, name, x, y) in edges)
+            {
+                window.Bounds = bounds;
+                owner.Activate();
+                await Wait(() => Task.FromResult(GetForegroundWindow() == owner.Handle));
+                var dx = 16 * x;
+                var dy = 12 * y;
+                await Drag($"inactive {name} resizes on the first press", EdgePoint(x, y), dx, dy,
+                    Constrain(Rectangle.FromLTRB(bounds.Left + Math.Min(0, dx), bounds.Top + Math.Min(0, dy),
+                        bounds.Right + Math.Max(0, dx), bounds.Bottom + Math.Max(0, dy)), hit - 9));
+                Program.Expect(MatchesAspect(window.Size, aspect), name + " maintains the picture proportion");
+            }
+            await core.ExecuteScriptAsync(
+                "window.removeEventListener('pointerdown', window.__blockEdgeResize, true)");
+
+            await core.ExecuteScriptAsync("""
+                if (document.body.classList.contains('controls-collapsed')) document.getElementById('toggleControls').click();
+                window.__moveHandlePoint = null;
+                requestAnimationFrame(() => requestAnimationFrame(() => {
+                    const box = document.getElementById('dragHandle').getBoundingClientRect();
+                    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+                    if (document.elementFromPoint(x, y)?.closest('#dragHandle')) window.__moveHandlePoint = [x, y];
+                }));
+                """);
+            await Wait(async () => await core.ExecuteScriptAsync("!!window.__moveHandlePoint") == "true");
+            var anchor = JsonSerializer.Deserialize<double[]>(await core.ExecuteScriptAsync("window.__moveHandlePoint"))!;
+            var beforeMove = window.Bounds;
+            await Drag("move handle moves the native frame", new(beforeMove.Left + (int)Math.Round(anchor[0] * scale),
+                beforeMove.Top + (int)Math.Round(anchor[1] * scale)), -22, -15,
+                new Rectangle(beforeMove.Left - 22, beforeMove.Top - 15, beforeMove.Width, beforeMove.Height), move: true);
+
+            // A second drag can start before Chromium has updated the grip layout to the new client size.
+            await core.ExecuteScriptAsync("window.addEventListener('pointerdown', window.__blockEdgeResize, true)");
+            var inset = (int)Math.Round(22 * scale);
+            owner.Activate();
+            await Wait(() => Task.FromResult(GetForegroundWindow() == owner.Handle));
+            var beforeGrip = window.Bounds;
+            await Drag("inactive WebView grip resizes on the first press", new(beforeGrip.Right - inset, beforeGrip.Bottom - inset), 24, 16,
+                Constrain(new Rectangle(beforeGrip.Location, new Size(beforeGrip.Width + 24, beforeGrip.Height + 16)), 8));
+            var enlarged = window.Bounds;
+            await Drag("dragging past the minimum clamps the window", new(enlarged.Right - inset, enlarged.Bottom - inset),
+                floor.Width - enlarged.Width - 32, floor.Height - enlarged.Height - 32,
+                new Rectangle(enlarged.Location, floor.Size), exact: true);
+            Program.Expect(window.ClientSize == floor.Size, "minimum picture size agrees with the borderless frame");
+
+            await core.ExecuteScriptAsync("document.getElementById('sourceButton').click()");
+            var freeMinimum = new Size(minimum.Width, (int)Math.Round(280 * scale));
+            await Wait(() => Task.FromResult(window.MinimumSize == freeMinimum));
+            await WaitForWebViewSize(window);
+            Program.Expect(window.Width >= freeMinimum.Width && window.Height >= freeMinimum.Height &&
+                !MatchesAspect(window.Size, aspect), "opening sources restores the free rectangle for the QR and camera controls");
+
+            var panel = await core.ExecuteScriptAsync("""
+                (() => {
+                    window.removeEventListener('pointerdown', window.__blockEdgeResize, true);
+                    const point = [innerWidth - 26, innerHeight - 24];
+                    const panel = document.getElementById('sourcePanel');
+                    // Exercise the source panel over the grip regardless of available, camera-dependent content.
+                    panel.style.height = 'calc(100% - 68px)';
+                    if (!panel.contains(document.elementFromPoint(...point))) return null;
+                    window.__sourcePanelHasPointer = false;
+                    window.__sourcePanelReceivedPress = false;
+                    panel.addEventListener('pointermove', () => window.__sourcePanelHasPointer = true, { once: true });
+                    panel.addEventListener('pointerdown', () => { window.__sourcePanelReceivedPress = true; }, { once: true });
+                    return point;
+                })()
+                """);
+            var point = JsonSerializer.Deserialize<double[]>(panel) ?? throw new InvalidOperationException("Expected the source panel to cover the grip.");
+            var insidePanel = window.PointToScreen(new Point((int)Math.Round(point[0] * scale), (int)Math.Round(point[1] * scale)));
+            native.Observe(insidePanel, moving: false);
+            Cursor.Position = insidePanel;
+            await Wait(async () => await core.ExecuteScriptAsync("window.__sourcePanelHasPointer") == "true");
+            MouseEvent(2, 0, 0, 0, 0);
+            try { await Wait(async () => await core.ExecuteScriptAsync("window.__sourcePanelReceivedPress") == "true"); }
+            finally { MouseEvent(4, 0, 0, 0, 0); }
+            Program.Expect(!native.Entered.Task.IsCompletedSuccessfully, "the source panel receives the real press over the resize grip");
+            await core.ExecuteScriptAsync("""
+                document.getElementById('sourcePanel').style.height = '';
+                document.getElementById('closeSource').click();
+                """);
+            await Wait(() => Task.FromResult(window.MinimumSize.IsEmpty && MatchesAspect(window.Size, aspect)));
+        }
+        finally { Cursor.Position = savedCursor; }
+    }
+
+    private sealed class NativeResizeProbe : NativeWindow, IDisposable
+    {
+        private Point destination;
+        private int geometryMessage;
+        internal List<string> Trace { get; } = [];
+        internal TaskCompletionSource Entered { get; private set; } = null!;
+        internal TaskCompletionSource Changed { get; private set; } = null!;
+        internal TaskCompletionSource Exited { get; private set; } = null!;
+
+        internal NativeResizeProbe(IntPtr handle) { Observe(default, false); AssignHandle(handle); }
+
+        internal void Observe(Point end, bool moving)
+        {
+            destination = end;
+            geometryMessage = moving ? 0x216 : 0x214; // WM_MOVING or WM_SIZING
+            Trace.Clear();
+            Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg is 0xA1 or 0x210 or 0x214 or 0x215 or 0x216 or 0x231 or 0x232 && Trace.Count < 40)
+                Trace.Add($"{message.Msg:X}/{message.WParam:X}/{message.LParam:X} at {Cursor.Position}");
+            base.WndProc(ref message);
+            if (message.Msg == 0x231) // WM_ENTERSIZEMOVE
+            {
+                if (Exited.Task.IsCompleted) Exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                Entered.TrySetResult();
+            }
+            else if (message.Msg == geometryMessage && Cursor.Position == destination) Changed.TrySetResult();
+            else if (message.Msg == 0x232) Exited.TrySetResult(); // WM_EXITSIZEMOVE
+        }
+
+        public void Dispose() => ReleaseHandle();
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", EntryPoint = "mouse_event")]
+    private static extern void MouseEvent(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
 
     private static async Task DisconnectedWindow(Form owner)
     {

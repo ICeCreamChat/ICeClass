@@ -348,6 +348,14 @@ class UpdatePayloadTests(unittest.TestCase):
         shutil.copyfile(self.project, workspace / "Desktop/ICeClass.Desktop.csproj")
         for name in ("schools.py", "database_backup.py"):
             shutil.copyfile(ROOT / "server" / name, workspace / "server" / name)
+        booth_site = Path("plugins/VideoBooth/Site")
+        booth_assets = ("phone.html", "phone.js", "phone-camera.js", "shared.js", "orientation.js",
+                        "preparation-client.js", "styles.css", "control-focus.css")
+        portrait = Path("web_controller/assets/banban/portrait.webp")
+        public_assets = [booth_site / name for name in booth_assets] + [portrait]
+        for asset in public_assets:
+            (workspace / asset).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / asset, workspace / asset)
         shutil.copytree(self.voice, workspace / "Receiver/Assets/Voice", ignore=shutil.ignore_patterns("model.onnx"))
         shutil.copytree(ROOT / "docs/纸卡", workspace / "docs/纸卡")
         sheets = ("通用纸卡-1-2.pdf", "通用纸卡-1-40.pdf", "通用纸卡-1-60.pdf")
@@ -403,6 +411,15 @@ class Program {
         with zipfile.ZipFile(server_zip) as archive:
             for name in ("schools.py", "database_backup.py"):
                 self.assertEqual(archive.read(f"ICeClass-server/server/{name}"), (ROOT / "server" / name).read_bytes())
+            booth_directory = f"ICeClass-server/{booth_site.as_posix()}"
+            runtime_manifest = archive.read(f"{booth_directory}/runtime-manifest.json")
+            self.assertEqual(json.loads(runtime_manifest), {
+                asset.as_posix(): checksum((workspace / asset).read_bytes()) for asset in public_assets
+            })
+            self.assertEqual(archive.read(f"{booth_directory}/runtime-manifest.sha256").decode().split(),
+                             [checksum(runtime_manifest), "runtime-manifest.json"])
+            for asset in public_assets:
+                self.assertEqual(archive.read(f"ICeClass-server/{asset.as_posix()}"), (workspace / asset).read_bytes())
             self.assertEqual(
                 sorted(name for name in archive.namelist() if name.startswith("ICeClass-server/cloud/migrations/")),
                 ["ICeClass-server/cloud/migrations/0001_initial.sql",

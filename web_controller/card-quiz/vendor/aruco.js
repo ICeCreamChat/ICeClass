@@ -1,5 +1,5 @@
 /* ICeClass adaptation: UMD packaging; QCMCam2 dd161a7e9661ca5028757d69740152398a5e4c22. */
-(function(root,factory){if(typeof module==='object'&&module.exports)module.exports=factory(require('./cv.js'));else root.ICeCardAR=factory(root.ICeCardCV);})(globalThis,function(CV){
+(function(root,factory){if(typeof module==='object'&&module.exports)module.exports=factory(require('./cv.js'),require('../card-code-list.js'));else root.ICeCardAR=factory(root.ICeCardCV,root.CardQuizCodeList);})(globalThis,function(CV,paperCodes){
 // @ts-nocheck vendored library, not written for type-checking — see CLAUDE.md
 /*
 Copyright (c) 2020 Damiano Falcioni
@@ -39,7 +39,7 @@ AR.DICTIONARIES = {
   QCMCAM_4X4_157h3: {
     nBits: 16,
     tau: 1,
-    codeList: [47103, 18431, 56687, 32679, 62383, 12255, 14847, 59199, 32367, 62175, 44983, 61823, 43647, 46791, 51519, 15987, 27319, 7087, 28431, 36087, 44487, 28055, 55751, 36711, 52647, 23735, 53991, 48159, 30879, 20406, 25727, 50647, 25439, 7895, 41463, 22111, 15303, 31443, 33743, 34173, 42159, 20195, 19317, 13531, 39603, 52779, 3647, 6781, 34427, 46187, 35751, 42227, 7287, 50071, 5551, 3991, 22631, 9527, 34203, 36959, 9171, 18341, 49515, 3279, 12471, 44299, 40131, 36487, 39141, 447, 3569, 10583, 9907, 55311, 9019, 13027, 31365, 51287, 12879, 35733, 18315, 27971, 24935, 34975, 30215, 4587, 42071, 11925, 4767, 21647, 45651, 50759, 57615, 3926, 34723, 19335, 9462, 20903, 27207, 26403, 10119, 9831, 12051, 20695, 17743, 27701, 27537, 29741, 5243, 19547, 6715, 17979, 10543, 19685, 41639, 3915, 10661, 16943, 7431, 25797, 37927, 2171, 5675, 247, 32879, 51719, 8379, 34581, 25251, 27659, 5299, 877, 10343, 4663, 38987, 3853, 2859, 9035, 36163, 8934, 29253, 33373, 13447, 24790, 37091, 25881, 24937, 49447, 23051, 20006, 9611, 34499, 2531, 9585, 33237, 1462, 18995]
+    codeList: paperCodes
   },
   QCMCAM_4X4_90h4: {
     nBits: 16,
@@ -249,12 +249,8 @@ AR.Detector = function (config) {
   this.thres = new CV.Image()
   this.half = new CV.Image()
   this.halfThres = new CV.Image()
-  this.homography = new CV.Image()
-  this.binary = []
-  this.halfBinary = []
-  this.contours = []
-  this.polys = []
-  this.candidates = []
+  this.homography = new CV.Image(49, 49, new Uint8Array(49 * 49))
+  this.contourScratch = {points: new Int32Array(512)}
   config.dictionaryName = config.dictionaryName || 'QCMCAM_4X4_157h3'
   this.dictionary = new AR.Dictionary(config.dictionaryName)
   this.dictionary.tau = config.maxHammingDistance != null ? config.maxHammingDistance : this.dictionary.tau
@@ -354,7 +350,7 @@ AR.Detector.prototype.detectMJPEGStream = function (chunk) {
 // Tampons typés, alloués une fois par résolution et réutilisés d'une image à l'autre :
 // les tableaux JS que CV.Image crée par défaut rendent grayscale + seuillage + contours
 // environ 30 % plus lents (mesuré en 1080p : 26 ms contre 18 ms ; 4K : 112 ms contre 66 ms).
-// `binary` reçoit des identifiants de contours négatifs, d'où Int32Array. Les tampons « half »
+// Le masque bordé reçoit des identifiants de contours négatifs, d'où Int32Array. Les tampons « half »
 // sont ceux du second passage, sur l'image réduite de moitié (cf. findCoarseCandidates).
 AR.Detector.prototype.allocateBuffers = function (width, height) {
   if (this.bufferWidth === width && this.bufferHeight === height) return
@@ -363,41 +359,35 @@ AR.Detector.prototype.allocateBuffers = function (width, height) {
   this.bufferWidth = width
   this.bufferHeight = height
   this.grey = new CV.Image(width, height, new Uint8Array(width * height))
-  this.thres = new CV.Image(width, height, new Uint8Array(width * height))
-  this.binary = new Int32Array((width + 2) * (height + 2))
+  this.thres = new CV.Image(width, height, new Int32Array((width + 2) * (height + 2)))
   this.half = new CV.Image(halfWidth, halfHeight, new Uint8Array(halfWidth * halfHeight))
-  this.halfThres = new CV.Image(halfWidth, halfHeight, new Uint8Array(halfWidth * halfHeight))
-  this.halfBinary = new Int32Array((halfWidth + 2) * (halfHeight + 2))
-  // Each threshold pass finishes before findContours initializes its label buffer.
-  // Reuse those bytes for the horizontal averages at both resolutions.
-  this.thres.horizontal = new Uint8Array(this.binary.buffer, 0, width * height)
-  this.halfThres.horizontal = new Uint8Array(this.halfBinary.buffer, 0, halfWidth * halfHeight)
+  this.halfThres = new CV.Image(halfWidth, halfHeight, new Int32Array((halfWidth + 2) * (halfHeight + 2)))
 }
 
 AR.Detector.prototype.detect = function (image) {
+  if (image.width < 3 || image.height < 3) return []
   this.allocateBuffers(image.width, image.height)
   CV.grayscale(image, this.grey)
-  CV.adaptiveThreshold(this.grey, this.thres, 2, 7)
+  CV.adaptiveContourMask(this.grey, this.thres, 2)
 
-  this.contours = CV.findContours(this.thres, this.binary)
-  // Scale Fix: https://stackoverflow.com/questions/35936397/marker-detection-on-paper-sheet-using-javascript
-  // this.candidates = this.findCandidates(this.contours, image.width * 0.20, 0.05, 10);
-//  this.candidates = this.findCandidates(this.contours, image.width * 0.01, 0.05, 10)
+  const contours = CV.findBinaryContours(this.thres.data, image.width, image.height, 12, this.contourScratch)
   const distant = this.dictionary.dicName === 'QCMCAM_4X4_157h3' ? [] : null
-  this.candidates = this.findCandidates(this.contours, 12, 0.05, 10, distant)
-  this.candidates = this.clockwiseCorners(this.candidates)
-  this.candidates = this.notTooNear(this.candidates, 10)
+  const candidates = this.notTooNear(this.clockwiseCorners(this.findCandidates(contours, 12, 0.05, 10, distant)), 10)
 
-  const markers = this.findMarkers(this.grey, this.candidates, 49)
+  const markers = this.findMarkers(this.grey, candidates, 49)
   // cartes grosses ou floues, que la recherche ci-dessus manque
   const coarseMarkers = this.findMarkers(this.grey, this.findCoarseCandidates(), 49)
   const detected = this.mergeMarkers(markers.concat(coarseMarkers))
   const originalCount = detected.length
   if (distant) {
+    // A heavily textured scene can contain hundreds of small quads. Bound the
+    // expensive second pass while leaving headroom for all 157 printed cards.
+    let remaining = 512
     for (const square of this.clockwiseCorners(distant)) {
       if (detected.some(marker => this.isSameSquare(marker.corners, square))) continue
       const recovered = this.readDistantSquare(square)
       if (recovered) detected.push(recovered)
+      if (--remaining === 0) break
     }
   }
   return detected.length > originalCount ? this.mergeMarkers(detected) : detected
@@ -414,8 +404,8 @@ AR.Detector.prototype.findCoarseCandidates = function () {
   if (this.half.width < 16 || this.half.height < 16) return []
 
   this.halve()
-  CV.adaptiveThreshold(this.half, this.halfThres, 3, 7)
-  const contours = CV.findContours(this.halfThres, this.halfBinary)
+  CV.adaptiveContourMask(this.half, this.halfThres, 3)
+  const contours = CV.findBinaryContours(this.halfThres.data, this.half.width, this.half.height, 8, this.contourScratch)
   let candidates = this.findCandidates(contours, 8, 0.05, 5)
   candidates = this.clockwiseCorners(candidates)
   candidates = this.notTooNear(candidates, 5)
@@ -454,15 +444,11 @@ AR.Detector.prototype.findCandidates = function (contours, minSize, epsilon, min
   const len = contours.length
   let contour; let poly; let i
 
-  this.polys = []
-
   for (i = 0; i < len; ++i) {
     contour = contours[i]
 
     if (contour.length >= minSize) {
       poly = CV.approxPolyDP(contour, contour.length * epsilon)
-
-      this.polys.push(poly)
 
       if ((poly.length === 4) && (CV.isContourConvex(poly))) {
         const shortest = CV.minEdgeLength(poly)
@@ -570,23 +556,30 @@ AR.Detector.prototype.clockwiseCorners = function (candidates) {
 }
 
 AR.Detector.prototype.notTooNear = function (candidates, minDist) {
-  const order = candidates.map((_, i) => i).sort((i,j) => candidates[i][0].x - candidates[j][0].x)
-  const reach = 2 * Math.abs(minDist), limit = reach * reach
+  const order = candidates.map((square, index) => ({
+    index, x: (square[0].x + square[1].x + square[2].x + square[3].x) / 4,
+    y: (square[0].y + square[1].y + square[2].y + square[3].y) / 4
+  })).sort((a,b) => a.x - b.x)
+  const reach = Math.abs(minDist), centerLimit = reach * reach, limit = 4 * centerLimit
   for (let i = 0; i < order.length; i++) {
-    const a = candidates[order[i]]
+    const first = order[i], a = candidates[first.index]
     for (let j = i + 1; j < order.length; j++) {
-      const b = candidates[order[j]]
-      // One corner this far away already exceeds the four-corner budget.
-      if (b[0].x - a[0].x >= reach) break
-      let dist = 0
-      for (let k = 0; k < 4 && dist < limit; k++) {
-        const dx = a[k].x - b[k].x, dy = a[k].y - b[k].y
-        dist += dx * dx + dy * dy
-      }
-      if (dist < limit) {
+      const second = order[j], offset = second.x - first.x
+      if (offset >= reach) break
+      if (offset ** 2 + (second.y - first.y) ** 2 >= centerLimit) continue
+      const b = candidates[second.index]
+      for (let start = 0; start < 4; start++) {
+        let dist = 0
+        for (let k = 0; k < 4 && dist < limit; k++) {
+          const corner = b[(k + start) & 3]
+          const dx = a[k].x - corner.x, dy = a[k].y - corner.y
+          dist += dx * dx + dy * dy
+        }
+        if (dist >= limit) continue
         const pa = CV.perimeter(a), pb = CV.perimeter(b)
-        if (pa < pb || (pa === pb && order[i] > order[j])) a.tooNear = true
+        if (pa < pb || (pa === pb && first.index > second.index)) a.tooNear = true
         else b.tooNear = true
+        break
       }
     }
   }
@@ -692,7 +685,7 @@ AR.Detector.prototype.readDistantSquare = function (square) {
   tripleRows(columns, zoomSide, zoom.data)
   const threshold = CV.otsu(zoom)
   for (let i = 0; i < mask.data.length; i++) mask.data[i] = zoom.data[i] < threshold ? 255 : 0
-  const contours = CV.findContours(mask, binary).filter(c => !c.hole)
+  const contours = CV.findContours(mask, binary, 8, this.contourScratch).filter(c => !c.hole)
   const quads = this.clockwiseCorners(this.findCandidates(contours, 32, .05, 14))
   for (const quad of quads) {
     const toSource = p => ({ x: left + (p.x - 1) / 3, y: top + (p.y - 1) / 3 })
@@ -751,19 +744,21 @@ AR.Detector.prototype.mergeMarkers = function (markers) {
 
   if (kept.length < 2 || this.dictionary.dicName !== 'QCMCAM_4X4_157h3') return kept
 
-  // In the printed ice-v1 SVG the 384-unit square begins at (48, 48).
-  // At some resolutions the 26-unit B glyph itself decodes as another marker.
-  // Project its position from each card so a genuine small card elsewhere is retained.
-  const labelX = (460 - 48) / 384
+  // The right-hand B can decode as another marker on both generations of print.
+  // Project its position from each known card to keep nearby real cards separate.
+  const labelPositions = [{x: (460 - 48) / 384, radius: 26 / 384}, {x: (467.3 - 36) / 408, radius: 23 / 408}]
   const labelY = 0.5
-  const labels = kept.map(marker => {
+  const labels = kept.flatMap(marker => {
     const matrix = CV.square2quad(marker.corners)
-    const scale = matrix[6] * labelX + matrix[7] * labelY + 1
-    return {
-      x: (matrix[0] * labelX + matrix[1] * labelY + matrix[2]) / scale,
-      y: (matrix[3] * labelX + matrix[4] * labelY + matrix[5]) / scale,
-      radiusSquared: (CV.perimeter(marker.corners) / 4 * 26 / 384) ** 2
-    }
+    const side = CV.perimeter(marker.corners) / 4
+    return labelPositions.map(({x, radius}) => {
+      const scale = matrix[6] * x + matrix[7] * labelY + 1
+      return {
+        x: (matrix[0] * x + matrix[1] * labelY + matrix[2]) / scale,
+        y: (matrix[3] * x + matrix[4] * labelY + matrix[5]) / scale,
+        radiusSquared: (side * radius) ** 2
+      }
+    })
   })
   return kept.filter(marker => !labels.some(label => marker.corners.every(point =>
     (point.x - label.x) ** 2 + (point.y - label.y) ** 2 <= label.radiusSquared)))
@@ -920,6 +915,7 @@ AR.Detector.prototype.exactMarker = function (bits, candidate) {
   return null
 }
 
+const blurredGrid = new Float64Array(36)
 function matchesBlurredGrid (bits, mean, spill = 1 / 6, maxRms = .08) {
   // Forward-project the proposed ink, black border and white paper using the
   // separable [1,4,1]/6 kernel on cell centers. Fit paper brightness and ink contrast
@@ -929,15 +925,16 @@ function matchesBlurredGrid (bits, mean, spill = 1 / 6, maxRms = .08) {
     if (x === 0 || y === 0 || x === 5 || y === 5) return 0
     return bits[y - 1][x - 1]
   }
-  function horizontal (y, x) {
-    return spill * (whiteCell(y, x - 1) + whiteCell(y, x + 1)) + (1 - 2 * spill) * whiteCell(y, x)
-  }
-  const expected = []
+  const center = 1 - 2 * spill, centerWeight = center ** 2, edgeWeight = center * spill, cornerWeight = spill ** 2
+  const expected = blurredGrid
   let sum = 0, squares = 0, greySum = 0, product = 0
+  let i = 0
   for (let y = 0; y < 6; y++) {
     for (let x = 0; x < 6; x++) {
-      const white = spill * (horizontal(y - 1, x) + horizontal(y + 1, x)) + (1 - 2 * spill) * horizontal(y, x)
-      expected.push(white)
+      const edges = whiteCell(y - 1, x) + whiteCell(y + 1, x) + whiteCell(y, x - 1) + whiteCell(y, x + 1)
+      const corners = whiteCell(y - 1, x - 1) + whiteCell(y - 1, x + 1) + whiteCell(y + 1, x - 1) + whiteCell(y + 1, x + 1)
+      const white = centerWeight * whiteCell(y, x) + edgeWeight * edges + cornerWeight * corners
+      expected[i++] = white
       sum += white
       squares += white * white
       greySum += mean[y][x]

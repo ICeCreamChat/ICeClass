@@ -32,6 +32,28 @@ internal static class ClassroomMathDialogs
         return await result.Task;
     }
 
+    internal static async Task<bool> ConfirmPptComparisonAsync(CancellationToken token)
+    {
+        var result = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = Create("对照 PPT 题目点评", 540, 340);
+        window.MinHeight = 300;
+        window.ShowInTaskbar = false;
+        var allow = ClassroomStyle.Button("允许并对照课件点评", true);
+        var boothOnly = ClassroomStyle.Button("仅点评展台画面");
+        var cancel = ClassroomStyle.Button("取消");
+        allow.Click += (_, _) => { result.TrySetResult("allow"); window.Close(); };
+        boothOnly.Click += (_, _) => window.Close();
+        cancel.Click += (_, _) => window.Close();
+        window.Opened += (_, _) => boothOnly.Focus();
+        window.Content = new ScrollViewer { Content = new StackPanel { Margin = new Thickness(24), Spacing = 12, Children = {
+            ClassroomStyle.SectionTitle("允许展台读取放映页？"),
+            ClassroomStyle.Text("展台可读取 WPS 演示或 PowerPoint 的当前放映页，用题目和展台画面一起点评。截图仅在本次点评中使用。"),
+            ClassroomStyle.Caption("本教室会记住授权，可在「教室设置 → 管理电脑操作」中撤销。"),
+            allow, new WrapPanel { Orientation = Orientation.Horizontal, Children = { boothOnly, cancel } }
+        } } };
+        return await Run(window, result, token) == "allow";
+    }
+
     internal static Task<string?> ChooseWindowAsync(IReadOnlyList<ClassroomQuestionWindow> windows, CancellationToken token)
     {
         var result = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);

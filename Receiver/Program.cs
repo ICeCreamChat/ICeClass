@@ -36,6 +36,8 @@ internal static class Program
         }
         var launchArgs = args.Where(value => !IsUpdateArgument(value)).ToArray();
         var confirmingUpdate = launchArgs.Length != args.Length;
+        if (ReceiverConfig.UsesAcceptanceProfile)
+            InstanceActivation.Scope = ".acceptance." + ClassroomAgentPolicy.Identity(AppContext.BaseDirectory);
         var openPaper = launchArgs.Contains(PaperClassroom);
         if (openPaper && launchArgs is not [PaperClassroom])
         {
@@ -64,7 +66,7 @@ internal static class Program
             try
             {
                 // Only startup skips the helper's own confirmation launch. Later manual updates remain available.
-                if (PaperBinding is null && !confirmingUpdate && UpdateInstaller.TryLaunchPending(AppContext.BaseDirectory,
+                if (PaperBinding is null && !ReceiverConfig.UsesAcceptanceProfile && !confirmingUpdate && UpdateInstaller.TryLaunchPending(AppContext.BaseDirectory,
                     "ICeClass.exe", ReceiverUpdateService.RestartArguments(), ReceiverUpdateService.CurrentVersionText)) return;
             }
             catch (Exception error) { AppLog.Error("Could not apply prepared update at startup", error); }

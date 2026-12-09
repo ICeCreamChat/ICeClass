@@ -1,16 +1,19 @@
 """School migration tests use isolated SQLite files and the production app factory."""
+import json
 import os
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiohttp import web
 
 import app as service
 import student_accounts
+from banban_quota import BanbanQuota
 from database_backup import copy_database, verify_upgrade
 from schools import SCHEMA as PLATFORM_SCHEMA
 
@@ -34,13 +37,19 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(env.stop)
 
     def check_schema(self, db, *, platform):
-        self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 4)
         self.assertEqual(db.db.execute('PRAGMA foreign_keys').fetchone()[0], 1)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.db.execute('PRAGMA integrity_check(1)').fetchone()[0], 'ok')
         tables = {row['name'] for row in db.all("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertFalse(MODULE_TABLES - tables)
         self.assertEqual('schools' in tables, platform)
+        for index, table, column in (
+            ('idx_teacher_classes_class', 'teacher_classes', 'class_id'),
+            ('idx_banban_quota_usage_month', 'banban_quota_usage', 'month'),
+        ):
+            self.assertIn(index, {row['name'] for row in db.all(f'PRAGMA index_list({table})')})
+            self.assertEqual([row['name'] for row in db.all(f'PRAGMA index_info({index})')], [column])
 
     def legacy_db(self, path, version):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -68,6 +77,49 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(path)) as db:
             return db.execute('PRAGMA user_version').fetchone()[0], list(db.iterdump())
 
+    async def test_v3_upgrade_backfills_history_columns_and_image_references(self):
+        path = self.root / 'v3.db'
+        with patch.object(service, 'CORE_SCHEMA_VERSION', 3), closing(service.Store(path)) as db:
+            self.seed(db.db)
+            db.run("""INSERT INTO devices(id,class_id,name,token_hash,created_at,updated_at)
+                VALUES('board','class','Fixture','hash',1,1)""")
+            db.run("""INSERT INTO card_quiz_images VALUES('old-image','admin','image/png',X'0102',1)""")
+            scanned = json.dumps({'attendanceMode': 'scanned', 'roster': [{'id': 'card-1'}],
+                                  'questions': [{'imageId': 'old-image'}, {'imageId': None}]})
+            assigned = json.dumps({'roster': [{'id': 's1'}, {'id': 's2'}], 'questions': []})
+            for identifier, value in (('scanned', scanned), ('assigned', assigned)):
+                db.run("""INSERT INTO card_quiz_sessions(id,class_id,device_id,subject_id,started_at,seq,revision,raw_value,value,updated_at)
+                    VALUES(?,'class','board','math',1,0,2,?,?,1)""", (identifier, value, value))
+            db.run("INSERT INTO card_quiz_events VALUES('scanned',1,'event-1','{}')")
+            db.run("INSERT INTO card_quiz_batches VALUES('scanned',1,'fingerprint')")
+
+        backup = self.root / 'backup'
+        copy_database(path, backup / path.name)
+        for _ in range(2):
+            with closing(service.Store(path)) as db:
+                self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 4)
+                self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
+                self.assertEqual(db.all('''SELECT id,attendance_mode,question_count,student_count,public_state,value
+                    FROM card_quiz_sessions ORDER BY id'''), [
+                    dict(id='assigned', attendance_mode='roster', question_count=0, student_count=2, public_state=None, value=assigned),
+                    dict(id='scanned', attendance_mode='scanned', question_count=2, student_count=1, public_state=None, value=scanned)])
+                self.assertEqual(db.all('SELECT * FROM card_quiz_image_refs'), [
+                    dict(image_id='old-image', kind='session', ref_id='scanned', class_id='class')])
+                self.assertEqual(db.one('SELECT value FROM card_quiz_events'), {'value': '{}'})
+                self.assertEqual(db.one('SELECT fingerprint FROM card_quiz_batches'), {'fingerprint': 'fingerprint'})
+                for table, index, columns, partial in (
+                    ('card_quiz_sessions', 'idx_card_quiz_session_device', ['device_id', 'id'], 0),
+                    ('card_quiz_commands', 'idx_card_quiz_commands_pending', ['pair_id', 'created_at'], 1),
+                    ('card_quiz_pairs', 'idx_card_quiz_pairs_device_active', ['device_id'], 1),
+                    ('card_quiz_decks', 'idx_card_quiz_decks_owner', ['owner_id'], 0),
+                    ('audit_events', 'idx_audit_target_time', ['target_type', 'target_id', 'created_at'], 0),
+                ):
+                    added = next(row for row in db.all(f'PRAGMA index_list({table})') if row['name'] == index)
+                    self.assertEqual(added['partial'], partial)
+                    self.assertEqual([row['name'] for row in db.all(f'PRAGMA index_info({index})')], columns)
+            with patch('builtins.print'):
+                verify_upgrade(path, backup)
+
     async def test_fresh_main_new_child_and_restart_without_ddl(self):
         path = self.root / 'test.db'
         app = service.create_app(path)
@@ -78,7 +130,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         await runner.setup()
         try:
             platform.runners['child'] = await platform.open_school('child')
-            db.run("INSERT INTO schools VALUES('child','Fixture Child',1)")
+            db.run("INSERT INTO schools(code,name,created_at) VALUES('child','Fixture Child',1)")
             self.check_schema(db, platform=True)
             self.check_schema(platform.runners['child'].app[service.STORE_KEY], platform=False)
             db.run('''INSERT INTO banban_operations(id,actor_id,kind,title,args,target,status,created_at,updated_at,
@@ -139,6 +191,72 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
                         await runner.cleanup()
                 with patch('builtins.print'):
                     verify_upgrade(path, backup)
+
+    async def test_v2_main_and_registered_child_keep_assignments_and_quota_data(self):
+        path = self.root / 'test.db'
+        child = self.root / 'test.db.schools' / 'school-child' / 'iceclass.db'
+        month = '2026-11'
+        usernames = ('unlimited', 'blocked', 'default')
+        tables = ('teacher_classes', 'banban_quota_policy', 'banban_quota_overrides', 'banban_quota_usage')
+
+        def rows(db):
+            return {table: db.all(f'SELECT * FROM {table} ORDER BY 1,2') for table in tables}
+
+        old_rows = {}
+        with patch.object(service, 'CORE_SCHEMA_VERSION', 2):
+            for filename, code in ((path, service.DEFAULT_SCHOOL), (child, 'child')):
+                with closing(service.Store(filename, code)) as db:
+                    self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 2)
+                    self.assertIsNone(db.one("SELECT 1 FROM sqlite_master WHERE name IN "
+                                             "('idx_teacher_classes_class', 'idx_banban_quota_usage_month')"))
+                    self.seed(db.db)
+                    if filename == path:
+                        db.db.executescript(PLATFORM_SCHEMA)
+                        db.db.executemany('INSERT INTO schools VALUES(?,?,1)',
+                                          [(code, 'Fixture Main'), ('child', 'Fixture Child')])
+                    for username in usernames:
+                        db.run('''INSERT INTO users(id,username,display_name,role,password_hash,created_at,updated_at)
+                            VALUES(?,?,?,'teacher','!',1,1)''', (username, username, username))
+                    db.run("INSERT INTO teacher_classes VALUES('default','class')")
+                    db.run('UPDATE banban_quota_policy SET device_limit=3,account_limit=5,revision=9 WHERE id=1')
+                    db.run("INSERT INTO banban_quota_overrides VALUES('account','unlimited',NULL),('account','blocked',0)")
+                    db.db.executemany("INSERT INTO banban_quota_usage VALUES('account',?,?,2)",
+                                      [(username, month) for username in usernames])
+                    db.run('UPDATE ideas_digest_state SET next_at=1 WHERE id=1')
+                    old_rows[code] = rows(db)
+
+        backup = self.root / 'backup'
+        for source in (path, child):
+            copy_database(source, backup / source.relative_to(self.root))
+        with patch.dict(os.environ, {'ICECLASS_UPGRADE_PROBE': '1'}):
+            app = service.create_app(path)
+            runner = web.AppRunner(app)
+            await runner.setup()
+        try:
+            main_db = app[service.STORE_KEY]
+            child_db = app[service.PLATFORM_KEY].runners['child'].app[service.STORE_KEY]
+            for db in (main_db, child_db):
+                self.check_schema(db, platform=db is main_db)
+                self.assertEqual(rows(db), old_rows[db.school_code])
+                quota = BanbanQuota(SimpleNamespace(s=service, db=db))
+                with patch.object(quota, 'period', return_value=(month, 0)):
+                    for username, limit, remaining, source in (
+                        ('unlimited', None, None, 'custom'),
+                        ('blocked', 0, 0, 'custom'),
+                        ('default', 5, 3, 'default'),
+                    ):
+                        status = quota.status({'id': username})
+                        self.assertEqual((status['used'], status['limit'], status['remaining'], status['source']),
+                                         (2, limit, remaining, source))
+        finally:
+            await runner.cleanup()
+        with patch('builtins.print'):
+            verify_upgrade(path, backup)
+
+        with patch.object(service, 'CORE_SCHEMA_VERSION', 2):
+            for filename in (path, child):
+                with self.assertRaisesRegex(RuntimeError, '数据库的结构版本为 4'), closing(service.Store(filename)):
+                    pass
 
     def drifted_shouts(self, path, value):
         self.legacy_db(path, 1)

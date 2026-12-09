@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace ICeClass.VideoBooth;
@@ -5,6 +6,38 @@ namespace ICeClass.VideoBooth;
 internal static class ProtocolValidation
 {
     internal const long MaximumSafeInteger = 9007199254740991;
+
+    internal static string? PhoneSummary(JsonElement payload)
+    {
+        if (payload.ValueKind != JsonValueKind.Object) return null;
+        var eventName = Choice("event", "periodic", "stop", "phone-off", "source-switch", "disconnect", "close");
+        if (eventName is null) return null;
+        var route = Choice("route", "lan", "wan", "relay") ?? "-";
+        var limit = Choice("qualityLimitationReason", "none", "bandwidth", "cpu", "other") ?? "-";
+        var width = Number("width", 1, 16384, integer: true);
+        var height = Number("height", 1, 16384, integer: true);
+        var resolution = width != "-" && height != "-" ? width + "x" + height : "-";
+        var availKbps = Number("availKbps", 0, 1e9);
+        var recoveries = Number("recoveries", 0, int.MaxValue, integer: true);
+        return $"VideoBooth phone {eventName} route={route} resolution={resolution} " +
+            $"fpsAvg={Number("averageFps", 0, 1000)} fpsMin={Number("minimumFps", 0, 1000)} " +
+            $"sourceFps={Number("sourceFps", 0, 1000)} senderFps={Number("senderFps", 0, 1000)} mbps={Number("mbps", 0, 10000)} " +
+            $"freezes={Number("freezeCount", 0, int.MaxValue, integer: true)} freezeSeconds={Number("totalFreezesDuration", 0, 1e9)} limit={limit}" +
+            (availKbps == "-" ? "" : $" availKbps={availKbps}") + (recoveries == "-" ? "" : $" recoveries={recoveries}");
+
+        string? Choice(string name, params string[] allowed)
+        {
+            if (!payload.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String) return null;
+            var text = value.GetString();
+            return allowed.Contains(text, StringComparer.Ordinal) ? text : null;
+        }
+
+        string Number(string name, double minimum, double maximum, bool integer = false) =>
+            payload.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number) &&
+            number >= minimum && number <= maximum && (!integer || Math.Truncate(number) == number)
+                ? number.ToString(integer ? "0" : "0.###", CultureInfo.InvariantCulture) : "-";
+    }
+
     internal static long Integer(JsonElement value, long minimum = 0, long maximum = MaximumSafeInteger)
     {
         if (value.ValueKind != JsonValueKind.Number || !value.TryGetDecimal(out var number)
@@ -23,6 +56,8 @@ internal static class ProtocolValidation
                 throw new InvalidDataException("展台事件字段重复。");
         }
         if (type != "open_workshop" && !values.ContainsKey("generation")) throw new InvalidDataException("展台事件缺少代次。");
+        if (type == "compare_review_requested" && (values.Count != 1 || values["generation"] is not long generation || generation <= 0))
+            throw new InvalidDataException("对照点评事件无效。");
         return values;
     }
 

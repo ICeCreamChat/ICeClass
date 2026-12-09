@@ -1,41 +1,50 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace ICeClass.Receiver;
 
-/// <summary>One immutable pair per local generation; only the host has classroom credentials.</summary>
+/// <summary>Reviews the frozen booth frame with an optional, explicitly authorized presentation image.</summary>
 internal sealed class ClassroomMathReview : IDisposable
 {
-    private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly HttpClient Http = new(new SocketsHttpHandler { AllowAutoRedirect = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2) }) { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly JsonSerializerOptions RequestJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private readonly ClassroomWorkshopService _workshop;
     private readonly Func<ReceiverConfig?> _binding;
-    private readonly Func<ClassroomAgentPolicy> _loadPolicy;
+    private readonly string _policyRoot;
     private readonly ClassroomAgentWorker _windows = new();
     private Review? _current;
+    private SessionProof? _session;
     private ClassroomMathImage? _question;
     private string? _targetId;
     private long _generation;
     private long _pluginGeneration;
-    private bool _disposed, _questionOpen;
+    private bool _disposed;
+    private sealed record SessionProof(ReceiverConfig Binding, string Csrf);
     private sealed class Review(long generation, long pluginGeneration, ReceiverConfig binding)
     {
         internal readonly long Generation = generation;
         internal readonly long PluginGeneration = pluginGeneration;
         internal readonly ReceiverConfig Binding = binding;
         internal readonly string RequestKey = Guid.NewGuid().ToString("N");
-        internal readonly CancellationTokenSource Lifetime = new();
+        internal CancellationTokenSource? Lifetime = new();
+        internal CancellationTokenSource? QuestionDialog;
         internal Guid? ConsentRevision;
-        internal string? Csrf, ReviewId;
+        internal long? SingleFrameCapturedAt;
+        internal SessionProof? Session;
+        internal string? ReviewId;
         internal bool PrepareRequested;
         internal int CancelSent;
     }
-    internal ClassroomMathReview(ClassroomWorkshopService workshop, Func<ReceiverConfig?> binding, Func<ClassroomAgentPolicy>? loadPolicy = null)
+    internal ClassroomMathReview(ClassroomWorkshopService workshop, Func<ReceiverConfig?> binding, string? policyRoot = null)
     {
         _workshop = workshop; _binding = binding;
-        _loadPolicy = loadPolicy ?? ClassroomAgentPolicy.Load;
+        _policyRoot = policyRoot ?? ClassroomAgentPolicy.Root;
         workshop.ActionRequested += ActionRequested;
         workshop.ReviewInvalidated += EndSession;
     }
@@ -46,7 +55,7 @@ internal sealed class ClassroomMathReview : IDisposable
             if (action == "open_workshop") return;
             if (!payload.TryGetProperty("generation", out var source) || !source.TryGetInt64(out var generation) ||
                 generation is <= 0 or > 9007199254740991) return;
-            if (action == "question_requested")
+            if (action is "question_requested" or "compare_review_requested")
             {
                 if (_current?.PluginGeneration != generation) return;
             }
@@ -58,16 +67,17 @@ internal sealed class ClassroomMathReview : IDisposable
             switch (action)
             {
                 case "review_requested": await StartAsync(generation, payload); break;
+                case "compare_review_requested": await CompareAsync(generation); break;
                 case "resume_requested": await ContinueAsync(generation); break;
                 case "review_invalidated": Invalidate(); break;
                 case "question_requested":
-                    if (_question is not null && _current is { } current && !_questionOpen)
+                    if (_question is { } image && _current is { QuestionDialog: null } current)
                     {
-                        var token = current.Lifetime.Token;
-                        RequireWindowSharing(current, token);
-                        _questionOpen = true;
-                        try { await ClassroomMathDialogs.ShowQuestionAsync(_question, token); }
-                        finally { _questionOpen = false; }
+                        RequireWindowSharing(current, CancellationToken.None);
+                        using var dialog = new CancellationTokenSource();
+                        current.QuestionDialog = dialog;
+                        try { await ClassroomMathDialogs.ShowQuestionAsync(image, dialog.Token); }
+                        finally { current.QuestionDialog = null; }
                     }
                     break;
             }
@@ -83,192 +93,333 @@ internal sealed class ClassroomMathReview : IDisposable
         expected.Endpoint.TrimEnd('/') == current.Endpoint.TrimEnd('/') && expected.DeviceId == current.DeviceId &&
         expected.ClassId == current.ClassId && expected.DeviceToken == current.DeviceToken;
 
-    private ClassroomAgentPolicy RequireWindowSharing(Review review, CancellationToken token)
+    private ReceiverConfig RequireBinding(Review review, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var binding = _binding();
         if (!SameBinding(review.Binding, binding) || string.IsNullOrWhiteSpace(review.Binding.DeviceToken))
+        {
+            if (_session is { } session && !SameBinding(session.Binding, binding)) _session = null;
             throw new InvalidOperationException("教室绑定已变化，请重新开始点评。");
-        var policy = _loadPolicy();
+        }
+        return binding!;
+    }
+
+    private void RequireWindowSharing(Review review, CancellationToken token)
+    {
+        var binding = RequireBinding(review, token);
+        var policy = ClassroomAgentPolicy.LoadForMathReview(_policyRoot, binding);
         policy.RequireWindowSharing(binding);
-        if (review.ConsentRevision is { } revision && revision != policy.ConsentRevision)
+        if (review.ConsentRevision != policy.ConsentRevision)
             throw new InvalidOperationException("本机授权已变化，请重新开始点评。");
-        return policy;
+    }
+
+    private void RequireReviewAuthorization(Review review, CancellationToken token)
+    {
+        if (review.ConsentRevision.HasValue) RequireWindowSharing(review, token);
+        else RequireBinding(review, token);
     }
 
     private static AgentApplication[] PresentationApplications(ClassroomAgentPolicy policy) => policy.AuthorizedApplications()
         .Where(ClassroomAgentWindows.IsMathPresentationApplication).ToArray();
 
-    private Task VerifyWindowAsync(Review review, string targetId, CancellationToken token)
+    private async Task<ClassroomMathImage> CaptureAnswerAsync(Review review, ClassroomMathHeldAnswer? held, CancellationToken token)
     {
-        var policy = RequireWindowSharing(review, token);
-        return _windows.OperateAsync("describe_capture_target", JsonSerializer.SerializeToElement(new { targetId }), PresentationApplications(policy), token);
-    }
-
-    private async Task<ClassroomMathImage> CaptureAnswerAsync(Review review, bool held, CancellationToken token)
-    {
-        RequireWindowSharing(review, token);
-        object request = held ? new { generation = review.PluginGeneration, acceptHeldFrame = true } : new { generation = review.PluginGeneration };
+        RequireReviewAuthorization(review, token);
+        object request = held.HasValue ? new { generation = review.PluginGeneration, acceptHeldFrame = true } : new { generation = review.PluginGeneration };
         var captured = await _workshop.CommandAsync("freeze_frame", request, token);
+        RequireReviewAuthorization(review, token);
         if (!captured.Payload.TryGetProperty("generation", out var frameGeneration) ||
             !frameGeneration.TryGetInt64(out var sourceGeneration) || sourceGeneration != review.PluginGeneration)
             throw new InvalidDataException("作答画面已变化，请继续展示后重新点评。");
         var answer = ClassroomMathImage.FromPayload(captured.Payload);
-        if (!held && Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - answer.CapturedAt) > 2000)
+        if (held is { } selected && answer.CapturedAt != selected.CapturedAt)
+            throw new InvalidDataException("定格作答已变化，请重新定格后点评。");
+        if (!held.HasValue && Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - answer.CapturedAt) > 2000)
             throw new InvalidOperationException("视频画面不够新鲜，请恢复画面后继续展示再点评。");
         return answer;
     }
 
-    private async Task<ClassroomMathImage> CaptureQuestionAsync(Review review, string targetId, CancellationToken token)
+    private async Task<ClassroomMathImage> CaptureQuestionAsync(Review review, string targetId, IReadOnlyList<AgentApplication> apps,
+        CancellationToken token, Action? onAuthorized = null)
     {
-        var policy = RequireWindowSharing(review, token);
-        var payload = await _windows.MathCaptureAsync(targetId, PresentationApplications(policy), token);
-        return ClassroomMathImage.FromPayload(JsonSerializer.SerializeToElement(payload));
+        RequireWindowSharing(review, token);
+        var payload = await _windows.MathCaptureAsync(targetId, apps, token, onAuthorized);
+        RequireWindowSharing(review, token);
+        return ClassroomMathImage.FromPayload(payload);
     }
 
-    private async Task PrepareAsync(Review review, bool requireHeldSupport, CancellationToken token)
+    private async Task<(ClassroomMathImage Question, ClassroomMathImage Answer)> CaptureLivePairAsync(Review review, string targetId,
+        IReadOnlyList<AgentApplication> apps, CancellationToken token)
     {
-        RequireWindowSharing(review, token);
+        using var pair = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var authorized = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var question = CaptureQuestionAsync(review, targetId, apps, pair.Token, () => authorized.TrySetResult());
+        // A failed target check must not freeze the display. Once authorized, PrintWindow and freeze can overlap.
+        if (await Task.WhenAny(authorized.Task, question) == question) await question;
+        var answer = CaptureAnswerAsync(review, null, pair.Token);
+        try
+        {
+            var first = await Task.WhenAny(question, answer);
+            await first;
+            return (await question, await answer);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            pair.Cancel();
+            try { await Task.WhenAll(question, answer); }
+            catch (Exception sibling) when (sibling is not OutOfMemoryException) { }
+            throw;
+        }
+    }
+
+    private async Task LoadSessionAsync(Review review, CancellationToken token)
+    {
         var session = await Request(review, "/api/session", null, token, 10);
-        if (!Current(review)) return;
-        review.Csrf = session.GetProperty("user").GetProperty("csrfToken").GetString() ?? throw new InvalidOperationException("教室身份未就绪，请检查连接。");
-        RequireWindowSharing(review, token);
-        review.PrepareRequested = true;
+        RequireReviewAuthorization(review, token);
+        var proof = session.GetProperty("user").GetProperty("csrfToken").GetString();
+        if (string.IsNullOrWhiteSpace(proof)) throw new InvalidOperationException("教室身份未就绪，请检查连接。");
+        review.Session = _session = new(review.Binding, proof);
+    }
+
+    private async Task PrepareAsync(Review review, bool requireHeldSupport, CancellationToken token, bool single = false)
+    {
+        RequireReviewAuthorization(review, token);
+        var cached = _session is { } session && SameBinding(session.Binding, review.Binding);
+        if (cached) review.Session = _session;
+        else
+        {
+            _session = null;
+            await LoadSessionAsync(review, token);
+        }
         var path = requireHeldSupport ? "/api/banban/math-reviews?heldAnswer=1" : "/api/banban/math-reviews";
-        var prepared = await Request(review, path, new { requestKey = review.RequestKey }, token, 15);
+        Task<JsonElement> Prepare() => Request(review, path, new { requestKey = review.RequestKey }, token, 15, () =>
+        {
+            RequireReviewAuthorization(review, token);
+            review.PrepareRequested = true;
+        });
+        JsonElement prepared;
+        try { prepared = await Prepare(); }
+        catch (ReviewRequestException error) when (cached && error.Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            // Preparing is idempotent and does not charge. An old teacher proof can be refreshed once.
+            review.Session = null;
+            RequireReviewAuthorization(review, token);
+            await LoadSessionAsync(review, token);
+            prepared = await Prepare();
+        }
         review.ReviewId = prepared.GetProperty("reviewId").GetString();
         if (!Guid.TryParseExact(review.ReviewId, "N", out _)) throw new InvalidDataException("点评会话编号无效，请重新开始。");
         if (requireHeldSupport && (!prepared.TryGetProperty("acceptsHeldAnswer", out var accepts) || accepts.ValueKind != JsonValueKind.True))
             throw new InvalidOperationException("当前学校服务暂不支持长时间定格点评，请更新学校服务后重试。");
+        if (single && (!prepared.TryGetProperty("supportsSingleImage", out var supported) || supported.ValueKind != JsonValueKind.True))
+            throw new InvalidOperationException("当前学校服务暂不支持展台单图点评，请更新学校服务后重试。");
         token.ThrowIfCancellationRequested();
-        review.Lifetime.CancelAfter(TimeSpan.FromMinutes(5));
+        review.Lifetime!.CancelAfter(TimeSpan.FromMinutes(5));
     }
 
-    internal async Task StartAsync(long pluginGeneration, JsonElement? request = null)
+    internal Task StartAsync(long pluginGeneration, JsonElement? request = null) => StartReviewAsync(pluginGeneration, request);
+
+    internal async Task CompareAsync(long pluginGeneration)
+    {
+        if (_current is not { Lifetime: null, QuestionDialog: null, SingleFrameCapturedAt: { } capturedAt } previous ||
+            previous.PluginGeneration != pluginGeneration || !Current(previous)) return;
+        using var confirmation = new CancellationTokenSource();
+        previous.QuestionDialog = confirmation;
+        try
+        {
+            var binding = RequireBinding(previous, confirmation.Token);
+            var policy = ClassroomAgentPolicy.LoadForMathReview(_policyRoot, binding);
+            if (!policy.CanShareWindows(binding) || PresentationApplications(policy).Length == 0)
+            {
+                if (!await ClassroomMathDialogs.ConfirmPptComparisonAsync(confirmation.Token) || !Current(previous)) return;
+                binding = RequireBinding(previous, confirmation.Token);
+                ClassroomAgentPolicy.AuthorizeBoothReview(_policyRoot, binding);
+            }
+            if (!Current(previous)) return;
+            previous.QuestionDialog = null;
+            var held = new { capturedAt, selectedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+            await StartReviewAsync(pluginGeneration, JsonSerializer.SerializeToElement(new { heldAnswer = held }), compare: true);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) { await ReportError(previous, error); }
+        finally { previous.QuestionDialog = null; }
+    }
+
+    private async Task StartReviewAsync(long pluginGeneration, JsonElement? request, bool compare = false)
     {
         if (_disposed || pluginGeneration is <= 0 or > 9007199254740991 || pluginGeneration < _pluginGeneration) return;
         _pluginGeneration = pluginGeneration;
         if (_current is { } current)
         {
-            if (current.PluginGeneration == pluginGeneration) return;
+            if (current.PluginGeneration == pluginGeneration && !compare) return;
             Invalidate();
         }
         var binding = _binding();
         if (binding is null) return;
         var review = new Review(++_generation, pluginGeneration, Copy(binding)); _current = review;
-        var token = review.Lifetime.Token;
+        var lifetime = review.Lifetime!;
+        var token = lifetime.Token;
         try
         {
             var held = ClassroomMathHeldAnswer.FromRequest(request);
             held?.RequireRecentSelection(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            await State(review, new { state = "preparing", message = "正在确定本次题目…" });
-            var policy = RequireWindowSharing(review, token);
-            review.ConsentRevision = policy.ConsentRevision;
-            var apps = PresentationApplications(policy);
-            if (apps.Length == 0) throw new InvalidOperationException("请在班班电脑设置中允许正在使用的 WPS 演示或 PowerPoint，再开始点评。");
-            var observed = await _windows.MathWindowsAsync(apps, token);
-            var candidates = observed["windows"]!.AsArray().Select(window => new ClassroomQuestionWindow(window!["id"]!.GetValue<string>(), window["title"]!.GetValue<string>())).ToArray();
-            if (candidates.Length == 0) throw new InvalidOperationException("请在本机开始已授权的 WPS 演示或 PowerPoint 放映，再点评当前题目。");
-            var targetId = _targetId;
-            if (!candidates.Any(window => window.Id == targetId))
+            var currentBinding = RequireBinding(review, token);
+            var policy = ClassroomAgentPolicy.LoadForMathReview(_policyRoot, currentBinding);
+            var apps = policy.CanShareWindows(currentBinding) ? PresentationApplications(policy) : [];
+            string? targetId = null;
+            if (apps.Length != 0)
             {
-                if (targetId is null && candidates.Length == 1) targetId = candidates[0].Id;
-                else
+                review.ConsentRevision = policy.ConsentRevision;
+                await State(review, new { state = "preparing", message = "正在查找放映题目…" });
+                RequireWindowSharing(review, token);
+                var observed = await _windows.MathWindowsAsync(apps, policy.ConsentBinding!, policy.ConsentRevision, token);
+                RequireWindowSharing(review, token);
+                var candidates = observed["windows"]!.AsArray().Select(window => new ClassroomQuestionWindow(window!["id"]!.GetValue<string>(), window["title"]!.GetValue<string>())).ToArray();
+                if (candidates.Length == 1) targetId = candidates[0].Id;
+                else if (candidates.Length > 1)
                 {
-                    targetId = await ClassroomMathDialogs.ChooseWindowAsync(candidates, token);
-                    // Confirming a window is the teacher's final selection of the current question.
-                    if (held is { } selected) held = selected with { SelectedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+                    targetId = _targetId;
+                    if (!candidates.Any(window => window.Id == targetId))
+                    {
+                        targetId = await ClassroomMathDialogs.ChooseWindowAsync(candidates, token);
+                        if (!Current(review)) return;
+                        if (targetId is null) { await ContinueAsync(); return; }
+                        if (!candidates.Any(window => window.Id == targetId))
+                            throw new InvalidOperationException("所选的放映窗口已变化，请重新开始点评。");
+                        if (held is { } selected) held = selected with { SelectedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+                    }
                 }
             }
             if (!Current(review)) return;
-            if (targetId is null) { await ContinueAsync(); return; }
-            if (!candidates.Any(window => window.Id == targetId))
-                throw new InvalidOperationException("所选的放映窗口已变化，请重新开始点评。");
-            RequireWindowSharing(review, token);
-            _targetId = targetId;
-
-            ClassroomMathImage question, answer;
-            long? heldAnswerSelectedAt = null;
-            if (held is { } heldAnswer)
+            JsonElement? result;
+            var hasQuestion = targetId is not null;
+            if (targetId is null)
             {
-                // The answer is already fixed. Read the question before any school-service round trips.
-                heldAnswer.RequireRecentSelection(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                question = await CaptureQuestionAsync(review, targetId, token);
-                heldAnswer.RequireRecentSelection(question.CapturedAt);
-                answer = await CaptureAnswerAsync(review, true, token);
-                ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), held);
-                if (question.CapturedAt - answer.CapturedAt > ClassroomMathHeldAnswer.SelectionWindowMs)
-                    heldAnswerSelectedAt = heldAnswer.SelectedAt;
-                await PrepareAsync(review, heldAnswerSelectedAt.HasValue, token);
+                review.ConsentRevision = null;
+                if (compare) throw new InvalidOperationException("未找到已授权的放映窗口。请开始 WPS 演示或 PowerPoint 放映后重试。");
+                result = await AnalyseSingleAsync(review, held, token);
             }
             else
             {
-                await PrepareAsync(review, false, token);
-                if (!Current(review)) return;
-                await VerifyWindowAsync(review, targetId, token);
-                answer = await CaptureAnswerAsync(review, false, token);
-                question = await CaptureQuestionAsync(review, targetId, token);
-                ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), null);
-            }
-            if (!Current(review)) return;
-            await State(review, new { state = "analysing", message = "正在阅读题目与作答…" });
-            await VerifyWindowAsync(review, targetId, token);
-            if (!Current(review)) return;
-            var images = new Dictionary<string, object> { ["question"] = question.Payload(), ["answer"] = answer.Payload() };
-            if (heldAnswerSelectedAt is { } selectedAt) images["heldAnswerSelectedAt"] = selectedAt;
-            var analysed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/analyse", images, token, 65, () =>
-                {
-                    RequireWindowSharing(review, token);
-                    ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), held);
-                    _question = question;
-                });
-            if (!Current(review)) return;
-            var result = ResultFor(review, analysed);
-            if (result.GetProperty("state").GetString() == "needs_question_selection")
-            {
-                await State(review, new { state = "awaiting_selection", message = "请框选本次题目，确定后再判断作答。" });
                 RequireWindowSharing(review, token);
-                var selection = await ClassroomMathDialogs.SelectQuestionAsync(question, token);
-                if (!Current(review)) return;
-                if (selection is null) { await ContinueAsync(); return; }
-                await State(review, new { state = "analysing", message = "正在点评所选题目…" });
-                var resumed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/selection",
-                    new { x = selection.X, y = selection.Y, width = selection.Width, height = selection.Height }, token, 65,
-                    () => RequireWindowSharing(review, token));
-                result = ResultFor(review, resumed);
+                _targetId = targetId;
+                result = await AnalysePairAsync(review, targetId, apps, held, token);
             }
-            if (!Current(review)) return;
-            RequireWindowSharing(review, token);
-            var verdict = result.GetProperty("verdict").GetString();
-            var strength = result.GetProperty("strength").GetString() ?? "";
-            var nextStep = result.GetProperty("nextStep").GetString() ?? "";
-            var knowledge = result.GetProperty("knowledgePoints").EnumerateArray().Select(point => point.GetString() ?? "").ToArray();
-            if (result.GetProperty("state").GetString() != "complete" || verdict is not ("correct" or "incorrect" or "incomplete" or "uncertain") ||
+            if (!Current(review) || result is not { } completed) return;
+            RequireReviewAuthorization(review, token);
+            var verdict = completed.GetProperty("verdict").GetString();
+            var strength = completed.GetProperty("strength").GetString() ?? "";
+            var nextStep = completed.GetProperty("nextStep").GetString() ?? "";
+            var knowledge = completed.GetProperty("knowledgePoints").EnumerateArray().Select(point => point.GetString() ?? "").ToArray();
+            if (completed.GetProperty("state").GetString() != "complete" || verdict is not ("correct" or "incorrect" or "incomplete" or "uncertain") ||
                 (strength + nextStep).EnumerateRunes().Count() > 120 || knowledge.Length > 2 || knowledge.Any(point => point.EnumerateRunes().Count() > 24))
-                throw new InvalidDataException("点评结果格式无效，请继续展示后重新点评。");
-            await State(review, new { state = "complete", verdict, strength, nextStep, knowledgePoints = knowledge });
+                throw new InvalidDataException("点评结果格式无效，请重试。");
+            await State(review, new { state = "complete", verdict, strength, nextStep, knowledgePoints = knowledge, hasQuestion });
         }
-        catch (Exception error) when (error is not OutOfMemoryException)
+        catch (Exception error) when (error is not OutOfMemoryException) { await ReportError(review, error); }
+        finally
         {
-            if (!Current(review)) return;
-            _question = null;
-            if (error is BindingExpiredException) { _workshop.Suspend(); return; }
-            var message = error is OperationCanceledException ? "本次点评已超时，请继续展示后重新开始。"
-                : error is HttpRequestException ? "暂时无法连接学校服务，请检查网络后重试。"
-                : error is JsonException or KeyNotFoundException ? "点评结果格式无效，请继续展示后重新点评。" : error.Message;
-            await CancelRemoteAsync(review);
-            if (Current(review))
-            {
-                try { await _workshop.CommandAsync("review_state", new { generation = review.PluginGeneration, state = "error", message }, CancellationToken.None); } catch (Exception stateError) when (stateError is not OutOfMemoryException) { }
-            }
+            review.Lifetime = null;
+            lifetime.Dispose();
         }
+    }
+
+    private async Task<JsonElement?> AnalyseSingleAsync(Review review, ClassroomMathHeldAnswer? held, CancellationToken token)
+    {
+        var answer = await CaptureAnswerAsync(review, held, token);
+        await State(review, new { state = "analysing", message = "正在点评展台画面…" });
+        await PrepareAsync(review, requireHeldSupport: false, token, single: true);
+        var images = new Dictionary<string, object> { ["mode"] = "single", ["answer"] = answer.Payload() };
+        if (held is { } selected) images["heldAnswerSelectedAt"] = selected.SelectedAt;
+        var analysed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/analyse", images, token, 65,
+            () => RequireBinding(review, token));
+        review.SingleFrameCapturedAt = answer.CapturedAt;
+        return ResultFor(review, analysed);
+    }
+
+    private async Task<JsonElement?> AnalysePairAsync(Review review, string targetId, AgentApplication[] apps, ClassroomMathHeldAnswer? held,
+        CancellationToken token)
+    {
+        ClassroomMathImage question, answer;
+        long? heldAnswerSelectedAt = null;
+        if (held is { } heldAnswer)
+        {
+            // Read the question before any school-service round trips while the held answer stays fixed.
+            heldAnswer.RequireRecentSelection(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            question = await CaptureQuestionAsync(review, targetId, apps, token);
+            heldAnswer.RequireRecentSelection(question.CapturedAt);
+            answer = await CaptureAnswerAsync(review, heldAnswer, token);
+            ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), held);
+            if (question.CapturedAt - answer.CapturedAt > ClassroomMathHeldAnswer.SelectionWindowMs)
+                heldAnswerSelectedAt = heldAnswer.SelectedAt;
+            await PrepareAsync(review, heldAnswerSelectedAt.HasValue, token);
+        }
+        else
+        {
+            await PrepareAsync(review, false, token);
+            if (!Current(review)) return null;
+            (question, answer) = await CaptureLivePairAsync(review, targetId, apps, token);
+            ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), null);
+        }
+        if (!Current(review)) return null;
+        await State(review, new { state = "analysing", message = "正在阅读题目与作答…" });
+        // The source can close or be replaced while the plugin acknowledges the new display state.
+        RequireWindowSharing(review, token);
+        await _windows.OperateAsync("describe_capture_target", JsonSerializer.SerializeToElement(new { targetId }), apps, token);
+        if (!Current(review)) return null;
+        if (question.DataUrl.Length + answer.DataUrl.Length > 6 * 1024 * 1024 - 512)
+            throw new InvalidDataException("本次双图过大，请调整展示范围后重试。");
+        var images = new Dictionary<string, object> { ["question"] = question.Payload(), ["answer"] = answer.Payload() };
+        if (heldAnswerSelectedAt is { } selectedAt) images["heldAnswerSelectedAt"] = selectedAt;
+        var analysed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/analyse", images, token, 65, () =>
+            {
+                RequireWindowSharing(review, token);
+                ClassroomMathImage.ValidatePair(question, answer, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), held);
+                _question = question;
+            });
+        if (!Current(review)) return null;
+        var result = ResultFor(review, analysed);
+        if (result.GetProperty("state").GetString() != "needs_question_selection") return result;
+
+        await State(review, new { state = "awaiting_selection", message = "请框选本次题目，确定后再判断作答。" });
+        RequireWindowSharing(review, token);
+        var selection = await ClassroomMathDialogs.SelectQuestionAsync(question, token);
+        if (!Current(review)) return null;
+        if (selection is null) { await ContinueAsync(); return null; }
+        await State(review, new { state = "analysing", message = "正在点评所选题目…" });
+        var resumed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/selection",
+            new { x = selection.X, y = selection.Y, width = selection.Width, height = selection.Height }, token, 65,
+            () => RequireWindowSharing(review, token));
+        return ResultFor(review, resumed);
+    }
+
+    private async Task ReportError(Review review, Exception error)
+    {
+        if (!Current(review)) return;
+        _question = null;
+        review.SingleFrameCapturedAt = null;
+        review.QuestionDialog?.Cancel();
+        if (error is ReviewRequestException { Status: HttpStatusCode.Unauthorized }) { _workshop.Suspend(); return; }
+        var message = error switch
+        {
+            OperationCanceledException => "本次点评已超时，请重试。",
+            HttpRequestException => "暂时无法连接学校服务，请检查网络后重试。",
+            JsonException or KeyNotFoundException => "点评结果格式无效，请重试。",
+            InvalidOperationException or InvalidDataException => error.Message,
+            _ => "本次点评未完成，请重试。"
+        };
+        if (message.EnumerateRunes().Count() > 120) message = "本次点评未完成，请重试。";
+        await CancelRemoteAsync(review);
+        if (!Current(review)) return;
+        try { await _workshop.CommandAsync("review_state", new { generation = review.PluginGeneration, state = "error", message }, CancellationToken.None); }
+        catch (Exception stateError) when (stateError is not OutOfMemoryException) { }
     }
     private Task State(Review review, object payload)
     {
         if (!Current(review)) return Task.CompletedTask;
         var state = JsonSerializer.SerializeToNode(payload)!.AsObject();
         state["generation"] = review.PluginGeneration;
-        return _workshop.CommandAsync("review_state", state, review.Lifetime.Token);
+        return _workshop.CommandAsync("review_state", state, review.Lifetime!.Token);
     }
 
     private static JsonElement ResultFor(Review review, JsonElement response)
@@ -288,51 +439,78 @@ internal sealed class ClassroomMathReview : IDisposable
     internal void Invalidate()
     {
         var old = _current; _current = null; _question = null; ++_generation;
-        _windows.Reset();
-        if (old is not null) { old.Lifetime.Cancel(); _ = CancelRemoteAsync(old); old.Lifetime.Dispose(); }
+        if (old is null) return;
+        old.Lifetime?.Cancel();
+        old.QuestionDialog?.Cancel();
+        _ = CancelRemoteAsync(old);
     }
-    private void EndSession() { _targetId = null; _pluginGeneration = 0; Invalidate(); }
-    private static async Task CancelRemoteAsync(Review review)
+    private void EndSession() { _targetId = null; _pluginGeneration = 0; _session = null; Invalidate(); }
+    private async Task CancelRemoteAsync(Review review)
     {
-        if (!review.PrepareRequested || review.Csrf is null || Interlocked.Exchange(ref review.CancelSent, 1) != 0) return;
+        if (!review.PrepareRequested || review.Session is null || Interlocked.Exchange(ref review.CancelSent, 1) != 0) return;
         try { using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             await Request(review, "/api/banban/math-reviews/cancel", new { requestKey = review.RequestKey }, limit.Token, 8); }
         catch (Exception error) when (error is not OutOfMemoryException) { }
     }
 
-    private static async Task<JsonElement> Request(Review review, string path, object? body, CancellationToken token, int seconds, Action? beforeSend = null)
+    private async Task<JsonElement> Request(Review review, string path, object? body, CancellationToken token, int seconds, Action? beforeSend = null)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(token); limit.CancelAfter(TimeSpan.FromSeconds(seconds));
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, review.Binding.Endpoint.TrimEnd('/') + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", review.Binding.DeviceToken);
         request.Headers.Add("X-ICeClass-Device", review.Binding.DeviceId); request.Headers.Add("X-ICeClass-Class", review.Binding.ClassId);
-        if (review.Csrf is not null) request.Headers.Add("X-CSRF-Token", review.Csrf);
-        if (body is not null)
-        {
-            var json = JsonSerializer.SerializeToUtf8Bytes(body);
-            if (json.Length > 6 * 1024 * 1024) throw new InvalidDataException("本次双图过大，请调整展示范围后重试。");
-            request.Content = new ByteArrayContent(json); request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        }
+        var session = review.Session;
+        if (session is not null) request.Headers.Add("X-CSRF-Token", session.Csrf);
+        if (body is not null) request.Content = JsonContent.Create(body, options: RequestJson);
         beforeSend?.Invoke();
         using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token);
-        await using var stream = await response.Content.ReadAsStreamAsync(limit.Token);
-        using var memory = new MemoryStream(); var buffer = new byte[4096]; int read;
-        while ((read = await stream.ReadAsync(buffer, limit.Token)) > 0)
-        { if (memory.Length + read > 65536) throw new InvalidDataException("点评服务响应过大，请重新开始。"); memory.Write(buffer, 0, read); }
-        using var document = JsonDocument.Parse(memory.ToArray());
-        if (!response.IsSuccessStatusCode)
+        var status = response.StatusCode;
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden && ReferenceEquals(_session, session)) _session = null;
+        if (status == HttpStatusCode.Unauthorized || (!response.IsSuccessStatusCode &&
+            !string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase)))
+            throw new ReviewRequestException(status, RequestError(status));
+        try
         {
-            if (response.StatusCode == HttpStatusCode.Unauthorized) throw new BindingExpiredException();
-            var error = document.RootElement.TryGetProperty("error", out var value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: <= 240 } text
-                ? text : response.StatusCode == HttpStatusCode.TooManyRequests ? "本月班班次数已用完。" : "本次点评未完成，请继续展示后重试。";
-            throw new InvalidOperationException(error);
+            await using var stream = await response.Content.ReadAsStreamAsync(limit.Token);
+            using var memory = new MemoryStream();
+            var buffer = new byte[4096];
+            int read;
+            while ((read = await stream.ReadAsync(buffer, limit.Token)) > 0)
+            {
+                if (memory.Length + read > 65536) throw new InvalidDataException("点评服务响应过大，请重新开始。");
+                memory.Write(buffer, 0, read);
+            }
+            using var document = JsonDocument.Parse(memory.GetBuffer().AsMemory(0, (int)memory.Length));
+            if (response.IsSuccessStatusCode) return document.RootElement.Clone();
+            var root = document.RootElement;
+            var message = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var value) &&
+                value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 and <= 240 } text ? text : RequestError(status);
+            throw new ReviewRequestException(status, message);
         }
-        return document.RootElement.Clone();
+        catch (Exception error) when (!response.IsSuccessStatusCode && error is JsonException or InvalidDataException)
+        {
+            throw new ReviewRequestException(status, RequestError(status));
+        }
     }
-    private sealed class BindingExpiredException : InvalidOperationException { }
+    private static string RequestError(HttpStatusCode status) => status switch
+    {
+        HttpStatusCode.Unauthorized => "教室身份已失效，请检查班级绑定后重新点评。",
+        HttpStatusCode.Forbidden => "当前教室无权继续本次点评，请检查绑定和班主任设置。",
+        HttpStatusCode.TooManyRequests => "本月班班次数已用完。",
+        HttpStatusCode.BadGateway => "学校点评服务连接异常，请稍后重试。",
+        HttpStatusCode.ServiceUnavailable => "学校点评服务暂不可用，请稍后重试。",
+        HttpStatusCode.GatewayTimeout => "学校点评服务响应超时，请稍后重试。",
+        _ => "本次点评未完成，请继续展示后重试。"
+    };
+
+    private sealed class ReviewRequestException(HttpStatusCode status, string message) : InvalidOperationException(message)
+    {
+        internal HttpStatusCode Status { get; } = status;
+    }
     public void Dispose()
     {
         if (_disposed) return; _disposed = true;
         _workshop.ActionRequested -= ActionRequested; _workshop.ReviewInvalidated -= EndSession; EndSession();
+        _windows.Reset();
     }
 }

@@ -4,21 +4,26 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using SkiaSharp;
 
 namespace ICeClass.Receiver;
 
 internal sealed partial class ClassroomAgentWindows
 {
     private const string MathTargetPrefix = "math-";
+    private static readonly int[] MathCaptureEdges = [1920, 1600, 1440, 1280, 1024, 768];
     private ReceiverConfig? _mathBinding;
     private Guid _mathConsentRevision;
 
     internal static bool IsMathPresentationApplication(AgentApplication app) =>
         app.Kind == "powerpoint" || app.Kind.StartsWith("wps-", StringComparison.Ordinal);
 
-    internal Task<JsonObject> MathWindowsAsync(IReadOnlyList<AgentApplication> apps, CancellationToken token) => Apartment(() =>
+    internal Task<JsonObject> MathWindowsAsync(IReadOnlyList<AgentApplication> apps, string consentBinding, Guid consentRevision,
+        CancellationToken token) => Apartment(() =>
     {
         var (binding, policy) = ReadMathAuthorization();
+        if (policy.ConsentBinding != consentBinding || policy.ConsentRevision != consentRevision)
+            throw new InvalidOperationException("教室绑定或本机授权已变化，请重新开始点评。");
         var approved = policy.AuthorizedApplications().Where(app => IsMathPresentationApplication(app) && apps.Contains(app)).ToArray();
         var observation = Inspect(approved, token);
         var candidates = new JsonArray();
@@ -41,50 +46,106 @@ internal sealed partial class ClassroomAgentWindows
         return new JsonObject { ["windows"] = candidates };
     }, token, ApartmentState.STA);
 
-    internal Task<JsonObject> MathCaptureAsync(string id, IReadOnlyList<AgentApplication> apps, CancellationToken token) => Apartment(() =>
+    internal Task<JsonObject> MathCaptureAsync(string id, IReadOnlyList<AgentApplication> apps, CancellationToken token, Action? onAuthorized = null) => Apartment(() =>
     {
         var target = ValidateMathTarget(id, apps);
         var bounds = WindowBounds(target);
-        var width = bounds.right - bounds.left; var height = bounds.bottom - bounds.top;
-        void RecheckWindow()
+        var width = bounds.right - bounds.left;
+        var height = bounds.bottom - bounds.top;
+        void RequireSameWindowSize(Target latest)
         {
-            var latest = ValidateMathTarget(id, apps);
             var latestBounds = WindowBounds(latest);
             if (latestBounds.right - latestBounds.left != width || latestBounds.bottom - latestBounds.top != height)
                 throw new InvalidOperationException("取图时放映窗口发生变化，请继续展示后重新点评。");
         }
-        var pixels = ReadWindowPixels(target, width, height, token, RecheckWindow);
-        // Record when the window pixels were read, before PNG encoding.
-        var capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        RecheckWindow();
-        var changed = false;
-        for (var offset = 0; offset + 2 < pixels.Length; offset += 64)
-            if (pixels[offset] != pixels[0] || pixels[offset + 1] != pixels[1] || pixels[offset + 2] != pixels[2]) { changed = true; break; }
-        if (!changed) throw new InvalidOperationException("放映窗口未返回可读的题目画面，请检查放映后重试。");
-        var png = EncodeWindowPng(pixels, width, height, 1920, out var imageWidth, out var imageHeight);
-        if (png.Length > 2 * 1024 * 1024) throw new InvalidOperationException("题目画面过大，请缩小放映窗口或简化页面后重试。");
+
+        var capturedAt = 0L;
+        var (encoded, imageWidth, imageHeight) = WithWindowPixels(target, width, height, token, bits =>
+        {
+            capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            return EncodeMathPng(bits, width, height, token);
+        }, () =>
+        {
+            RequireObservedMathAuthorization();
+            if (MathWindowIdentity(target).Id != id)
+                throw new InvalidOperationException("所选窗口已变化，请重新选择放映窗口。");
+            RequireSameWindowSize(target);
+            token.ThrowIfCancellationRequested();
+            onAuthorized?.Invoke();
+        });
+        using var png = encoded;
+        RequireSameWindowSize(ValidateMathTarget(id, apps));
         token.ThrowIfCancellationRequested();
         // This branch never creates or replaces the general computer-control screenshot credential.
-        return new JsonObject { ["dataUrl"] = "data:image/png;base64," + Convert.ToBase64String(png),
+        return new JsonObject { ["dataUrl"] = ClassroomMathImage.DataUrlPrefix + Convert.ToBase64String(png.AsSpan()),
             ["width"] = imageWidth, ["height"] = imageHeight, ["capturedAt"] = capturedAt };
     }, token, ApartmentState.STA);
+
+    private static (SKData Png, int Width, int Height) EncodeMathPng(nint bits, int width, int height, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var source = new SKBitmap();
+        var format = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
+        if (!source.InstallPixels(format, bits, checked(width * 4)))
+            throw new InvalidOperationException("无法读取窗口截图缓冲区。");
+        var pixels = MemoryMarshal.Cast<byte, uint>(source.GetPixelSpan());
+        var first = pixels[0] & 0x00ff_ffff;
+        var hasContent = false;
+        for (var i = 1; i < pixels.Length; i++)
+        {
+            if ((pixels[i] & 0x00ff_ffff) == first) continue;
+            hasContent = true;
+            break;
+        }
+        if (!hasContent) throw new InvalidOperationException("放映窗口未返回可读的题目画面，请检查放映后重试。");
+
+        var longEdge = Math.Max(width, height);
+        var previousEdge = 0;
+        foreach (var limit in MathCaptureEdges)
+        {
+            token.ThrowIfCancellationRequested();
+            var edge = Math.Min(limit, longEdge);
+            if (edge == previousEdge) continue;
+            previousEdge = edge;
+            var scale = (double)edge / longEdge;
+            var size = new SKImageInfo(Math.Max(1, (int)Math.Round(width * scale)), Math.Max(1, (int)Math.Round(height * scale)),
+                format.ColorType, format.AlphaType);
+            using var resized = edge == longEdge ? null :
+                source.Resize(size, SKFilterQuality.Medium) ?? throw new InvalidOperationException("无法缩小窗口画面。");
+            var png = (resized ?? source).Encode(SKEncodedImageFormat.Png, 100)
+                ?? throw new InvalidOperationException("无法编码窗口画面。");
+            if (png.Size <= ClassroomMathImage.MaxPngBytes && !token.IsCancellationRequested)
+                return (png, size.Width, size.Height);
+            png.Dispose();
+            token.ThrowIfCancellationRequested();
+        }
+        throw new InvalidOperationException("题目画面过大，请缩小放映窗口或简化页面后重试。");
+    }
 
     private static (ReceiverConfig Binding, ClassroomAgentPolicy Policy) ReadMathAuthorization()
     {
         if (!ReceiverConfig.TryLoad(out var binding))
             throw new InvalidOperationException("教室绑定已变化，请重新开始点评。");
-        var policy = ClassroomAgentPolicy.Load();
+        var policy = ClassroomAgentPolicy.LoadForMathReview(ClassroomAgentPolicy.Root, binding);
         policy.RequireWindowSharing(binding);
         return (binding, policy);
     }
 
-    private Target ValidateMathTarget(string id, IReadOnlyList<AgentApplication> apps)
+    private ClassroomAgentPolicy RequireObservedMathAuthorization()
     {
         var (binding, policy) = ReadMathAuthorization();
         if (_mathBinding is null || !ClassroomMathReview.SameBinding(_mathBinding, binding) || _mathConsentRevision != policy.ConsentRevision)
             throw new InvalidOperationException("教室绑定或本机授权已变化，请重新开始点评。");
+        return policy;
+    }
+
+    private Target ValidateMathTarget(string id, IReadOnlyList<AgentApplication> apps)
+    {
+        var policy = RequireObservedMathAuthorization();
         var target = ValidateTarget(id, apps);
-        if (!policy.AuthorizedApplications().Any(app => IsMathPresentationApplication(app) && app.MatchesPath(target.Path)) ||
+        // The observation already resolved the approved applications. Revalidate only the selected executable.
+        if (!policy.Applications.Any(path => ClassroomAgentPolicy.SafeLocalPath(path, false, out var full) &&
+                ClassroomAgentPolicy.SameApplicationPath(full, target.Path) && ClassroomAgentPolicy.CanAuthorizeApplication(full)) ||
             MathWindowIdentity(target).Id != id)
             throw new InvalidOperationException("所选窗口或应用许可已变化，请重新选择放映窗口。");
         return target;

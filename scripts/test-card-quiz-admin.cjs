@@ -77,6 +77,102 @@ test('真实教师入口分配卡号，未保存离开保护，保存及单卡�
   assert.match(popup.url(),/card=8/);await popup.emulateMedia({media:'print'});assert.ok(await popup.locator('.card-sheet').evaluate(el=>Math.abs(el.getBoundingClientRect().width-210*96/25.4)<1));
   await popup.close();assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
 });
+test('纸卡后台在桌面和窄屏显示编辑焦点，底部操作避开班班', async t => {
+  const {page,fixture}=await setup(t);
+  await page.locator('#bbLauncher').waitFor();
+  const original=fixture.questions[0];
+  fixture.questions=Array.from({length:8},(_,index)=>({...original,id:'question-'+index,text:'测试题目 '+index}));
+  const tabs=page.locator('.cq-tabs'), stem=page.getByRole('textbox',{name:'题干',exact:true});
+  const header=page.locator('.topbar'), launcher=page.locator('#bbLauncher');
+  const atBottom=()=>page.evaluate(()=>window.scrollTo(0,document.documentElement.scrollHeight));
+  const noPageOverflow=()=>page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth);
+  for (const viewport of [{width:1280,height:800},{width:390,height:844}]) {
+    await page.setViewportSize(viewport);
+    await tabs.getByRole('button',{name:'我的题库'}).click();
+    const edit=page.getByRole('button',{name:'编辑',exact:true}).last();
+    await edit.focus();
+    await page.keyboard.press('Enter');
+    await stem.waitFor();
+    assert.ok(await stem.evaluate(el=>el===document.activeElement&&el.matches(':focus-visible')));
+    const [tabsBox,stemBox,headerBox,launcherBox]=await Promise.all([tabs,stem,header,launcher].map(el=>el.boundingBox()));
+    assert.ok(tabsBox.y>=headerBox.y+headerBox.height, 'Tabs clear the sticky header');
+    assert.ok(stemBox.y>=tabsBox.y+tabsBox.height && stemBox.y+stemBox.height<=launcherBox.y, 'Full question field is visible');
+    assert.ok(await noPageOverflow());
+
+    await page.locator('[data-cq-action=cancel-editor]').click();
+    await atBottom();
+    const remove=await page.getByRole('button',{name:'删除',exact:true}).last().boundingBox();
+    assert.ok(remove.y>=headerBox.y+headerBox.height&&remove.y+remove.height<=launcherBox.y, 'Last delete button clears Banban');
+
+    await tabs.getByRole('button',{name:'班级纸卡'}).click();
+    const table=page.getByRole('region',{name:'本班学生账号',exact:true});
+    await table.evaluate(el=>{el.scrollLeft=el.scrollWidth;});
+    await atBottom();
+    assert.ok(await table.locator('tbody tr:last-child td:last-child').evaluate(el=>{
+      const box=el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(box.right-8,box.top+box.height/2));
+    }), 'Far-right table column is reachable');
+    assert.ok(await noPageOverflow());
+  }
+});
+test('卡号校验区分无效输入、重复号码与留空解绑', async t => {
+  const {page, fixture} = await setup(t, 390);
+  await page.locator('[data-cq-action=initialize]').click();
+  const card = page.locator('[data-card-student=s1]'), save = page.locator('[data-cq-action=save-cards]');
+  await page.locator('.cq-feedback').filter({hasText:'缺失卡号已分配'}).waitFor();
+  assert.equal(await card.getAttribute('step'), '1');
+  assert.equal(await card.getAttribute('inputmode'), 'numeric');
+  await card.fill('2');
+  assert.equal(await page.locator('[data-card-student][aria-invalid=true]').count(), 2);
+  assert.match(await page.locator('.cq-card-error').first().textContent(), /重复分配/);
+  await card.fill('1.5');
+  assert.equal(await save.isDisabled(), true);
+  await card.fill('');
+  await card.press('Minus');
+  assert.ok(await card.evaluate(input => input.validity.badInput && input.value === ''));
+  assert.equal(await save.isDisabled(), true);
+  assert.equal(fixture.writes.length, 1);
+  await card.press('Backspace');
+  await save.click();
+  await page.locator('.cq-feedback').filter({hasText:'本班卡号已保存'}).waitFor();
+  assert.deepEqual(fixture.writes[1].body.bindings, [{studentId:'s1',cardNumber:null},{studentId:'s2',cardNumber:2}]);
+});
+test('页签仅请求所需数据，按学科勾题保留隐藏选择及原表单', async t => {
+  const {page, fixture, requests} = await setup(t, 390);
+  fixture.questions.push({...fixture.questions[0], id:'english', subjectId:'english', text:'英语题'});
+  const paths = () => requests.filter(r => r.path.startsWith('/api/card-quiz')).map(r => r.path.slice('/api/card-quiz'.length));
+  const tab = name => page.locator(`[data-cq-tab=${name}]`);
+  const action = name => page.locator(`[data-cq-action=${name}]`);
+  assert.deepEqual(paths(), ['/classes/c1/cards','/classes/c1/students']);
+  await tab('bank').click(); await action('new-question').waitFor();
+  assert.deepEqual(paths().slice(2), ['/questions']);
+  await page.locator('#cq-bank-subject').selectOption('english');
+  assert.equal(await page.locator('#cq-bank-questions .cq-item').count(), 1);
+  await tab('decks').click(); await action('new-deck').waitFor();
+  assert.deepEqual(paths().slice(3).sort(), ['/classes/c1/publications','/decks']);
+  await action('new-deck').click();
+  const title = page.locator('#cq-deck-form [name=title]'), subject = page.locator('#cq-deck-subject');
+  await title.fill('两科题单');
+  await subject.selectOption('english');
+  const english = page.locator('[data-deck-question=english]');
+  await english.evaluate(node => { window.selectedQuestion = node; window.titleInput = document.querySelector('[name=title]'); });
+  await english.press('Space');
+  assert.ok(await english.evaluate(node => node === window.selectedQuestion && node === document.activeElement));
+  await subject.selectOption('math');
+  await page.locator('[data-deck-question=q1]').press('Space');
+  assert.ok(await title.evaluate(node => node === window.titleInput && node.value === '两科题单'));
+  await subject.selectOption('english');
+  assert.equal(await english.isChecked(), true);
+  assert.deepEqual(paths().slice(5), ['/questions']);
+  await action('save-deck').click(); await action('new-deck').waitFor();
+  assert.deepEqual(fixture.decks[0].questionIds, ['english','q1']);
+  const before = paths().length;
+  await tab('reports').click(); await action('open-session').click();
+  await action('review-question').waitFor();
+  assert.deepEqual(paths().slice(before), ['/report','/sessions/session1']);
+  await action('review-question').click(); await page.locator('[name=bankLink]').waitFor();
+  assert.deepEqual(paths().slice(before + 2), ['/questions']);
+});
 test('文字图片题保存、版本冲突保留草稿，题单按序发布和撤回',async t=>{
   const{page,fixture}=await setup(t);
   fixture.questions[0].subjectId='art';

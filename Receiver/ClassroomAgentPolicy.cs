@@ -18,6 +18,7 @@ internal sealed record AgentFolder(string Name, string Path);
 internal sealed class ClassroomAgentPolicy
 {
     private const int CurrentConsentVersion = 1;
+    private const string BoothReviewSettings = "video-booth-review.json";
     public bool Enabled { get; set; }
     public bool AllowInteraction { get; set; }
     public bool AllowAllFolders { get; set; }
@@ -27,14 +28,41 @@ internal sealed class ClassroomAgentPolicy
     public Guid ConsentRevision { get; set; }
     public List<string> Applications { get; set; } = [];
     public List<string> Folders { get; set; } = [];
-    internal static string Root => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "ComputerControl");
+    internal static string Root => ReceiverConfig.UsesAcceptanceProfile ? Path.Combine(AppContext.BaseDirectory, "ComputerControl") :
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "ComputerControl");
     internal static ClassroomAgentPolicy Load() => LoadFrom(Root);
 
-    internal static ClassroomAgentPolicy LoadFrom(string root)
+    internal static ClassroomAgentPolicy LoadFrom(string root) => LoadFrom(root, "settings.json");
+    internal static ClassroomAgentPolicy LoadBoothReview(string root) => LoadFrom(root, BoothReviewSettings);
+
+    internal static ClassroomAgentPolicy LoadForMathReview(string root, ReceiverConfig binding)
+    {
+        var booth = LoadBoothReview(root);
+        return booth.CanShareWindows(binding) ? booth : LoadFrom(root);
+    }
+
+    internal static void AuthorizeBoothReview(string root, ReceiverConfig binding)
+    {
+        var installed = LoadFrom(root).Available();
+        var apps = installed.Where(app => (app.Kind is "powerpoint" or "wps-presentation" ||
+                // Some WPS versions host the presentation editor inside their shared wps.exe.
+                app.Kind == "wps-writer" && CanAuthorizeApplication(Path.Combine(Path.GetDirectoryName(app.Path)!, "wpp.exe"))) &&
+                CanAuthorizeApplication(app.Path)).Select(app => app.Path).ToList();
+        if (apps.Count == 0) throw new InvalidOperationException("未找到可共享的 WPS 演示或 PowerPoint。请安装或打开课件后重试。");
+        new ClassroomAgentPolicy { Enabled = true, AllowWindowCapture = true, Applications = apps }
+            .SaveLocal(root, binding, BoothReviewSettings);
+    }
+
+    internal static void RevokeBoothReview(string root, ReceiverConfig binding)
+    {
+        if (LoadBoothReview(root).CanShareWindows(binding)) new ClassroomAgentPolicy().SaveLocal(root, binding, BoothReviewSettings);
+    }
+
+    private static ClassroomAgentPolicy LoadFrom(string root, string filename)
     {
         try
         {
-            using var stream = new FileStream(Path.Combine(root, "settings.json"), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var stream = new FileStream(Path.Combine(root, filename), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             var policy = JsonSerializer.Deserialize<ClassroomAgentPolicy>(stream) ?? new();
             policy.Applications = policy.Applications?.Where(p => !string.IsNullOrWhiteSpace(p)).ToList() ?? [];
             policy.Folders = policy.Folders?.Where(p => !string.IsNullOrWhiteSpace(p)).ToList() ?? [];
@@ -47,20 +75,23 @@ internal sealed class ClassroomAgentPolicy
 
     private bool HasConsentRecord => ConsentVersion == CurrentConsentVersion && ConsentRevision != Guid.Empty && !string.IsNullOrEmpty(ConsentBinding);
     internal bool HasConsent(ReceiverConfig? binding) => HasConsentRecord && ConsentBinding == BindingKey(binding);
+    internal bool CanShareWindows(ReceiverConfig? binding) => Enabled && AllowWindowCapture && HasConsent(binding);
 
     internal void RequireWindowSharing(ReceiverConfig? binding)
     {
         if (!Enabled || !HasConsent(binding))
-            throw new InvalidOperationException("本机尚未授权当前教室使用班班电脑查看，请在教室端托盘设置中授权。");
+            throw new InvalidOperationException("当前教室的课件共享授权已失效。请重新授权，或在「教室设置 → 管理电脑操作」中检查。");
         if (!AllowWindowCapture)
-            throw new InvalidOperationException("本机未允许共享窗口画面，请在班班电脑设置中开启后重新点评。");
+            throw new InvalidOperationException("本机未允许共享窗口画面，请在「教室设置 → 管理电脑操作」中检查。");
     }
 
     internal static string? BindingKey(ReceiverConfig? binding) => binding is null || string.IsNullOrWhiteSpace(binding.Endpoint)
         || string.IsNullOrWhiteSpace(binding.DeviceId) || string.IsNullOrWhiteSpace(binding.ClassId) ? null
         : Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new[] { binding.Endpoint.TrimEnd('/'), binding.DeviceId, binding.ClassId })));
 
-    internal void SaveLocal(string root, ReceiverConfig? binding)
+    internal void SaveLocal(string root, ReceiverConfig? binding) => SaveLocal(root, binding, "settings.json");
+
+    private void SaveLocal(string root, ReceiverConfig? binding, string filename)
     {
         ConsentBinding = BindingKey(binding);
         if (Enabled && ConsentBinding is null) throw new InvalidOperationException("请先绑定教室，再授权班班电脑控制。");
@@ -68,7 +99,7 @@ internal sealed class ClassroomAgentPolicy
         ConsentRevision = Guid.NewGuid();
         if (!Enabled) AllowInteraction = AllowAllFolders = AllowWindowCapture = false;
         Directory.CreateDirectory(root);
-        var location = Path.Combine(root, "settings.json");
+        var location = Path.Combine(root, filename);
         var pending = location + "." + ConsentRevision.ToString("N") + ".tmp";
         try
         {

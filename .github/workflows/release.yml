@@ -232,6 +232,10 @@ jobs:
         working-directory: source
         run: dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release --no-launch-profile
 
+      - name: Check classroom companion shutdown
+        working-directory: source
+        run: dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release --no-build --no-launch-profile -- --banban-pet-shutdown-checks output/banban-shutdown-checks
+
       - name: Check offline reading asset startup and cleanup
         working-directory: source
         run: dotnet run --project tests/ReceiverOfflineChecks/ReadingAssetStartupChecks.csproj -c Release --no-launch-profile -- output/reading-asset-checks

@@ -66,16 +66,17 @@ class BanbanQuota:
     def status(self, user):
         kind, ident = self.subject(user)
         month, resets = self.period()
-        policy = self.db.one('SELECT * FROM banban_quota_policy WHERE id=1')
-        override = self.db.one('SELECT monthly_limit FROM banban_quota_overrides WHERE kind=? AND subject_id=?',
-                               (kind, ident))
-        limit = override['monthly_limit'] if override else policy[kind + '_limit']
-        usage = self.db.one('SELECT used FROM banban_quota_usage WHERE kind=? AND subject_id=? AND month=?',
-                            (kind, ident, month))
-        used = usage['used'] if usage else 0
+        row = self.db.one('''SELECT CASE WHEN o.subject_id IS NOT NULL THEN o.monthly_limit
+                WHEN ? = 'device' THEN p.device_limit ELSE p.account_limit END AS monthly_limit,
+                o.subject_id IS NOT NULL AS custom, COALESCE(u.used,0) AS used
+            FROM banban_quota_policy p
+            LEFT JOIN banban_quota_overrides o ON o.kind=? AND o.subject_id=?
+            LEFT JOIN banban_quota_usage u ON u.kind=? AND u.subject_id=? AND u.month=?
+            WHERE p.id=1''', (kind, kind, ident, kind, ident, month))
+        limit, used = row['monthly_limit'], row['used']
         return {'kind': kind, 'month': month, 'used': used, 'limit': limit,
                 'remaining': None if limit is None else max(0, limit - used), 'resetsAt': resets,
-                'source': 'custom' if override else 'default'}
+                'source': 'custom' if row['custom'] else 'default'}
 
     def consume(self, request, user):
         if request.get(CHARGED_KEY) is not None:
@@ -109,10 +110,12 @@ class BanbanQuota:
         return quota
 
     def refund(self, subject, month):
-        kind, ident = subject
         with self.db.transaction():
-            self.db.run('''UPDATE banban_quota_usage SET used=used-1
-                WHERE kind=? AND subject_id=? AND month=? AND used>0''', (kind, ident, month))
+            self.refund_in_transaction(subject, month)
+
+    def refund_in_transaction(self, subject, month):
+        self.db.run('''UPDATE banban_quota_usage SET used=used-1
+            WHERE kind=? AND subject_id=? AND month=? AND used>0''', (*subject, month))
 
     def refund_request(self, request, user):
         debit = request.get(CHARGED_KEY)

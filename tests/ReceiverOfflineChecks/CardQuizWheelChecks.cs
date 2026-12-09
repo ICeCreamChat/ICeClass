@@ -203,13 +203,14 @@ internal static class CardQuizWheelChecks
                     const double insideClassroomRim = 109, outsideClassroomRim = 111;
                     bool ClassroomRimHits(Button? sector, double angle) => sector != null &&
                         HitButton(OnRing(insideClassroomRim, angle)) == sector && HitButton(OnRing(outsideClassroomRim, angle)) == null;
-                    void Touch(Point from, Point to)
+                    void Touch(Point from, Point to, Action? whilePressed = null)
                     {
                         var button = HitButton(from) ?? throw new InvalidOperationException("触点没有命中按钮");
                         using var pointer = new Pointer(Pointer.GetNextFreeId(), PointerType.Touch, true);
                         var down = new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed);
                         var up = new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased);
                         button.RaiseEvent(new PointerPressedEventArgs(button, pointer, pet, wheel.TranslatePoint(from, pet)!.Value, 1, down, KeyModifiers.None));
+                        whilePressed?.Invoke();
                         button.RaiseEvent(new PointerReleasedEventArgs(button, pointer, pet, wheel.TranslatePoint(to, pet)!.Value, 2, up, KeyModifiers.None, MouseButton.Left));
                     }
                     async Task<bool> RingFits()
@@ -566,7 +567,7 @@ internal static class CardQuizWheelChecks
                         await Wait("Number(document.getElementById('received').textContent) === 2");
                         var liveBitmap = image.Source;
                         var frames = 0;
-                        void CountFrame(string key, Stream pixels) => frames++;
+                        void CountFrame(string key, IntPtr pixels) => frames++;
                         host.PreviewPixels += CountFrame;
                         var watch = System.Diagnostics.Stopwatch.StartNew();
                         await Task.Delay(6000);
@@ -1067,7 +1068,9 @@ internal static class CardQuizWheelChecks
                     var menuProgress = Field<BanbanClassroomProgress>(pet.PetMenu,"_progress");
                     if (twoCardVideo != null)
                     {
-                        await Until(() => Field<CardQuizWheelState>(wheel,"_state").Lesson.Phase == "collect", "等待相机进入收答");
+                        await Until(() => Field<CardQuizWheelState>(wheel,"_state").Lesson.Phase == "collect" &&
+                            HitButton(bottom) is { IsEnabled: true } button && AutomationProperties.GetName(button) == "更多操作",
+                            "等待收答盘的底部更多扇面可点");
                         Touch(bottom,bottom);
                         Check(pet.PetMenu.IsOpen && Field<CardQuizWheelState>(wheel,"_state").Lesson.Received == 0, "在第一张卡入账前点开更多");
                         await Until(() => Field<CardQuizWheelState>(wheel,"_state").Lesson.Received == 2, "更多打开时识别两张视频纸卡");
@@ -1394,6 +1397,38 @@ internal static class CardQuizWheelChecks
                     {
                         sampleRing.Update(cardPanel with { Cards = cardPanel.Cards.Take(53).ToArray() }, cardState.Lesson);
                         Check(Field<Canvas>(sampleRing, "_ring").Children.Count == 6 && Find("下一页卡号") == null, "53 张普通纸卡仍在一圈显示六个号段");
+                        var firstSector = ButtonFor("1-10 号卡");
+                        var firstDots = Field<Avalonia.Controls.Primitives.UniformGrid>(firstSector, "_cardDots");
+                        var unchangedDot = ((Border)firstDots.Children[1]).Child;
+                        var changedDot = ((Border)firstDots.Children[0]).Child;
+                        var changedMarks = cardPanel.Cards.Take(53).Where(mark => mark.Number != 3).ToArray();
+                        changedMarks[0] = changedMarks[0] with { State = changedMarks[0].State == "received" ? "pending" : "received" };
+                        sampleRing.Update(cardPanel with { Cards = changedMarks }, cardState.Lesson);
+                        Check(ReferenceEquals(firstSector, ButtonFor("1-10 号卡")) &&
+                            ReferenceEquals(firstDots, Field<Avalonia.Controls.Primitives.UniformGrid>(firstSector, "_cardDots")) &&
+                            ReferenceEquals(unchangedDot, ((Border)firstDots.Children[1]).Child) &&
+                            !ReferenceEquals(changedDot, ((Border)firstDots.Children[0]).Child) &&
+                            ((Border)firstDots.Children[2]).Child == null &&
+                            Field<int[]>(firstSector, "_dotNumbers")[2] == 0,
+                            "实时变化复用原扇面和点阵，只更新变更的卡且清空移除的卡位");
+                        var smallOverview = cardPanel with { Grouped = false, Cards = cardPanel.Cards[..6], Located = cardPanel.Cards[0].Number };
+                        var smallDetail = smallOverview with { Overview = false, Page = 0, Pages = 1 };
+                        var smallLesson = cardState.Lesson with { Busy = false };
+                        sampleRing.Update(smallOverview, smallLesson);
+                        var smallSectors = Field<Canvas>(sampleRing, "_ring").Children;
+                        var pressedCard = (BanbanToolSector)smallSectors[0];
+                        var topCard = OnRing(82, 0);
+                        await Until(() => HitButton(topCard) == pressedCard, "小班总览首张卡可点中");
+                        var cardActions = new List<(string Action, int? Number)>();
+                        sampleRing.ActionRequested += (action, number) => cardActions.Add((action, number));
+                        Touch(topCard, topCard);
+                        Check(cardActions.SequenceEqual([("card-locate", smallOverview.Located)]), "小班总览点按定位卡号");
+                        cardActions.Clear();
+                        Touch(topCard, topCard, () => sampleRing.Update(smallDetail, smallLesson));
+                        Check(ReferenceEquals(pressedCard, smallSectors[0]) && cardActions.Count == 0,
+                            "六张卡原位复用扇面，从总览按住到免答明细后松手不修改卡号");
+                        PressEnter(pressedCard);
+                        Check(cardActions.SequenceEqual([("card-toggle", smallDetail.Located)]), "进入免答明细后可按回车切换当前卡");
                         var sparseMarks = Enumerable.Range(0, 16).Where(row => row is not (7 or 12 or 14)).SelectMany(row => new[] {
                             new CardQuizCardMark(10 * row + 2, "pending"), new CardQuizCardMark(Math.Min(157, 10 * row + 9), "received")
                         }).ToArray();

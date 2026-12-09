@@ -22,7 +22,11 @@ public sealed class ManagedPreparation
     private readonly HttpClient http;
     private readonly Uri service;
     private readonly SemaphoreSlim addressUpdates = new(1, 1);
+    private readonly object addressCache = new();
+    private PublishedAddress? publishedAddress;
+    private bool addressLoaded;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private string AddressFile => Path.Combine(directory, "managed-preparation", "connection-address.json");
 
     public static PreparationServiceSettings? ReadSettings(string applicationDirectory)
     {
@@ -80,9 +84,13 @@ public sealed class ManagedPreparation
         using var operation = new FileStream(Path.Combine(privateDirectory, "preparation.lock"), FileMode.OpenOrCreate,
             FileAccess.ReadWrite, FileShare.None);
         var keyFile = Path.Combine(privateDirectory, "device-key.pem");
-        using var key = RSA.Create(2048);
+        using var key = RSA.Create();
         if (File.Exists(keyFile)) key.ImportFromPem(await File.ReadAllTextAsync(keyFile, cancellation));
-        else await AtomicWrite(keyFile, key.ExportPkcs8PrivateKeyPem(), cancellation);
+        else
+        {
+            key.KeySize = 2048;
+            await AtomicWrite(keyFile, key.ExportPkcs8PrivateKeyPem(), cancellation);
+        }
         var deviceFile = Path.Combine(privateDirectory, "device.json");
         DeviceIdentity identity;
         if (File.Exists(deviceFile))
@@ -126,8 +134,11 @@ public sealed class ManagedPreparation
         await InstallCertificate(directory, host, key, pem, cancellation);
         await AtomicWrite(deviceFile, JsonSerializer.Serialize(identity with { CameraHost = host }, Json), cancellation);
         if (IsLocalAddress(request.Address))
-            await AtomicWrite(Path.Combine(privateDirectory, "connection-address.json"),
-                JsonSerializer.Serialize(new PublishedAddress(request.Address, DateTimeOffset.UtcNow), Json), cancellation);
+        {
+            await addressUpdates.WaitAsync(cancellation);
+            try { await SavePublishedAddress(request.Address, cancellation); }
+            finally { addressUpdates.Release(); }
+        }
     }
 
     public async Task Prepare(Action<string> progress, CancellationToken cancellation)
@@ -138,9 +149,13 @@ public sealed class ManagedPreparation
         using var operation = new FileStream(Path.Combine(privateDirectory, "preparation.lock"), FileMode.OpenOrCreate,
             FileAccess.ReadWrite, FileShare.None);
         var keyFile = Path.Combine(privateDirectory, "device-key.pem");
-        using var key = RSA.Create(2048);
+        using var key = RSA.Create();
         if (File.Exists(keyFile)) key.ImportFromPem(await File.ReadAllTextAsync(keyFile, cancellation));
-        else await AtomicWrite(keyFile, key.ExportPkcs8PrivateKeyPem(), cancellation);
+        else
+        {
+            key.KeySize = 2048;
+            await AtomicWrite(keyFile, key.ExportPkcs8PrivateKeyPem(), cancellation);
+        }
         var deviceFile = Path.Combine(privateDirectory, "device.json");
         DeviceIdentity identity;
         if (File.Exists(deviceFile))
@@ -211,20 +226,21 @@ public sealed class ManagedPreparation
     public static async Task InstallCertificate(string directory, string host, RSA key, string pem, CancellationToken cancellation = default)
     {
         var chain = new X509Certificate2Collection();
-        X509Certificate2? privateLeaf = null;
+        string? staging = null;
         try
         {
             chain.ImportFromPem(pem);
             if (chain.Count is < 2 or > 8) throw new InvalidOperationException("准备服务未提供完整证书链。");
             var leaves = chain.Cast<X509Certificate2>().Where(c => c.MatchesHostname(host, allowWildcards: false, allowCommonName: false)).ToArray();
             if (leaves.Length != 1) throw new InvalidOperationException("准备服务返回了其他设备的证书。");
-            privateLeaf = leaves[0].CopyWithPrivateKey(key);
+            var privateLeaf = leaves[0].CopyWithPrivateKey(key);
             chain.Remove(leaves[0]);
             leaves[0].Dispose();
             chain.Insert(0, privateLeaf);
             var password = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
             var storage = Path.Combine(directory, "provisioning", "certificate-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(storage);
+            staging = storage;
             await File.WriteAllBytesAsync(Path.Combine(storage, "server.pfx"), chain.Export(X509ContentType.Pkcs12, password)!, cancellation);
             await File.WriteAllTextAsync(Path.Combine(storage, "password.txt"), password, cancellation);
             await AtomicWrite(Path.Combine(storage, "offline-endpoint.json"), JsonSerializer.Serialize(new
@@ -237,8 +253,23 @@ public sealed class ManagedPreparation
                 certificateFile = Path.GetRelativePath(directory, Path.Combine(storage, "server.pfx")),
                 passwordFile = Path.GetRelativePath(directory, Path.Combine(storage, "password.txt"))
             }, Json), cancellation);
+            staging = null;
         }
-        finally { foreach (var certificate in chain) certificate.Dispose(); }
+        finally
+        {
+            foreach (var certificate in chain) certificate.Dispose();
+            if (staging is not null)
+            {
+                try
+                {
+                    // Only files created for this unpublished certificate belong here.
+                    foreach (var file in new[] { "server.pfx", "password.txt", "offline-endpoint.json" })
+                        File.Delete(Path.Combine(staging, file));
+                    Directory.Delete(staging);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
 
     public static bool IsLocalAddress(string? value)
@@ -248,12 +279,31 @@ public sealed class ManagedPreparation
         return bytes[0] == 10 || bytes[0] == 172 && bytes[1] is >= 16 and <= 31 || bytes[0] == 192 && bytes[1] == 168;
     }
 
-    public bool HasPublishedAddress(string address)
+    public bool HasPublishedAddress(string address) => ReadPublishedAddress()?.Address == address;
+
+    private PublishedAddress? ReadPublishedAddress()
     {
-        var path = Path.Combine(directory, "managed-preparation", "connection-address.json");
-        if (!File.Exists(path)) return false;
-        try { return JsonSerializer.Deserialize<PublishedAddress>(File.ReadAllText(path), Json)?.Address == address; }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return false; }
+        lock (addressCache)
+        {
+            if (!addressLoaded)
+            {
+                try { publishedAddress = JsonSerializer.Deserialize<PublishedAddress>(File.ReadAllText(AddressFile), Json); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+                addressLoaded = true;
+            }
+            return publishedAddress;
+        }
+    }
+
+    private async Task SavePublishedAddress(string address, CancellationToken cancellation)
+    {
+        var published = new PublishedAddress(address, DateTimeOffset.UtcNow);
+        await AtomicWrite(AddressFile, JsonSerializer.Serialize(published, Json), cancellation);
+        lock (addressCache)
+        {
+            publishedAddress = published;
+            addressLoaded = true;
+        }
     }
 
     public async Task UpdateAddress(string host, string address, CancellationToken cancellation)
@@ -269,25 +319,31 @@ public sealed class ManagedPreparation
             // Keep working legacy certificates independent until automatic renewal switches them.
             if (device is null || device.ServiceUrl != service.AbsoluteUri || device.CameraHost != host) return;
             address = IPAddress.Parse(address).ToString();
-            var stateFile = Path.Combine(privateDirectory, "connection-address.json");
-            if (File.Exists(stateFile))
-            {
-                var published = JsonSerializer.Deserialize<PublishedAddress>(await File.ReadAllTextAsync(stateFile, cancellation), Json);
-                if (published?.Address == address && DateTimeOffset.UtcNow - published.PublishedAt < TimeSpan.FromDays(1)) return;
-            }
+            var published = ReadPublishedAddress();
+            if (published?.Address == address && DateTimeOffset.UtcNow - published.PublishedAt < TimeSpan.FromDays(1)) return;
             using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(service, "api/devices/" + device.Id + "/connection"));
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", device.Token);
             request.Content = JsonContent.Create(new { address });
             using var response = await http.SendAsync(request, cancellation);
             response.EnsureSuccessStatusCode();
-            await AtomicWrite(stateFile, JsonSerializer.Serialize(new PublishedAddress(address, DateTimeOffset.UtcNow), Json), cancellation);
+            await SavePublishedAddress(address, cancellation);
         }
         finally { addressUpdates.Release(); }
     }
 
     private static async Task AtomicWrite(string path, string content, CancellationToken cancellation)
     {
-        await File.WriteAllTextAsync(path + ".tmp", content, cancellation);
-        File.Move(path + ".tmp", path, overwrite: true);
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temporary, content, cancellation);
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(temporary); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
     }
 }

@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -9,8 +10,17 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace ICeClass.VideoBooth;
 
-internal sealed class WorkbenchForm : Form
+internal sealed class WorkbenchForm : Form, IMessageFilter
 {
+    private const int WmNcCalcSize = 0x83, WmNcHitTest = 0x84, WmNcLeftButtonDown = 0xa1, WmLeftButtonDown = 0x201,
+        WmParentNotify = 0x210, WmSizing = 0x214, WmCaptureChanged = 0x215, WmEnterSizeMove = 0x231, WmExitSizeMove = 0x232;
+    private const int HtClient = 1, HtCaption = 2, HtLeft = 10, HtBottomRight = 17;
+    private const int LeftMouseButton = 1, RightMouseButton = 2;
+    private const int WsThickFrame = 0x00040000, ResizeBottomRight = 8, InputMouse = 2, InputTouch = 4, InputPen = 8;
+    private const int WmPointerUpdate = 0x245, WmPointerDown = 0x246, WmPointerUp = 0x247, WmPointerCaptureChanged = 0x24c;
+    private const long PointerMessagePrimary = 0x20000000;
+    private const int DwmWindowCornerPreference = 33, DwmBorderColor = 34;
+    private const int DwmDoNotRound = 1, DwmColorNone = unchecked((int)0xfffffffe);
     private readonly string dataDirectory;
     private readonly string? browserFolder;
     private readonly Task<BoothServer> serverStartup;
@@ -22,14 +32,21 @@ internal sealed class WorkbenchForm : Form
     private readonly TaskCompletionSource initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource pageReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly OpeningView? loading;
-    private Rectangle workbenchBounds;
-    private Rectangle? resizeOrigin;
+    private FloatingGesture? floatingGesture;
+    private PointerContact? pointerContact;
+    private bool pointerUpdateQueued;
+    private Rectangle? nativeOrigin;
+    private Rectangle? resizeArea;
+    private MouseGesture? queuedMouseGesture, captureRetry, sizingGesture;
+    private PicturePlacement? referencePicture;
+    private double pictureAspect, nativeAspect;
+    private bool refitAfterResize;
+    private bool nativeGestureRunning, sourcePanelOpen;
     private bool closing, closingAllowed, preparingPhone, initializing;
-    private double videoAspect = 16d / 9;
+    private Task phoneSummaryWrite = Task.CompletedTask;
     private BoothServer Server => serverStartup.Result; // Used only after startup completes.
     private string DesktopUrl => Server.DesktopUrl + (client is not null ? "&managed=1" : "");
     internal WebView2 Browser { get; } = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(231, 244, 252) };
-    internal bool IsFloating { get; private set; }
     internal Task Initialized => initialized.Task;
 
     internal WorkbenchForm(BoothServer server, IceClassPipeClient? client = null, Rectangle? floatingBounds = null, bool hostCamera = false)
@@ -49,15 +66,12 @@ internal sealed class WorkbenchForm : Form
         if (iconStream is not null) Icon = new Icon(iconStream);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(1200, 780);
-        MinimumSize = new Size(900, 620);
-        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(580, 440);
+        StartPosition = FormStartPosition.Manual;
         FormBorderStyle = FormBorderStyle.None;
         Controls.Add(Browser);
         if (floatingBounds is { } target)
         {
-            StartPosition = FormStartPosition.Manual;
-            MinimumSize = Size.Empty;
             ClientSize = new Size(1, 1);
             Location = Screen.FromRectangle(target).Bounds.Location;
             Browser.Hide();
@@ -68,26 +82,14 @@ internal sealed class WorkbenchForm : Form
         }
         Shown += async (_, _) => await InitializeBrowser();
         FormClosing += OnClosing;
-        FormClosed += (_, _) => lifetime.Cancel();
+        FormClosed += (_, _) =>
+        {
+            Application.RemoveMessageFilter(this);
+            lifetime.Cancel();
+        };
         _ = Handle;
-        // The borderless WebView uses CSS pixels; size the client area after the
-        // actual monitor DPI is known so 360px never becomes 240 CSS pixels.
-        var work = Screen.FromHandle(Handle).WorkingArea;
-        var standardSize = SizeWithin(LogicalSize(1200, 780), work);
-        var standardBounds = new Rectangle(
-            work.Left + (work.Width - standardSize.Width) / 2, work.Top + (work.Height - standardSize.Height) / 2,
-            standardSize.Width, standardSize.Height);
-        if (floatingBounds.HasValue)
-        {
-            PositionFloating(floatingBounds);
-            if (client is not null) TopMost = false;
-            workbenchBounds = standardBounds;
-        }
-        else
-        {
-            MinimumSize = SizeWithin(LogicalSize(900, 620), work);
-            Bounds = standardBounds;
-        }
+        PositionBooth(floatingBounds);
+        if (client is not null && floatingBounds.HasValue) TopMost = false;
         if (client is not null)
             _ = client.Run(DispatchCommand,
                 () => { if (IsHandleCreated && !IsDisposed) BeginInvoke(Close); });
@@ -117,7 +119,7 @@ internal sealed class WorkbenchForm : Form
     }
 
     // For a ring launch, leave the receiver's cancel control on top until the page can accept input.
-    protected override bool ShowWithoutActivation => client is not null && IsFloating && !initialized.Task.IsCompletedSuccessfully;
+    protected override bool ShowWithoutActivation => client is not null && !initialized.Task.IsCompletedSuccessfully;
 
     protected override void OnSystemColorsChanged(EventArgs e)
     {
@@ -149,13 +151,23 @@ internal sealed class WorkbenchForm : Form
                 Environment.SetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable, browserFolder);
                 Environment.SetEnvironmentVariable(ClassroomWebViewBrowser.ProfileVariable, profile);
             }
-            // Local capture sends the host a numeric ICE offer. The host accepts only addresses on this PC.
-            var options = hostCamera ? new CoreWebView2EnvironmentOptions("--disable-features=WebRtcHideLocalIpsWithMdns") : null;
+            var options = CreateBrowserOptions(AppContext.BaseDirectory, HttpClient.DefaultProxy);
             var environment = await CoreWebView2Environment.CreateAsync(runtime, profile, options).WaitAsync(lifetime.Token);
             if (!ClassroomWebViewBrowser.IsSuitableVersion(environment.BrowserVersionString) || browserFolder is not null &&
                 !string.Equals(environment.UserDataFolder, profile, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("无法使用展台所需的 WebView2 运行组件或资料目录。");
-            await Browser.EnsureCoreWebView2Async(environment).WaitAsync(lifetime.Token);
+            var controllerOptions = environment.CreateCoreWebView2ControllerOptions();
+            try
+            {
+                controllerOptions.AllowHostInputProcessing = true;
+                Application.AddMessageFilter(this);
+            }
+            catch (Exception error) when (error is NotImplementedException or InvalidCastException ||
+                error is COMException { HResult: unchecked((int)0x80004002) })
+            {
+                // Older Evergreen runtimes can still use the DOM pointer deltas.
+            }
+            await Browser.EnsureCoreWebView2Async(environment, controllerOptions).WaitAsync(lifetime.Token);
             var core = Browser.CoreWebView2;
             if (browserFolder is not null && !ClassroomWebViewBrowser.IsBrowserProcess(core.BrowserProcessId, browserFolder))
                 throw new InvalidOperationException("展台未能启动教室端指定的 WebView2 运行组件。");
@@ -193,27 +205,32 @@ internal sealed class WorkbenchForm : Form
             var managed = client is not null ? "true" : "false";
             await core.AddScriptToExecuteOnDocumentCreatedAsync("window.nativeBooth = Object.freeze({managed:" + managed
                 + ",cameraHandoff:" + managed + ",hostCamera:" + (hostCamera ? "true" : "false")
-                + ",floating:" + (IsFloating || prepareFloat ? "true" : "false") + "});");
+                + "});");
             var navigation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             core.NavigationCompleted += (_, e) => navigation.TrySetResult(e.IsSuccess);
             core.Navigate(DesktopUrl);
             if (!await navigation.Task.WaitAsync(TimeSpan.FromSeconds(20), lifetime.Token)) throw new InvalidOperationException("展台页面未能加载。");
             await pageReady.Task.WaitAsync(TimeSpan.FromSeconds(10), lifetime.Token);
             lifetime.Token.ThrowIfCancellationRequested();
-            if (await core.ExecuteScriptAsync("window.booth?.ready === true && ['freezeFrame','resumeReview','setReviewState','stop','setFloating','setNativeStatus','releaseLocalCamera','cameraAccess'].every(name=>typeof window.booth[name]==='function') && Array.from(document.styleSheets).some(sheet=>sheet.href?.endsWith('/assets/styles.css') && sheet.cssRules.length>0)") != "true")
+            if (await core.ExecuteScriptAsync("window.booth?.ready === true && ['freezeFrame','resumeReview','setReviewState','stop','setNativeStatus','releaseLocalCamera','cameraAccess','cameraDevices','restoreCameraPreference','focusStart'].every(name=>typeof window.booth[name]==='function') && Array.from(document.styleSheets).some(sheet=>sheet.href?.endsWith('/assets/styles.css') && sheet.cssRules.length>0)") != "true")
                 throw new InvalidOperationException("展台页面尚未准备完成。");
             lifetime.Token.ThrowIfCancellationRequested();
-            if (IsFloating)
-            {
-                loading?.Hide();
-                CancelButton = null;
-                Browser.Show();
-                TopMost = true;
-            }
+            loading?.Hide();
+            CancelButton = null;
+            Browser.Show();
+            TopMost = true;
             initialized.TrySetResult();
-            if (IsFloating && client is not null) Activate();
-            if (IsFloating && ContainsFocus) Browser.Focus();
-            if (client is not null) await client.Send("ready", new { });
+            if (!prepareFloat && client is not null) Activate();
+            if (ContainsFocus)
+            {
+                Browser.Focus();
+                await InvokePage("focusStart");
+            }
+            if (client is not null)
+            {
+                await client.Send("ready", new { });
+                if (hostCamera && !prepareFloat && !closing) await InvokePage("restoreCameraPreference");
+            }
         }
         catch (Exception error)
         {
@@ -235,6 +252,14 @@ internal sealed class WorkbenchForm : Form
         && uri.GetLeftPart(UriPartial.Path) == new Uri(DesktopUrl).GetLeftPart(UriPartial.Path)
         && uri.Query == new Uri(DesktopUrl).Query && uri.UserInfo.Length == 0;
 
+    internal static CoreWebView2EnvironmentOptions CreateBrowserOptions(string directory, IWebProxy proxy)
+    {
+        // Both the local host offer and a phone on the same network need numeric ICE candidates.
+        var arguments = "--disable-features=WebRtcHideLocalIpsWithMdns";
+        if (ConnectionChoice.OnlineServiceUsesLoopbackProxy(directory, proxy)) arguments += " --no-proxy-server";
+        return new CoreWebView2EnvironmentOptions(arguments);
+    }
+
     internal bool IsCameraPermissionAllowed(string origin, CoreWebView2PermissionKind kind) => !closing && !hostCamera
         && kind == CoreWebView2PermissionKind.Camera
         && Browser.Source is { } source && IsTrustedDesktop(source.AbsoluteUri)
@@ -244,7 +269,7 @@ internal sealed class WorkbenchForm : Form
 
     private async void OnWebMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        if (closing || !IsTrustedDesktop(e.Source)) return;
+        if (!IsTrustedDesktop(e.Source)) return;
         try
         {
             using var json = JsonDocument.Parse(e.WebMessageAsJson, new JsonDocumentOptions { MaxDepth = 16 });
@@ -252,19 +277,25 @@ internal sealed class WorkbenchForm : Form
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var typeValue) || typeValue.ValueKind != JsonValueKind.String
                 || !root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object) return;
             var type = typeValue.GetString();
+            if (type == "report_status") { await ReportStatus(payload); return; }
+            if (closing) return;
             switch (type)
             {
                 case "ready": pageReady.TrySetResult(); break;
-                case "review_requested": case "resume_requested": case "review_invalidated": case "question_requested":
+                case "review_requested": case "resume_requested": case "review_invalidated": case "question_requested": case "compare_review_requested":
                     var values = ProtocolValidation.EventPayload(type, payload);
-                    if (client is not null) await client.Send(type, values);
+                    if (client is not null)
+                    {
+                        if (type is "review_requested" or "question_requested" or "compare_review_requested") client.AllowHostForeground();
+                        await client.Send(type, values);
+                    }
                     break;
                 case "open_workshop":
                     var workshop = ProtocolValidation.EventPayload(type, payload);
                     if (client is not null)
                     {
                         client.AllowHostForeground();
-                        if (IsFloating) WindowState = FormWindowState.Minimized;
+                        WindowState = FormWindowState.Minimized;
                         await client.Send(type, workshop);
                     }
                     break;
@@ -289,20 +320,45 @@ internal sealed class WorkbenchForm : Form
                         else await client.Send(type, new { id, label = CameraLabel(payload) });
                     }
                     break;
+                case "camera_stats":
+                    var captureId = payload.GetProperty("id").GetString();
+                    var sampleId = payload.GetProperty("sampleId").GetString();
+                    if (hostCamera && client is not null && Guid.TryParseExact(captureId, "N", out _) && Guid.TryParseExact(sampleId, "N", out _))
+                        await client.Send(type, new { id = captureId, sampleId });
+                    break;
                 case "window":
                     if (!payload.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String) return;
                     switch (action.GetString())
                     {
-                        case "float": await SetFloating(true); break;
-                        case "restore": await SetFloating(false); break;
                         case "minimize": WindowState = FormWindowState.Minimized; break;
                         case "close": Close(); break;
-                        case "drag": ReleaseCapture(); SendMessage(Handle, 0xA1, 2, 0); break;
+                        case "source_panel":
+                            if (payload.TryGetProperty("open", out var open) &&
+                                open.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            {
+                                sourcePanelOpen = open.GetBoolean();
+                                RefitWindow();
+                            }
+                            break;
+                        case "picture_aspect":
+                            if (payload.TryGetProperty("ratio", out var ratio) && ratio.ValueKind == JsonValueKind.Number &&
+                                ratio.TryGetDouble(out var value) && (value == 0 || value is >= 1d / 16 and <= 16) &&
+                                pictureAspect != value)
+                            {
+                                pictureAspect = value;
+                                if (value == 0) referencePicture = null;
+                                if (!sourcePanelOpen) RefitWindow();
+                            }
+                            break;
+                        case "drag": QueueNativeGesture(new MouseGesture(HtCaption, Cursor.Position)); break;
+                        case "resize_mouse":
+                            if (payload.TryGetProperty("hit", out var edge) && edge.ValueKind == JsonValueKind.Number &&
+                                edge.TryGetInt32(out var hit) && hit is >= HtLeft and <= HtBottomRight)
+                                QueueNativeGesture(new MouseGesture(hit, Cursor.Position));
+                            break;
                         case "resize": ResizeFloating(payload); break;
+                        case "move": MoveFloating(payload); break;
                     }
-                    break;
-                case "video_aspect":
-                    if (payload.TryGetProperty("aspect", out var aspect) && aspect.TryGetDouble(out var number) && double.IsFinite(number) && number is >= 0.1 and <= 10) videoAspect = number;
                     break;
                 case "prepare_phone": await PreparePhone(); break;
             }
@@ -315,94 +371,353 @@ internal sealed class WorkbenchForm : Form
     {
         if (preparingPhone) return;
         preparingPhone = true;
+        var onlineOnly = Server.OnlineServiceConfigured;
+        const string onlineError = "手机连接准备失败：当前电脑无法连接在线展台服务。请检查网络后点重试。本地 USB 摄像头仍可使用。";
         try
         {
             await ReportStatus("正在准备手机连接…");
+            if (onlineOnly)
+            {
+                var online = ConnectionChoice.ReadSettings(AppContext.BaseDirectory);
+                if (online is null || !await Server.ProbeOnline(online.Url, lifetime.Token))
+                {
+                    await ReportStatus(onlineError);
+                    return;
+                }
+                await Server.Configure(new ConnectionSettings(RelayUrl: online.Url), newPair: Server.RelayUrl is not null,
+                    persist: false, cancellation: lifetime.Token);
+                await ReportStatus("手机连接已准备，请扫码。", phoneConfiguration: true);
+                return;
+            }
+            lifetime.Token.ThrowIfCancellationRequested();
             await Server.RefreshNetworks(lifetime.Token);
+            if (Server.RelayUrl is not null)
+                await Server.Configure(new ConnectionSettings(), persist: false, cancellation: lifetime.Token);
             if (!Server.UsesPublicPhone && Server.PhonePreparation is null && ManagedPreparation.ReadSettings(AppContext.BaseDirectory) is { CameraDomain: not null } settings)
                 await Server.EnablePhonePreparation(settings, cancellation: lifetime.Token);
-            var status = Server.Address == "127.0.0.1" ? "请先让手机与电脑连接同一网络。"
-                : Server.UsesPublicPhone || Server.TrustedEndpoint.IsReady || Server.PhonePreparation is not null ? "手机连接已准备，请扫码。"
-                : "请扫码，按手机提示信任本机连接后打开摄像头。";
-            await ReportStatus(status);
+            if (Server.Address == "127.0.0.1")
+                throw new InvalidOperationException("请检查电脑网络连接后重试，或让手机与电脑连接同一 Wi-Fi。");
+            await ReportStatus("手机连接已准备，请让手机与电脑连接同一 Wi-Fi 后扫码。", phoneConfiguration: true);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or HttpRequestException or JsonException or ArgumentException or CryptographicException)
-        { await ReportStatus("手机连接准备失败：" + error.Message); }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
+        { await ReportStatus(onlineOnly ? onlineError : "手机连接准备失败：请检查电脑网络连接后重试，或让手机与电脑连接同一 Wi-Fi。"); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or ArgumentException or CryptographicException)
+        { await ReportStatus(onlineOnly ? onlineError : "手机连接准备失败：" + error.Message); }
         finally { preparingPhone = false; }
     }
 
-    private async Task ReportStatus(string message)
+    private async Task ReportStatus(string message, bool phoneConfiguration = false)
     {
         if (client is not null && !client.Disconnected.IsCancellationRequested)
-            try { await client.Send("state", new { message }); } catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { Close(); }
+            try { await client.Send("state", Program.StatusPayload(message)); } catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { Close(); }
         if (Browser.CoreWebView2 is not null && !closing)
-            try { await Browser.CoreWebView2.ExecuteScriptAsync("window.booth?.setNativeStatus(" + JsonSerializer.Serialize(message) + ")"); }
+            try
+            {
+                var configuration = phoneConfiguration ? "," + JsonSerializer.Serialize(Server.Configuration(), new JsonSerializerOptions(JsonSerializerDefaults.Web)) : "";
+                await Browser.CoreWebView2.ExecuteScriptAsync("window.booth?.setNativeStatus(" + JsonSerializer.Serialize(message) + configuration + ")");
+            }
             catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException or COMException) { }
     }
 
-    internal async Task SetFloating(bool floating)
+    private Task ReportStatus(JsonElement payload)
     {
-        if (IsFloating != floating)
-        {
-            if (floating) PositionFloating(null);
-            else
-            {
-                resizeOrigin = null;
-                TopMost = false;
-                WindowState = FormWindowState.Normal;
-                var screen = Screen.FromRectangle(workbenchBounds);
-                var work = screen.WorkingArea;
-                MinimumSize = Size.Empty;
-                MoveToMonitor(screen);
-                Bounds = FitToArea(workbenchBounds, work);
-                MinimumSize = SizeWithin(LogicalSize(900, 620), work);
-                IsFloating = false;
-            }
-        }
-        await InvokePage("setFloating", floating);
+        if (client is not null && ProtocolValidation.PhoneSummary(payload) is { } phoneSummary)
+            phoneSummaryWrite = SendPhoneSummary(phoneSummaryWrite, client, phoneSummary);
+        return phoneSummaryWrite;
     }
 
-    private void PositionFloating(Rectangle? selection)
+    private static async Task SendPhoneSummary(Task previous, IceClassPipeClient client, string phoneSummary)
     {
-        if (!IsFloating) workbenchBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-        resizeOrigin = null;
+        await previous;
+        if (client.Disconnected.IsCancellationRequested) return;
+        try { await client.Send("state", new { phoneSummary }); }
+        catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
+    }
+
+    private void PositionBooth(Rectangle? selection)
+    {
+        floatingGesture = null;
+        referencePicture = null;
+        refitAfterResize = false;
         WindowState = FormWindowState.Normal;
         var screen = selection is { } target ? Screen.FromRectangle(target) : Screen.FromHandle(Handle);
-        var area = screen.Bounds;
+        var area = selection.HasValue ? screen.Bounds : screen.WorkingArea;
         MinimumSize = Size.Empty;
-        MoveToMonitor(screen);
-        var minimum = SizeWithin(LogicalSize(360, 280), area);
-        var bounds = selection ?? new Rectangle(Location, LogicalSize(580, Math.Clamp((int)(580 / videoAspect) + 112, 360, 620)));
-        bounds.Width = Math.Max(bounds.Width, minimum.Width);
-        bounds.Height = Math.Max(bounds.Height, minimum.Height);
-        Bounds = FitToArea(bounds, area);
-        MinimumSize = minimum;
-        TopMost = true;
-        IsFloating = true;
-    }
-
-    private void MoveToMonitor(Screen screen)
-    {
         if (screen.DeviceName != Screen.FromHandle(Handle).DeviceName)
             Bounds = new Rectangle(screen.Bounds.Location, new Size(1, 1));
+        var size = SizeWithin(LogicalSize(580, 440), area);
+        var bounds = selection ?? new Rectangle(area.Left + (area.Width - size.Width) / 2,
+            area.Top + (area.Height - size.Height) / 2, size.Width, size.Height);
+        ApplyPictureBounds(bounds, area);
+        TopMost = true;
     }
 
-    private void ResizeFloating(JsonElement payload)
+    private double ActiveAspect => sourcePanelOpen ? 0 : pictureAspect;
+
+    private void RefitWindow()
     {
-        if (!IsFloating || WindowState != FormWindowState.Normal ||
-            !payload.TryGetProperty("phase", out var phase) || phase.ValueKind != JsonValueKind.String) return;
+        if (WindowState != FormWindowState.Normal || nativeGestureRunning || nativeOrigin.HasValue || floatingGesture.HasValue)
+        {
+            refitAfterResize = true;
+            return;
+        }
+
+        refitAfterResize = false;
+        ApplyPictureBounds(Bounds, Screen.FromHandle(Handle).Bounds);
+    }
+
+    private void ApplyPictureBounds(Rectangle bounds, Rectangle area)
+    {
+        var picture = ActiveAspect;
+        var minimum = MinimumFor(area);
+        if (picture > 0)
+        {
+            MinimumSize = Size.Empty;
+            if (referencePicture is { } reference)
+            {
+                Bounds = reference.Fit(area, LiveMinimum, picture, DeviceDpi);
+            }
+            else
+            {
+                bounds = FitToArea(bounds, area);
+                var size = AspectSize(bounds.Width, bounds, LiveMinimum, picture);
+                Bounds = new Rectangle(bounds.X + (bounds.Width - size.Width) / 2,
+                    bounds.Y + (bounds.Height - size.Height) / 2, size.Width, size.Height);
+                referencePicture = new PicturePlacement(Bounds, picture, DeviceDpi);
+            }
+        }
+        else
+        {
+            var normal = new Size(Math.Max(bounds.Width, minimum.Width), Math.Max(bounds.Height, minimum.Height));
+            Bounds = FitToArea(new Rectangle(bounds.X + (bounds.Width - normal.Width) / 2,
+                bounds.Y + (bounds.Height - normal.Height) / 2, normal.Width, normal.Height), area);
+            MinimumSize = minimum;
+        }
+    }
+
+    internal readonly record struct PicturePlacement(Size Size, PointF Center, double Aspect, int Dpi)
+    {
+        internal PicturePlacement(Rectangle bounds, double aspect, int dpi)
+            : this(bounds.Size, CenterOf(bounds), aspect, dpi) { }
+
+        internal Rectangle Fit(Rectangle area, Size minimum, double aspect, int dpi)
+        {
+            var referenceArea = (double)Size.Width * Size.Height;
+            // Keep both rounded dimensions when returning to the original aspect.
+            var size = aspect == Aspect && dpi == Dpi && Size.Width <= area.Width && Size.Height <= area.Height
+                ? Size : AspectSize(Math.Sqrt(referenceArea * aspect), area, minimum, aspect);
+            return FitToArea(new Rectangle((int)Math.Round(Center.X - size.Width / 2d),
+                (int)Math.Round(Center.Y - size.Height / 2d), size.Width, size.Height), area);
+        }
+    }
+
+    private static PointF CenterOf(Rectangle bounds) => new(bounds.X + bounds.Width / 2f, bounds.Y + bounds.Height / 2f);
+
+    private void CommitPlacement(Rectangle origin, bool resize, double aspect)
+    {
+        if (referencePicture is not { } reference) return;
+        if (resize && Bounds.Size != origin.Size)
+            referencePicture = new PicturePlacement(Bounds, aspect, DeviceDpi);
+        else if (Bounds.Location != origin.Location)
+            referencePicture = reference with { Center = CenterOf(Bounds) };
+    }
+
+    private readonly record struct FloatingGesture(bool Resize, Rectangle Origin, Rectangle Area, double Scale,
+        double Aspect, int? PointerId);
+    private readonly record struct PointerContact(int Id, Point Origin, Point Position, bool Released);
+    private readonly record struct MouseGesture(int Hit, Point Press, bool CanRetry = true, Rectangle? StartBounds = null);
+
+    private void QueueNativeGesture(MouseGesture gesture)
+    {
+        if (queuedMouseGesture.HasValue || floatingGesture.HasValue || closing || !IsHandleCreated || !PrimaryMouseDown()) return;
+        if (nativeGestureRunning && gesture.CanRetry) return; // An edge press may also arrive from the page.
+        queuedMouseGesture = gesture;
+        // Leave the child input dispatch before entering the modal move/size loop.
+        if (!nativeGestureRunning) BeginInvoke(RunNativeGesture);
+    }
+
+    private void RunNativeGesture()
+    {
+        if (queuedMouseGesture is not { } gesture) return;
+        queuedMouseGesture = null;
+        nativeGestureRunning = true;
+        try { BeginNativeGesture(gesture); }
+        finally
+        {
+            nativeGestureRunning = false;
+            if (refitAfterResize) RefitWindow();
+            if (queuedMouseGesture.HasValue) BeginInvoke(RunNativeGesture);
+        }
+    }
+
+    private void BeginNativeGesture(MouseGesture gesture)
+    {
+        if (closing || !IsHandleCreated || !Visible || WindowState != FormWindowState.Normal || !PrimaryMouseDown()) return;
+        if (GetForegroundWindow() != Handle) Activate();
+        if (GetForegroundWindow() != Handle || !PrimaryMouseDown()) return;
+        ReleaseCapture();
+        gesture = gesture with { StartBounds = gesture.StartBounds ?? Bounds };
+        captureRetry = gesture.CanRetry ? gesture with { CanRetry = false } : null;
+        if (gesture.Hit >= HtLeft) sizingGesture = gesture;
+        var screenPoint = unchecked((gesture.Press.Y << 16) | (gesture.Press.X & 0xffff));
+        try { SendMessage(Handle, WmNcLeftButtonDown, gesture.Hit, screenPoint); }
+        finally { sizingGesture = null; }
+        if (!PrimaryMouseDown()) captureRetry = null;
+    }
+
+    private void ResizeFloating(JsonElement payload) => ApplyFloatingGesture(payload, resize: true);
+    private void MoveFloating(JsonElement payload) => ApplyFloatingGesture(payload, resize: false);
+
+    private void ApplyFloatingGesture(JsonElement payload, bool resize)
+    {
+        if (!payload.TryGetProperty("phase", out var phase) || phase.ValueKind != JsonValueKind.String) return;
         var action = phase.GetString();
-        if (action == "start") { resizeOrigin = Bounds; return; }
-        var start = action == "step" ? Bounds : resizeOrigin;
-        if (action == "end") resizeOrigin = null;
-        if (start is not { } origin || action is not ("move" or "end" or "step") ||
-            !ReadResizeDelta(payload, "dx", out var dx) || !ReadResizeDelta(payload, "dy", out var dy)) return;
-        var area = Screen.FromRectangle(origin).Bounds;
-        var scale = DeviceDpi / 96d;
-        var minimum = SizeWithin(LogicalSize(360, 280), area);
-        var width = Math.Clamp(origin.Width + (int)Math.Round(dx * scale), minimum.Width, Math.Max(minimum.Width, area.Right - origin.Left));
-        var height = Math.Clamp(origin.Height + (int)Math.Round(dy * scale), minimum.Height, Math.Max(minimum.Height, area.Bottom - origin.Top));
-        Bounds = FitToArea(new Rectangle(origin.Location, new Size(width, height)), area);
+        var step = resize && action == "step";
+        var validX = ReadResizeDelta(payload, "dx", out var dx);
+        var valid = ReadResizeDelta(payload, "dy", out var dy) && validX;
+        var normal = WindowState == FormWindowState.Normal;
+        if (action == "start" || step)
+        {
+            if (!normal || !valid || nativeGestureRunning || nativeOrigin.HasValue ||
+                queuedMouseGesture.HasValue || floatingGesture.HasValue) return;
+            var direct = !step && payload.TryGetProperty("direct", out var input) && input.ValueKind == JsonValueKind.True;
+            var physical = direct ? pointerContact : null;
+            floatingGesture = new FloatingGesture(resize, Bounds, Screen.FromHandle(Handle).Bounds,
+                DeviceDpi / 96d, ActiveAspect, physical?.Id);
+            if (!step)
+            {
+                if (physical.HasValue) QueuePointerUpdate();
+                return;
+            }
+        }
+        if (floatingGesture is not { } gesture || gesture.Resize != resize || (!step && action is not ("move" or "end"))) return;
+        if (normal && valid)
+        {
+            if (!gesture.PointerId.HasValue)
+                ApplyGestureDelta(gesture, (int)Math.Round(dx * gesture.Scale), (int)Math.Round(dy * gesture.Scale), step);
+            else if (action == "end" && pointerContact is { } contact && contact.Id == gesture.PointerId)
+                ApplyContactDelta(gesture, contact);
+        }
+        if (step || action == "end") FinishFloatingGesture(gesture);
+    }
+
+    private void ApplyGestureDelta(FloatingGesture gesture, int x, int y, bool step = false)
+    {
+        var proposed = gesture.Origin;
+        if (gesture.Resize)
+        {
+            proposed.Size += new Size(x, y);
+            if (step && gesture.Aspect > 0)
+            {
+                if (x != 0) proposed.Height = (int)Math.Round(proposed.Width / gesture.Aspect);
+                else proposed.Width = (int)Math.Round(proposed.Height * gesture.Aspect);
+            }
+            Bounds = ConstrainWindowResize(proposed, gesture.Area, ResizeBottomRight, gesture.Aspect);
+        }
+        else
+        {
+            proposed.Offset(x, y);
+            Bounds = FitToArea(proposed, gesture.Area);
+        }
+    }
+
+    private void FinishFloatingGesture(FloatingGesture gesture)
+    {
+        if (WindowState == FormWindowState.Normal) CommitPlacement(gesture.Origin, gesture.Resize, gesture.Aspect);
+        floatingGesture = null;
+        if (refitAfterResize) RefitWindow();
+    }
+
+    bool IMessageFilter.PreFilterMessage(ref Message message)
+    {
+        if (closing || message.Msg is not (WmPointerDown or WmPointerUpdate or WmPointerUp or WmPointerCaptureChanged) ||
+            !Browser.IsHandleCreated || (message.HWnd != Browser.Handle && !IsChild(Browser.Handle, message.HWnd))) return false;
+        var pointer = (int)(message.WParam.ToInt64() & 0xffff);
+        if (message.Msg == WmPointerDown && (message.WParam.ToInt64() & PointerMessagePrimary) != 0)
+        {
+            var position = UnpackPoint(message.LParam);
+            pointerContact = new PointerContact(pointer, position, position, false);
+        }
+        else if (pointerContact is { Released: false } contact && contact.Id == pointer)
+        {
+            pointerContact = message.Msg == WmPointerCaptureChanged
+                ? contact with { Released = true }
+                : contact with { Position = UnpackPoint(message.LParam), Released = message.Msg == WmPointerUp };
+            if (floatingGesture?.PointerId == pointer) QueuePointerUpdate();
+        }
+        // WebView still receives the pointer stream for capture, pinch and taps.
+        return false;
+    }
+
+    private void QueuePointerUpdate()
+    {
+        if (pointerUpdateQueued) return;
+        pointerUpdateQueued = true;
+        // Finish dispatching the input before moving the HWND. Native coordinates stay
+        // stable even when Chromium reports touch coordinates relative to the old client.
+        BeginInvoke(() =>
+        {
+            pointerUpdateQueued = false;
+            if (floatingGesture is not { PointerId: { } id } gesture || pointerContact is not { } contact || contact.Id != id) return;
+            if (WindowState == FormWindowState.Normal)
+                ApplyContactDelta(gesture, contact);
+            if (contact.Released) FinishFloatingGesture(gesture);
+        });
+    }
+
+    private void ApplyContactDelta(FloatingGesture gesture, PointerContact contact) =>
+        ApplyGestureDelta(gesture, contact.Position.X - contact.Origin.X, contact.Position.Y - contact.Origin.Y);
+
+    private Size MinimumFor(Rectangle area) => SizeWithin(LogicalSize(360, 280), area);
+    private Size LiveMinimum => LogicalSize(360, 200);
+
+    private Rectangle ConstrainWindowResize(Rectangle proposed, Rectangle area, int edge, double picture) =>
+        picture > 0
+            ? ConstrainPictureResize(proposed, area, LiveMinimum, edge, picture)
+            : ConstrainResize(proposed, area, MinimumFor(area), edge);
+
+    private static Size AspectSize(double proposedWidth, Rectangle area, Size minimum, double aspect, double anchorWidth = double.PositiveInfinity)
+    {
+        var screenWidth = Math.Min(area.Width, area.Height * aspect);
+        var minWidth = Math.Min(screenWidth, Math.Max(minimum.Width, minimum.Height * aspect));
+        var width = Math.Clamp(proposedWidth, minWidth, Math.Clamp(anchorWidth, minWidth, screenWidth));
+        return new Size(Math.Max(1, (int)Math.Round(width)), Math.Max(1, (int)Math.Round(width / aspect)));
+    }
+
+    internal static Rectangle ConstrainPictureResize(Rectangle proposed, Rectangle area, Size minimum, int edge, double aspect)
+    {
+        var fromLeft = edge is 1 or 4 or 7;
+        var fromTop = edge is 3 or 4 or 5;
+        var horizontal = edge is 1 or 2;
+        var vertical = edge is 3 or 6;
+        var anchorX = fromLeft ? proposed.Right : proposed.Left;
+        var anchorY = fromTop ? proposed.Bottom : proposed.Top;
+        var availableWidth = vertical ? area.Width : fromLeft ? anchorX - area.Left : area.Right - anchorX;
+        var availableHeight = horizontal ? area.Height : fromTop ? anchorY - area.Top : area.Bottom - anchorY;
+        // Corner drags use both axes. Edge drags follow the moving edge and center the other axis.
+        var width = horizontal ? proposed.Width : vertical ? proposed.Height * aspect :
+            (proposed.Width * aspect + proposed.Height) * aspect / (aspect * aspect + 1);
+        var size = AspectSize(width, area, minimum, aspect, Math.Min(availableWidth, availableHeight * aspect));
+        var x = vertical ? proposed.X + (proposed.Width - size.Width) / 2 : fromLeft ? anchorX - size.Width : anchorX;
+        var y = horizontal ? proposed.Y + (proposed.Height - size.Height) / 2 : fromTop ? anchorY - size.Height : anchorY;
+        return FitToArea(new Rectangle(x, y, size.Width, size.Height), area);
+    }
+
+    internal static Rectangle ConstrainResize(Rectangle proposed, Rectangle area, Size minimum, int edge)
+    {
+        // WMSZ_LEFT/TOPLEFT/BOTTOMLEFT and WMSZ_TOP/TOPLEFT/TOPRIGHT.
+        var fromLeft = edge is 1 or 4 or 7;
+        var fromTop = edge is 3 or 4 or 5;
+        var left = Math.Clamp(proposed.Left, area.Left, area.Right - minimum.Width);
+        var top = Math.Clamp(proposed.Top, area.Top, area.Bottom - minimum.Height);
+        var right = Math.Clamp(proposed.Right, area.Left + minimum.Width, area.Right);
+        var bottom = Math.Clamp(proposed.Bottom, area.Top + minimum.Height, area.Bottom);
+        if (fromLeft) left = Math.Min(left, right - minimum.Width);
+        else right = Math.Max(right, left + minimum.Width);
+        if (fromTop) top = Math.Min(top, bottom - minimum.Height);
+        else bottom = Math.Max(bottom, top + minimum.Height);
+        return Rectangle.FromLTRB(left, top, right, bottom);
     }
 
     private static bool ReadResizeDelta(JsonElement payload, string name, out double delta)
@@ -417,24 +732,16 @@ internal sealed class WorkbenchForm : Form
 
     private async Task ActivateWindow(JsonElement placement)
     {
-        var floatPlaced = placement.EnumerateObject().MoveNext();
-        var changeMode = floatPlaced && !IsFloating;
-        if (floatPlaced)
-        {
-            var bounds = StartupOptions.ValidateBounds(placement.GetProperty("x").GetInt32(), placement.GetProperty("y").GetInt32(),
-                placement.GetProperty("width").GetInt32(), placement.GetProperty("height").GetInt32());
-            PositionFloating(bounds);
-        }
-        else await SetFloating(false);
-        WindowState = FormWindowState.Normal;
+        Rectangle? bounds = placement.EnumerateObject().MoveNext()
+            ? StartupOptions.ValidateBounds(placement.GetProperty("x").GetInt32(), placement.GetProperty("y").GetInt32(),
+                placement.GetProperty("width").GetInt32(), placement.GetProperty("height").GetInt32()) : null;
+        PositionBooth(bounds);
         Show(); Activate();
-        if (floatPlaced)
-        {
-            // The first show can reset the hidden WinForms window's native Z order.
-            TopMost = true;
-            Browser.Focus();
-        }
-        if (changeMode) await InvokePage("setFloating", true);
+        // The first show can reset the hidden WinForms window's native Z order.
+        TopMost = true;
+        Browser.Focus();
+        await InvokePage("focusStart");
+        if (hostCamera) await InvokePage("restoreCameraPreference");
     }
 
     private static Size SizeWithin(Size size, Rectangle area) => new(Math.Min(size.Width, area.Width), Math.Min(size.Height, area.Height));
@@ -450,7 +757,7 @@ internal sealed class WorkbenchForm : Form
 
     internal async Task<JsonElement> InvokePage(string method, object? payload = null)
     {
-        if (method is not ("freezeFrame" or "resumeReview" or "setReviewState" or "stop" or "setFloating" or "releaseLocalCamera" or "cameraAccess" or "cameraDevices"))
+        if (method is not ("freezeFrame" or "resumeReview" or "setReviewState" or "stop" or "releaseLocalCamera" or "cameraAccess" or "cameraDevices" or "cameraStats" or "restoreCameraPreference" or "focusStart"))
             throw new InvalidOperationException("不支持的页面操作。");
         if (Browser.CoreWebView2 is null || Browser.Source is not { } source || !IsTrustedDesktop(source.AbsoluteUri))
             throw new InvalidOperationException("展台页面尚未准备好。");
@@ -498,10 +805,16 @@ internal sealed class WorkbenchForm : Form
                         throw new InvalidDataException("展台相机列表响应无效。");
                     await InvokePage("cameraDevices", payload);
                     break;
-                case "stop": await InvokePage("stop"); break;
+                case "camera_stats":
+                    if (!hostCamera || !Guid.TryParseExact(payload.GetProperty("id").GetString(), "N", out _) ||
+                        !Guid.TryParseExact(payload.GetProperty("sampleId").GetString(), "N", out _))
+                        throw new InvalidDataException("展台相机诊断响应无效。");
+                    await InvokePage("cameraStats", payload);
+                    break;
+                case "stop": await StopPageAsync("stop"); break;
                 case "exit":
                     if (Browser.CoreWebView2 is not null)
-                        try { await InvokePage("stop"); } catch (InvalidOperationException) { }
+                        try { await StopPageAsync("close"); } catch (InvalidOperationException) { }
                     await client.Send("ack", new { }, id); BeginInvoke(Close); return;
                 default: throw new InvalidOperationException("不支持的展台命令。");
             }
@@ -510,9 +823,20 @@ internal sealed class WorkbenchForm : Form
         catch (Exception error)
         {
             if (client.Disconnected.IsCancellationRequested) { Close(); return; }
-            try { await client.Send("error", new { message = error.Message }, id); }
+            try { await client.Send("error", Program.StatusPayload(error.Message), id); }
             catch (Exception failure) when (failure is IOException or OperationCanceledException or ObjectDisposedException) { Close(); }
         }
+    }
+
+    private async Task StopPageAsync(string reason)
+    {
+        try
+        {
+            // A synchronous result survives WebView disposal and reaches the host before the exit acknowledgement.
+            var result = await InvokePage("stop", new { reason, returnPhoneSummary = true });
+            if (result.TryGetProperty("phoneSummary", out var summary)) await ReportStatus(summary);
+        }
+        finally { await phoneSummaryWrite; }
     }
 
     private async void OnClosing(object? sender, FormClosingEventArgs e)
@@ -522,21 +846,151 @@ internal sealed class WorkbenchForm : Form
         if (closing) return;
         closing = true;
         lifetime.Cancel();
-        try { if (Browser.CoreWebView2 is not null) await InvokePage("stop").WaitAsync(TimeSpan.FromSeconds(2)); }
+        try { if (Browser.CoreWebView2 is not null) await StopPageAsync("close").WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception) { /* Disposing WebView also releases every capture track on engine failure. */ }
         finally { closingAllowed = true; Browser.Dispose(); Close(); }
     }
 
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var parameters = base.CreateParams;
+            parameters.Style |= WsThickFrame;
+            return parameters;
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        var cornerPreference = DwmDoNotRound;
+        var borderColor = DwmColorNone;
+        _ = DwmSetWindowAttribute(Handle, DwmWindowCornerPreference, ref cornerPreference, sizeof(int));
+        _ = DwmSetWindowAttribute(Handle, DwmBorderColor, ref borderColor, sizeof(int));
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        if (IsHandleCreated && !closing) BeginInvoke(RefitWindow);
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (refitAfterResize && WindowState == FormWindowState.Normal && IsHandleCreated && !closing)
+            RefitWindow();
+    }
+
     protected override void WndProc(ref Message message)
     {
+        // Keep the sizing style for Windows, but give its entire frame to the WebView client.
+        if (message.Msg == WmNcCalcSize) { message.Result = 0; return; }
+        if (message.Msg == WmParentNotify && (message.WParam.ToInt64() & 0xffff) == WmLeftButtonDown &&
+            initialized.Task.IsCompletedSuccessfully && WindowState == FormWindowState.Normal && IsMouseInput())
+        {
+            // Windows notifies the host even when Chromium is still laying out the resized page.
+            var point = UnpackPoint(message.LParam);
+            var hit = ResizeHit(point);
+            // An open source panel can cover the grip. In that state the page hit-tests the grip.
+            if (hit == HtClient && !sourcePanelOpen && ClientRectangle.Contains(point))
+            {
+                var grip = LogicalSize(48, 48);
+                if (point.X >= ClientSize.Width - grip.Width && point.Y >= ClientSize.Height - grip.Height)
+                    hit = HtBottomRight;
+            }
+            if (hit != HtClient) QueueNativeGesture(new MouseGesture(hit, PointToScreen(point)));
+        }
+        if (message.Msg == WmCaptureChanged && captureRetry is { } gesture)
+        {
+            // This can arrive after the native loop has exited. The browser has now
+            // processed the press, so queue one handoff outside this notification.
+            if (message.LParam != 0 && Browser.IsHandleCreated && IsChild(Browser.Handle, message.LParam))
+            {
+                captureRetry = null;
+                QueueNativeGesture(gesture);
+            }
+            else if (!PrimaryMouseDown() || message.LParam != 0)
+                captureRetry = null;
+        }
+        if (message.Msg == WmEnterSizeMove)
+        {
+            nativeOrigin = Bounds;
+            nativeAspect = ActiveAspect;
+        }
+        if (message.Msg == WmSizing && message.LParam != 0)
+        {
+            var area = resizeArea ??= Screen.FromRectangle(Bounds).Bounds;
+            var proposed = Marshal.PtrToStructure<NativeRect>(message.LParam);
+            var edge = (int)message.WParam;
+            var bounds = Rectangle.FromLTRB(proposed.Left, proposed.Top, proposed.Right, proposed.Bottom);
+            var aspect = nativeOrigin.HasValue ? nativeAspect : ActiveAspect;
+            if (aspect > 0 && sizingGesture is { StartBounds: { } start } sizing)
+            {
+                // WebView grip presses start inside the client, so keep their original cursor offset.
+                var cursor = Cursor.Position;
+                var dx = cursor.X - sizing.Press.X;
+                var dy = cursor.Y - sizing.Press.Y;
+                bounds = Rectangle.FromLTRB(
+                    start.Left + (edge is 1 or 4 or 7 ? dx : 0), start.Top + (edge is 3 or 4 or 5 ? dy : 0),
+                    start.Right + (edge is 2 or 5 or 8 ? dx : 0), start.Bottom + (edge is 6 or 7 or 8 ? dy : 0));
+            }
+            var clamped = ConstrainWindowResize(bounds, area, edge, aspect);
+            Marshal.StructureToPtr(new NativeRect { Left = clamped.Left, Top = clamped.Top, Right = clamped.Right, Bottom = clamped.Bottom },
+                message.LParam, false);
+            message.Result = 1;
+            return;
+        }
+        if (message.Msg == WmExitSizeMove)
+        {
+            if (nativeOrigin is { } origin && WindowState == FormWindowState.Normal)
+            {
+                var resized = resizeArea.HasValue;
+                if (!resized && Bounds.Location != origin.Location)
+                    Bounds = FitToArea(Bounds, Screen.FromHandle(Handle).Bounds);
+                CommitPlacement(origin, resized, nativeAspect);
+            }
+            nativeOrigin = null;
+            resizeArea = null;
+            if (refitAfterResize && !nativeGestureRunning) RefitWindow();
+        }
+
         base.WndProc(ref message);
-        if (message.Msg != 0x84 || (int)message.Result != 1 || IsFloating || WindowState != FormWindowState.Normal) return;
-        var point = PointToClient(new Point((short)((long)message.LParam & 0xffff), (short)(((long)message.LParam >> 16) & 0xffff)));
-        const int edge = 6;
+        if (message.Msg != WmNcHitTest || message.Result != HtClient || WindowState != FormWindowState.Normal) return;
+        message.Result = ResizeHit(PointToClient(UnpackPoint(message.LParam)));
+    }
+
+    private static Point UnpackPoint(IntPtr coordinates) => new((short)(coordinates.ToInt64() & 0xffff), (short)(coordinates.ToInt64() >> 16));
+
+    private int ResizeHit(Point point)
+    {
+        if (!ClientRectangle.Contains(point)) return HtClient;
+        var edge = LogicalSize(6, 6).Width;
         var left = point.X < edge; var right = point.X >= ClientSize.Width - edge;
         var top = point.Y < edge; var bottom = point.Y >= ClientSize.Height - edge;
-        message.Result = (IntPtr)(top ? left ? 13 : right ? 14 : 12 : bottom ? left ? 16 : right ? 17 : 15 : left ? 10 : right ? 11 : 1);
+        return top ? left ? 13 : right ? 14 : 12 : bottom ? left ? 16 : right ? HtBottomRight : 15 : left ? HtLeft : right ? 11 : HtClient;
     }
+
+    private static bool IsMouseInput()
+    {
+        if (GetCurrentInputMessageSource(out var source))
+        {
+            if (source.DeviceType is InputTouch or InputPen) return false;
+            if (source.DeviceType == InputMouse) return true;
+        }
+        // Promoted pen and touch mouse messages carry the same Windows signature.
+        return (GetMessageExtraInfo().ToInt64() & 0xffffff00) != 0xff515700;
+    }
+
+    private static bool PrimaryMouseDown() =>
+        GetAsyncKeyState(SystemInformation.MouseButtonsSwapped ? RightMouseButton : LeftMouseButton) < 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct InputMessageSource { internal int DeviceType, Origin; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { internal int Left, Top, Right, Bottom; }
 
     private sealed class OpeningView : Panel
     {
@@ -650,5 +1104,11 @@ internal sealed class WorkbenchForm : Form
     }
 
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
-    [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr window);
+    [DllImport("user32.dll")] private static extern bool GetCurrentInputMessageSource(out InputMessageSource source);
+    [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 }

@@ -65,6 +65,45 @@
 .card-report { border-left: .21mm solid; padding-left: 4.7mm; }
 .card-rights { padding-top: 1.7mm; border-top: .18mm solid; font-size: 8.5pt; line-height: 5.9mm; }
 
+.card-sheet-v2 {
+  padding: 3.2mm 6.5mm 4.8mm;
+  grid-template: 36.3mm 8.5mm 200mm minmax(0, 1fr) / minmax(0, 1fr);
+}
+.card-sheet-v2 .card-login { align-items: center; gap: 4mm; padding-bottom: 1.5mm; border-width: .27mm; }
+.card-credentials-v2 { flex: 1; min-width: 0; display: grid; gap: 2.2mm; }
+.card-credentials-v2 > div { display: flex; align-items: center; gap: 1.8mm; font-size: 8.8pt; line-height: 1; }
+.card-credentials-v2 b { white-space: nowrap; min-width: 14.5mm; }
+.card-credentials-v2 img { flex: none; width: 5mm; height: 5mm; object-fit: contain; }
+.card-credentials-v2 strong { display: inline-flex; font-size: 15.2pt; line-height: 1.1; }
+.card-credentials-v2 p { margin: .6mm 0 0; font-size: 7.7pt; }
+.card-password-blank { width: 31mm; height: 3.8mm; border-bottom: .45mm solid; }
+.card-fold-v2 { flex: none; display: grid; justify-items: center; gap: 1mm; padding-left: 4.5mm; border-left: .22mm solid; font-size: 7.5pt; }
+.card-fold-v2 img { width: 24.5mm; height: 11mm; object-fit: contain; }
+.card-fold-v2 b { font-size: 8.4pt; }
+.card-sheet-v2 .card-portal { flex: none; }
+.card-sheet-v2 .card-portal-copy { line-height: 5.7mm; }
+.card-sheet-v2 .card-school-code { font-weight: bold; }
+.card-sheet-v2 .card-caption { padding-top: .6mm; }
+.card-sheet-v2 .card-class { line-height: 1.15; }
+.card-sheet-v2 .card-title-medium { font-size: 8pt; }
+.card-sheet-v2 .card-title-small { font-size: 6.5pt; }
+.card-sheet-v2 .card-instructions { margin-top: .18mm; border-top-width: .26mm; }
+.card-guide-v2 { display: grid; grid-template-columns: 114mm minmax(0, 1fr); min-height: 32.3mm; align-items: center; }
+.card-gestures { display: grid; gap: 1.4mm; padding: 1.2mm 3.5mm .8mm 0; text-align: center; font-size: 8.4pt; }
+.card-gesture-groups { display: flex; justify-content: space-between; gap: 2mm; }
+.card-gesture-groups > div { display: grid; gap: 1.1mm; justify-items: center; font-size: 9pt; }
+.card-gesture-items { display: flex; align-items: flex-end; gap: 1.6mm; }
+.card-gesture-item { display: grid; justify-items: center; gap: .7mm; font-size: 8.7pt; white-space: nowrap; }
+.card-gesture-item img { display: block; height: 14.3mm; width: auto; object-fit: contain; }
+.card-mini { display: flex; gap: 2.9mm; align-items: center; justify-content: flex-end; padding-left: 3.6mm; border-left: .26mm solid; text-align: right; font-size: 8.5pt; }
+.card-mini > div { display: grid; gap: 1.3mm; }
+.card-mini strong { font-size: 10.6pt; }
+.card-mini img { flex: none; width: 28.9mm; height: 29.1mm; object-fit: contain; }
+.card-sheet-v2 .card-rights { border-top-width: .26mm; padding-top: 1.2mm; font-size: 8.5pt; line-height: 4.35mm; }
+
+@media screen {
+  .card-sheet { content-visibility: auto; contain-intrinsic-size: 210mm 297mm; }
+}
 @media screen and (max-width: 880px) {
   .print-toolbar { flex-wrap: wrap; }
   .print-actions { flex: 1 1 100%; }
@@ -93,6 +132,22 @@
   .card-note, .card-rights { font-size: 12px; }
   .card-report { border: 0; padding: 0; }
   .card-rights { padding-top: 8px; line-height: 1.55; }
+  .card-sheet-v2 .card-login { gap: 12px; padding-bottom: 12px; }
+  .card-credentials-v2 { flex: 1 1 200px; }
+  .card-credentials-v2 > div { gap: 6px; }
+  .card-credentials-v2 b { min-width: auto; }
+  .card-credentials-v2 strong { font-size: 18px; }
+  .card-fold-v2 { padding-left: 10px; }
+  .card-fold-v2 img { width: 68px; height: 31px; }
+  .card-sheet-v2 .card-portal { flex: 1 1 auto; justify-content: flex-end; }
+  .card-sheet-v2 .card-portal-copy { line-height: 1.5; }
+  .card-sheet-v2 .card-caption { padding-top: 8px; }
+  .card-sheet-v2 .card-class { font-size: 13px; }
+  .card-guide-v2 { grid-template-columns: 1fr; gap: 12px; padding: 12px 0; }
+  .card-gestures { padding: 0; }
+  .card-gesture-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .card-mini { border: 0; padding: 0; }
+  .card-mini img { width: 80px; height: 80px; }
 }
 @page { size: A4 portrait; margin: 0; }
 @media print {
@@ -100,5 +155,9 @@
   .card-quiz-print::before, .print-toolbar, #feedback, .print-metadata, #reset-confirm { display: none !important; }
   .teacher-liquid.card-quiz-print main, #cards { display: block; max-width: none; margin: 0; padding: 0; }
   .card-sheet { margin: 0; print-color-adjust: exact; forced-color-adjust: none; }
+  /* Edge snaps printed grid origins to CSS pixels. Keep the SVG at the page coordinates. */
+  .card-sheet-v2 { position: relative; }
+  .card-sheet-v2 > svg { position: absolute; left: 0; top: 0; transform: translate(5mm, 48mm); }
+  .card-sheet-v2 .card-instructions { grid-row: 4; }
   .card-sheet .card-portal:is(:hover, :focus-visible) { color: #000; outline: none; box-shadow: none; }
 }

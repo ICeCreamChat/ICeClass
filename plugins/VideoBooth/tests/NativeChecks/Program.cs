@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using ICeClass.VideoBooth;
@@ -18,8 +19,10 @@ internal static class Program
                 Environment.SetEnvironmentVariable(userDataFolder, null);
             var fix1 = args.Contains("--fix1");
             var cameraPermission = args.Contains("--camera-permission");
-            if (!fix1 && !cameraPermission) ProtocolChecks();
-            if (args.Contains("--ui") || fix1 || cameraPermission)
+            var windowGestures = args.Contains("--window-gestures");
+            var phoneExitSummary = args.Contains("--phone-exit-summary");
+            if (!fix1 && !cameraPermission && !windowGestures && !phoneExitSummary) ProtocolChecks();
+            if (args.Contains("--ui") || fix1 || cameraPermission || windowGestures || phoneExitSummary)
             {
                 Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
                 Application.EnableVisualStyles();
@@ -30,6 +33,8 @@ internal static class Program
                     {
                         if (cameraPermission) await CameraPermissionChecks.Run(owner);
                         else if (fix1) await PhoneRecoveryChecks.Run(owner);
+                        else if (windowGestures) await WindowGestureChecks.Run(owner);
+                        else if (phoneExitSummary) await NativeUiChecks.RunHostedWindows(owner);
                         else await NativeUiChecks.Run(owner);
                     }
                     catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
@@ -37,7 +42,8 @@ internal static class Program
                 };
                 Application.Run(owner);
             }
-            Console.WriteLine($"{(cameraPermission ? "Camera permission checks" : fix1 ? "Fix round1 focused checks" : "Protocol/startup checks")}: {checks} passed.");
+            Console.WriteLine($"{(windowGestures ? "Window gesture checks" : cameraPermission ? "Camera permission checks" :
+                fix1 ? "Fix round1 focused checks" : phoneExitSummary ? "Hosted phone exit summary checks" : "Protocol/startup checks")}: {checks} passed.");
             return Environment.ExitCode;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
@@ -50,6 +56,32 @@ internal static class Program
         Expect(BinaryPrimitives.ReadInt32LittleEndian(packet) == packet.Length - 4, "little endian length prefix");
         var decoded = IceClassProtocol.Decode(packet[4..]);
         Expect(decoded.GetProperty("requestId").GetString() == id, "request ID preserved");
+        var prefix = "展台启动失败：";
+        var status = prefix.PadRight(199, '相') + "📷 detailed text";
+        foreach (var type in new[] { "state", "error" })
+        {
+            var bounded = IceClassProtocol.Encode(type, ICeClass.VideoBooth.Program.StatusPayload(status), id);
+            var text = IceClassProtocol.Decode(bounded[4..]).GetProperty("payload").GetProperty("message").GetString();
+            Expect(text == status[..199], $"{type} text keeps its prefix and omits a split Unicode character");
+        }
+        var summary = ProtocolValidation.PhoneSummary(JsonSerializer.SerializeToElement(new
+        {
+            @event = "periodic", route = "relay", width = 1920, height = 1080,
+            averageFps = 24.5, minimumFps = 0, sourceFps = 30, senderFps = 25.1234, mbps = 2.5, freezeCount = 4, totalFreezesDuration = 2.125,
+            qualityLimitationReason = "bandwidth", availKbps = 312.4567, recoveries = 2,
+            address = "192.0.2.100", room = "private-room", qr = "private-qr", key = "private-key"
+        }));
+        Expect(summary == "VideoBooth phone periodic route=relay resolution=1920x1080 fpsAvg=24.5 fpsMin=0 sourceFps=30 senderFps=25.123 mbps=2.5 freezes=4 freezeSeconds=2.125 limit=bandwidth availKbps=312.457 recoveries=2",
+            "phone report keeps only allowed fields in a fixed format");
+        Expect(ProtocolValidation.PhoneSummary(JsonSerializer.SerializeToElement(new
+        {
+            @event = "stop", route = "192.0.2.100", width = 1920, height = -1, minimumFps = "20\r\nprivate", freezeCount = 1.5,
+            qualityLimitationReason = "private-room", sourceFps = "15\r\nprivate", senderFps = -1,
+            availKbps = "192.0.2.100", recoveries = 1.25
+        })) == "VideoBooth phone stop route=- resolution=- fpsAvg=- fpsMin=- sourceFps=- senderFps=- mbps=- freezes=- freezeSeconds=- limit=-",
+            "invalid phone values cannot appear in the status sent to the host");
+        Expect(ProtocolValidation.PhoneSummary(JsonSerializer.SerializeToElement(new { @event = "private-key\r\nclose" })) is null,
+            "unknown phone report events are discarded");
         Reject(() => IceClassProtocol.Decode(Encoding.UTF8.GetBytes("{\"protocolVersion\":1,\"protocolVersion\":1,\"requestId\":\"" + id + "\",\"type\":\"activate\",\"payload\":{}}")), "duplicate envelope fields rejected");
         Reject(() => IceClassProtocol.Decode(new byte[IceClassProtocol.MaximumMessageBytes + 1]), "3 MiB bound");
         Reject(() => IceClassProtocol.Decode(Encoding.UTF8.GetBytes("{}")), "missing envelope fields");
@@ -62,6 +94,10 @@ internal static class Program
         Expect(normalized["generation"] is long && normalized["capturedAt"] is long, "event numeric fields normalized to long");
         Reject(() => ProtocolValidation.EventPayload("review_requested", JsonSerializer.Deserialize<JsonElement>("{}")), "review generation required");
         Reject(() => ProtocolValidation.EventPayload("review_requested", JsonSerializer.Deserialize<JsonElement>("{\"generation\":1,\"generation\":2}")), "duplicate event fields rejected");
+        Expect(ProtocolValidation.EventPayload("compare_review_requested", JsonSerializer.Deserialize<JsonElement>("{\"generation\":1}"))["generation"] is 1L,
+            "PPT comparison carries only the current review generation");
+        foreach (var invalid in new[] { "{}", "{\"generation\":0}", "{\"generation\":1,\"consent\":true}" })
+            Reject(() => ProtocolValidation.EventPayload("compare_review_requested", JsonSerializer.Deserialize<JsonElement>(invalid)), "comparison cannot supply consent or an invalid generation");
         var options = StartupOptions.Parse([]);
         Expect(options.DataDirectory.EndsWith(Path.Combine("ICeClass", "Receiver", "VideoBooth", "data"), StringComparison.Ordinal), "new independent default data directory");
         var browser = Path.Combine(Path.GetTempPath(), "shared runtime");
@@ -86,6 +122,36 @@ internal static class Program
         using var lease = DataDirectoryLease.Acquire(directory);
         Reject(() => DataDirectoryLease.Acquire(directory + Path.DirectorySeparatorChar), "normalized data mutex rejects second instance");
         Expect(SiteAssets.Read("../Program.cs") is null && SiteAssets.Read("feedback-view.html") is null, "asset whitelist excludes paths and legacy feedback");
+        foreach (var (name, description) in new[] { ("cfw-tap", "Ethernet"), ("Local Adapter", "Clash"), ("Meta", "Ethernet"), ("Local Adapter", "Meta Tunnel Network Adapter") })
+        {
+            var adapter = NetworkSelection.Describe("198.18.0.1", name, description, System.Net.NetworkInformation.NetworkInterfaceType.Ethernet, true);
+            Expect(adapter.Kind == "tunnel", $"{name} {description} is excluded from usable LAN addresses");
+        }
+        Expect(NetworkSelection.Describe("192.168.0.20", "Wi-Fi", "MediaTek Wi-Fi", System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211, true).Kind == "wifi",
+            "physical MediaTek Wi-Fi remains eligible");
+        var onlineService = new Uri("https://booth.example.test/videobooth-connect");
+        var localProxy = new WebProxy("http://127.0.0.1:7890");
+        var remoteProxy = new WebProxy("http://proxy.example.test:3128");
+        foreach (var proxy in new[] { localProxy, new WebProxy("http://localhost:7890"), new WebProxy("http://[::1]:7890") })
+            Expect(ConnectionChoice.UsesLoopbackProxy(onlineService, proxy), "detects a configured loopback proxy");
+        Expect(!ConnectionChoice.UsesLoopbackProxy(onlineService, remoteProxy) &&
+            !ConnectionChoice.UsesLoopbackProxy(onlineService, new WebProxy("http://127.0.0.1:7890", false, [@"booth\.example\.test"])),
+            "remote proxies and system bypass rules remain available");
+        var onlineSettings = Path.Combine(directory, ConnectionChoice.SettingsFileName);
+        Expect(!ConnectionChoice.OnlineServiceUsesLoopbackProxy(directory, localProxy), "without a configured service the browser keeps the system proxy");
+        const string numericIce = "--disable-features=WebRtcHideLocalIpsWithMdns";
+        Expect(WorkbenchForm.CreateBrowserOptions(directory, localProxy).AdditionalBrowserArguments == numericIce,
+            "workbench options always enable numeric ICE candidates");
+        File.WriteAllText(onlineSettings, """{"url":"broken"}""");
+        Expect(!ConnectionChoice.OnlineServiceUsesLoopbackProxy(directory, localProxy), "invalid online settings do not block browser startup");
+        File.WriteAllText(onlineSettings, JsonSerializer.Serialize(new { url = onlineService.AbsoluteUri }));
+        Expect(ConnectionChoice.OnlineServiceUsesLoopbackProxy(directory, localProxy) &&
+            !ConnectionChoice.OnlineServiceUsesLoopbackProxy(directory, remoteProxy),
+            "the hosted browser uses direct signaling only when the online service would use a loopback proxy");
+        Expect(WorkbenchForm.CreateBrowserOptions(directory, localProxy).AdditionalBrowserArguments == numericIce + " --no-proxy-server" &&
+            WorkbenchForm.CreateBrowserOptions(directory, remoteProxy).AdditionalBrowserArguments == numericIce,
+            "workbench bypasses only a configured loopback proxy with either camera mode");
+        WindowGestureChecks.CheckGeometry();
     }
 
     internal static void Expect(bool condition, string message)

@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlencode
 
 import app as service
@@ -305,11 +305,9 @@ class BanbanTest(ServerTestCase):
         response.content = SimpleNamespace(iter_chunked=chunks)
         manager = AsyncMock()
         manager.__aenter__.return_value = response
-        client = SimpleNamespace(post=lambda *args, **kwargs: manager)
-        session = AsyncMock()
-        session.__aenter__.return_value = client
+        session = SimpleNamespace(post=lambda *args, **kwargs: manager, close=AsyncMock())
         cfg = {'apiKey': 'sk-test-key-not-real', 'model': 'deepseek-flash'}
-        with patch('banban.ClientSession', return_value=session):
+        with patch('banban.ClientSession', return_value=session) as factory:
             self.assertEqual(await self.feature.complete(cfg, [{'role': 'user', 'content': '你好'}]), '这是一条完整中文回答。')
             for status in [401, 402, 429, 500]:
                 response.status = status
@@ -323,3 +321,26 @@ class BanbanTest(ServerTestCase):
             raw = b' ' * 500001
             with self.assertRaisesRegex(ValueError, '回答过长'):
                 await self.feature.complete(cfg, [])
+            factory.assert_called_once()
+
+    async def test_json_completion_keeps_structure_and_closes_the_shared_client(self):
+        content = json.dumps({'review': '核对这一题。DeepSeek 不影响 JSON 结构。'}, ensure_ascii=False)
+        choice = {'finish_reason': 'stop', 'message': {'content': content}}
+
+        async def chunks(_):
+            yield json.dumps({'choices': [choice]}).encode()
+
+        response = SimpleNamespace(status=200, content_length=None, content=SimpleNamespace(iter_chunked=chunks))
+        manager = AsyncMock()
+        manager.__aenter__.return_value = response
+        session = SimpleNamespace(post=Mock(return_value=manager), close=AsyncMock())
+        cfg = {'apiKey': 'fixture', 'model': 'deepseek-fixture', 'jsonObject': True}
+        with patch('banban.ClientSession', return_value=session) as factory:
+            self.assertEqual(await self.feature.complete(cfg, []), content)
+            self.assertEqual(session.post.call_args.kwargs['json']['response_format'], {'type': 'json_object'})
+            choice['finish_reason'] = 'length'
+            with self.assertRaisesRegex(ValueError, '完整回答'):
+                await self.feature.complete(cfg, [])
+            factory.assert_called_once()
+        await self.client.close()
+        session.close.assert_awaited_once()

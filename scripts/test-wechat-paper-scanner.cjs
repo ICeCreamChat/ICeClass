@@ -19,6 +19,7 @@ const marker = option => ({ id: 0, corners: positions[option], hammingDistance: 
 
 test('native packaged decoder is the existing checked-in decoder, including license notices', () => {
   for (const name of ['aruco.js', 'cv.js']) assert.equal(fs.readFileSync(require.resolve('../miniprogram/teacher/lib/paper-vendor/' + name), 'utf8'), fs.readFileSync(require.resolve('../web_controller/card-quiz/vendor/' + name), 'utf8'));
+  assert.deepEqual(require('../miniprogram/teacher/lib/card-code-list.js'),require('../web_controller/card-quiz/card-code-list.js'));
 });
 test('the collection page requests large native frames from the rear camera', () => {
   const page = fs.readFileSync(require.resolve('../miniprogram/teacher/pages/paper-round/index.wxml'), 'utf8');

@@ -1,31 +1,44 @@
-import { readJson, cameraError, stopTracks, requireCamera, Signal, MediaPeer } from '/assets/shared.js';
+import { readJson, cameraError, stopTracks, requireCamera, Signal, MediaPeer, RECOVERY_FRAME_TIMEOUT_MS, preferVideoCodecs, tuneVideoReceiver, videoStats } from '/assets/shared.js';
 import { PublicReceiver } from '/assets/public-peer.js';
-import { VideoOrientation, orientationState } from '/assets/orientation.js';
+import { PictureViewport, VideoOrientation, orientationState } from '/assets/orientation.js';
 import { captureFrame, ManagedReview } from '/assets/managed-review.js';
 
 const $ = id => document.getElementById(id);
 const query = new URLSearchParams(location.search), managed = query.get('managed') === '1';
 const api = path => path + (path.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(query.get('key') || '');
-const video = $('video');
+let video = $('video');
+const stage = $('stage'), mediaPlane = $('mediaPlane');
+const sourceStats = $('sourceStats');
+const view = new PictureViewport(mediaPlane);
 let config, selected = 'local', stream = null, signal = null, remote = null, operation = 0, connecting = false;
 let lastFrameAt = -Infinity, frameCallback = null, framesReady = false, previousFrames = 0, pausedFrame = null;
 let visibleSince = performance.now();
 let phoneArmed = false, phonePreparing = false, configPending = false, transportKey = '', transportEpoch = 0, publicStreaming = false;
-let phonePreparationError = '';
+let phoneFrameId = null, phoneFrameTimer = null, phoneMediaError = '', phoneRecovery = null;
+let phoneAutoAttempted = false, configRevision = 0;
+let phonePreparationError = '', qrIdentity, qrRevision = 0;
+const failedQr = new Set();
 let reviewView = { active: false, frame: null, title: '', message: '', knowledgePoints: [] };
-let lastAspect = 0, disposed = false;
+let disposed = false;
 let localCameraAccess;
 let hostedCamera, preparedHostedPeer, hostedDevices = [], hostedDeviceList;
-let sourceTrigger = null, controlsTimer = null, resizePointer = null;
+let sourceTrigger = null, controlsTimer = null, windowPointer = null;
+const picturePointers = new Map();
+let frameTimer = null, configTimer = null;
+let pictureAspect = 0, pictureAngle = 0;
+let phoneStatsRequest, phoneStatsId = 0;
+let mediaStatsTimer = null, mediaStatsPending = false, phoneSession = null;
+const mediaStatsInterval = 2000, phoneReportInterval = 60000;
+const phoneLinkNames = { lan: '局域网直连', wan: '跨网直连', relay: '上海中转' };
+const phoneLimitNames = { bandwidth: '网络受限', cpu: '手机性能受限' };
+const videoCodecPattern = /^video\/(H264|H265|VP8|VP9|AV1)$/i;
+const phoneEncoderNames = /^(?:D3D(?:11|12)VideoEncodeAccelerator|MediaFoundationVideoEncodeAccelerator|VaapiVideoEncodeAccelerator|VideoToolbox(?:VideoEncodeAccelerator)?|MediaCodec|OpenH264|libvpx|libaom(?:-av1)?)$/i;
+const cameraPreferencesKey = 'iceclass.video-booth.camera-preferences';
+let savedCameras = readCameraPreferences(), activeLocalCamera = null, explicitCameraChoice = false;
 const controlsDelay = 3500;
-const frameStates = {
-  idle: ['待机', '准备就绪'],
-  connecting: ['连接中', '正在打开摄像头'],
-  live: ['展示中', '正在展示'],
-  frozen: ['已定格', '画面已固定']
-};
 const reviewPhases = { preparing: '准备中…', analysing: '分析中…', awaiting_selection: '待框选' };
 const reviewIcons = { correct: '#i-check', incorrect: '#i-alert', incomplete: '#i-alert', uncertain: '#i-question' };
+const phoneFailureStages = new Set(['camera-error', 'transport-error', 'error']);
 
 function send(type, payload = {}) { window.chrome?.webview?.postMessage({ type, payload }); }
 function desktopCameraError(error) {
@@ -43,7 +56,38 @@ function status(message, kind = '') {
   if (kind === 'error' && document.body.classList.contains('controls-collapsed')) setControlsCollapsed(false);
   else scheduleControlsHide();
 }
-function hasVideo() { return !!(stream && framesReady && performance.now() - lastFrameAt <= 2000 && video.videoWidth && stream.getVideoTracks().some(track => track.readyState === 'live')); }
+function hasVideo() { return !!(stream && framesReady && performance.now() - Math.max(lastFrameAt, visibleSince) <= 2000 && video.videoWidth && stream.getVideoTracks().some(track => track.readyState === 'live')); }
+function retainsPhonePicture() {
+  return phoneFrameId !== null && Number.isFinite(lastFrameAt) && video.videoWidth &&
+    (phoneRecovery || stream?.getVideoTracks().some(track => track.readyState === 'live'));
+}
+function readCameraPreferences() {
+  try {
+    const value = JSON.parse(localStorage.getItem(cameraPreferencesKey));
+    return Array.isArray(value) ? value.filter(camera => camera && typeof camera.id === 'string' && typeof camera.label === 'string'
+      && (camera.id || camera.label) && [0, 90, 180, 270].includes(camera.rotation) && typeof camera.mirrored === 'boolean').slice(0, 8) : [];
+  } catch { return []; }
+}
+function matchingCamera(cameras, { id, label }) {
+  const exact = id && cameras.find(camera => camera.id === id);
+  if (exact) return exact;
+  if (!label) return undefined;
+  const matches = cameras.filter(camera => camera.label === label);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+function rememberCamera() {
+  if (selected !== 'local' || !activeLocalCamera || !framesReady) return;
+  const previous = matchingCamera(savedCameras, activeLocalCamera);
+  savedCameras = [{ ...activeLocalCamera, rotation: orientation.angle, mirrored: orientation.mirror }, ...savedCameras.filter(camera => camera !== previous)].slice(0, 8);
+  try { localStorage.setItem(cameraPreferencesKey, JSON.stringify(savedCameras)); } catch { /* The current camera still works. */ }
+}
+function useLocalCamera(id, label) {
+  activeLocalCamera = id || label ? { id, label } : null;
+  const preference = activeLocalCamera && matchingCamera(savedCameras, activeLocalCamera);
+  orientation.mirror = preference?.mirrored ?? false;
+  orientation.set({ locked: false, rotation: preference?.rotation ?? 0, baseAngle: 0, sourceAngle: 0 });
+  $('mirrorVideo').setAttribute('aria-pressed', String(orientation.mirror));
+}
 function updateReviewScroll() {
   const copy = $('reviewCopy');
   const end = copy.scrollHeight - copy.clientHeight;
@@ -53,9 +97,13 @@ function updateReviewScroll() {
 }
 function setReviewCollapsed(collapsed) {
   const toggle = $('toggleReview');
+  const focused = document.activeElement;
   $('reviewPanel').classList.toggle('is-collapsed', collapsed);
   $('reviewDetails').hidden = collapsed;
-  $('reviewQuestion').hidden = collapsed || $('reviewQuestion').disabled;
+  $('reviewQuestion').hidden = collapsed || !reviewView.hasQuestion;
+  $('reviewRetry').hidden = collapsed || reviewView.state !== 'error';
+  $('reviewCompare').hidden = collapsed || reviewView.state !== 'complete' || reviewView.hasQuestion;
+  if (reviewView.active && focused?.hidden && focused.closest('.review-actions')) toggle.focus();
   toggle.setAttribute('aria-expanded', String(!collapsed));
   toggle.title = collapsed ? '展开点评' : '收起点评';
   toggle.setAttribute('aria-label', toggle.title);
@@ -77,27 +125,25 @@ function renderReview(view) {
   $('reviewPhase').hidden = !phase;
   $('reviewMessage').textContent = view.message;
   $('reviewKnowledge').replaceChildren(...view.knowledgePoints.map(point => { const item = document.createElement('li'); item.textContent = point; return item; }));
-  $('reviewQuestion').disabled = !view.frame || view.busy;
+  $('reviewQuestion').disabled = !view.hasQuestion;
   $('reviewCopy').scrollTop = 0;
   setReviewCollapsed(wasActive && view.active && $('reviewPanel').classList.contains('is-collapsed'));
   if (view.active) status(view.frame ? '画面已固定' : '正在准备点评…', 'routine');
   else if (wasActive && hasVideo()) status('正在展示', 'routine');
   render();
 }
+function pictureChanged() { updatePicture(); syncPictureAspect(); }
+let orientation = new VideoOrientation(video, pictureChanged);
 const review = new ManagedReview((type, payload) => { if (managed) send(type, payload); }, renderReview, Date.now());
-const orientation = new VideoOrientation(video, () => {
-  const size = orientation.dimensions(), aspect = size.height ? size.width / size.height : 0;
-  if (aspect > 0 && aspect !== lastAspect) { lastAspect = aspect; send('video_aspect', { aspect }); }
-});
 function render() {
-  const live = hasVideo(), frozen = reviewView.frame || pausedFrame;
-  const stage = $('stage'), hadPicture = stage.matches('.has-video, .is-frozen');
-  stage.classList.toggle('has-video', live);
+  const live = hasVideo(), picture = live || !!retainsPhonePicture(), frozen = reviewView.frame || pausedFrame;
+  const hadPicture = stage.matches('.has-video, .is-frozen');
+  stage.classList.toggle('has-video', picture);
   stage.classList.toggle('is-frozen', !!frozen);
   $('frozenFrame').hidden = !frozen;
   if (frozen) { if ($('frozenFrame').getAttribute('src') !== frozen.dataUrl) $('frozenFrame').src = frozen.dataUrl; }
   else $('frozenFrame').removeAttribute('src');
-  $('empty').hidden = live || !!frozen;
+  $('empty').hidden = picture || !!frozen;
   $('requestReview').hidden = reviewView.active;
   $('requestReview').disabled = !live && !pausedFrame;
   $('resumeReview').hidden = !reviewView.active;
@@ -109,67 +155,105 @@ function render() {
   $('stopVideo').disabled = !stream && !connecting && selected !== 'phone' && !reviewView.active;
   $('startCamera').disabled = connecting;
   $('connectCamera').disabled = connecting;
-  const frameState = $('frameState'), nextState = frozen ? 'frozen' : live ? 'live' : connecting ? 'connecting' : 'idle';
-  if (frameState.dataset.state !== nextState) {
-    const [label, description] = frameStates[nextState];
-    frameState.dataset.state = nextState;
-    frameState.title = description;
-    $('frameLabel').textContent = label;
-  }
-  const floating = document.body.classList.contains('floating');
-  const picture = live || !!frozen;
-  const workshopOnly = floating && !picture && !reviewView.active;
+  const visible = picture || !!frozen;
+  updatePicture();
+  syncPictureAspect();
+  syncTimers();
+  const workshopOnly = !visible && !reviewView.active;
   $('moreButton').hidden = workshopOnly;
   $('openWorkshopEmpty').hidden = !workshopOnly;
-  $('sourceButton').hidden = floating && !picture;
+  $('sourceButton').hidden = !visible;
   if (workshopOnly) closePanel('more');
-  const canHideControls = floating && picture && !reviewView.active;
+  const canHideControls = visible && !reviewView.active;
   $('toggleControls').hidden = !canHideControls;
   if (!canHideControls && document.body.classList.contains('controls-collapsed')) setControlsCollapsed(false);
-  else if (!hadPicture && picture) showCleanPicture();
+  else if (!hadPicture && visible) showCleanPicture();
   else scheduleControlsHide();
+  syncStageFocus();
 }
 function invalidate(reason) { pausedFrame = null; review.invalidate(reason); }
-function watchFrames(next) {
+function receivedFrame(recovered = false) {
+  if (!video.videoWidth || !video.videoHeight) return;
+  const first = !framesReady;
+  lastFrameAt = performance.now();
+  framesReady = true;
+  if (managed && selected === 'phone' && !phoneSession &&
+      !['disconnected', 'failed', 'closed'].includes(remote?.peer?.connectionState)) {
+    phoneSession = {
+      nextReportAt: lastFrameAt + phoneReportInterval, link: null, resolution: videoResolution(),
+      fpsSamples: 0, fpsTotal: 0, minimumFps: null, bitrateSamples: 0, bitrateTotal: 0,
+      sourceFps: null, senderFps: null, recoveryOffers: 0, recoveries: null,
+      inbound: null, freezeCount: null, totalFreezesDuration: null, qualityLimitationReason: null, latest: null
+    };
+    if (!first) syncTimers();
+  }
+  if (first && selected === 'phone') {
+    if (phoneRecovery) { render(); return; }
+    clearPhoneFrameWait();
+    if (!recovered && phoneFrameId !== null) signal?.send('state', { stage: 'frame-received', id: phoneFrameId });
+  } else if (first) rememberCamera();
+  if (first) {
+    if (!pausedFrame && !reviewView.active) status('正在展示', 'routine');
+    else if (recovered && $('status').classList.contains('error')) {
+      status(reviewView.active ? (reviewView.frame ? '画面已固定' : '正在准备点评…') : '画面已定格', 'routine');
+    }
+    render();
+    if (selected === 'phone' && !recovered) finishSourceStart();
+  }
+}
+function stopWatchingFrames() {
   if (frameCallback !== null) video.cancelVideoFrameCallback?.(frameCallback);
-  frameCallback = null; framesReady = false; lastFrameAt = -Infinity;
-  previousFrames = video.getVideoPlaybackQuality?.().totalVideoFrames || 0;
+  frameCallback = null;
+}
+function watchFrames(next) {
+  stopWatchingFrames();
+  framesReady = false; lastFrameAt = -Infinity;
+  previousFrames = decodedFrames();
   if (video.requestVideoFrameCallback) {
     const received = () => {
       if (stream !== next) return;
-      const wasReady = framesReady;
-      lastFrameAt = performance.now(); framesReady = true;
-      if (!wasReady) { status('正在展示', 'routine'); render(); orientation.refresh(); }
+      receivedFrame();
       frameCallback = video.requestVideoFrameCallback(received);
     };
     frameCallback = video.requestVideoFrameCallback(received);
   }
 }
-function clearStream() {
-  if (frameCallback !== null) video.cancelVideoFrameCallback?.(frameCallback);
-  frameCallback = null; framesReady = false; lastFrameAt = -Infinity;
-  const previous = stream; stream = null; video.srcObject = null;
+function clearStream(reason = 'disconnect') {
+  cancelPhoneRecovery();
+  finishPhoneSession(reason);
+  stopWatchingFrames();
+  framesReady = false; lastFrameAt = -Infinity;
+  const previous = stream; stream = null; video.srcObject = null; phoneFrameId = null;
+  activeLocalCamera = null;
+  if (!pausedFrame && !reviewView.frame) updatePicture(1, 0, 0);
   // A remote replaceTrack reuses its receiving track; stopping it would prevent recovery.
   if (selected === 'local') stopTracks(previous);
   render();
 }
-function disconnectPhone() {
+function disconnectPhone(reason = 'disconnect', returnPhoneSummary = false) {
+  const summary = finishPhoneSession(reason, returnPhoneSummary);
   ++transportEpoch;
+  cancelPhoneRecovery();
+  clearPhoneFrameWait();
+  phoneStatsRequest?.finish(null);
   signal?.send('pause', { resume: false });
   signal?.stop?.(); remote?.dispose?.(); remote?.close?.();
   signal = remote = null; transportKey = ''; publicStreaming = false;
+  return summary;
+}
+function watchTrackEnd(next) {
+  next.getVideoTracks().forEach(track => track.addEventListener('ended', () => {
+    if (stream !== next || phoneRecovery) return;
+    if (hostedCamera) { failHostedCamera(hostedCamera, '摄像头已断开，请重新连接。'); return; }
+    if (!pausedFrame) invalidate('摄像头已断开');
+    clearStream(); status('摄像头已断开，请重新连接。', 'error');
+  }, { once: true }));
 }
 async function attach(next, epoch) {
   if (epoch !== operation || disposed) { stopTracks(next); return; }
   if (stream === next) return;
   if (stream) { invalidate('采集画面已改变'); clearStream(); }
-  stream = next; video.srcObject = next; watchFrames(next);
-  next.getVideoTracks().forEach(track => track.addEventListener('ended', () => {
-    if (stream !== next) return;
-    if (hostedCamera) { failHostedCamera(hostedCamera, '摄像头已断开，请重新连接。'); return; }
-    if (!pausedFrame) invalidate('摄像头已断开');
-    clearStream(); status('摄像头已断开，请重新连接。', 'error');
-  }, { once: true }));
+  stream = next; video.srcObject = next; watchFrames(next); watchTrackEnd(next);
   try { await video.play(); }
   catch (error) { if (stream === next) { invalidate('画面播放失败'); clearStream(); } throw error; }
   if (epoch !== operation || stream !== next) { stopTracks(next); return; }
@@ -211,13 +295,17 @@ function finishHostedDeviceList({ id, error, devices }) {
   const current = $('cameraSelect').value;
   hostedDevices = devices;
   showDevices(devices);
+  const missing = current && current !== $('cameraSelect').value;
+  feedback.classList.toggle('error', !devices.length || !!missing);
   feedback.textContent = !devices.length ? '未找到可用摄像头，接入后请刷新。' :
-    current && current !== $('cameraSelect').value ? '所选摄像头已不可用，请重新选择。' : '';
+    missing ? '所选摄像头已不可用，请重新选择。' : '';
 }
 function showDevices(devices) {
   const select = $('cameraSelect'), current = select.value;
   select.replaceChildren(new Option('默认摄像头', ''), ...devices.map((device, index) => new Option(device.label || `摄像头 ${index + 1}`, device.id)));
-  if ([...select.options].some(option => option.value === current)) select.value = current;
+  const preferred = !explicitCameraChoice && savedCameras[0] && matchingCamera(devices, savedCameras[0]);
+  if (current && devices.some(device => device.id === current)) select.value = current;
+  else if (preferred) select.value = preferred.id;
   updateCameraCaption();
 }
 function updateCameraCaption() {
@@ -240,7 +328,7 @@ function setSourceName(name = '') {
 }
 function selectLocal() {
   if (selected !== 'local') {
-    ++operation; invalidate('切换画面来源'); disconnectPhone(); clearStream(); selected = 'local'; connecting = false;
+    ++operation; invalidate('切换画面来源'); disconnectPhone('source-switch'); clearStream(); selected = 'local'; connecting = false;
     orientation.set({ locked: false, rotation: 0, baseAngle: 0, sourceAngle: 0 }); orientation.mirror = false;
     $('mirrorVideo').setAttribute('aria-pressed', 'false');
     setSourceName('电脑 / USB'); $('emptyTitle').textContent = '打开电脑摄像头'; status('已选择电脑摄像头。', 'routine');
@@ -281,7 +369,7 @@ function failHostedCamera(capture, message) {
 }
 async function prepareHostedOffer(peer) {
   try {
-    peer.addTransceiver('video', { direction: 'recvonly' });
+    preferVideoCodecs(peer.addTransceiver('video', { direction: 'recvonly' }));
     await peer.setLocalDescription(await peer.createOffer());
     if (peer.iceGatheringState !== 'complete') await new Promise(resolve => {
       // This peer gathers without STUN/TURN. The host still validates all offer addresses against this PC.
@@ -320,7 +408,10 @@ async function hostedCapture(deviceId, epoch) {
   const capture = { id, peer, label: '' };
   hostedCamera = capture;
   const received = new Promise(resolve => {
-    peer.ontrack = event => resolve(event.streams[0] || new MediaStream([event.track]));
+    peer.ontrack = event => {
+      if (event.receiver) tuneVideoReceiver(event.receiver);
+      resolve(event.streams[0] || new MediaStream([event.track]));
+    };
   });
   peer.onconnectionstatechange = () => {
     if (peer.connectionState === 'failed') failHostedCamera(capture, '摄像头已断开，请重新连接。');
@@ -335,7 +426,10 @@ async function hostedCapture(deviceId, epoch) {
     const result = access.capture;
     if (!result?.sdp) throw new Error('未收到教室端的摄像头画面，请重试。');
     capture.label = result.label || '';
+    capture.canSample = result.canSample === true;
     setSourceName(capture.label || '电脑 / USB');
+    const reported = matchingCamera(hostedDevices, { id: result.deviceId || deviceId, label: capture.label });
+    useLocalCamera(result.deviceId || reported?.id || deviceId, capture.label || reported?.label || '');
     if (access.released) status('已暂停纸卡收答，正在开启展台摄像头…');
     await peer.setRemoteDescription({ type: 'answer', sdp: result.sdp });
     let timer;
@@ -370,9 +464,18 @@ async function startCamera() {
       if (!access || epoch !== operation) return;
       if (access.released) status('已暂停纸卡收答，正在开启展台摄像头…');
     }
-    const next = await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...(id ? { deviceId: { exact: id } } : {}), width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 24, max: 30 } } });
+    const device = id ? { deviceId: { exact: id } } : {};
+    let next;
+    try {
+      next = await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...device, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 24, max: 30 } } });
+    } catch (error) {
+      if (error.name !== 'OverconstrainedError' || epoch !== operation) throw error;
+      next = await navigator.mediaDevices.getUserMedia({ audio: false, video: id ? device : true });
+    }
     if (epoch !== operation) { stopTracks(next); return; }
-    setSourceName(next.getVideoTracks()[0]?.label || '电脑 / USB');
+    const track = next.getVideoTracks()[0];
+    setSourceName(track?.label || '电脑 / USB');
+    useLocalCamera(track?.getSettings?.().deviceId || id, track?.label || '');
     const playing = attach(next, epoch);
     if (request) { send('camera_settled', { id: request }); request = undefined; }
     await playing;
@@ -394,84 +497,296 @@ function selectPhone() {
     ++operation; invalidate('切换手机画面'); clearStream(); connecting = false; selected = 'phone';
     orientation.set({ locked: false, rotation: 0, baseAngle: 0, sourceAngle: 0 }); orientation.mirror = false;
     $('mirrorVideo').setAttribute('aria-pressed', 'false');
-    phoneArmed = !!(config?.equipment?.certificateReady || config?.equipment?.phonePreparation || config?.publicPhone?.enabled || config?.relayUrl);
+    status('');
   }
   setSourceName('手机'); $('emptyTitle').textContent = '连接手机摄像头';
   $('localPanel').hidden = true; $('phonePanel').hidden = false;
   $('localSource').setAttribute('aria-pressed', 'false'); $('phoneSource').setAttribute('aria-pressed', 'true');
-  status(phoneArmed ? '等待手机扫码连接。' : '请先准备手机连接。');
   if (config) applyConfig(config); refreshConfig(); render();
 }
-function phoneLost(message) {
+function clearPhoneFrameWait() {
+  clearTimeout(phoneFrameTimer); phoneFrameTimer = null;
+  if (phoneMediaError) {
+    phoneMediaError = '';
+    if (config && selected === 'phone') renderPhoneConfig(config);
+  }
+}
+function showPhoneFrameError() {
+  clearTimeout(phoneFrameTimer); phoneFrameTimer = null;
+  if (phoneMediaError) return;
+  phoneMediaError = '收不到手机画面。请检查网络，或改用手机系统相机扫码。';
+  status(phoneMediaError, 'error');
+  if (config) renderPhoneConfig(config);
+}
+function waitForPhoneFrame() {
+  if (phoneFrameTimer !== null || phoneMediaError || hasVideo()) return;
+  phoneFrameTimer = setTimeout(() => {
+    phoneFrameTimer = null;
+    if (selected === 'phone' && !hasVideo()) showPhoneFrameError();
+  }, 11000);
+}
+function phoneProgress(message, live = false) {
+  if ($('status').classList.contains('error')) return;
+  status(message, live || stage.classList.contains('has-video') ? 'routine' : '');
+}
+function phoneLost(message, reason = 'disconnect') {
   if (selected !== 'phone') return;
-  invalidate('手机画面已中断'); clearStream(); status(message, 'error');
+  clearPhoneFrameWait();
+  invalidate('手机画面已中断'); clearStream(reason); status(message, 'error');
 }
 function receiveOrientation(payload) {
   const state = orientationState(payload?.state);
   if (!state || selected !== 'phone') return;
   if (JSON.stringify(state) !== JSON.stringify(orientation.state)) { invalidate('手机画面方向改变'); orientation.set(state); }
 }
+function clearPhoneRecovery() {
+  const recovery = phoneRecovery;
+  phoneRecovery = null;
+  clearTimeout(recovery?.timer);
+  return recovery;
+}
+function cancelPhoneRecovery() {
+  const recovery = clearPhoneRecovery();
+  if (!recovery) return;
+  recovery.video.onloadeddata = null;
+  if (recovery.callback != null) recovery.video.cancelVideoFrameCallback(recovery.callback);
+  recovery.video.srcObject = null;
+  recovery.media.close();
+}
+function failPhoneRecovery() {
+  const id = phoneRecovery?.id;
+  if (id === undefined) return;
+  cancelPhoneRecovery();
+  signal?.send('state', { stage: 'recovery-rejected', id });
+  if (hasVideo()) status('手机连接恢复失败，仍在展示原画面。', 'error');
+  else if (retainsPhonePicture()) {
+    framesReady = false;
+    render();
+    status('手机画面恢复失败，请检查网络或重新扫码。', 'error');
+  } else {
+    remote?.close();
+    phoneLost('手机画面恢复失败，请检查网络或重新扫码。');
+  }
+}
+function presentPhoneRecovery(recovery, nextStream) {
+  const previousRemote = remote, previousVideo = video;
+  const { state, mirror } = orientation;
+  clearPhoneRecovery();
+  recovery.video.onloadeddata = null;
+  stopWatchingFrames();
+  orientation.dispose();
+  remote = recovery.media;
+  video = recovery.video;
+  video.id = previousVideo.id;
+  previousVideo.replaceWith(video);
+  stream = nextStream;
+  phoneFrameId = recovery.id;
+  phoneStatsRequest?.finish(null);
+  if (phoneSession) phoneSession.inbound = null;
+  orientation = new VideoOrientation(video, pictureChanged);
+  orientation.mirror = mirror;
+  orientation.set(state);
+  watchFrames(nextStream);
+  watchTrackEnd(nextStream);
+  receivedFrame(true);
+  previousVideo.srcObject = null;
+  previousRemote.close();
+}
 function connectPhone(next) {
   disconnectPhone(); const token = transportEpoch, epoch = operation;
   const current = () => token === transportEpoch && selected === 'phone' && !disposed;
-  const receive = nextStream => {
+  const online = !!next.relayUrl;
+  const receive = (nextStream, id = null) => {
     if (!current()) { stopTracks(nextStream); return; }
-    attach(nextStream, epoch).then(() => { if (current()) finishSourceStart(); }).catch(error => status(error.message, 'error'));
+    const attached = attach(nextStream, epoch);
+    if (stream === nextStream) phoneFrameId = online ? id : null;
+    if (online) waitForPhoneFrame();
+    attached.catch(error => {
+      if (!current()) return;
+      if (online) showPhoneFrameError();
+      else status(error.message, 'error');
+    });
   };
   const onState = state => { if (current() && ['failed', 'disconnected', 'closed'].includes(state)) phoneLost('手机连接中断，请保持手机页面打开。'); };
   if (next.publicPhone?.enabled) {
     remote = new PublicReceiver(next, api, {
       prepared(value) { if (current()) { config = value; renderPhoneConfig(value); } },
-      open() { if (current()) { signal.send('ready'); status('手机已连接，等待画面…'); } },
+      open() { if (current()) { signal.send('ready'); phoneProgress('手机已连接，等待画面…'); } },
       stream(value) { if (current() && publicStreaming) receive(value); },
       message(message) {
         if (!current()) return;
+        if (message.type === 'media-stats') return receivePhoneStats(message.payload);
         if (message.type === 'orientation') return receiveOrientation(message.payload);
         if (message.type !== 'state' || !message.payload) return;
         const value = message.payload;
         if (value.requestStart) { signal.send('ready'); return; }
-        publicStreaming = !!value.streaming;
-        if (!publicStreaming) phoneLost(value.message || '手机已停止展示。');
-        else if (remote.stream) receive(remote.stream);
-        if (value.message) status(value.message);
+        const phase = value.report?.stage || value.stage;
+        const failed = phoneFailureStages.has(phase);
+        if (phase === 'switching') invalidate('手机摄像头已切换');
+        else {
+          const wasStreaming = publicStreaming;
+          publicStreaming = !failed && !!value.streaming;
+          if (failed) phoneLost(value.message || '手机未能展示，请检查摄像头权限。');
+          else if (!publicStreaming && wasStreaming) { invalidate('手机画面已停止'); clearStream('phone-off'); status(value.message || '手机已停止展示。'); }
+          else {
+            if (publicStreaming && remote.stream) receive(remote.stream);
+            if (value.message) phoneProgress(value.message, phase === 'live');
+          }
+        }
         if (value.report) fetch(api('/api/public-phone/state?generation=' + encodeURIComponent(next.publicPhone.generation)), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value.report) }).catch(() => {});
       }, state: onState, error(error) { if (current()) { phoneLost(error.message); $('phoneStatus').textContent = error.message; } }
     });
     signal = { send(type, payload) { return remote?.send(type, payload); }, stop() {} };
   } else {
+    let paired = false;
+    const ready = () => signal.send('ready', online ? { frameAck: true, softRecovery: true } : undefined);
+    const makePeer = onStream => {
+      const media = new MediaPeer(next, signal, {
+        stream: onStream,
+        state(state) {
+          if (!current()) return;
+          if (remote !== media) {
+            if (phoneRecovery?.media === media && ['failed', 'closed'].includes(state)) failPhoneRecovery();
+            return;
+          }
+          if (!online) onState(state);
+          else {
+            if (!phoneRecovery && ['disconnected', 'failed', 'closed'].includes(state)) finishPhoneSession('disconnect');
+            if (!document.hidden && ['connected', 'disconnected', 'failed'].includes(state)) refreshConfig();
+          }
+        }
+      });
+      return media;
+    };
+    async function recover(payload) {
+      const { id, description } = payload;
+      if (typeof id !== 'string' || id === remote.id || id === phoneRecovery?.id) return;
+      if (!description || !retainsPhonePicture() || phoneRecovery) {
+        signal.send('state', { stage: 'recovery-rejected', id });
+        return;
+      }
+      if (phoneSession) {
+        ++phoneSession.recoveryOffers;
+        phoneSession.recoveries = Math.max(phoneSession.recoveryOffers, phoneSession.recoveries ?? 0);
+      }
+      const replacement = document.createElement('video');
+      replacement.autoplay = replacement.muted = replacement.playsInline = true;
+      const recovery = { id, video: replacement, deadline: Date.now() + RECOVERY_FRAME_TIMEOUT_MS };
+      const pending = () => current() && phoneRecovery === recovery;
+      const media = recovery.media = makePeer((nextStream, streamId) => {
+        if (remote === media) { receive(nextStream, streamId); return; }
+        if (!pending() || streamId !== id || replacement.srcObject ||
+            !nextStream.getVideoTracks().some(track => track.readyState === 'live')) return;
+        const present = () => {
+          if (!pending() || recovery.stream || !replacement.videoWidth ||
+              !nextStream.getVideoTracks().some(track => track.readyState === 'live')) return;
+          if (Date.now() >= recovery.deadline) { failPhoneRecovery(); return; }
+          recovery.stream = nextStream;
+          if (!signal.send('state', { stage: 'recovery-frame', id })) failPhoneRecovery();
+        };
+        if (replacement.requestVideoFrameCallback) recovery.callback = replacement.requestVideoFrameCallback(present);
+        else replacement.onloadeddata = present;
+        replacement.srcObject = nextStream;
+        replacement.play().catch(() => { if (pending()) failPhoneRecovery(); });
+      });
+      media.iceRefreshedAt = remote.iceRefreshedAt;
+      // The sender can gather ICE before sending its offer. Move only this offer's queued candidates.
+      if (remote.pending.has(id)) {
+        media.pending.set(id, remote.pending.get(id));
+        remote.pending.delete(id);
+      }
+      phoneRecovery = recovery;
+      recovery.timer = setTimeout(() => { if (pending()) failPhoneRecovery(); }, RECOVERY_FRAME_TIMEOUT_MS);
+      try { await media.acceptOffer(payload); }
+      catch { if (pending()) failPhoneRecovery(); }
+    }
+    function decideRecovery(phase, id) {
+      if (typeof id !== 'string') return;
+      if (phoneFrameId === id && remote.id === id) {
+        signal.send('state', { stage: 'frame-received', id });
+        return;
+      }
+      const recovery = phoneRecovery;
+      if (recovery?.id !== id) { signal.send('state', { stage: 'recovery-rejected', id }); return; }
+      if (phase !== 'recovery-switch' || Date.now() >= recovery.deadline ||
+          !recovery.stream?.getVideoTracks().some(track => track.readyState === 'live') ||
+          !signal.send('state', { stage: 'frame-received', id })) {
+        failPhoneRecovery();
+        return;
+      }
+      presentPhoneRecovery(recovery, recovery.stream);
+    }
     signal = new Signal(next, 'viewer', {
-      open() { if (current()) status('等待手机扫码连接。'); },
+      open() { if (current()) phoneProgress('等待手机扫码连接。'); },
       async message(message) {
         if (!current()) return;
-        if (message.type === 'peer') { if (message.present) signal.send('ready'); else { remote.close(); phoneLost('等待手机重新连接。'); } }
-        else if (message.type === 'offer') await remote.acceptOffer(message.payload);
-        else if (message.type === 'candidate') await remote.candidate(message.payload);
+        if (message.type === 'peer') {
+          if (message.present) { paired = true; ready(); }
+          else if (paired) { remote.close(); phoneLost('等待手机重新连接。'); }
+        }
+        else if (message.type === 'offer') {
+          if (online && message.payload?.recovery === true) { await recover(message.payload); return; }
+          cancelPhoneRecovery();
+          if (online) {
+            phoneProgress('正在连接手机画面…');
+            waitForPhoneFrame();
+          }
+          const media = remote;
+          try { await media.acceptOffer(message.payload); }
+          catch (error) { if (current() && remote === media && media.id === message.payload?.id) throw error; }
+        }
+        else if (message.type === 'candidate') {
+          const media = phoneRecovery && message.payload?.id === phoneRecovery.id ? phoneRecovery.media : remote;
+          await media.candidate(message.payload);
+        }
         else if (message.type === 'orientation') receiveOrientation(message.payload);
+        else if (message.type === 'media-stats') receivePhoneStats(message.payload);
         else if (message.type === 'state' && message.payload) {
-          if (message.payload.requestStart) signal.send('ready');
-          else if (message.payload.streaming === false) { remote.close(); phoneLost(message.payload.message || '手机已停止展示。'); }
-          else if (message.payload.message) status(message.payload.message);
+          const { requestStart, stage: phase, streaming, message: caption, id } = message.payload;
+          if (requestStart) ready();
+          else if (online && (phase === 'recovery-switch' || phase === 'recovery-cancel')) decideRecovery(phase, id);
+          else if (phase === 'switching') { cancelPhoneRecovery(); invalidate('手机摄像头已切换'); }
+          else if (online && phase === 'transport-error') {
+            if (phoneRecovery) failPhoneRecovery();
+            else if (!hasVideo()) { finishPhoneSession('disconnect'); showPhoneFrameError(); }
+          }
+          else if (phoneFailureStages.has(phase) || streaming === false) {
+            remote.close(); phoneLost(caption || '手机已停止展示。', phoneFailureStages.has(phase) ? 'disconnect' : 'phone-off');
+          }
+          else if (!phoneRecovery && !(online && phase === 'connecting' && retainsPhonePicture())) {
+            if (online && streaming === true && phase === 'connecting') waitForPhoneFrame();
+            if (caption && !(online && phase === 'live' && (pausedFrame || reviewView.active))) phoneProgress(caption, phase === 'live');
+          }
         }
       },
+      validate: next.iceRefreshUrl ? () => readJson(next.iceRefreshUrl, { cache: 'no-store', signal: AbortSignal.timeout(5000) }) : undefined,
       lost() { if (current()) { remote.close(); phoneLost('手机连接中断，正在重连…'); } },
-      replaced() { if (current()) phoneLost('连接已被另一工作台接管，请重新打开展台。'); },
-      error(error) { if (current()) phoneLost(error.message); }
+      replaced() { if (current()) { remote.close(); phoneLost('连接已被另一工作台接管，请重新打开展台。'); } },
+      error(error) { if (current()) { remote.close(); phoneLost(error.message); } }
     });
-    remote = new MediaPeer(next, signal, { stream: receive, state: onState, retry() { if (current()) signal.send('ready'); } });
+    remote = makePeer(receive);
   }
 }
-function configIdentity(value) { return JSON.stringify([value.room, value.key, value.signalUrl, value.iceServers, value.iceRefreshUrl, value.publicPhone?.enabled, value.publicPhone?.generation]); }
+function configIdentity(value) { return JSON.stringify([value.room, value.key, value.signalUrl, value.iceRefreshUrl ? null : value.iceServers,
+  value.iceRefreshUrl, value.publicPhone?.enabled, value.publicPhone?.generation]); }
 function applyConfig(next) {
   config = next;
   if (selected !== 'phone') return;
+  if (!phoneArmed && !phonePreparing && !phoneAutoAttempted) {
+    phoneArmed = !!(next.relayUrl || (!next.onlineServiceConfigured &&
+      (next.equipment?.certificateReady || next.equipment?.phonePreparation || next.publicPhone?.enabled)));
+    if (!phoneArmed) { preparePhone(); return; }
+  }
   const identity = configIdentity(next);
-  if (phoneArmed && identity !== transportKey) {
+  if (phoneArmed && !phonePreparing && !phonePreparationError &&
+      (!next.onlineServiceConfigured || next.relayUrl) && identity !== transportKey) {
     if (transportKey) { invalidate('手机配对已更新'); clearStream(); }
     connectPhone(next); transportKey = identity;
   }
   renderPhoneConfig(next);
 }
 function qr(id, figure, url, revision, visible) {
+  visible = visible && !failedQr.has(id);
   $(figure).hidden = !visible;
   if (!visible) { $(id).removeAttribute('src'); return; }
   const next = new URL(url, location.href); next.searchParams.set('revision', revision);
@@ -494,31 +809,52 @@ function updateQrSteps() {
 }
 function renderPhoneConfig(next) {
   const connection = next.connection || {}, preparation = next.equipment?.preparation;
-  const error = phonePreparationError || next.publicPhone?.error || connection.error || (preparation?.status === 'failed' ? preparation.message : '');
-  const available = phoneArmed && !phonePreparing && !!next.networkAvailable && !next.connectionAssessment?.switching && !error;
+  const online = !!next.relayUrl, legacy = !online && !next.onlineServiceConfigured;
+  $('phonePanel').toggleAttribute('data-online', !legacy);
+  const error = phonePreparationError || (legacy && (next.publicPhone?.error || connection.error || (preparation?.status === 'failed' ? preparation.message : '')));
+  const available = phoneArmed && !phonePreparing && !!next.networkAvailable && (online || legacy) && !next.connectionAssessment?.switching && !error;
   const cameraReady = available && (!next.publicPhone?.enabled || !!next.publicPhone.ready);
-  const revision = next.joinUrl + '|' + (next.publicPhone?.generation || '') + '|' + (next.equipment?.cameraHost || '');
-  qr('phoneQr', 'cameraFigure', next.qrUrl, revision, cameraReady && !!next.qrUrl);
-  qr('wifiQr', 'wifiFigure', next.wifiQrUrl, revision, available && !!connection.ssid && !!connection.ready && !!next.wifiQrUrl);
-  $('phoneStatus').textContent = error || (phonePreparing ? '准备连接中…' : cameraReady ?
-    (connection.ssid ? `Wi-Fi · ${connection.ssid}` : '连接同一网络后扫码。') : preparation?.message || '');
-  $('phoneStatus').classList.toggle('error', !!error);
-  $('preparePhone').disabled = phonePreparing;
-  $('preparePhone').textContent = phonePreparing ? '正在准备…' : phoneArmed ? '重新准备连接' : '准备手机连接';
+  const identity = JSON.stringify([next.joinUrl, next.qrUrl, next.wifiQrUrl, next.publicPhone?.generation, next.equipment?.cameraHost, connection.ssid]);
+  if (identity !== qrIdentity) { qrIdentity = identity; qrRevision++; failedQr.clear(); }
+  qr('phoneQr', 'cameraFigure', next.qrUrl, qrRevision, cameraReady && !!next.qrUrl);
+  qr('wifiQr', 'wifiFigure', next.wifiQrUrl, qrRevision, legacy && available && !!connection.ssid && !!connection.ready && !!next.wifiQrUrl);
+  const qrError = failedQr.size && '二维码未能加载，请点重试。';
+  const phoneStatus = $('phoneStatus');
+  const message = error || qrError || phoneMediaError || (phonePreparing ? '正在生成二维码…' : cameraReady ?
+    (online ? '微信或相机扫码，手机可用 Wi-Fi 或 5G。' : connection.ssid ? `Wi-Fi · ${connection.ssid}` : '连接同一网络后扫码。') : legacy && preparation?.message || '');
+  if (phoneStatus.textContent !== message) phoneStatus.textContent = message;
+  phoneStatus.classList.toggle('error', !!(error || qrError || phoneMediaError));
+  const prepare = $('preparePhone'), readyCode = cameraReady && !!next.qrUrl && !qrError;
+  prepare.disabled = phonePreparing;
+  prepare.classList.toggle('primary', !readyCode);
+  prepare.classList.toggle('secondary', readyCode);
+  prepare.classList.toggle('wide', !readyCode);
+  prepare.textContent = phonePreparing ? '正在准备…' : readyCode ? '刷新二维码' : error || qrError ? '重试' : '获取二维码';
   updateQrSteps();
 }
 async function refreshConfig() {
   if (configPending || disposed) return;
   configPending = true;
+  const revision = configRevision;
   try {
-    applyConfig(await readJson(api('/api/desktop'), { cache: 'no-store', signal: AbortSignal.timeout(5000) }));
+    const next = await readJson(api('/api/desktop'), { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (revision === configRevision) applyConfig(next);
     if (!window.booth.ready) {
       window.booth.ready = true;
       send('ready');
     }
   } catch (error) {
-    if (!config || selected === 'phone') status(error.message, 'error');
-    if (selected === 'phone') { $('cameraFigure').hidden = true; $('wifiFigure').hidden = true; $('phoneStatus').textContent = '连接信息未能更新，请重试。'; updateQrSteps(); }
+    if (revision !== configRevision) return;
+    if (!config && selected !== 'phone') status(error.message, 'error');
+    if (selected === 'phone' && !phonePreparing) {
+      $('cameraFigure').hidden = true; $('wifiFigure').hidden = true;
+      if (!phonePreparationError) {
+        $('phoneStatus').textContent = '连接信息未能更新，请点重试。';
+        $('phoneStatus').classList.add('error');
+        $('preparePhone').textContent = '重试';
+      }
+      updateQrSteps();
+    }
   } finally { configPending = false; }
 }
 function freezeFrame(payload) {
@@ -541,23 +877,30 @@ function resume() {
   else status('等待新画面。');
   showCleanPicture();
 }
-function stop() {
+function stop(options) {
+  const { reason = 'stop', returnPhoneSummary = false } = options ?? {};
   finishLocalCameraAccess(null); closeHostedCamera();
-  ++operation; connecting = false; invalidate('停止展示'); disconnectPhone(); clearStream();
-  selected = 'local'; phoneArmed = false; phonePreparing = false;
+  ++operation; connecting = false; invalidate('停止展示');
+  const phoneSummary = disconnectPhone(reason, returnPhoneSummary);
+  clearStream();
+  selected = 'local'; phoneArmed = false; phonePreparing = false; phoneAutoAttempted = false; phonePreparationError = '';
   setSourceName(); $('emptyTitle').textContent = '选择画面来源';
   $('cameraFigure').hidden = $('wifiFigure').hidden = true;
   updateQrSteps();
-  closePanel('source'); closePanel('more'); status('展示已停止，摄像头已释放。'); render(); return {};
+  closePanel('source'); closePanel('more'); status('展示已停止，摄像头已释放。'); render();
+  return returnPhoneSummary && phoneSummary ? { phoneSummary } : {};
 }
 function openPanel(name, trigger = $(name + 'Button')) {
   if (document.body.classList.contains('controls-collapsed')) setControlsCollapsed(false);
   closePanel(name === 'source' ? 'more' : 'source');
   $(name + 'Panel').hidden = false; $(name + 'Button').setAttribute('aria-expanded', 'true');
   if (name === 'source') {
+    send('window', { action: 'source_panel', open: true });
     sourceTrigger = trigger;
     for (const id of ['choosePhone', 'chooseCamera']) $(id).setAttribute('aria-expanded', 'true');
     $(selected + 'Source').focus();
+    if (selected === 'phone') refreshConfig();
+    syncTimers();
   } else $(name + 'Panel').querySelector('button:not(:disabled)')?.focus();
   scheduleControlsHide();
 }
@@ -567,9 +910,11 @@ function closePanel(name, focus = false) {
   panel.hidden = true;
   trigger.setAttribute('aria-expanded', 'false');
   if (name === 'source') {
+    send('window', { action: 'source_panel', open: false });
     for (const id of ['choosePhone', 'chooseCamera']) $(id).setAttribute('aria-expanded', 'false');
     if (focus) (sourceTrigger && !sourceTrigger.closest('[hidden]') ? sourceTrigger : trigger.hidden ? $('chooseCamera') : trigger).focus();
     sourceTrigger = null;
+    syncTimers();
   } else if (focus) trigger.focus();
   scheduleControlsHide();
 }
@@ -584,23 +929,26 @@ function canHideControls() {
 }
 function hasControlFocus() {
   const focused = document.activeElement;
-  return !!(focused?.matches(':focus-visible') && focused.closest('.topbar, #toolbar, #resizeGrip'));
+  return !!(focused?.matches(':focus-visible') && (focused === stage || focused.closest('.topbar, #toolbar, #resizeGrip')));
+}
+function syncStageFocus() {
+  stage.tabIndex = stage.matches('.has-video, .is-frozen') && !document.body.classList.contains('controls-collapsed') ? 0 : -1;
 }
 function scheduleControlsHide() {
   clearTimeout(controlsTimer);
-  if (document.body.classList.contains('controls-collapsed') || !canHideControls() || pausedFrame || resizePointer || hasControlFocus()) return;
-  controlsTimer = setTimeout(() => {
-    if (canHideControls() && !pausedFrame && !resizePointer && !hasControlFocus()) setControlsCollapsed(true);
-  }, controlsDelay);
+  if (document.body.classList.contains('controls-collapsed') || !canHideControls() ||
+      pausedFrame || windowPointer || picturePointers.size || hasControlFocus()) return;
+  controlsTimer = setTimeout(() => setControlsCollapsed(true), controlsDelay);
 }
 function showCleanPicture() {
-  if (canHideControls() && !pausedFrame) setControlsCollapsed(true);
+  if (canHideControls() && !pausedFrame && !windowPointer && !picturePointers.size) setControlsCollapsed(true);
 }
 function setControlsCollapsed(collapsed) {
   const toggle = $('toggleControls');
   const focusedTool = document.activeElement?.closest('.topbar, .toolbar');
   document.body.classList.toggle('controls-collapsed', collapsed);
   document.querySelector('.source-and-window').inert = $('toolbar').inert = collapsed;
+  syncStageFocus();
   const label = collapsed ? '显示展台工具栏' : '隐藏工具栏';
   toggle.title = label;
   toggle.setAttribute('aria-label', label);
@@ -621,14 +969,22 @@ $('phoneSource').onclick = selectPhone;
 $('choosePhone').onclick = () => { selectPhone(); openPanel('source', $('choosePhone')); };
 $('chooseCamera').onclick = () => { selectLocal(); openPanel('source', $('chooseCamera')); listDevices(); };
 $('startCamera').onclick = $('connectCamera').onclick = startCamera;
-$('cameraSelect').onchange = updateCameraCaption;
+$('cameraSelect').onchange = () => { explicitCameraChoice = true; updateCameraCaption(); };
 $('refreshDevices').onclick = listDevices;
-$('preparePhone').onclick = () => {
+function preparePhone() {
   if (phonePreparing) return;
-  if (!window.chrome?.webview) { $('phoneStatus').textContent = '请从视频展台窗口准备手机连接。'; return; }
-  phoneArmed = true; phonePreparing = true; phonePreparationError = ''; renderPhoneConfig(config || {}); send('prepare_phone');
+  if (phoneMediaError) status('');
+  clearPhoneFrameWait();
+  phoneAutoAttempted = true;
+  if (!window.chrome?.webview) { phonePreparationError = '请从视频展台窗口准备手机连接。'; renderPhoneConfig(config || {}); return; }
+  phonePreparing = true; phonePreparationError = ''; qrIdentity = undefined; renderPhoneConfig(config || {}); send('prepare_phone');
+}
+$('preparePhone').onclick = preparePhone;
+for (const id of ['phoneQr', 'wifiQr']) $(id).onerror = () => {
+  if (!$(id).hasAttribute('src')) return;
+  failedQr.add(id);
+  renderPhoneConfig(config || {});
 };
-for (const id of ['phoneQr', 'wifiQr']) $(id).onerror = () => { $(id).parentElement.hidden = true; $('phoneStatus').textContent = '二维码未能加载，请重新准备连接。'; updateQrSteps(); };
 $('wifiStep').onclick = () => showQrStep('wifi');
 $('cameraStep').onclick = () => showQrStep('camera');
 $('moreButton').onclick = () => $('morePanel').hidden ? openPanel('more') : closePanel('more', true);
@@ -636,8 +992,13 @@ $('pauseVideo').onclick = () => {
   try { if (pausedFrame) resume(); else { pausedFrame = captureFrame(video, { rotation: orientation.angle, mirrored: orientation.mirror, lastFrameAt }); render(); status('画面已定格'); } }
   catch (error) { status(error.message, 'error'); }
 };
-$('rotateVideo').onclick = () => { invalidate('画面方向改变'); orientation.rotate(); closePanel('more', true); };
-$('mirrorVideo').onclick = () => { invalidate('画面镜像改变'); orientation.mirror = !orientation.mirror; orientation.refresh(); $('mirrorVideo').setAttribute('aria-pressed', String(orientation.mirror)); closePanel('more', true); };
+$('rotateVideo').onclick = () => {
+  if (selected !== 'phone' || !signal?.send('orientation', { action: 'rotate' })) {
+    invalidate('画面方向改变'); orientation.rotate(); rememberCamera();
+  }
+  closePanel('more', true);
+};
+$('mirrorVideo').onclick = () => { invalidate('画面镜像改变'); orientation.mirror = !orientation.mirror; orientation.refresh(); $('mirrorVideo').setAttribute('aria-pressed', String(orientation.mirror)); rememberCamera(); closePanel('more', true); };
 $('requestReview').onclick = () => {
   if (!managed) { status('请从创意工坊启动 AI 点评。'); return; }
   if (pausedFrame) { review.request({ capturedAt: pausedFrame.capturedAt, selectedAt: Date.now() }); return; }
@@ -646,6 +1007,8 @@ $('requestReview').onclick = () => {
 };
 $('resumeReview').onclick = resume;
 $('reviewQuestion').onclick = () => review.question();
+$('reviewRetry').onclick = () => review.retry(pausedFrame ? { capturedAt: pausedFrame.capturedAt, selectedAt: Date.now() } : undefined);
+$('reviewCompare').onclick = () => review.compare();
 $('toggleReview').onclick = () => setReviewCollapsed(!$('reviewPanel').classList.contains('is-collapsed'));
 $('reviewCopy').addEventListener('scroll', updateReviewScroll);
 const reviewObserver = new ResizeObserver(updateReviewScroll);
@@ -656,62 +1019,255 @@ $('toggleControls').onclick = () => {
   if (document.body.classList.contains('controls-collapsed')) setControlsCollapsed(false);
   else if (canHideControls()) setControlsCollapsed(true);
 };
-function isPictureTarget(target) { return target === $('stage') || target === video || target === $('frozenFrame'); }
-$('stage').addEventListener('click', event => {
-  if (!isPictureTarget(event.target)) return;
+function updatePicture(scale = view.scale, x = view.x, y = view.y) {
+  const available = stage.matches('.has-video, .is-frozen');
+  const size = pictureSize();
+  const fills = view.update(available ? scale : 1, available ? x : 0, available ? y : 0, size);
+  stage.classList.toggle('fills-picture', available && fills);
+  const zoomed = view.scale > 1;
+  mediaPlane.classList.toggle('zoomed', zoomed);
+  $('pictureZoom').hidden = !available;
+  const reset = $('zoomReset');
+  const resetFocused = reset === document.activeElement;
+  reset.disabled = !zoomed;
+  if (resetFocused && reset.disabled) $('zoomIn').focus();
+  const badge = $('zoomBadge');
+  if (!zoomed && badge === document.activeElement) (available ? stage : $('startCamera')).focus({ preventScroll: true });
+  badge.hidden = !zoomed;
+  const percent = Math.round(view.scale * 100) + '%';
+  for (const control of [reset, badge]) {
+    if (control.textContent === percent) continue;
+    control.textContent = percent;
+    control.setAttribute('aria-label', '还原画面，当前 ' + percent);
+  }
+}
+function pictureSize() { return reviewView.frame || pausedFrame || orientation.dimensions(); }
+function syncPictureAspect() {
+  const size = pictureSize();
+  const ratio = size.width && size.height && stage.matches('.has-video, .is-frozen') ? size.width / size.height : 0;
+  // A live connection can briefly stop presenting frames. Keep its last window size until the source changes.
+  if (!ratio && pictureAspect && stream?.getVideoTracks().some(track => track.readyState === 'live')) return;
+  const angle = orientation.angle, lastAngle = pictureAngle;
+  pictureAngle = angle;
+  if (ratio === pictureAspect) return;
+  if (ratio && pictureAspect && stage.classList.contains('has-video') && !reviewView.frame && !pausedFrame &&
+    angle === lastAngle && (ratio < 1) === (pictureAspect < 1) && Math.abs(ratio - pictureAspect) < 0.015) return;
+  pictureAspect = ratio;
+  send('window', { action: 'picture_aspect', ratio });
+}
+function focusStart() {
+  const start = $('startCamera');
+  if (!$('empty').hidden && $('sourcePanel').hidden && !start.disabled) start.focus({ preventScroll: true });
+  return {};
+}
+function zoomAt(scale, x = 0, y = 0, fromX = x, fromY = y) {
+  const next = Math.max(1, Math.min(4, scale)), factor = next / view.scale;
+  updatePicture(next, x - (fromX - view.x) * factor, y - (fromY - view.y) * factor);
+}
+$('zoomIn').onclick = () => zoomAt(view.scale * 1.25);
+$('zoomOut').onclick = () => zoomAt(view.scale / 1.25);
+$('zoomReset').onclick = $('zoomBadge').onclick = () => updatePicture(1, 0, 0);
+function isPictureTarget(target) { return target === stage || mediaPlane.contains(target); }
+function isCanvasTarget(target) {
+  return isPictureTarget(target) || ($('empty').contains(target) &&
+    !target.closest('button, select, input, textarea, a, label, [contenteditable], .popover'));
+}
+let pictureDragged = false, pictureClickCollapsed = null, canMovePicture = false;
+// The form moves under the pointer. Client coordinates would feed that motion back into the drag.
+function screenPoint(event) { return { x: event.screenX, y: event.screenY }; }
+function directPointer(event) { return event.pointerType === 'touch' || event.pointerType === 'pen'; }
+function physicalScreenPoint(event) {
+  // Windowed WebView2 reports client coordinates as screen coordinates for Win32 touch.
+  return directPointer(event) && window.nativeBooth && event.screenX === event.clientX && event.screenY === event.clientY
+    ? { x: window.screenX + event.clientX, y: window.screenY + event.clientY } : screenPoint(event);
+}
+function sendWindowPointer(action, phase, dx = 0, dy = 0) { send('window', { action, phase, dx, dy }); }
+function beginWindowPointer(action, target, event, origin) {
+  windowPointer = { action, target, id: event.pointerId, origin, dx: 0, dy: 0, frame: null };
+  send('window', { action, phase: 'start', dx: 0, dy: 0, ...(window.nativeBooth && directPointer(event) ? { direct: true } : {}) });
+  scheduleControlsHide();
+}
+function updateWindowPointer(event) {
+  const drag = windowPointer;
+  const point = physicalScreenPoint(event);
+  const dx = point.x - drag.origin.x, dy = point.y - drag.origin.y;
+  if (dx === drag.dx && dy === drag.dy) return;
+  Object.assign(drag, { dx, dy });
+  if (drag.frame === null) drag.frame = requestAnimationFrame(() => {
+    drag.frame = null;
+    sendWindowPointer(drag.action, 'move', drag.dx, drag.dy);
+  });
+}
+function endWindowPointer() {
+  const { action, frame, dx, dy } = windowPointer;
+  windowPointer = null;
+  if (frame !== null) cancelAnimationFrame(frame);
+  sendWindowPointer(action, 'end', dx, dy);
+  scheduleControlsHide();
+}
+function pinch() {
+  const [first, second] = picturePointers.values();
+  return { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2, distance: Math.hypot(first.x - second.x, first.y - second.y) };
+}
+stage.addEventListener('pointerdown', event => {
+  if (event.button !== 0 || !isCanvasTarget(event.target) || picturePointers.size >= 2 ||
+      (windowPointer && windowPointer.target !== stage)) return;
+  if (picturePointers.size) {
+    if ($('pictureZoom').hidden) return;
+    if (windowPointer) endWindowPointer();
+    pictureDragged = true;
+    canMovePicture = false;
+  } else {
+    pictureDragged = false;
+    canMovePicture = view.scale === 1;
+  }
+  picturePointers.set(event.pointerId, physicalScreenPoint(event));
+  stage.setPointerCapture(event.pointerId);
+  scheduleControlsHide();
+});
+stage.addEventListener('pointermove', event => {
+  const previous = picturePointers.get(event.pointerId);
+  if (!previous) return;
+  if (windowPointer?.id === event.pointerId) {
+    updateWindowPointer(event);
+    picturePointers.set(event.pointerId, physicalScreenPoint(event));
+    return;
+  }
+  const next = physicalScreenPoint(event);
+  if (picturePointers.size === 2) {
+    const before = pinch();
+    picturePointers.set(event.pointerId, next);
+    const after = pinch(), bounds = stage.getBoundingClientRect();
+    const x = next.x - event.clientX + bounds.left + bounds.width / 2;
+    const y = next.y - event.clientY + bounds.top + bounds.height / 2;
+    if (before.distance >= 1) zoomAt(view.scale * after.distance / before.distance, after.x - x, after.y - y, before.x - x, before.y - y);
+  } else if (canMovePicture && view.scale === 1) {
+    if (Math.hypot(next.x - previous.x, next.y - previous.y) < 8) return;
+    pictureDragged = true;
+    beginWindowPointer('move', stage, event, previous);
+    updateWindowPointer(event);
+    picturePointers.set(event.pointerId, next);
+  } else if (pictureDragged || Math.hypot(next.x - previous.x, next.y - previous.y) >= 4) {
+    picturePointers.set(event.pointerId, next);
+    if (view.scale > 1) updatePicture(view.scale, view.x + next.x - previous.x, view.y + next.y - previous.y);
+    pictureDragged = true;
+  }
+});
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) stage.addEventListener(type, event => {
+  if (!picturePointers.delete(event.pointerId)) return;
+  if (windowPointer?.id === event.pointerId) {
+    if (type === 'pointerup') updateWindowPointer(event);
+    endWindowPointer();
+  } else scheduleControlsHide();
+});
+stage.addEventListener('wheel', event => {
+  if (!isPictureTarget(event.target) || $('pictureZoom').hidden || event.metaKey) return;
+  const { deltaMode, deltaY } = event;
+  if (!deltaY) return;
+  event.preventDefault();
+  const bounds = stage.getBoundingClientRect();
+  const magnitude = Math.abs(deltaY);
+  const step = Math.min(Math.log(1.25), deltaMode === WheelEvent.DOM_DELTA_PIXEL
+    ? magnitude / (event.ctrlKey ? 120 : 280) : magnitude * Math.log(1.11));
+  zoomAt(view.scale * Math.exp(-Math.sign(deltaY) * step), event.clientX - bounds.left - bounds.width / 2, event.clientY - bounds.top - bounds.height / 2);
+}, { passive: false });
+const pictureSteps = { ArrowLeft: [24, 0], ArrowRight: [-24, 0], ArrowUp: [0, 24], ArrowDown: [0, -24] };
+stage.addEventListener('keydown', event => {
+  if (event.target !== stage || $('pictureZoom').hidden || event.ctrlKey || event.altKey || event.metaKey) return;
+  if (event.key === '+' || event.key === '=') zoomAt(view.scale * 1.25);
+  else if (event.key === '-') zoomAt(view.scale / 1.25);
+  else if (event.key === '0') updatePicture(1, 0, 0);
+  else if (view.scale > 1 && Object.hasOwn(pictureSteps, event.key)) {
+    const [x, y] = pictureSteps[event.key];
+    updatePicture(view.scale, view.x + x, view.y + y);
+  } else return;
+  event.preventDefault();
+});
+stage.addEventListener('click', event => {
+  if (!isCanvasTarget(event.target) || (pictureDragged && event.detail)) return;
+  if (view.scale > 1 && event.detail > 1) return;
+  if (event.detail === 1) pictureClickCollapsed = document.body.classList.contains('controls-collapsed');
   if (!$('sourcePanel').hidden) closePanel('source');
   else if (!$('morePanel').hidden) closePanel('more');
   else $('toggleControls').click();
 });
-for (const [id, action] of [['floatWindow', 'float'], ['restoreWindow', 'restore'], ['minimizeWindow', 'minimize'], ['closeWindow', 'close']]) $(id).onclick = () => send('window', { action });
-$('dragHandle').onpointerdown = event => { if (event.button === 0) send('window', { action: 'drag' }); };
-const resizeGrip = $('resizeGrip');
-function sendResize(phase, dx = 0, dy = 0) { send('window', { action: 'resize', phase, dx, dy }); }
-resizeGrip.addEventListener('pointerdown', event => {
-  if (!event.isPrimary || event.button !== 0 || resizePointer) return;
-  resizeGrip.setPointerCapture(event.pointerId);
-  resizePointer = { id: event.pointerId, x: event.screenX, y: event.screenY, dx: 0, dy: 0 };
-  sendResize('start');
-  scheduleControlsHide();
+stage.addEventListener('dblclick', event => {
+  if (!isPictureTarget(event.target) || pictureDragged || view.scale === 1) return;
+  updatePicture(1, 0, 0);
+  const collapsed = document.body.classList.contains('controls-collapsed');
+  if (pictureClickCollapsed !== null && collapsed !== pictureClickCollapsed && (!pictureClickCollapsed || canHideControls())) {
+    setControlsCollapsed(pictureClickCollapsed);
+  }
 });
-function moveResize(event) {
-  if (resizePointer?.id !== event.pointerId) return;
-  const dx = Math.round(event.screenX - resizePointer.x), dy = Math.round(event.screenY - resizePointer.y);
-  if (dx === resizePointer.dx && dy === resizePointer.dy) return;
-  Object.assign(resizePointer, { dx, dy });
-  sendResize('move', dx, dy);
+for (const [id, action] of [['minimizeWindow', 'minimize'], ['closeWindow', 'close']]) $(id).onclick = () => send('window', { action });
+const dragHandle = $('dragHandle'), resizeGrip = $('resizeGrip');
+const resizeCursor = { 10: 'ew-resize', 11: 'ew-resize', 12: 'ns-resize', 13: 'nwse-resize',
+  14: 'nesw-resize', 15: 'ns-resize', 16: 'nesw-resize', 17: 'nwse-resize' };
+function edgeHit(event) {
+  if (!window.chrome?.webview || event.target.closest('button, select, input, .popover')) return 0;
+  const { clientX: x, clientY: y } = event, edge = 6;
+  const left = x < edge, right = x >= innerWidth - edge;
+  if (y < edge) return left ? 13 : right ? 14 : 12;
+  if (y >= innerHeight - edge) return left ? 16 : right ? 17 : 15;
+  return left ? 10 : right ? 11 : 0;
 }
-function finishResize() {
-  if (!resizePointer) return;
-  const { id, dx, dy } = resizePointer;
-  resizePointer = null;
-  sendResize('end', dx, dy);
-  if (resizeGrip.hasPointerCapture(id)) resizeGrip.releasePointerCapture(id);
-  scheduleControlsHide();
+let edgeCursor = '';
+function setEdgeCursor(cursor) {
+  if (cursor === edgeCursor) return;
+  stage.style.setProperty('--edge-cursor', cursor);
+  edgeCursor = cursor;
 }
-resizeGrip.addEventListener('pointermove', moveResize);
-resizeGrip.addEventListener('pointerup', event => {
-  if (resizePointer?.id !== event.pointerId) return;
-  moveResize(event);
-  finishResize();
-});
-for (const type of ['pointercancel', 'lostpointercapture']) resizeGrip.addEventListener(type, event => {
-  if (resizePointer?.id === event.pointerId) finishResize();
-});
+document.addEventListener('pointermove', event => {
+  if (event.pointerType === 'mouse') setEdgeCursor(event.buttons ? '' : resizeCursor[edgeHit(event)] || '');
+}, { passive: true });
+document.documentElement.addEventListener('pointerleave', () => setEdgeCursor(''));
+document.addEventListener('pointerdown', event => {
+  // The WebView child can receive input inside the form's non-client sizing band.
+  if (event.pointerType !== 'mouse' || event.button !== 0) return;
+  const hit = edgeHit(event);
+  if (!hit) return;
+  event.preventDefault();
+  event.stopPropagation();
+  send('window', { action: 'resize_mouse', hit });
+}, true);
+for (const [handle, action] of [[dragHandle, 'move'], [resizeGrip, 'resize']]) {
+  handle.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0 || windowPointer || picturePointers.size) return;
+    if (event.pointerType === 'mouse') {
+      if (action === 'move') send('window', { action: 'drag' });
+      else {
+        event.preventDefault();
+        resizeGrip.focus({ preventScroll: true });
+        send('window', { action: 'resize_mouse', hit: 17 });
+      }
+      return;
+    }
+    handle.setPointerCapture(event.pointerId);
+    beginWindowPointer(action, handle, event, physicalScreenPoint(event));
+  });
+  handle.addEventListener('pointermove', event => {
+    if (windowPointer?.target === handle && windowPointer.id === event.pointerId) updateWindowPointer(event);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) handle.addEventListener(type, event => {
+    if (windowPointer?.target !== handle || windowPointer.id !== event.pointerId) return;
+    if (type === 'pointerup') updateWindowPointer(event);
+    endWindowPointer();
+  });
+}
 const resizeSteps = { ArrowLeft: [-16, 0], ArrowRight: [16, 0], ArrowUp: [0, -16], ArrowDown: [0, 16] };
 resizeGrip.addEventListener('keydown', event => {
-  if (resizePointer || event.altKey || event.ctrlKey || event.metaKey || !Object.hasOwn(resizeSteps, event.key)) return;
+  if (windowPointer || event.altKey || event.ctrlKey || event.metaKey || !Object.hasOwn(resizeSteps, event.key)) return;
   event.preventDefault();
-  sendResize('step', ...resizeSteps[event.key]);
+  sendWindowPointer('resize', 'step', ...resizeSteps[event.key]);
 });
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || event.defaultPrevented) return;
   if (!$('sourcePanel').hidden) closePanel('source', true);
   else if (!$('morePanel').hidden) closePanel('more', true);
-  else if (document.body.classList.contains('floating')) send('window', { action: 'minimize' });
+  else send('window', { action: 'minimize' });
 });
 function dismissPanels(event) {
-  if (isPictureTarget(event.target)) return;
+  if (isCanvasTarget(event.target) || event.target.closest('#dragHandle, #resizeGrip')) return;
   if (!event.target.closest('#sourcePanel, #sourceButton, #chooseCamera, #choosePhone')) closePanel('source');
   if (!$('morePanel').contains(event.target) && !$('moreButton').contains(event.target)) closePanel('more');
 }
@@ -723,27 +1279,271 @@ for (const section of document.querySelectorAll('.topbar, #toolbar')) {
   section.addEventListener('pointermove', scheduleControlsHide, { passive: true });
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) visibleSince = performance.now();
+  if (!document.hidden) {
+    visibleSince = performance.now(); render();
+    if (selected === 'phone') refreshConfig();
+  } else {
+    picturePointers.clear();
+    if (windowPointer) endWindowPointer();
+    syncTimers();
+  }
 });
-const frameTimer = setInterval(() => {
+function decodedFrames() {
+  const quality = video.getVideoPlaybackQuality?.();
+  return quality ? quality.totalVideoFrames - quality.droppedVideoFrames : 0;
+}
+function receivePhoneStats(payload) {
+  if (!phoneStatsRequest || payload?.id !== phoneStatsRequest.id) return;
+  const recoveries = counter(payload.stats?.recoveries);
+  if (phoneSession && recoveries !== null && recoveries <= 2147483647)
+    phoneSession.recoveries = Math.max(phoneSession.recoveries ?? 0, recoveries);
+  phoneStatsRequest.finish(payload.stats);
+}
+function requestPhoneStats() {
+  if (!signal) return Promise.resolve(null);
+  if (phoneStatsRequest) return phoneStatsRequest.promise;
+  const id = String(++phoneStatsId);
+  let finish;
+  const promise = new Promise(resolve => {
+    const timeout = setTimeout(() => finish(null), 600);
+    finish = stats => { clearTimeout(timeout); phoneStatsRequest = null; resolve(stats || null); };
+  });
+  phoneStatsRequest = { id, promise, finish };
+  if (!signal.send('media-stats', { request: true, id })) finish(null);
+  return promise;
+}
+function requestHostStats(capture) {
+  if (!capture?.canSample) return null;
+  if (capture.sample) return capture.sample.promise;
+  const sampleId = crypto.randomUUID().replaceAll('-', '');
+  let finish;
+  const promise = new Promise(resolve => {
+    const timer = setTimeout(() => finish(null), 750);
+    finish = stats => { clearTimeout(timer); capture.sample = null; resolve(stats); };
+  });
+  capture.sample = { sampleId, finish, promise };
+  send('camera_stats', { id: capture.id, sampleId });
+  return promise;
+}
+function phoneLink(stats) {
+  if (stats?.route === 'relay') return 'relay';
+  if (stats?.route === 'direct') return stats.localType === 'host' && stats.remoteType === 'host' ? 'lan' : 'wan';
+  return null;
+}
+function frameDimension(value) { return Number.isInteger(value) && value > 0 && value <= 16384 ? value : null; }
+function profileLevelId(value) { return typeof value === 'string' && value.length === 6 && /^[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null; }
+function relayProtocol(value) { return ['udp', 'tcp', 'tls'].includes(value) ? value : null; }
+function metric(value) { return Number.isFinite(value) && value >= 0 ? value : null; }
+function counter(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
+async function readVideoDiagnostics(session) {
+  const current = stream, epoch = operation, hosted = hostedCamera;
+  const source = !current ? null : selected === 'phone' ? 'phone' : hosted ? 'host-camera' : 'camera';
+  const peer = source === 'phone' ? remote?.peer : hosted?.peer;
+  const before = await videoStats(peer);
+  if (stream !== current || operation !== epoch) return null;
+  if (session && session === phoneSession) session.link ??= phoneLink(before);
+  const localFrames = decodedFrames(), time = performance.now();
+  const [sender] = await Promise.all([
+    source === 'phone' ? requestPhoneStats() : requestHostStats(hosted),
+    current ? new Promise(resolve => setTimeout(resolve, 500)) : null
+  ]);
+  const inbound = await videoStats(peer);
+  if (stream !== current || operation !== epoch || (source === 'phone' && remote?.peer !== peer)) return null;
+  const seconds = inbound?.streamId && before?.streamId === inbound.streamId ? (inbound.timestamp - before.timestamp) / 1000 : 0;
+  const rate = (end, start) => seconds > 0 && Number.isFinite(end) && Number.isFinite(start) && end >= start
+    ? (end - start) / seconds : null;
+  const bytesPerSecond = rate(inbound?.bytes, before?.bytes);
+  const decodedFps = rate(inbound?.frames, before?.frames);
+  const link = source === 'phone' ? phoneLink(inbound) ?? phoneLink(sender) : null;
+  const senderRelayProtocol = relayProtocol(sender?.relayProtocol);
+  const availableOutgoingBitrate = metric(sender?.availableOutgoingBitrate);
+  const encoder = sender?.implementation;
+  const details = {
+    source, route: inbound?.route ?? (source === 'camera' ? 'local' : null),
+    codec: inbound?.codec ?? null, width: video.videoWidth, height: video.videoHeight,
+    fps: inbound?.fps ?? decodedFps ?? (source === 'camera' ? (decodedFrames() - localFrames) * 1000 / (performance.now() - time) : null),
+    mbps: bytesPerSecond === null ? null : bytesPerSecond * 8 / 1_000_000,
+    frameWidth: frameDimension(inbound?.frameWidth), frameHeight: frameDimension(inbound?.frameHeight),
+    framesDropped: inbound?.framesDropped ?? null, freezeCount: inbound?.freezeCount ?? null,
+    totalFreezesDuration: inbound?.totalFreezesDuration ?? null, jitterBufferDelayMs: inbound?.jitterBufferDelayMs ?? null,
+    packetsLost: inbound?.packetsLost ?? null, nackCount: inbound?.nackCount ?? null, pliCount: inbound?.pliCount ?? null,
+    relayProtocol: relayProtocol(inbound?.relayProtocol) ?? (link === 'relay' ? senderRelayProtocol : null),
+    h264ProfileLevelId: profileLevelId(inbound?.h264ProfileLevelId),
+    senderRoute: ['direct', 'relay'].includes(sender?.route) ? sender.route : null, senderRelayProtocol,
+    senderCodec: typeof sender?.codec === 'string' ? videoCodecPattern.exec(sender.codec)?.[0] ?? null : null,
+    senderFrameWidth: frameDimension(sender?.frameWidth), senderFrameHeight: frameDimension(sender?.frameHeight),
+    senderH264ProfileLevelId: profileLevelId(sender?.h264ProfileLevelId), senderFps: metric(sender?.fps),
+    sourceFps: metric(sender?.sourceFps), sourceWidth: frameDimension(sender?.sourceWidth), sourceHeight: frameDimension(sender?.sourceHeight),
+    senderFramesEncoded: counter(sender?.framesEncoded),
+    senderBytes: counter(sender?.bytes), senderFrames: counter(sender?.frames),
+    senderFramesDropped: counter(sender?.framesDropped), senderFreezeCount: counter(sender?.freezeCount),
+    senderTotalFreezesDuration: metric(sender?.totalFreezesDuration), senderJitterBufferDelayMs: metric(sender?.jitterBufferDelayMs),
+    senderPacketsLost: Number.isSafeInteger(sender?.packetsLost) ? sender.packetsLost : null,
+    senderNackCount: counter(sender?.nackCount), senderPliCount: counter(sender?.pliCount),
+    availKbps: availableOutgoingBitrate === null ? null : availableOutgoingBitrate / 1000,
+    recoveries: (source === 'phone' ? phoneSession?.recoveries : null) ?? counter(sender?.recoveries),
+    qualityLimitationReason: ['none', 'bandwidth', 'cpu', 'other'].includes(sender?.qualityLimitationReason) ? sender.qualityLimitationReason : null,
+    decoderImplementation: inbound?.implementation ?? null, powerEfficientDecoder: inbound?.powerEfficient ?? null,
+    encoderImplementation: typeof encoder === 'string' && (source !== 'phone' || phoneEncoderNames.test(encoder)) ? encoder.slice(0, 128) : null,
+    powerEfficientEncoder: typeof sender?.powerEfficient === 'boolean' ? sender.powerEfficient : null
+  };
+  return { details, before, inbound, decodedFps, link };
+}
+async function diagnostics() { return (await readVideoDiagnostics())?.details ?? null; }
+
+function videoResolution(stats) {
+  if (stats?.frameWidth && stats?.frameHeight) return { width: stats.frameWidth, height: stats.frameHeight };
+  return { width: frameDimension(video.videoWidth), height: frameDimension(video.videoHeight) };
+}
+function phoneSummary(session, event) {
+  return {
+    event, route: session.link, ...session.resolution,
+    averageFps: session.fpsSamples ? session.fpsTotal / session.fpsSamples : null, minimumFps: session.minimumFps,
+    sourceFps: session.sourceFps, senderFps: session.senderFps,
+    mbps: session.bitrateSamples ? session.bitrateTotal / session.bitrateSamples : null,
+    freezeCount: session.freezeCount, totalFreezesDuration: session.totalFreezesDuration,
+    qualityLimitationReason: session.qualityLimitationReason,
+    ...(session.availKbps == null ? {} : { availKbps: session.availKbps }),
+    ...(session.recoveries == null ? {} : { recoveries: session.recoveries })
+  };
+}
+function finishPhoneSession(reason, returnPhoneSummary) {
+  if (!phoneSession) return null;
+  const summary = phoneSummary(phoneSession, reason);
+  phoneSession = null;
+  if (!returnPhoneSummary) send('report_status', summary);
+  return summary;
+}
+function addCounterDelta(total, value, previous) {
+  if (!Number.isFinite(value) || value < 0) return total;
+  const delta = Number.isFinite(previous) && previous >= 0 && value >= previous ? value - previous : 0;
+  return (total ?? 0) + delta;
+}
+function samplePhoneSession(session, sample) {
+  const { details, before, inbound, decodedFps, link } = sample;
+  session.latest = sample;
+  session.link = link ?? session.link;
+  const resolution = videoResolution(details);
+  if (resolution.width && resolution.height) session.resolution = resolution;
+  session.qualityLimitationReason = details.qualityLimitationReason ?? session.qualityLimitationReason;
+  session.sourceFps = details.sourceFps ?? session.sourceFps;
+  session.senderFps = details.senderFps ?? session.senderFps;
+  session.availKbps = details.availKbps ?? session.availKbps;
+  const fps = decodedFps ?? details.fps;
+  if (Number.isFinite(fps) && fps >= 0) {
+    ++session.fpsSamples; session.fpsTotal += fps;
+    session.minimumFps = Math.min(session.minimumFps ?? fps, fps);
+  }
+  if (Number.isFinite(details.mbps) && details.mbps >= 0) {
+    ++session.bitrateSamples; session.bitrateTotal += details.mbps;
+  }
+  if (inbound?.streamId) {
+    const previous = session.inbound?.streamId === inbound.streamId ? session.inbound
+      : before?.streamId === inbound.streamId ? before : null;
+    session.freezeCount = addCounterDelta(session.freezeCount, inbound.freezeCount, previous?.freezeCount);
+    session.totalFreezesDuration = addCounterDelta(session.totalFreezesDuration, inbound.totalFreezesDuration, previous?.totalFreezesDuration);
+    session.inbound = inbound;
+  }
+  const now = performance.now();
+  if (now >= session.nextReportAt && !document.hidden) {
+    send('report_status', phoneSummary(session, 'periodic'));
+    session.nextReportAt += (Math.floor((now - session.nextReportAt) / phoneReportInterval) + 1) * phoneReportInterval;
+  }
+}
+const statNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1, useGrouping: false });
+function updateSourceStatsFocus() {
+  const clipped = !sourceStats.hidden && sourceStats.scrollWidth > sourceStats.clientWidth;
+  if (clipped) { sourceStats.tabIndex = 0; sourceStats.title = sourceStats.textContent; }
+  else { sourceStats.removeAttribute('tabindex'); sourceStats.removeAttribute('title'); }
+}
+function updateSourceStats(sample) {
+  const stats = sample?.details, phone = selected === 'phone';
+  const { width, height } = videoResolution(stats);
+  const codec = videoCodecPattern.exec(stats?.codec || '')?.[1].toUpperCase().replace(/^H/, 'H.');
+  const text = [
+    phone ? phoneLinkNames[sample?.link] || '手机' : '电脑 / USB',
+    width && height ? `${width}×${height}` : null,
+    Number.isFinite(stats?.fps) ? `${statNumber.format(stats.fps)}\u00a0fps` : null,
+    Number.isFinite(stats?.mbps) ? `${statNumber.format(stats.mbps)}\u00a0Mbps` : null,
+    codec, phone ? phoneLimitNames[stats?.qualityLimitationReason] : null
+  ].filter(Boolean).join(' · ');
+  if (sourceStats.textContent !== text) sourceStats.textContent = text;
+  updateSourceStatsFocus();
+}
+function showSourceStats() { return !disposed && !document.hidden && !$('sourcePanel').hidden && hasVideo(); }
+function hideSourceStats() {
+  const focused = document.activeElement === sourceStats;
+  sourceStats.hidden = true;
+  if (focused && !$('sourcePanel').hidden && !document.hidden) $(selected + 'Source').focus();
+}
+async function sampleMediaStats() {
+  const session = phoneSession;
+  const show = showSourceStats();
+  if (!show) hideSourceStats();
+  if (!show && (!session || document.hidden)) { syncMediaStats(); return; }
+  if (mediaStatsPending) return;
+  mediaStatsPending = true;
+  try {
+    const sample = await readVideoDiagnostics(session);
+    if (!sample || disposed || document.hidden) return;
+    if (session && session === phoneSession) samplePhoneSession(session, sample);
+    if (showSourceStats()) {
+      sourceStats.hidden = false;
+      updateSourceStats(sample);
+    } else hideSourceStats();
+  } finally { mediaStatsPending = false; }
+}
+function syncMediaStats() {
+  const show = showSourceStats();
+  if (!show) hideSourceStats();
+  else if (sourceStats.hidden) {
+    sourceStats.hidden = false;
+    updateSourceStats(phoneSession?.latest);
+  }
+  if (show || (phoneSession && !disposed && !document.hidden)) {
+    if (mediaStatsTimer !== null) return;
+    mediaStatsTimer = setInterval(sampleMediaStats, mediaStatsInterval);
+    void sampleMediaStats();
+  } else if (mediaStatsTimer !== null) {
+    clearInterval(mediaStatsTimer); mediaStatsTimer = null;
+  }
+}
+const sourceStatsObserver = new ResizeObserver(updateSourceStatsFocus);
+sourceStatsObserver.observe(sourceStats);
+function checkFrames() {
   // A minimized WebView can stop presenting frames while the camera is still live.
   if (!stream || document.hidden) return;
   if (!video.requestVideoFrameCallback) {
-    const count = video.getVideoPlaybackQuality?.().totalVideoFrames || 0;
-    if (count > previousFrames) { lastFrameAt = performance.now(); if (!framesReady) { framesReady = true; status('正在展示', 'routine'); render(); } }
+    const count = decodedFrames();
+    if (count > previousFrames) receivedFrame();
     previousFrames = count;
   }
   if (framesReady && performance.now() - Math.max(lastFrameAt, visibleSince) > 2000) {
+    if (phoneRecovery) return;
     framesReady = false;
-    if (!pausedFrame) invalidate('超过两秒未收到新画面');
-    render(); status('画面已中断，等待摄像头恢复。', 'error');
+    if (!retainsPhonePicture() && !pausedFrame) invalidate('超过两秒未收到新画面');
+    render();
+    if (!retainsPhonePicture() || (!pausedFrame && !reviewView.active)) status('画面已中断，等待摄像头恢复。', 'error');
   }
-}, 300);
-const configTimer = setInterval(() => { if (selected === 'phone') refreshConfig(); }, 2000);
+}
+function syncTimers() {
+  const visible = !disposed && !document.hidden;
+  if (visible && stream) frameTimer ??= setInterval(checkFrames, 300);
+  else if (frameTimer !== null) { clearInterval(frameTimer); frameTimer = null; }
+  const settledOnlinePicture = config?.relayUrl && stage.classList.contains('has-video') && $('sourcePanel').hidden;
+  if (visible && selected === 'phone' && !settledOnlinePicture) configTimer ??= setInterval(refreshConfig, 2000);
+  else if (configTimer !== null) { clearInterval(configTimer); configTimer = null; }
+  syncMediaStats();
+}
 window.booth = {
-  ready: false, freezeFrame,
+  ready: false, freezeFrame, focusStart, diagnostics,
   resumeReview(payload) { review.hostResume(payload); pausedFrame = null; render(); showCleanPicture(); return {}; },
   setReviewState(payload) { review.update(payload); return {}; }, stop,
+  restoreCameraPreference() {
+    if (window.nativeBooth?.hostCamera && savedCameras.length && !hostedDeviceList && !hostedDevices.length &&
+      !disposed && selected === 'local' && !explicitCameraChoice && !connecting && !stream) void listDevices();
+    return {};
+  },
   cameraAccess({ id, released, error, capture }) {
     const failure = typeof error === 'string' && error ? new Error(error) : null;
     if (localCameraAccess?.id === id) finishLocalCameraAccess({ released, capture }, failure);
@@ -751,6 +1551,10 @@ window.booth = {
     return {};
   },
   cameraDevices(payload) { finishHostedDeviceList(payload); return {}; },
+  cameraStats({ id, sampleId, stats }) {
+    if (hostedCamera?.id === id && hostedCamera?.sample?.sampleId === sampleId) hostedCamera.sample.finish(stats);
+    return {};
+  },
   releaseLocalCamera({ label }) {
     const track = selected === 'local' && stream?.getVideoTracks().find(item => item.readyState === 'live');
     const activeLabel = (hostedCamera?.label || track?.label)?.trim().toLowerCase();
@@ -759,42 +1563,40 @@ window.booth = {
     status('已为纸卡收答释放本机摄像头。');
     return { released: true };
   },
-  setFloating(value) {
-    if (typeof value !== 'boolean') throw new Error('窗口状态无效。');
-    document.body.classList.toggle('floating', value); $('floatWindow').hidden = value; $('restoreWindow').hidden = !value;
-    $('resizeGrip').hidden = $('toggleReview').hidden = !value;
-    setControlsCollapsed(false);
-    if (!value) { finishResize(); setReviewCollapsed(false); }
-    const minimize = value ? '收起展台' : '最小化';
-    $('minimizeWindow').title = minimize;
-    $('minimizeWindow').setAttribute('aria-label', minimize);
-    closePanel('source'); closePanel('more'); orientation.refresh(); render();
-    if (value && !$('empty').hidden && !$('startCamera').disabled) $('startCamera').focus();
-    else if (value && canHideControls()) showCleanPicture();
-    else $(value ? 'restoreWindow' : 'floatWindow').focus();
-    return {};
-  },
-  setNativeStatus(message) {
+  setNativeStatus(message, next) {
     if (typeof message !== 'string') throw new Error('窗口状态文字无效。');
-    status(message, /失败|错误|无法/.test(message) ? 'error' : '');
-    phonePreparing = /正在准备/.test(message);
-    phonePreparationError = /失败|错误|无法/.test(message) ? message : '';
-    if (selected === 'phone') renderPhoneConfig(config || {});
-    if (!phonePreparing && selected === 'phone') { $('preparePhone').disabled = false; refreshConfig(); }
+    const preparing = message.startsWith('正在准备手机连接');
+    const prepared = /^(手机连接准备失败|手机连接已准备)/.test(message);
+    if (!preparing && !prepared) status(message, /失败|错误|无法/.test(message) ? 'error' : '');
+    if (preparing) phonePreparing = true;
+    else if (prepared) {
+      phonePreparing = false;
+      phonePreparationError = message.startsWith('手机连接准备失败') ? message : '';
+      phoneArmed = !phonePreparationError;
+    }
+    if (next) { ++configRevision; applyConfig(next); }
+    else if (selected === 'phone') {
+      renderPhoneConfig(config || {});
+      if (!phonePreparing) refreshConfig();
+    }
     return {};
   }
 };
 window.addEventListener('pagehide', () => {
   disposed = true;
   preparedHostedPeer?.close();
-  finishResize(); stop(); clearInterval(frameTimer); clearInterval(configTimer); orientation.dispose(); reviewObserver.disconnect();
+  picturePointers.clear();
+  if (windowPointer) endWindowPointer();
+  stop({ reason: 'close' }); syncTimers(); orientation.dispose(); reviewObserver.disconnect(); sourceStatsObserver.disconnect();
   clearTimeout(controlsTimer);
 });
 navigator.mediaDevices?.addEventListener?.('devicechange', () => {
   if (!window.nativeBooth?.hostCamera) listDevices();
 });
-if (window.nativeBooth?.floating) window.booth.setFloating(true);
+render();
+focusStart();
 refreshConfig();
+if (!window.nativeBooth?.hostCamera && savedCameras.length) listDevices();
 if (window.nativeBooth?.hostCamera) setTimeout(() => {
   if (disposed || hostedCamera) return;
   // Initialize the browser's WebRTC engine during placement. SDP and capture wait for Start.

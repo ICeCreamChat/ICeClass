@@ -232,4 +232,28 @@ test('空白轮次禁止涉及多选的结构修改，保留单选判断旧行�
     assert.deepEqual(s.questions[0].rounds,sealed);assert.equal(s.questions[0].answer,'B');
   }
 });
+test('新卡、切项和免答只更新当前轮，先前会话快照与封存统计保持独立',()=>{
+  let s=send(opened(),'answer',{cardNumber:1,option:'A'});
+  s=send(s,'end_round');
+  s=send(s,'add_question',{type:'multiple',options:['一','二'],answer:'A'});
+  s=send(s,'start_round');
+  const before=structuredClone(s), first=s.questions[0], current=Model.activeRound(s);
+  const answered=send(s,'answer',{cardNumber:1,option:'A',targetOption:'A'});
+  const switched=send(answered,'set_multi_option',{option:'B'});
+  const exempted=send(switched,'set_exempt',{studentId:'s1',exempt:true});
+  const round=Model.activeRound(exempted);
+  for(const version of [answered,switched,exempted]){
+    assert.equal(version.questions[0],first);
+    assert.equal(version.roster,s.roster);
+    assert.equal(Model.activeQuestion(version).options,s.questions[1].options);
+    assert.equal(Model.roundSummary(version,first.rounds[0]).received,1);
+  }
+  assert.deepEqual(s,before);
+  assert.notEqual(Model.activeRound(answered).answers,current.answers);
+  assert.equal(round.answers,Model.activeRound(switched).answers);
+  assert.deepEqual(current.exempt,[]);
+  assert.equal(round.answers.s1.choices.A,true);
+  const counts=Model.roundSummary(exempted,round,new Set(round.exempt));
+  assert.deepEqual([counts.received,counts.expected,counts.optionReceived],[0,1,0]);
+});
 module.exports={send,opened};

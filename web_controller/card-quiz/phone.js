@@ -3,16 +3,208 @@
   const $=id=>document.getElementById(id), pending=new Map();
   const letters = 'ABCD';
   const {names: subjects} = window.CardQuizSubjects;
+  const overlay = $('card-overlay'), overlayContext = overlay.getContext('2d');
+  const cardConfirmations = new Map();
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  let cornerFrame, cameraHardware;
+  const zoomInterval = 100;
+  let wakeLock, wakeEpoch = 0, wakeWanted = false, wakePending = false, wakeAfterVisibility = '';
   let user, pair, state, connected=false, pollTimer, polling=false, failures=0, disposed=false, controlBusy=false, uncertain=0, editQuestionId, editContext, cameraIntent=0, captureKey='';
   let cameraOpening=false;
   let followRounds=false, collectingMultiRound='', cardsBeforePause=null;
   const pollTimeout=5000, reconnectGrace=12000;
+  const maxPosts = 6, maxReceiptIds = 64, maxTimerDelay = 2147483647;
+  let posting = 0, postRetryAt = 0, pollRetryAt = 0, pollRetries = 0, receiptPoll = 0;
   let reconnectTimer;
   const pairStorage = 'iceclass.cardQuizPair';
   const rescan = '请在班班点「手机扫码」，扫新码连接。';
   let scan = null, claimingScan = false, waitingOffline = false;
   const previewFrame = CardQuizPreview.frameSampler();
   let previewPeer = null, previewVisible = false, widePreview = false, previewRetryAt = 0;
+  const roundKey = value => value ? [value.sessionId, value.roundId, value.generation].join('/') : '';
+
+  async function requestWakeLock() {
+    if (!wakeWanted || document.hidden || wakePending || wakeLock || !navigator.wakeLock) return;
+    const epoch = ++wakeEpoch;
+    wakePending = true;
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      if (epoch !== wakeEpoch) {
+        await lock.release();
+        return;
+      }
+      if (lock.released) return;
+      wakeLock = lock;
+      lock.addEventListener('release', () => {
+        if (epoch === wakeEpoch && wakeLock === lock) wakeLock = null;
+      }, {once:true});
+    } catch { /* The next user interaction or foreground capture can retry. */ }
+    finally {
+      if (epoch === wakeEpoch) wakePending = false;
+    }
+  }
+  async function updateWakeLock(active) {
+    if (wakeWanted === active) return;
+    wakeWanted = active;
+    if (active) return requestWakeLock();
+    ++wakeEpoch;
+    wakePending = false;
+    const previous = wakeLock;
+    wakeLock = null;
+    try { await previous?.release(); } catch { /* The browser can release the lock first. */ }
+  }
+
+  function setZoomLabel(value) {
+    const multiplier = Number(value).toLocaleString('zh-CN', {maximumFractionDigits: 2});
+    $('camera-zoom').setAttribute('aria-valuetext', multiplier + ' 倍');
+    setText('camera-zoom-value', multiplier + '×');
+  }
+  function showHardware() {
+    const track = scanner.running ? scanner.stream?.getVideoTracks()[0] : null;
+    if (cameraHardware?.track === track) return;
+    clearTimeout(cameraHardware?.zoomTimer);
+    cameraHardware = {track};
+    const torchControl = $('camera-torch'), zoomControl = $('camera-zoom');
+    torchControl.hidden = $('camera-zoom-label').hidden = $('camera-controls').hidden = true;
+    setText('camera-control-status', '');
+    if (!track?.getCapabilities || !track.applyConstraints) return;
+    try {
+      const capabilities = track.getCapabilities(), settings = track.getSettings?.() || {};
+      const torch = capabilities.torch === true || capabilities.torch?.includes?.(true);
+      const zoom = capabilities.zoom;
+      const hasZoom = Number.isFinite(zoom?.min) && Number.isFinite(zoom?.max) && zoom.max > zoom.min;
+      const constraints = track.getConstraints?.() || {};
+      const advanced = [...(constraints.advanced || [])];
+      for (const name of ['focusMode', 'exposureMode']) {
+        if (capabilities[name]?.includes?.('continuous')) advanced.push({[name]: 'continuous'});
+      }
+      Object.assign(cameraHardware, {constraints, advanced, wanted: {}, values: {torch: settings.torch ?? false, zoom: settings.zoom ?? zoom?.min}});
+      if (torch) {
+        torchControl.hidden = false;
+        torchControl.setAttribute('aria-pressed', String(cameraHardware.values.torch));
+      }
+      if (hasZoom) {
+        $('camera-zoom-label').hidden = false;
+        zoomControl.min = zoom.min;
+        zoomControl.max = zoom.max;
+        zoomControl.step = zoom.step > 0 ? zoom.step : 'any';
+        zoomControl.value = cameraHardware.values.zoom;
+        setZoomLabel(zoomControl.value);
+      }
+      $('camera-controls').hidden = !torch && !hasZoom;
+      if (advanced.length > (constraints.advanced?.length || 0)) void applyHardware(cameraHardware);
+    } catch { /* Camera capture works with its original settings. */ }
+  }
+  async function applyHardware(hardware) {
+    if (hardware.applying) return;
+    hardware.applying = true;
+    try {
+      while (cameraHardware === hardware) {
+        const wanted = hardware.wanted;
+        const advanced = [...hardware.advanced, ...Object.entries(wanted).map(([name, value]) => ({[name]: value}))];
+        let failed = false, settings = {};
+        try {
+          await hardware.track.applyConstraints({...hardware.constraints, advanced});
+          settings = hardware.track.getSettings?.() || {};
+        }
+        catch { failed = true; }
+        if (cameraHardware !== hardware) return;
+        for (const name of Object.keys(wanted)) {
+          hardware.values[name] = settings[name] ?? (failed ? hardware.values[name] : wanted[name]);
+        }
+        if (wanted !== hardware.wanted) continue;
+        for (const name of Object.keys(wanted)) wanted[name] = hardware.values[name];
+        $('camera-torch').setAttribute('aria-pressed', String(hardware.values.torch));
+        if (!$('camera-zoom-label').hidden && hardware.pendingZoom === undefined) {
+          $('camera-zoom').value = hardware.values.zoom;
+          setZoomLabel($('camera-zoom').value);
+        }
+        setText('camera-control-status', failed && Object.keys(wanted).length ? '相机设置未应用，请重试。' : '');
+        return;
+      }
+    } finally { hardware.applying = false; }
+  }
+  function changeHardware(name, value) {
+    const hardware = cameraHardware;
+    if (!scanner.running || document.hidden || !hardware?.wanted) return;
+    hardware.wanted = {...hardware.wanted, [name]: value};
+    void applyHardware(hardware);
+  }
+  function changeZoom(value, flush = false) {
+    const hardware = cameraHardware;
+    if (!scanner.running || document.hidden || !hardware?.wanted || !Number.isFinite(value)) return;
+    hardware.pendingZoom = value;
+    setZoomLabel(value);
+    const apply = () => {
+      hardware.zoomTimer = undefined;
+      if (cameraHardware !== hardware) return;
+      const zoom = hardware.pendingZoom;
+      hardware.pendingZoom = undefined;
+      if (zoom !== (hardware.wanted.zoom ?? hardware.values.zoom)) changeHardware('zoom', zoom);
+    };
+    if (flush) {
+      clearTimeout(hardware.zoomTimer);
+      apply();
+    } else {
+      hardware.zoomTimer ??= setTimeout(apply, zoomInterval);
+    }
+  }
+
+  function clearCorners() {
+    if (!cornerFrame) return;
+    cornerFrame = null;
+    overlayContext?.clearRect(0, 0, overlay.width, overlay.height);
+  }
+  function drawCorners() {
+    if (!cornerFrame || !overlayContext) return;
+    const {width, height, cards} = cornerFrame;
+    if (overlay.width !== width || overlay.height !== height) {
+      overlay.width = width; overlay.height = height;
+    } else overlayContext.clearRect(0, 0, width, height);
+    const ctx = overlayContext;
+    ctx.lineJoin = ctx.lineCap = 'round';
+    for (const confirmed of [false, true]) {
+      ctx.beginPath();
+      const length = confirmed ? .42 : .23;
+      for (const {number, points} of cards) {
+        if (Boolean(cardConfirmations.get(number)?.confirmed) !== confirmed) continue;
+        for (let i = 0; i < points.length; i++) {
+          const [x, y] = points[i], [ax, ay] = points[(i + 3) % 4], [bx, by] = points[(i + 1) % 4];
+          ctx.moveTo((x + (ax - x) * length) * width, (y + (ay - y) * length) * height);
+          ctx.lineTo(x * width, y * height);
+          ctx.lineTo((x + (bx - x) * length) * width, (y + (by - y) * length) * height);
+        }
+      }
+      ctx.strokeStyle = '#162d40'; ctx.lineWidth = 5; ctx.stroke();
+      ctx.strokeStyle = confirmed ? '#a4ffd3' : '#fff'; ctx.lineWidth = 2.5; ctx.stroke();
+    }
+  }
+  function markConfirmed(command) {
+    if (command.action !== 'answer' || roundKey(command) !== captureKey || !commandMatchesState(command)) return;
+    const card = cardConfirmations.get(command.payload.cardNumber);
+    if (card?.id !== command.id) return;
+    card.confirmed = true;
+    if (card.buzzed) return;
+    card.buzzed = true;
+    if (scanner.running && connected && !document.hidden && !reducedMotion.matches) {
+      try { navigator.vibrate?.(15); } catch { /* Haptics are optional. */ }
+    }
+  }
+
+  async function tunePreviewSender(sender, track) {
+    try {
+      const parameters = sender.getParameters();
+      if (!parameters.encodings?.length) return;
+      const {width = 640, height = 360} = track.getSettings();
+      const scale = Math.max(1, Math.max(width, height) / 640, Math.min(width, height) / 360);
+      for (const encoding of parameters.encodings) {
+        encoding.scaleResolutionDownBy = scale;
+        encoding.maxFramerate = 15;
+        encoding.maxBitrate = 450000;
+      }
+      await sender.setParameters(parameters);
+    } catch { /* Optional sender limits never interrupt the camera preview. */ }
+  }
   function releasePreview() {
     const peer = previewPeer;
     previewPeer = null;
@@ -36,9 +228,11 @@
     const key=track ? peer.view.view : '';
     if (peer.videoKey===key && peer.sentTrack===track) return;
     peer.videoKey=key; peer.sentTrack=track;
+    peer.sentEmptyCorners=false;
     previewVisible=false; $('on-board').hidden=true;
     peer.videoSender.replaceTrack(track).then(()=>{
       if (previewPeer!==peer || peer.videoKey!==key || peer.sentTrack!==track || !track) return;
+      void tunePreviewSender(peer.videoSender, track);
       previewVisible=true; $('on-board').hidden=false;
       peer.send(JSON.stringify({live:key}));
     }).catch(()=>peer.close());
@@ -83,8 +277,12 @@
             const visible = value === 'show';
             if (visible === previewVisible) return;
             previewVisible = visible;
+            peer.sentEmptyCorners = false;
             $('on-board').hidden = !visible;
-            if (peer.videoSender) peer.videoSender.replaceTrack(visible ? track : null).catch(() => peer.close());
+            if (peer.videoSender) peer.videoSender.replaceTrack(visible ? track : null).then(() => {
+              if (track && peer.videoSender.track === track && previewPeer === peer && previewVisible)
+                void tunePreviewSender(peer.videoSender, track);
+            }).catch(() => peer.close());
           }
           else if (value === 'stop') { stopCamera(); show(); }
         },
@@ -112,17 +310,27 @@
   }
   function sendPreview(canvas, markers) {
     const peer = previewPeer;
-    if (!previewVisible || !peer || peer.channel?.bufferedAmount > 0) return;
-    if (peer.videoSender) {
+    const sending = previewVisible && peer?.channel?.readyState === 'open' && !peer.channel.bufferedAmount;
+    const showing = scanner.running && connected && !document.hidden;
+    if (showing || sending && peer.videoSender) {
       const unit = (value, size) => Math.max(0, Math.min(1, Math.round(10000 * value / size) / 10000));
-      const corners = [];
-      for (const {corners: points} of markers) {
+      const cards = [];
+      for (const {id, corners: points} of markers) {
         if (points?.length !== 4 || !points.every(p => Number.isFinite(p?.x) && Number.isFinite(p?.y))) continue;
-        corners.push(points.map(p => [unit(p.x, canvas.width), unit(p.y, canvas.height)]));
-        if (corners.length === 157) break; // Number of paper cards supported by the detector and board overlay.
+        cards.push({number: id + 1, points: points.map(p => [unit(p.x, canvas.width), unit(p.y, canvas.height)])});
+        if (cards.length === 157) break;
       }
-      peer.send(JSON.stringify({corners}));
-    } else {
+      if (showing && cards.length) {
+        const scale = Math.min(1, 720 / Math.max(canvas.width, canvas.height));
+        cornerFrame = {width: Math.max(1, Math.round(canvas.width * scale)), height: Math.max(1, Math.round(canvas.height * scale)), cards};
+        drawCorners();
+      } else clearCorners();
+      if (sending && peer.videoSender && (cards.length || !peer.sentEmptyCorners)) {
+        peer.sentEmptyCorners = !cards.length;
+        peer.send(JSON.stringify({corners: cards.map(card => card.points)}));
+      }
+    }
+    if (sending && !peer.videoSender) {
       const frame = previewFrame(canvas,markers,widePreview);
       if (frame) peer.send(frame);
     }
@@ -131,9 +339,12 @@
     video: $('camera'),
     waitForFrames: true,
     onPreview: sendPreview,
-    onRead: read => send('answer', {...read, ...(state?.questionType === 'multiple' ? {targetOption: state.activeOption} : {})}),
+    onRead: read => captureKey === roundKey(state)
+      ? send('answer', {...read, ...(state?.questionType === 'multiple' ? {targetOption: state.activeOption} : {})})
+      : Promise.reject(new Error('本轮已变化，请重新举卡。')),
     onStatus: ({kind, message}) => {
       if(kind==='error' && !scanner.running) followRounds=false;
+      if (kind !== 'ready') clearCorners();
       $('camera-status').dataset.kind = kind;
       setText('camera-status', kind === 'ready' ? '' : message);
       show();
@@ -169,9 +380,21 @@
       const response=await fetch(path,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,
         credentials:scan?'omit':'same-origin',redirect:'error',cache:'no-store',signal:abort.signal});
       const value=await response.json().catch(()=>({}));
-      if(!response.ok){const error=new Error(value.error||'连接未完成，请重试。');error.status=response.status;error.code=value.code;throw error;}
+      if (!response.ok) {
+        const error = new Error(value.error || '连接未完成，请重试。');
+        error.status = response.status;
+        error.code = value.code;
+        if (response.status === 429) error.retryAfter = response.headers.get('Retry-After');
+        throw error;
+      }
       return value;
     } finally { clearTimeout(timer); }
+  }
+  function retryDelay(header, attempts) {
+    const value = header?.trim();
+    const seconds = value && /^\d+$/.test(value);
+    const delay = seconds ? Number(value) * 1000 : value ? Date.parse(value) - Date.now() : NaN;
+    return Number.isFinite(delay) ? Math.max(1000, delay) : Math.min(30000, 1200 * 2 ** Math.min(attempts, 5));
   }
   function showProgress(multiple, inRound) {
     const perOption = multiple && inRound;
@@ -237,6 +460,7 @@
   }
 
   function show() {
+    if (showFrame) { cancelAnimationFrame(showFrame); showFrame = 0; }
     $('login').hidden = Boolean(scan || user);
     $('pairing').hidden = Boolean(scan || !user || pair);
     $('capture').hidden = !pair;
@@ -255,6 +479,9 @@
     $('login-form').querySelector('[type=submit]').disabled = controlBusy || !staffSchool && !$('login-school').value;
     $('pair-form').querySelector('button').disabled = controlBusy;
     if (!state) {
+      captureKey = '';
+      cardConfirmations.clear();
+      void updateWakeLock(false);
       setText('connection', failures ? '正在重连' : waitingOffline ? '白板离线' : '正在连接白板');
       setText('disconnect', '断开手机');
       $('stop').hidden = $('stop').disabled = true;
@@ -275,7 +502,7 @@
     const multiple = state.questionType === 'multiple';
     const active = state.activeOption || 'A';
     const nextOption = letters.slice(0, state.optionCount)[letters.indexOf(active) + 1];
-    const nextKey = `${state.sessionId}/${state.roundId}/${state.generation}`;
+    const nextKey = roundKey(state);
     const multiRound = scan && canShowCamera && multiple ? state.roundId : '';
     const sameMultiRound = Boolean(multiRound && multiRound === collectingMultiRound);
     const held = captureKey !== nextKey && sameMultiRound && scanner.running ? scanner.cardsInView() : null;
@@ -283,6 +510,11 @@
       if (!sameMultiRound && (cameraOpening || scanner.running)) stopCamera(own);
       setText('camera-status', '');
     }
+    if (captureKey !== nextKey) {
+      cardConfirmations.clear();
+      clearCorners();
+    }
+    if (wakeAfterVisibility !== nextKey || connected && !collecting) wakeAfterVisibility = '';
     collectingMultiRound = multiRound;
     captureKey = nextKey;
 
@@ -320,6 +552,8 @@
     $('camera').hidden = !canShowCamera || (!cameraOpening && !scanner.running);
     $('camera-idle').hidden = scanner.running || cameraOpening;
     $('viewfinder').classList.toggle('is-live', scanner.running);
+    showHardware();
+    void updateWakeLock(canShowCamera && !disposed && !document.hidden && (scanner.running || wakeAfterVisibility === nextKey));
     $('camera-toggle').hidden = !canShowCamera;
     $('camera-toggle').disabled = controlBusy || !collecting && !(reconnecting && (cameraOpening || scanner.running));
     setText('camera-toggle', scanner.running ? '关闭相机' : cameraOpening ? '取消开启' : '开启相机');
@@ -351,6 +585,11 @@
     if (held) scanner.waitForNewPresentation(held);
     scanner.setReading(collecting);
     updatePreviewTrack();
+    drawCorners();
+  }
+  let showFrame = 0;
+  function queueShow() {
+    if (!showFrame && !disposed) showFrame = requestAnimationFrame(() => { showFrame = 0; show(); });
   }
   function clearReconnect(){
     clearTimeout(reconnectTimer);
@@ -358,6 +597,7 @@
   }
   function interrupted(message){
     connected=false;
+    clearCorners();
     if (scan && !document.hidden && state?.source==='phone' && state.sourceId===pair?.pairId && !state.ended &&
         (cameraOpening || scanner.running || followRounds)) {
       reconnectTimer ??= setTimeout(()=>{
@@ -377,6 +617,9 @@
       collectingMultiRound='';
     }
     ++cameraIntent;
+    wakeAfterVisibility = '';
+    void updateWakeLock(false);
+    clearCorners();
     if (!keepFollowing || !previewPeer?.follow) {
       if (!keepFollowing && previewPeer?.follow) previewPeer.send('camera-off');
       releasePreview();
@@ -384,6 +627,7 @@
     previewRetryAt = 0; setText('preview-status','');
     cameraOpening=false;
     scanner.stop();
+    showHardware();
     updatePreviewTrack();
     $('camera-status').textContent='';
   }
@@ -426,12 +670,13 @@
     if(value.status==='confirmed'){
       pending.delete(id);item.resolve(value.result||value);
       if(value.result?.state&&(!state||value.result.state.seq>=state.seq))state=value.result.state;
+      markConfirmed(item.command);
       if(item.command.action==='edit_question')feedback('本题已保存。');
       else if(item.command.action==='reveal')feedback('已标记讲解。');
     }else if(value.status==='rejected'){
       pending.delete(id);item.reject(new Error(value.error||'白板拒绝了这次操作。'));feedback(value.error||'操作被拒绝，请核对题目。','error');
     }
-    show();
+    queueShow();
   }
   function unconfirmed(id,message){
     const item=pending.get(id);if(!item)return;
@@ -445,44 +690,68 @@
   }
   function schedule(){
     clearTimeout(pollTimer);
-    if (!disposed && !document.hidden && (pair || scan?.invite) && !(scan && state?.ended))
-      pollTimer=setTimeout(resumeConnection,reconnectTimer ? 1200 : Math.min(15000,1200*2**failures));
+    if (!disposed && !document.hidden && (pair || scan?.invite) && !(scan && state?.ended && !pending.size)) {
+      const interval = reconnectTimer ? 1200 : Math.min(15000, 1200 * 2 ** failures);
+      pollTimer = setTimeout(resumeConnection, Math.min(maxTimerDelay, Math.max(interval, pollRetryAt - Date.now())));
+    }
   }
   function leavePair() {
     pair=state=null; connected=false; failures=0; waitingOffline=false;
+    postRetryAt = pollRetryAt = pollRetries = 0;
     if (scan) scan={mode:'scan'};
     remember(scan);
   }
   async function poll(){
-    if(polling||!pair||disposed)return;polling=true;const pairId=pair.pairId;
+    if(polling||!pair||disposed||document.hidden)return;
+    const startedAt = Date.now();
+    if (startedAt < pollRetryAt) { schedule(); return; }
+    const currentPair = pair, pairId = pair.pairId;
+    polling = true;
     try{
       const query = new URLSearchParams();
-      for (const id of pending.keys()) query.append('commandId', id);
+      const queried = [...pending.values()].filter(item => item.phase === 'pending' || item.phase === 'unknown')
+        .sort((a, b) => a.lastReceiptPoll - b.lastReceiptPoll).slice(0, maxReceiptIds);
+      for (const {command} of queried) query.append('commandId', command.id);
       if (scanner.running || scan?.openOnConnect || followRounds) query.set('preview', previewPeer?.id || 'open');
       const search = query.toString();
       const path = '/api/card-quiz/pairs/' + encodeURIComponent(pairId);
       const value = await api(search ? path + '?' + search : path, undefined, pollTimeout);
-      if(pair?.pairId!==pairId||disposed)return;
+      if(pair!==currentPair||disposed)return;
+      pollRetryAt = pollRetries = 0;
       if (scan && value.state === null) {
         connected=false; failures=0; state=null; waitingOffline=value.boardOnline===false;
         stopCamera();
         feedback(waitingOffline ? '请确认白板联网，并保持扫码圆环打开。' : '',waitingOffline?'warning transport':'');
+        rejectStaleQueued();
         show(); return;
       }
       if(!value.state || !Number.isSafeInteger(value.state.seq) || typeof value.connected!=='boolean')
         throw new Error('未收到白板状态。');
+      // A throttled POST can resume only after a poll started past its cooldown has checked the round.
+      if (postRetryAt && startedAt >= postRetryAt) postRetryAt = 0;
       clearReconnect();
       if(!state||value.state.seq>=state.seq)state=value.state;
       connected=value.connected&&!document.hidden;failures=0;
       if($('feedback').classList.contains('transport') && (connected || state.sourceId!==pairId))feedback('');
-      for(const receipt of value.receipts||[])settle(receipt.id,receipt);
-      const found=new Set((value.receipts||[]).map(r=>r.id));
-      for(const[id,item]of pending){
-        if(item.deliveryUnknown&&!found.has(id))item.missing=(item.missing||0)+1;
-        if(item.missing>=2||Date.now()-item.at>60000)unconfirmed(id,'操作状态尚未确认，请在白板核对后继续；本手机不会自动重发。');
+      const receipts = new Map((value.receipts || []).map(receipt => [receipt.id, receipt]));
+      ++receiptPoll;
+      for (const item of queried) {
+        const {id} = item.command;
+        if (pending.get(id) !== item) continue;
+        item.lastReceiptPoll = receiptPoll;
+        const receipt = receipts.get(id);
+        if (receipt?.status === 'pending') {
+          item.phase = 'pending';
+          item.missing = 0;
+        } else if (receipt) settle(id, receipt);
+        else if (item.phase === 'unknown') item.missing++;
+        if (item.missing >= 2 || Date.now() - item.sentAt > 60000)
+          unconfirmed(id, '操作状态尚未确认，请在白板核对后继续；本手机不会自动重发。');
       }
-      if(!connected)stopCamera();
+      rejectStaleQueued();
+      if(!value.connected)stopCamera();
       show();
+      pumpCommands();
       const autoOpen=(scan?.openOnConnect || followRounds) && connected && state.sourceId===pairId &&
         state.roundStatus==='collecting' && !state.ended && (!previewPeer?.follow || viewMatchesRound(previewPeer));
       const opening=autoOpen && !scanner.running ? openCamera(true) : null;
@@ -494,8 +763,11 @@
       };
       if (opening) void opening.then(acceptOffer); else acceptOffer();
     }catch(error){
-      if(pair?.pairId!==pairId||disposed)return;
-      if(error.status===429)return;
+      if(pair!==currentPair||disposed)return;
+      if (error.status === 429) {
+        pollRetryAt = Date.now() + retryDelay(error.retryAfter, pollRetries++);
+        return;
+      }
       failures=Math.min(failures+1,4);
       if(error.code==='school_changed' || [401,403,404,410].includes(error.status)){
         stopCamera();
@@ -504,8 +776,64 @@
         leavePair();
         show();
         feedback(scan ? '连接已结束。'+rescan : error.message,'error');
-      } else interrupted(scan ? '连接暂时中断，正在重试…' : error.status ? error.message : '网络中断。恢复连接后请核对白板人数。');
+      } else if (!document.hidden) interrupted(scan ? '连接暂时中断，正在重试…' : error.status ? error.message : '网络中断。恢复连接后请核对白板人数。');
     }finally{polling=false;schedule();}
+  }
+  function commandMatchesState(command) {
+    return state && !state.ended && state.source === 'phone' && state.sourceId === pair?.pairId && command.sourceId === state.sourceId &&
+      command.sessionId === state.sessionId && command.questionId === state.questionId &&
+      command.roundId === state.roundId && command.generation === state.generation &&
+      (command.action !== 'answer' || state.roundStatus === 'collecting' &&
+        (state.questionType !== 'multiple' || command.payload.targetOption === state.activeOption));
+  }
+  function rejectStaleQueued() {
+    for (const {command, phase} of pending.values()) {
+      if (phase === 'queued' && !commandMatchesState(command))
+        settle(command.id, {status: 'rejected', error: '题目或收答项已变化，排队操作未发送。请在白板核对。'});
+    }
+  }
+  function pumpCommands() {
+    if (disposed || document.hidden || !connected || navigator.onLine === false) return;
+    rejectStaleQueued();
+    if (postRetryAt) return;
+    const preceding = new Set();
+    for (const item of pending.values()) {
+      if (posting >= maxPosts) break;
+      if (item.phase === 'pending' || item.cardKey && preceding.has(item.cardKey)) continue;
+      // Preserve the order of changed answers for a single card until the earlier POST is registered.
+      if (item.cardKey) preceding.add(item.cardKey);
+      if (item.phase !== 'queued') continue;
+      item.phase = 'posting';
+      item.sentAt = Date.now();
+      posting++;
+      void postCommand(item);
+    }
+  }
+  async function postCommand(item) {
+    const {command} = item, {id} = command;
+    try {
+      const value = await api('/api/card-quiz/pairs/' + encodeURIComponent(command.sourceId) + '/commands', command);
+      if (pending.get(id) !== item) return;
+      if (value.status === 'confirmed') settle(id, {status: 'confirmed', result: value});
+      else if (value.status === 'rejected') settle(id, value);
+      else if (value.status === 'pending') item.phase = 'pending';
+      else throw new Error('发送回执未能读取。');
+    } catch (error) {
+      if (pending.get(id) !== item) return;
+      if (error.status === 429) {
+        item.phase = 'queued';
+        postRetryAt = Math.max(postRetryAt, Date.now() + retryDelay(error.retryAfter, item.retries++));
+        if (!commandMatchesState(command)) rejectStaleQueued();
+      } else if (error.status && error.status !== 408 && error.status < 500) {
+        settle(id, {status: 'rejected', error: error.message});
+      } else {
+        item.phase = 'unknown';
+        if (connected) interrupted('发送尚未确认，请在连接恢复后核对白板。');
+      }
+    } finally {
+      posting--;
+      pumpCommands();
+    }
   }
   function send(action,payload={},context){
     if(scan && action!=='answer')return Promise.reject(new Error('请在白板操作课堂。'));
@@ -514,18 +842,17 @@
     if(pending.size>=128)return Promise.reject(new Error('待确认队列已满，请等待白板保存。'));
     if(context&&Object.keys(context).some(key=>context[key]!==state[key]))return Promise.reject(new Error('题目或版本已变化，草稿已保留。请核对后清空重填。'));
     const command={id:crypto.randomUUID(),sessionId:state.sessionId,questionId:state.questionId,roundId:state.roundId,generation:state.generation,sourceId:state.sourceId,action,payload};
-    const result=new Promise((resolve,reject)=>pending.set(command.id,{command,resolve,reject,at:Date.now()}));
-    api('/api/card-quiz/pairs/'+encodeURIComponent(pair.pairId)+'/commands',command).then(value=>{
-      if(value.status==='confirmed')settle(command.id,{status:'confirmed',result:value});else settle(command.id,value);
-      show();
-    }).catch(error=>{
-      const item=pending.get(command.id);
-      if(!item)return;
-      if(error.status && error.status!==408 && error.status<500){pending.delete(command.id);item.reject(error);feedback(error.message,'error');}
-      else{item.deliveryUnknown=true;interrupted('发送尚未确认，请在连接恢复后核对白板。');}
-      show();
-    });
-    show();return result;
+    const cardKey = action === 'answer' ? roundKey(command) + '/' + payload.cardNumber : '';
+    if (cardKey) {
+      const previous = cardConfirmations.get(payload.cardNumber);
+      cardConfirmations.set(payload.cardNumber, {id: command.id, confirmed: false, buzzed: previous?.buzzed});
+    }
+    const result = new Promise((resolve, reject) => pending.set(command.id, {
+      command, resolve, reject, cardKey, phase: 'queued', retries: 0, lastReceiptPoll: 0, missing: 0
+    }));
+    pumpCommands();
+    queueShow();
+    return result;
   }
   async function claim(){
     try {
@@ -539,6 +866,7 @@
   }
   async function claimScan() {
     if (claimingScan || !scan?.invite || disposed || document.hidden) return;
+    if (Date.now() < pollRetryAt) { schedule(); return; }
     const current=scan;
     claimingScan=true;
     try {
@@ -549,11 +877,13 @@
       }
       scan.pairId=result.pairId;
       pair=scan;
-      remember(scan); failures=0; feedback(''); show();
+      remember(scan); failures=0; pollRetryAt=pollRetries=0; feedback(''); show();
       await poll();
     } catch (error) {
       if (disposed || scan!==current) return;
-      if (error.status>=400 && error.status<500 && error.status!==429) {
+      if (error.status === 429) {
+        pollRetryAt = Date.now() + retryDelay(error.retryAfter, pollRetries++);
+      } else if (error.status>=400 && error.status<500) {
         leavePair(); feedback(error.message,'error');
       } else {
         failures=Math.min(failures+1,4);
@@ -625,6 +955,9 @@
     if(cameraOpening||scanner.running){stopCamera();show();}
     else void openCamera();
   };
+  $('camera-torch').onclick = () => changeHardware('torch', !(cameraHardware?.wanted?.torch ?? cameraHardware?.values?.torch));
+  $('camera-zoom').oninput = event => changeZoom(event.target.valueAsNumber);
+  $('camera-zoom').onchange = event => changeZoom(event.target.valueAsNumber, true);
   function switchMultiOption(option){
     if(!option||option===state?.activeOption||controlBusy)return;
     stopCamera();void control(()=>send('set_multi_option',{option}));
@@ -662,7 +995,20 @@
     leavePair();resetEdit();show();
     feedback(checkBoard?'已断开，未确认的操作请在白板核对。':usingPhone?'已断开。继续收答请在白板换回本机。':scan?rescan:'',checkBoard?'warning':'');
   };
-  document.addEventListener('visibilitychange',()=>{if(document.hidden){stopCamera();connected=false;clearTimeout(pollTimer);show();}else resumeConnection();});
+  document.addEventListener('click', requestWakeLock);
+  document.addEventListener('keydown', requestWakeLock);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { resumeConnection(); return; }
+    const resumeWake = scanner.running ? captureKey : wakeAfterVisibility;
+    stopCamera();
+    wakeAfterVisibility = resumeWake;
+    connected = false;
+    clearTimeout(pollTimer);
+    show();
+  });
+  window.addEventListener('offline', () => {
+    if (pair && connected && !document.hidden) interrupted('连接暂时中断，正在重试…');
+  });
   window.addEventListener('online',resumeConnection);
   window.addEventListener('pagehide',()=>{disposed=true;stopCamera();clearTimeout(pollTimer);clearPending('页面已离开，未确认操作请在白板核对。');});
   window.addEventListener('pageshow',event=>{if(event.persisted){disposed=false;resumeConnection();}});

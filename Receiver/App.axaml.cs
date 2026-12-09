@@ -40,6 +40,7 @@ public sealed partial class App : Application
     private UpdateProgress? _updateProgress;
     private DateTimeOffset _nextUpdateCheck;
     private bool _exitRequested;
+    private Task? _shutdownTask;
     private ReceiverConnectionState _lastConnectionState = new(false, "正在连接…");
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
@@ -54,7 +55,12 @@ public sealed partial class App : Application
 
         _desktop = desktop;
         desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-        desktop.Exit += async (_, _) => await ShutdownAsync();
+        desktop.Exit += async (_, _) =>
+        {
+            _exitRequested = true;
+            try { await ShutdownAsync(); }
+            catch (Exception error) { AppLog.Error("Receiver shutdown failed", error); }
+        };
         var args = desktop.Args ?? [];
         var confirmingUpdate = args.Any(Program.IsUpdateArgument);
         void OpenPaperClassroom() => Dispatcher.UIThread.Post(() => ShowCardQuiz());
@@ -71,7 +77,7 @@ public sealed partial class App : Application
             base.OnFrameworkInitializationCompleted();
             return;
         }
-        InitializeClientDiagnostics();
+        if (!ReceiverConfig.UsesAcceptanceProfile) InitializeClientDiagnostics();
         _speech = new SpeechService();
         _receiver = new CloudReceiverService(_speech, new ClassroomAgentService(paperOperation: OperatePaperAsync,
             captureApproval: ClassroomAgentCapturePrompt.ConfirmAsync));
@@ -103,6 +109,7 @@ public sealed partial class App : Application
         _receiver.BindingInvalidated += () => _workshop?.Suspend();
         _receiver.ComputerStopRequested += () => Dispatcher.UIThread.Post(async () => { if (_workshop is not null) await _workshop.StopDisplayAsync(); });
         _receiver.BindingChanged += (_, binding) => Dispatcher.UIThread.Post(() => {
+            if (_exitRequested) return;
             _workshop?.SetBinding(binding);
             ResetClientDiagnosticBinding();
             if (_creativeIdeasWindow is not null && !_creativeIdeasWindow.Matches(binding)) { _creativeIdeasWindow.CloseWithoutPrompt(); _creativeIdeasWindow = null; }
@@ -114,7 +121,7 @@ public sealed partial class App : Application
         });
         CreateTray();
         InitializeVoiceResources();
-        DesktopShortcut.EnsureCreated();
+        if (!ReceiverConfig.UsesAcceptanceProfile) DesktopShortcut.EnsureCreated();
         InstanceActivation.Listen(() => Dispatcher.UIThread.Post(ShowStudentVoice),
             () => Dispatcher.UIThread.Post(() => _island?.PlayDemo()), () => Dispatcher.UIThread.Post(PreviewShout), OpenPaperClassroom);
 
@@ -122,13 +129,18 @@ public sealed partial class App : Application
         if (ReceiverConfig.TryLoad(out var config))
         {
             _workshop.SetBinding(config);
-            ReadingOfflineService.For(config);
-            CardQuizService.For(config);
-            StartupManager.SetEnabled(config);
-            _ = _receiver.StartAsync(config);
-            _readingReminders.Start(config);
-            _island.SetBinding(config);
-            _selfStudy.SetBinding(config);
+            if (ReceiverConfig.UsesAcceptanceProfile)
+                ReceiverOnConnectionStateChanged(this, new(false, "验收副本 · 点评直连学校平台"));
+            else
+            {
+                ReadingOfflineService.For(config);
+                CardQuizService.For(config);
+                StartupManager.SetEnabled(config);
+                _ = _receiver.StartAsync(config);
+                _readingReminders.Start(config);
+                _island.SetBinding(config);
+                _selfStudy.SetBinding(config);
+            }
             Dispatcher.UIThread.Post(() => StartBanbanVoice(config, true));
             StartAutomaticUpdates(config);
             // Keep the student entry point visible on classroom screens so nobody has to find the tray menu.
@@ -244,7 +256,11 @@ public sealed partial class App : Application
     {
         menu.Items.Add(new NativeMenuItemSeparator());
         var exit = new NativeMenuItem { Header = "退出" };
-        exit.Click += async (_, _) => await ExitAsync();
+        exit.Click += async (_, _) =>
+        {
+            try { await ExitAsync(); }
+            catch (Exception error) { AppLog.Error("Receiver tray exit failed", error); }
+        };
         menu.Items.Add(exit);
         _tray = new TrayIcon { Icon = new WindowIcon(AppIconFactory.CreateStream()), ToolTipText = name, Menu = menu, IsVisible = true };
         _tray.Clicked += (_, _) => open();
@@ -304,6 +320,7 @@ public sealed partial class App : Application
 
     private async void StartBanbanVoice(ReceiverConfig config, bool background, bool listen = false)
     {
+        if (_exitRequested) return;
         if (_banbanVoiceWindow is not null && !_banbanVoiceWindow.Matches(config)) { _banbanVoiceWindow.Shutdown(); _banbanVoiceWindow = null; }
         if (_banbanVoiceWindow is null)
         {
@@ -363,13 +380,16 @@ public sealed partial class App : Application
         {
             _workshop?.SetBinding(saved);
             _creativeIdeasWindow?.CloseWithoutPrompt(); _creativeIdeasWindow = null;
-            CardQuizService.For(saved);
-            ReadingOfflineService.For(saved);
             await ReadingExperience.StopAsync();
-            await _receiver!.RestartAsync(saved);
-            _readingReminders?.Start(saved);
-            _island?.SetBinding(saved);
-            _selfStudy?.SetBinding(saved);
+            if (!ReceiverConfig.UsesAcceptanceProfile)
+            {
+                CardQuizService.For(saved);
+                ReadingOfflineService.For(saved);
+                await _receiver!.RestartAsync(saved);
+                _readingReminders?.Start(saved);
+                _island?.SetBinding(saved);
+                _selfStudy?.SetBinding(saved);
+            }
             StartBanbanVoice(saved, _banbanVoiceWindow?.IsVisible != true);
             StartAutomaticUpdates(saved);
             InitializeVoiceResources();
@@ -404,7 +424,7 @@ public sealed partial class App : Application
         }
         _studentVoiceWindow = new StudentVoiceWindow(config, audio => _receiver?.SendStudentVoiceAsync(config, audio) ?? Task.FromException(new InvalidOperationException("教室端尚未启动。")), () => ClassroomControlService.OpenReadingAsync(config), ShowEnrollment, ShowAbout, () => _island?.ShowControls(), CallBanban, ShowCreativeIdeas, acknowledge: sequence => _island?.AcknowledgeHomeNotice(sequence),
             selfStudy: action => action == "pause" ? _selfStudy?.Pause() : _selfStudy?.View(),
-            workshop: (operation, owner, binding, token) => _workshop!.HandleAsync(operation, owner, binding, token),
+            workshop: _workshop,
             openCardQuiz: ShowCardQuiz);
         _studentVoiceWindow.SetConnectionState(_lastConnectionState);
         if (_island?.HomeState is { } homeState) _studentVoiceWindow.SetIslandState(homeState);
@@ -481,33 +501,54 @@ public sealed partial class App : Application
             try { await _workshop.StopAsync(); }
             catch (Exception error) when (error is not OutOfMemoryException) { AppLog.Error("Stop classroom plugin before exit", error); ShowStudentVoice(); _studentVoiceWindow?.OpenWorkshop(); return; }
         }
+        if (_exitRequested) return;
         _exitRequested = true;
-        await ReadingExperience.StopAsync();
+        await ShutdownDesktopAsync();
+    }
+
+    private async Task ShutdownDesktopAsync()
+    {
+        // Keep the dispatcher running while the windows and background services finish.
+        await ShutdownAsync();
         _desktop?.TryShutdown();
     }
 
-    private async Task ShutdownAsync()
+    private Task ShutdownAsync() => _shutdownTask ??= ReleaseApplicationResourcesAsync();
+
+    private async Task ReleaseApplicationResourcesAsync()
     {
-        AppLog.ErrorRecorded -= QueueClientError; _clientErrors?.Dispose();
-        _mathReview?.Dispose();
-        if (_workshop is not null) { try { await _workshop.DisposeAsync(); } catch (Exception error) when (error is not OutOfMemoryException) { AppLog.Error("Stop classroom plugin", error); } }
-        _creativeIdeasWindow?.CloseWithoutPrompt(); _creativeIdeasWindow = null;
-        CardQuizService.Stop();
-        _banbanVoiceWindow?.Shutdown();
-        _selfStudy?.Dispose();
-        _shoutPreviewWindow?.Close();
-        _island?.Dispose();
-        await ReadingExperience.StopAsync();
-        _readingReminders?.Stop();
-        ReadingOfflineService.Stop();
-        InstanceActivation.Stop();
-        _automaticUpdateCancellation?.Cancel();
-        _automaticUpdateCancellation?.Dispose();
-        _tray?.Dispose();
-        _voicePreparation?.Dispose();
-        if (_receiver is not null) await _receiver.StopAsync();
-        _studentVoiceWindow?.Close();
-        _speech?.Dispose();
+        AppLog.ErrorRecorded -= QueueClientError;
+        AppLog.TryCleanup("Dispose receiver diagnostics", () => _clientErrors?.Dispose());
+        AppLog.TryCleanup("Close Banban voice window", () => _banbanVoiceWindow?.Shutdown());
+        AppLog.TryCleanup("Dispose classroom math review", () => _mathReview?.Dispose());
+        AppLog.TryCleanup("Close creative ideas window", () => _creativeIdeasWindow?.CloseWithoutPrompt());
+        _creativeIdeasWindow = null;
+        AppLog.TryCleanup("Stop paper classroom service", CardQuizService.Stop);
+        AppLog.TryCleanup("Dispose self-study monitor", () => _selfStudy?.Dispose());
+        AppLog.TryCleanup("Close shout preview", () => _shoutPreviewWindow?.Close());
+        AppLog.TryCleanup("Dispose classroom island", () => _island?.Dispose());
+        AppLog.TryCleanup("Stop reading reminders", () => _readingReminders?.Stop());
+        AppLog.TryCleanup("Stop receiver activation listener", InstanceActivation.Stop);
+        AppLog.TryCleanup("Cancel automatic updates", () => _automaticUpdateCancellation?.Cancel());
+        AppLog.TryCleanup("Dispose automatic update cancellation", () => _automaticUpdateCancellation?.Dispose());
+        AppLog.TryCleanup("Dispose receiver tray icon", () => _tray?.Dispose());
+        AppLog.TryCleanup("Dispose voice resource preparation", () => _voicePreparation?.Dispose());
+
+        var workshopStop = _workshop is { } workshop
+            ? ReleaseAsync("Dispose classroom plugin service", () => workshop.DisposeAsync().AsTask()) : Task.CompletedTask;
+        var receiverStop = _receiver is { } receiver
+            ? ReleaseAsync("Stop receiver connection", receiver.StopAsync) : Task.CompletedTask;
+        await ReleaseAsync("Close reading session", ReadingExperience.StopAsync);
+        AppLog.TryCleanup("Stop reading offline service", ReadingOfflineService.Stop);
+        await Task.WhenAll(workshopStop, receiverStop);
+        AppLog.TryCleanup("Close classroom home", () => _studentVoiceWindow?.Close());
+        AppLog.TryCleanup("Dispose receiver speech service", () => _speech?.Dispose());
+    }
+
+    private static async Task ReleaseAsync(string message, Func<Task> release)
+    {
+        try { await release(); }
+        catch (Exception error) { AppLog.Error(message, error); }
     }
 
     private void KeepInTray(Window window)
@@ -535,6 +576,7 @@ public sealed partial class App : Application
 
     private void StartAutomaticUpdates(ReceiverConfig config)
     {
+        if (ReceiverConfig.UsesAcceptanceProfile) return;
         _automaticUpdateCancellation?.Cancel();
         _automaticUpdateCancellation?.Dispose();
         _automaticUpdateCancellation = new CancellationTokenSource();
@@ -571,7 +613,7 @@ public sealed partial class App : Application
             if (_readyUpdateVersion is not null)
             {
                 if (userInitiated)
-                    await Dispatcher.UIThread.InvokeAsync(InstallReadyUpdate);
+                    await Dispatcher.UIThread.InvokeAsync(InstallReadyUpdateAsync);
                 return;
             }
             var config = knownConfig;
@@ -607,7 +649,7 @@ public sealed partial class App : Application
             {
                 _readyUpdateVersion = result.Version;
                 AppLog.Info($"Receiver update ready: {result.Version}; manual={userInitiated}");
-                if (userInitiated) await Dispatcher.UIThread.InvokeAsync(InstallReadyUpdate);
+                if (userInitiated) await Dispatcher.UIThread.InvokeAsync(InstallReadyUpdateAsync);
                 else SetUpdateState($"新版 {result.Version} 已就绪，可立即更新。", false);
             }
         }
@@ -621,8 +663,9 @@ public sealed partial class App : Application
         finally { Interlocked.Exchange(ref _updateInProgress, 0); }
     }
 
-    private void InstallReadyUpdate()
+    private async Task InstallReadyUpdateAsync()
     {
+        if (_exitRequested) return;
         if (!CanUpdate(true)) { ApplyUpdateState(ManualUpdateBlockedText, false, _updateProgress); return; }
         ApplyUpdateState($"正在更新至 {_readyUpdateVersion}，完成后自动重新打开…", true, _updateProgress);
         var ready = new ReceiverUpdateResult(true, _readyUpdateVersion!, null);
@@ -633,7 +676,7 @@ public sealed partial class App : Application
             return;
         }
         _exitRequested = true;
-        _desktop?.TryShutdown();
+        await ShutdownDesktopAsync();
     }
 
     private async Task PauseWhenBusyAsync(CancellationTokenSource idle, bool userInitiated = false)
@@ -669,6 +712,7 @@ public sealed partial class App : Application
     {
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
         {
+            if (_exitRequested) return;
             if (_statusMenuItem is not null)
             {
                 var name = ReceiverConfig.TryLoad(out var binding) ? binding.ClassName : "未绑定教室";

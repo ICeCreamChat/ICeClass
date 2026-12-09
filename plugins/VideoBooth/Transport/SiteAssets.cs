@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace ICeClass.VideoBooth.Transport;
 
 public static class SiteAssets
@@ -6,19 +8,22 @@ public static class SiteAssets
     private static readonly HashSet<string> Allowed = new(StringComparer.Ordinal)
     {
         "desktop.html", "desktop.js", "styles.css", "shared.js", "managed-review.js", "orientation.js",
-        "phone.html", "phone.js", "public-peer.js", "fflate.js", "setup.html", "setup.js", "connect.html", "connect.js",
+        "phone.html", "phone.js", "phone-camera.js", "banban-portrait.webp", "public-peer.js", "fflate.js", "setup.html", "setup.js", "connect.html", "connect.js",
         "portal.html", "portal.js", "preparation-phone.html", "preparation-phone.js", "preparation-client.js",
         "preparation-loader.js", "preparation-progress.js", "phone-preparation-return.html",
-        "phone-preparation-return.js", "phone-preparation-relay.js", "app-icon.png", "control-focus.css", "workbench-art.webp"
+        "phone-preparation-return.js", "phone-preparation-relay.js", "app-icon.png", "control-focus.css"
     };
-    public static byte[]? Read(string file)
+    private static readonly ConcurrentDictionary<string, byte[]?> assets = new(StringComparer.Ordinal);
+
+    internal static byte[]? Read(string file) => Allowed.Contains(file) ? assets.GetOrAdd(file, Load) : null;
+
+    private static byte[]? Load(string file)
     {
-        if (!Allowed.Contains(file)) return null;
         using var stream = typeof(SiteAssets).Assembly.GetManifestResourceStream("ICeClass.VideoBooth.Site." + file);
         if (stream is null) return null;
-        using var output = new MemoryStream();
-        stream.CopyTo(output);
-        return output.ToArray();
+        var bytes = new byte[stream.Length];
+        stream.ReadExactly(bytes);
+        return bytes;
     }
     public static string ContentType(string file) => Path.GetExtension(file) switch
     {

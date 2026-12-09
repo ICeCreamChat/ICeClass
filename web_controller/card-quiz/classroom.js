@@ -18,19 +18,22 @@
   let requestId = 0, data, controller, deck, pair, pairRequest, operation = false, frozen = false, disposed = false;
   let relayTimer, relayRunning = false, relayFailures = 0, syncTimer, editorAdding = false, editorContext, distributionRound = '';
   let hostVisible = true, suspension, pendingPause, visibilityRevision = 0, cameraHandoff = false;
+  let syncPoll, syncRequestId = 0, mergedSyncId = 0, authorizationRevision = 0, renderFrame;
+  let switchingBoardOption = false;
   const companion = location.hash === '#banban';
   document.body.classList.toggle('banban',companion);
   let pane = '', paneQuestion = null, paneOption = null, recordIndex = null, checkedRound = null, historyRecord = null;
   const cardsPerPage = 6;
   let cardPage = 0;
   let cardStates = [], pendingCardsOnly = false, locatedCard = null;
+  let cardRows = [], cardColumns = 0;
   let pendingStatus = '';
   const titles = {capture:'收答控制',options:'调整收答项',question:'题目与答案',distribution:'作答分布',next:'下一题',summary:'课堂汇总',history:'待同步课堂'};
   const paneNodes = [...document.querySelectorAll('[data-panes]')];
   const disc = companion ? new CardQuizDisc(renderWheel) : null;
   const discEditor = companion ? new CardQuizDiscEditor(renderWheel) : null;
   let currentDiscPage = null;
-  function showPane(name, record = null) {
+  function showPane(name, record = null, repaint = true) {
     pane = name;
     recordIndex = record;
     paneQuestion = question()?.id;
@@ -46,7 +49,7 @@
       $('next-preview').textContent = `第 ${session().questions.length + 1} 题` + (text ? ' · ' + text : '');
     }
     if (name) { window.scrollTo(0,0); $('pane-heading').focus({preventScroll:true}); }
-    renderWheel();
+    if (repaint) renderWheel();
   }
   function openDialog(id) {
     $(id).showModal();
@@ -90,7 +93,7 @@
     if (journal.reviewError) return '待核对：' + journal.reviewError;
     return journal.syncedSeq >= journal.session.seq ? '已同步学校服务' : '已存本机 · 待同步';
   }
-  function companionLesson(s,q,r,counts,setup) {
+  function companionLesson(s,q,r,counts,setup,exempt = new Set(r?.exempt)) {
     const phase = !s ? 'home' : s.endedAt !== null ? 'done' : !r ? 'ready' :
       r.status === 'closed' ? 'result' : r.status === 'paused' ? 'paused' : 'collect';
     const number = s && q ? s.questions.indexOf(q) + 1 : 0;
@@ -99,7 +102,7 @@
     // Only sealed rounds can establish a baseline. The active round grows on every new card.
     const hasPriorParticipants = inRound && counts.participantCount !== undefined &&
       s.questions.some(item => item.rounds.some(previous => previous.status === 'closed' && previous.participantCount > 0));
-    const missing = inRound ? Model.roundRoster(s,r).filter(student => !r.exempt.includes(student.id) &&
+    const missing = inRound ? Model.roundRoster(s,r).filter(student => !exempt.has(student.id) &&
       (multi ? !Object.hasOwn(r.answers[student.id]?.choices || {},r.activeOption) : !r.answers[student.id]))
       .map(student => student.cardNumber).sort((a,b)=>a-b) : [];
     const expected = counts?.expected ?? 0, received = multi && inRound ? counts.optionReceived : counts?.received ?? 0;
@@ -114,7 +117,7 @@
         label = setup?.recovery ? '恢复课堂' : '开始课堂'; heading = data?.className || '班班课堂';
         const previous = setup?.recovery && unfinishedJournal()?.session;
         if (previous) {
-          const index = previous.questions.findIndex(item => item.id === previous.currentQuestionId);
+          const index = previous.questions?.findIndex(item => item.id === previous.currentQuestionId) ?? -1;
           caption = [subjects[previous.subjectId] || previous.subjectId, index >= 0 ? '第 '+(index+1)+' 题' : ''].filter(Boolean).join(' · ');
         } else if (setup?.canCreate) {
           caption = [subjects[setup.selection.subject], setup.selection.cardMode === 'scanned' ? '随发随扫' : data.context.students.length+' 人'].filter(Boolean).join(' · ');
@@ -163,8 +166,10 @@
       records:phase !== 'done' ? [] : s.questions.map(item => companionRecord(s, item)),
       key:[s?.id,q?.id,s?.generation,phase,primary].join('/')};
   }
-  function renderWheel() {
-    const s = session(), q = question(), r = round(), summary = s && Model.roundSummary(s,r);
+  function renderWheel(summary, exempt) {
+    const s = session(), q = question(), r = round();
+    exempt ??= new Set(r?.exempt);
+    summary ??= s && Model.roundSummary(s,r,exempt);
     const collecting = r?.status === 'collecting', ended = Boolean(s && !active()), setup = !s && data && !frozen ? wheelSetup() : null;
     const multiple = collecting && q?.type === 'multiple';
     const nextOption = multiple && letters.slice(0,q.options.length)[letters.indexOf(r.activeOption) + 1];
@@ -199,13 +204,13 @@
         cards:!radial ? [] : onCardMap ? marks : cardStates.slice(cardPage * cardsPerPage, (cardPage + 1) * cardsPerPage),
         readOnly:pendingCardsOnly || r.status === 'closed' || frozen || !active() || Boolean(data?.context?.revoked), located:locatedCard};
     }
-    const lesson = companionLesson(s,q,r,summary,setup);
+    const lesson = companionLesson(s,q,r,summary,setup,exempt);
     const progress = s ? `第 ${lesson.number} 题 · ` + (captureControls && q?.type === 'multiple' && lesson.participantCount !== undefined
       ? `本项已收 ${lesson.received} 人` : `已收 ${tally(summary)}`) : setup?.roster || '正在读取纸卡课堂…';
     const inDisc = companion && document.body.classList.contains('in-disc');
     const preview = cameraPreview();
     currentDiscPage = !inDisc ? null : dialog?.id === 'editor' ? discEditor.describe() :
-      disc.describe({pane,dialog,s,q,r,summary,lesson,recordIndex,operation,frozen,revoked:Boolean(data?.context?.revoked),renderDistribution:distributionRows,images:deck?.images,
+      disc.describe({pane,dialog,s,q,r,summary,lesson,recordIndex,operation,frozen,revoked:Boolean(data?.context?.revoked),renderDistribution:distributionRows,paintDistribution,images:deck?.images,
         saved:pane === 'history' ? savedJournals() : [],nextQuestion:pane === 'next' ? nextFromDeck() : null});
     wheel.update({
       inDisc,hasSession:Boolean(s),setup,lesson,preview,panel:dialog?.id || pane,panelTitle,cardPanel,discPage:currentDiscPage,
@@ -434,7 +439,7 @@
       liveVideo.markers(markers.map(({corners})=>corners.map(p=>[p.x/canvas.width,p.y/canvas.height])));
   },onRead:async read => {
     if (data?.context?.revoked) throw new Error('设备授权已失效，采集已停止。');
-    if (!active() || !canCapture() || session().source !== 'board' || round()?.status !== 'collecting') return;
+    if (switchingBoardOption || !active() || !canCapture() || session().source !== 'board' || round()?.status !== 'collecting') return;
     if (session().attendanceMode !== 'scanned' && !session().roster.some(student => student.cardNumber === read.cardNumber)) return;
     await dispatch(command('answer',{...read,...(question()?.type==='multiple'?{targetOption:round().activeOption}:{})}));
   },onStatus:({message,kind}) => {
@@ -463,9 +468,16 @@
   async function dispatch(value) {
     if (frozen) throw new Error('请先重新打开，核对本机已保存的记录。');
     if (data?.context?.revoked && !['recover','end_round','end_session'].includes(value.action)) throw new Error('设备授权已失效，采集已停止，本机记录保留。');
-    const result = await commit(controller,value); render(); return {...result,state:{...result.state,className:data?.className || ''}};
+    const current = controller, before = current.session.seq;
+    const result = await commit(current,value);
+    if (current === controller && current.session.seq !== before) {
+      if (value.action === 'answer') scheduleRender();
+      else render();
+      if (value.action === 'set_source') scheduleRelay();
+    }
+    return {...result,state:{...result.state,className:data?.className || ''}};
   }
-  const savedJournals = () => (data?.journals || []).filter(j => j.session.id !== session()?.id &&
+  const savedJournals = (snapshot = data) => (snapshot?.journals || []).filter(j => j.session.id !== session()?.id &&
     (j.session.endedAt === null || j.syncedSeq < j.session.seq || j.reviewError)).sort((a,b) => b.session.startedAt-a.session.startedAt);
   const unfinishedJournal = () => savedJournals().find(j => j.session.endedAt === null);
   const pendingSavedClassrooms = () => savedJournals().filter(j => j.session.endedAt !== null).length;
@@ -525,13 +537,9 @@
   function updateSetupFields() {
     $('subject-field').hidden = $('first-template-field').hidden = Boolean($('publication').value);
   }
-  function renderCardCheck(r,disabled) {
+  function renderCardCheck(r,disabled,exemptStudents) {
     if (!$('exempt-dialog').open || !r) return;
-    if (r.participantCount !== undefined && r.participantCount !== cardStates.length) {
-      const focused = document.activeElement?.dataset.student;
-      buildCardList(r, false);
-      if (focused) [...$('exempt-cards').querySelectorAll('input')].find(input => input.dataset.student === focused)?.focus({preventScroll:true});
-    }
+    if (r.participantCount !== undefined && r.participantCount !== cardStates.length) buildCardList(r,false);
     const q = question(), sealed = r.status === 'closed';
     if (pendingCardsOnly && sealed) {
       pendingCardsOnly = false;
@@ -540,27 +548,25 @@
     const currentOption = q?.type === 'multiple' && !sealed ? r.activeOption : null;
     const totals = {received:0, pending:0, unanswered:0, abstained:0, partial:0, exempt:0};
     const words = {received:'已收', pending:'待收', unanswered:'未答', abstained:'弃权', partial:'未完成', exempt:'免答'};
-    const marks = $('card-map').querySelectorAll('[data-card]');
-    for (const [i,input] of $('exempt-cards').querySelectorAll('input').entries()) {
-      const id = input.dataset.student, answer = r.answers[id], exempt = r.exempt.includes(id);
-      const choices = answer?.choices || {};
-      const received = currentOption ? Object.hasOwn(choices,currentOption) : Boolean(answer);
+    const missingState = sealed ? (r.noCardPolicy === 'abstain' ? 'abstained' : 'unanswered') : 'pending';
+    const readOnly = Boolean(disabled || sealed || pendingCardsOnly);
+    for (const {id,input,status,dot,card} of cardRows) {
+      const answer = r.answers[id], exempt = exemptStudents.has(id);
+      const received = currentOption ? Boolean(answer?.choices && Object.hasOwn(answer.choices,currentOption)) : Boolean(answer);
       const partial = sealed && received && !Model.completeAnswer(q,answer,r);
-      const status = input.nextElementSibling.querySelector('.card-check-state');
-      if (!operation) input.checked = exempt;
-      input.disabled = disabled || sealed || pendingCardsOnly;
-      const missingState = sealed ? (r.noCardPolicy === 'abstain' ? 'abstained' : 'unanswered') : 'pending';
+      if (!operation && input.checked !== exempt) input.checked = exempt;
+      if (input.disabled !== readOnly) input.disabled = readOnly;
       const state = exempt ? 'exempt' : partial ? 'partial' : received ? 'received' : missingState;
-      if (marks[i]) marks[i].hidden = pendingCardsOnly && state !== 'pending';
       totals[state]++;
-      if (status.dataset.state !== state) {
+      const hideDot = pendingCardsOnly && state !== 'pending';
+      if (dot && dot.hidden !== hideDot) dot.hidden = hideDot;
+      if (card.state !== state) {
         status.dataset.state = state;
         status.textContent = words[state];
-        cardStates[i].state = state;
-        const mark = marks[i];
-        if (mark) {
-          mark.dataset.state = state;
-          mark.title = mark.dataset.card + ' 号 · ' + words[state];
+        card.state = state;
+        if (dot) {
+          dot.dataset.state = state;
+          dot.title = card.number + ' 号 · ' + words[state];
         }
       }
     }
@@ -607,13 +613,26 @@
     else options.push(...notes.map(note => `<span>${note}</span>`));
     return options.join('');
   }
+  let shownOptions = null, distributionKey = '';
+  function paintDistribution(q, summary, bars) {
+    const key = q ? JSON.stringify([q.type, summary.received, summary.expected, summary.participantCount,
+      summary.abstained, summary.incomplete, summary.unanswered, bars ?? summary.distribution]) : '';
+    if (key === distributionKey) return;
+    distributionKey = key;
+    $('distribution').innerHTML = q ? distributionRows(q,summary,bars) : '';
+  }
+  function scheduleRender() {
+    if (!disposed && renderFrame === undefined) renderFrame = requestAnimationFrame(render);
+  }
   function render() {
+    if (renderFrame !== undefined) cancelAnimationFrame(renderFrame);
+    renderFrame = undefined;
     const s = session(), q = question(), r = round(), exists = Boolean(s), ended = exists && !active();
     if ($('exempt-dialog').open && r?.id !== checkedRound) $('exempt-dialog').close();
     if (['question','next','distribution','capture','options'].includes(pane) &&
         (q?.id !== paneQuestion || pane === 'capture' && (!r || r.status === 'closed') ||
          pane === 'options' && (q?.type !== 'multiple' || r?.status !== 'collecting' || r.activeOption !== paneOption) ||
-         pane === 'distribution' && distributionRound !== `${s?.id}/${q?.id}/${r?.id}`)) showPane('');
+         pane === 'distribution' && distributionRound !== `${s?.id}/${q?.id}/${r?.id}`)) showPane('',null,false);
     $('setup').hidden = exists; $('workspace').hidden = !exists;
     $('workspace').classList.toggle('is-ended',ended);
     if (!active()) renderSetup();
@@ -622,7 +641,7 @@
     $('class-name').textContent = `${data.className} · ${subjects[s.subjectId] || s.subjectId}`;
     const collecting = r?.status === 'collecting', between = !r || r.status === 'closed';
     const readOnly = operation || frozen || ended, disabled = readOnly || data?.context?.revoked;
-    const summary = Model.roundSummary(s,r);
+    const exempt = new Set(r?.exempt), summary = Model.roundSummary(s,r,exempt);
     const questionNumber = s.questions.indexOf(q) + 1;
     $('question-number').textContent = q ? `第 ${questionNumber} 题` + (companion ? '' : ` · 共 ${s.questions.length} 题`) : '尚无题目';
     $('question-heading').textContent = q ? (q.type === 'boolean' ? '判断题' : q.type === 'multiple' ? `多选题 · ${q.options.length} 个选项` : `${q.options.length} 选一`) : '准备出题';
@@ -632,9 +651,12 @@
     if (image && $('question-image').firstElementChild?.getAttribute('src') !== image) {
       const picture = document.createElement('img'); picture.alt = '题目配图'; picture.src = image; $('question-image').replaceChildren(picture);
     }
-    if (!image) $('question-image').replaceChildren();
-    $('options').hidden = !q?.options.some(Boolean);
-    $('options').innerHTML = $('options').hidden ? '' : q.options.map(text=>`<li>${esc(text || '见课件')}</li>`).join('');
+    if (!image && $('question-image').firstElementChild) $('question-image').replaceChildren();
+    if (shownOptions !== q?.options) {
+      shownOptions = q?.options;
+      $('options').hidden = !shownOptions?.some(Boolean);
+      $('options').innerHTML = $('options').hidden ? '' : shownOptions.map(text=>`<li>${esc(text || '见课件')}</li>`).join('');
+    }
     $('round-kind').textContent = r?.purpose === 'practice' ? '讲解后练习 · 不覆盖正式记录' : '正式作答';
     $('round-kind').hidden = !r || companion && r.purpose !== 'practice';
     $('received').textContent = summary.received;
@@ -685,7 +707,7 @@
     $('end-session').disabled = readOnly;
     $('return-setup').hidden = !ended;
     $('return-setup').disabled = operation;
-    renderCardCheck(r,disabled);
+    renderCardCheck(r,disabled,exempt);
     $('camera-toggle').hidden = ended || !collecting || s.source !== 'board';
     $('camera-toggle').disabled = operation || !canCapture();
     $('camera-toggle').textContent = scanner.running ? '关闭相机' : '开启相机';
@@ -704,19 +726,19 @@
       $('distribution').setAttribute('aria-label', `匿名${q.type === 'multiple' ? '组合' : '选项'}分布，按 ${summary.received} 位完整作答者统计`);
     }
     if (!(showDistribution && pane === 'distribution' && document.body.classList.contains('in-disc')))
-      $('distribution').innerHTML = showDistribution ? distributionRows(q, summary) : '';
+      paintDistribution(showDistribution ? q : null, summary);
     $('sync-status').textContent = journalSyncLabel(controller.journal);
     $('sync').disabled = operation;
     $('summary-questions').hidden = !ended || !companion;
     scanner.reset(`${s.id}/${s.currentRoundId}/${s.generation}`,q?.type==='multiple'?2:q?.options.length || 4,
       `${s.id}/${s.currentRoundId}/${s.sourceId}/${r?.activeOption || ''}`);
-    if (!collecting || s.source !== 'board' || !canCapture() || ended) stopBoardCamera();
+    if ((scanner.running || scanner.starting || cancelBoardOpen) && (!collecting || s.source !== 'board' || !canCapture() || ended)) stopBoardCamera();
     const next = nextFromDeck();
     $('next').textContent = !q ? '准备第一题' : next ? '题单下一题' : '下一道课件题';
     $('next').classList.toggle('primary',r?.status === 'closed');
     $('next-template-field').hidden = !between || Boolean(next);
     $('next-template').disabled = disabled;
-    renderWheel();
+    renderWheel(summary,exempt);
   }
   function renderSummary() {
     const s = session();
@@ -775,32 +797,63 @@
     scheduleRelay(); scheduleSync();
   }
   function mergeSync(value) {
-    data = value;
+    const loaded = new Map(data?.journals?.map(journal => [journal.session.id, journal]));
+    // Retain journal details for matching entries in the native status list.
+    const journals = value.journals?.map(journal => {
+      const previous = loaded.get(journal.session.id);
+      if (!previous || Object.hasOwn(journal.session,'questions')) return journal;
+      return {...previous,...journal,session:{...previous.session,...journal.session}};
+    });
+    const snapshot = {...value,journals};
+    const previous = savedJournals(), next = savedJournals(snapshot);
+    const sameJournal = (a,b) => a.session.id === b.session.id && a.session.seq === b.session.seq &&
+      a.session.subjectId === b.session.subjectId && a.session.startedAt === b.session.startedAt && a.session.endedAt === b.session.endedAt &&
+      a.session.currentQuestionId === b.session.currentQuestionId && a.session.questions?.length === b.session.questions?.length &&
+      a.syncedSeq === b.syncedSeq && a.reviewError === b.reviewError;
+    const changed = ['classId','deviceId','className','endpoint','error'].some(key => data?.[key] !== value[key]) ||
+      ['context','errors'].some(key => Journal.canonical(data?.[key] ?? null) !== Journal.canonical(value[key] ?? null)) ||
+      previous.length !== next.length || previous.some((journal,i) => !sameJournal(journal,next[i]));
     const saved = value.journals?.find(j=>j.session.id===session()?.id);
-    if (saved && saved.syncedSeq >= controller.journal.syncedSeq) {
-      controller.journal.syncedSeq = saved.syncedSeq;
-      controller.journal.reviewError = saved.reviewError;
-    }
-    render();
+    const progress = saved && controller.updateSync(saved.syncedSeq,saved.reviewError);
+    const authorizationChanged = Boolean(data?.context?.revoked) !== Boolean(value.context?.revoked);
+    data = snapshot;
+    if (changed || progress) render();
+    if (authorizationChanged) scheduleRelay();
+    if (!canPollSync()) clearTimeout(syncTimer);
+  }
+  async function requestSync(action, body, stillCurrent = () => true) {
+    const id = ++syncRequestId, authorizedAt = authorizationRevision;
+    const value = await request(action,body);
+    if (disposed || id <= mergedSyncId || authorizedAt !== authorizationRevision || !stillCurrent()) return;
+    mergedSyncId = id;
+    mergeSync(value);
+  }
+  function canPollSync() {
+    return !disposed && hostVisible && !document.hidden && !suspension && controller &&
+      (active() || controller.journal.syncedSeq < session().seq || Boolean(controller.journal.reviewError));
   }
   function scheduleSync() {
     clearTimeout(syncTimer);
-    if (disposed || !controller) return;
+    if (!canPollSync() || syncPoll) return;
     const current = controller;
     syncTimer = setTimeout(async () => {
+      if (!canPollSync() || controller !== current) return;
+      const poll = syncPoll = {};
       try {
-        const value = await request('status',{sessionId:current.session.id});
-        if (controller === current) mergeSync(value);
+        await requestSync('status',{sessionId:current.session.id},() => syncPoll === poll && controller === current);
       } catch { /* Native outbox reports state on the next read. */ }
-      if (controller === current) scheduleSync();
+      finally {
+        if (syncPoll === poll) { syncPoll = null; scheduleSync(); }
+      }
     },5000);
   }
   let lastRelayResponseAt = 0;
   const phoneInviteContactTimeout = 8000;
   function scheduleRelay() {
     clearTimeout(relayTimer);
-    if (!canCapture() || !active()) return;
-    const interval = Math.min(15000,750 * 2 ** relayFailures);
+    if (relayRunning || !canCapture() || !active()) return;
+    const needsPhone = session().source === 'phone' || (pair?.pairId && $('pair-dialog').open) || relayReceipts.size > 0;
+    const interval = needsPhone ? Math.min(15000,750 * 2 ** relayFailures) : 10000;
     // Saving phone commands already used part of the device's 750 ms poll interval.
     const elapsed = relayReceipts.size && !relayFailures ? performance.now() - lastRelayResponseAt : 0;
     relayTimer = setTimeout(relay, Math.max(0,Math.ceil(interval - elapsed)));
@@ -857,7 +910,10 @@
       relayFailures = Math.min(5,relayFailures+1);
       // Preview has its own transport and disconnect handling. Retry the school poll independently.
       if (session()?.source === 'phone') feedback(relayUnavailable,'warning');
-    } finally { relayRunning = false; scheduleRelay(); }
+    } finally {
+      if (renderFrame !== undefined && isCurrent()) render();
+      relayRunning = false; scheduleRelay();
+    }
   }
   function cancelScanOffer(offer) {
     if (offer?.mode === 'scan' && offer.pairId)
@@ -886,7 +942,7 @@
   function closePhoneInvite() {
     releasePair();
     $('pair-dialog').close();
-    renderWheel();
+    scheduleRelay();
   }
   function phoneAddressIssue(address) {
     let url;
@@ -912,6 +968,7 @@
   function showPairError(message) {
     releasePair();
     renderPhoneInvite(null,message);
+    scheduleRelay();
     renderWheel();
   }
   async function requestPhoneInvite() {
@@ -947,10 +1004,7 @@
   async function syncSource(s) {
     const {syncedSeq} = await request('sync-session',{sessionId:s.id});
     if (!Number.isSafeInteger(syncedSeq) || syncedSeq < s.seq) throw new Error('学校尚未确认本堂课的设备切换。');
-    if (session()?.id === s.id && syncedSeq >= controller.journal.syncedSeq) {
-      controller.journal.syncedSeq = syncedSeq;
-      controller.journal.reviewError = null;
-    }
+    if (session()?.id === s.id) controller.updateSync(syncedSeq,null);
   }
   function acceptPhone(offer) {
     return run(async () => {
@@ -1085,6 +1139,7 @@
             if (access.released) feedback('已暂停视频展台，可以继续收答。');
           }
           if (cancelledEarly || visibleAt !== visibilityRevision || !canCapture() || session()?.generation !== generation) return false;
+          scanner.setReading(true);
           const started = scanner.start(device?.deviceId);
           render();
           await started;
@@ -1142,7 +1197,9 @@
           !(label && activeLabel && activeLabel !== label.toLowerCase())) {
         stopBoardCamera();
         const stillCurrent = () => session()?.id === sid && session()?.source === 'board';
-        suspension ??= savePause(true, stillCurrent).finally(() => { suspension = null; render(); });
+        suspension ??= savePause(true, stillCurrent).finally(() => {
+          suspension = null; render(); scheduleRelay(); scheduleSync();
+        });
         if (!await suspension) throw new Error('纸卡收答未能保存暂停，请先查看班班圆环。');
         released = true;
         if (stillCurrent()) feedback('已为视频展台让出本机相机。题目和已收答案保留，可恢复收答。');
@@ -1155,6 +1212,7 @@
     if ($('pair-dialog').open) closePhoneInvite();
     closePreviewPeer(); foldedPreview = '';
     stopBoardCamera(); clearTimeout(relayTimer);
+    clearTimeout(syncTimer); syncPoll = null;
     suspension ??= savePause(retryPause).finally(() => { suspension = null; render(); });
     return suspension;
   }
@@ -1169,8 +1227,9 @@
   function updateVisibility() {
     if (!hostVisible || document.hidden) { void suspend(); return; }
     render();
-    if (suspension) void suspension.then(scheduleRelay);
-    else scheduleRelay();
+    const resumePolling = () => { scheduleRelay(); scheduleSync(); };
+    if (suspension) void suspension.then(resumePolling);
+    else resumePolling();
   }
   async function run(task, status = '', reportError = false) {
     if (operation || suspension) {
@@ -1185,7 +1244,7 @@
   }
   function resetSessionControls() {
     releasePair(); relayReceipts.clear(); relayFailures = 0; distributionRound = '';
-    clearTimeout(relayTimer); clearTimeout(syncTimer);
+    clearTimeout(relayTimer); clearTimeout(syncTimer); syncPoll = null;
   }
   async function refreshSetup() {
     data = await request('bootstrap');
@@ -1229,13 +1288,41 @@
     else await openBoardCamera(visibilityRevision);
   });
   async function selectMultiOption(option, operationId) {
-    const visibleAt = visibilityRevision, autoOpen = companion && session().source === 'board';
-    const previousCards = autoOpen ? scanner.cardsInView() : null;
-    scanner.stop();
-    await dispatch(command('set_multi_option',{option},session(),operationId));
-    if (autoOpen) scanner.waitForNewPresentation(previousCards);
-    feedback(autoOpen || session().source==='phone' ? `收 ${option} 项，请放下再举卡。` : `收 ${option} 项，请调整卡面后在本机开启相机。`);
-    if (autoOpen) await openBoardCamera(visibleAt);
+    if (!active() || !canCapture() || round()?.status !== 'collecting' || question()?.type !== 'multiple' ||
+        typeof option !== 'string' || option.length !== 1 || !letters.slice(0,question().options.length).includes(option))
+      throw new Error('本轮收答项已变化，请重新选择。');
+    const current = controller, s = session(), previousOption = round().activeOption, visibleAt = visibilityRevision;
+    if (option === previousOption) return;
+    const reading = companion && s.source === 'board' && scanner.running;
+    const {opening, stream} = scanner, track = stream?.getVideoTracks()[0];
+    const sameCamera = () => scanner.running && scanner.opening === opening && scanner.stream === stream &&
+      (!track || track.readyState === 'live' && stream.getVideoTracks()[0] === track);
+    const sameRound = (generation, item) => {
+      const now = session(), r = round();
+      return controller === current && visibleAt === visibilityRevision && active() && canCapture() &&
+        now.id === s.id && now.source === s.source && now.sourceId === s.sourceId &&
+        now.currentQuestionId === s.currentQuestionId && now.currentRoundId === s.currentRoundId &&
+        now.generation === generation && r?.generation === generation && r.status === 'collecting' && r.activeOption === item;
+    };
+    let previousCards, resume = false;
+    try {
+      if (reading) {
+        switchingBoardOption = true;
+        scanner.setReading(false);
+        previousCards = scanner.cardsInView();
+      } else if (s.source === 'board') stopBoardCamera();
+      await dispatch(command('set_multi_option',{option},s,operationId));
+      if (!sameRound(s.generation + 1, option)) return;
+      // dispatch reset the scanner for the confirmed generation while reads were disabled.
+      if (reading && sameCamera()) { scanner.waitForNewPresentation(previousCards); resume = true; }
+    } catch (error) {
+      resume = sameRound(s.generation, previousOption);
+      throw error;
+    } finally {
+      switchingBoardOption = false;
+      if (reading && resume && sameCamera()) scanner.setReading(true);
+    }
+    feedback(resume || s.source === 'phone' ? `收 ${option} 项，请放下再举卡。` : `收 ${option} 项，请调整卡面后在本机开启相机。`);
   }
   function switchMultiOption(option) {
     if (!option || option === round()?.activeOption) return;
@@ -1331,46 +1418,84 @@
   }
   function buildCardList(r, opening) {
     const roster = [...Model.roundRoster(session(),r)].sort((a,b)=>a.cardNumber-b.cardNumber);
-    const anchor = opening ? null : locatedCard ?? cardStates[cardPage * cardsPerPage]?.number;
-    cardStates = roster.map(s => ({number:s.cardNumber, state:''}));
+    const focused = cardRows.find(row => row.input === document.activeElement || row.label === document.activeElement);
+    const anchor = opening ? null : focused?.card.number ?? cardStates[cardPage * cardsPerPage]?.number ?? locatedCard;
+    const list = $('exempt-cards'), map = $('card-map'), pageSelect = $('card-page');
+    if (opening) {
+      cardRows = [];
+      cardColumns = 0;
+      list.replaceChildren(); map.replaceChildren(); pageSelect.replaceChildren();
+    }
+    const previous = new Map(cardRows.map(row => [row.id,row]));
+    cardRows = roster.map(({id,cardNumber},index) => {
+      let entry = previous.get(id);
+      previous.delete(id);
+      if (!entry) {
+        const label = document.createElement('label');
+        label.tabIndex = -1;
+        label.innerHTML = `<input type="checkbox" data-student="${esc(id)}" aria-label="${cardNumber} 号免答" aria-describedby="card-check-${cardNumber}"><span>${cardNumber} 号 <small id="card-check-${cardNumber}" class="card-check-state"></small></span>`;
+        entry = {id,label,input:label.firstElementChild,status:label.querySelector('.card-check-state'),card:{number:cardNumber,state:''}};
+      }
+      if (list.children[index] !== entry.label) list.insertBefore(entry.label,list.children[index] || null);
+      return entry;
+    });
+    for (const {label,dot} of previous.values()) { label.remove(); dot?.remove(); }
+    cardStates = cardRows.map(row => row.card);
     const overview = companion && (roster.length > cardsPerPage || document.body.classList.contains('in-disc'));
     if (opening || locatedCard === null) {
       $('card-overview').hidden = !overview;
       $('card-details').hidden = overview;
     }
-    const map = $('card-map');
-    map.replaceChildren();
-    $('card-page').replaceChildren();
     if (overview) {
       // Group by printed number. A gap in the roster leaves its column empty.
       const decades = new Set(roster.map(s => Math.floor((s.cardNumber - 1) / 10)));
       const columns = decades.size > 8 ? 20 : 10;
-      let row, rowStart;
-      for (const [index, {cardNumber}] of roster.entries()) {
+      if (columns !== cardColumns) {
+        cardColumns = columns;
+        map.replaceChildren();
+        map.style.setProperty('--columns', columns);
+        map.style.setProperty('--dot-size', columns === 20 ? '6px' : '9px');
+      }
+      let row, rowStart, group = 0, dotIndex;
+      for (const [index, entry] of cardRows.entries()) {
+        const cardNumber = entry.card.number;
         const offset = (cardNumber - 1) % columns, first = cardNumber - offset;
         if (first !== rowStart) {
           rowStart = first;
-          row = document.createElement('span');
-          row.className = 'card-map-row';
-          const label = document.createElement('span');
-          label.className = 'card-row-start'; label.textContent = first;
-          row.append(label); map.append(row);
+          row = map.children[group];
+          if (row?.dataset.start !== String(first)) {
+            const next = row;
+            row = document.createElement('span');
+            row.className = 'card-map-row'; row.dataset.start = first;
+            const label = document.createElement('span');
+            label.className = 'card-row-start'; label.textContent = first;
+            row.append(label); map.insertBefore(row,next || null);
+          }
+          group++; dotIndex = 1;
         }
-        const dot = document.createElement('span');
-        dot.className = 'card-dot'; dot.dataset.card = cardNumber; dot.dataset.index = index;
-        dot.style.gridColumn = String(offset + 2);
-        row.append(dot);
+        if (!entry.dot) {
+          entry.dot = document.createElement('span');
+          entry.dot.className = 'card-dot'; entry.dot.dataset.card = cardNumber;
+          entry.card.state = ''; // Populate the status when adding a map to existing checkbox rows.
+        }
+        const dot = entry.dot, column = String(offset + 2);
+        if (dot.dataset.index !== String(index)) dot.dataset.index = index;
+        if (dot.style.gridColumn !== column) dot.style.gridColumn = column;
+        if (row.children[dotIndex] !== dot) row.insertBefore(dot,row.children[dotIndex] || null);
+        dotIndex++;
       }
-      map.style.setProperty('--columns', columns);
-      map.style.setProperty('--rows', map.childElementCount);
-      map.style.setProperty('--dot-size', columns === 20 ? '6px' : '9px');
+      while (map.childElementCount > group) map.lastElementChild.remove();
+      if (map.style.getPropertyValue('--rows') !== String(group)) map.style.setProperty('--rows',group);
       for (let i = 0; i < roster.length; i += cardsPerPage) {
         const last = Math.min(i + cardsPerPage, roster.length) - 1;
         const range = i === last ? String(roster[i].cardNumber) : roster[i].cardNumber + '-' + roster[last].cardNumber;
-        $('card-page').add(new Option(range, String(i / cardsPerPage)));
+        const index = i / cardsPerPage, option = pageSelect.options[index];
+        if (!option) pageSelect.add(new Option(range,String(index)));
+        else if (option.text !== range) option.text = range;
       }
+      const pages = Math.ceil(roster.length / cardsPerPage);
+      if (pageSelect.length > pages) pageSelect.length = pages;
     }
-    $('exempt-cards').innerHTML = roster.map(s=>`<label tabindex="-1"><input type="checkbox" data-student="${esc(s.id)}" aria-label="${s.cardNumber} 号免答" aria-describedby="card-check-${s.cardNumber}"><span>${s.cardNumber} 号 <small id="card-check-${s.cardNumber}" class="card-check-state"></small></span></label>`).join('');
     const position = roster.findIndex(student => student.cardNumber === anchor);
     showCardPage(position < 0 ? 0 : Math.floor(position / cardsPerPage));
   }
@@ -1395,9 +1520,7 @@
     if (companion && showSummary) showPane('summary');
     feedback('课堂已结束，记录已保存在本机。');
     const ended = controller;
-    void request('sync').then(value => {
-      if (controller === ended) mergeSync(value);
-    }).catch(error => {
+    void requestSync('sync',undefined,() => controller === ended).catch(error => {
       if (controller === ended) feedback('本机记录待同步。' + error.message,'warning');
     });
   }
@@ -1572,7 +1695,7 @@
   }
   $('return-setup').onclick = () => run(() => returnToSetup());
   async function retryPaperSync() {
-    mergeSync(await request('sync',{retry:true}));
+    await requestSync('sync',{retry:true});
     const review = controller?.journal.reviewError;
     feedback(review || '已核对本机同步状态。', review ? 'warning' : '');
   }
@@ -1580,7 +1703,7 @@
   $('pane-back').onclick = () => back();
   document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('close',() => {
     dialog.querySelector('p[role="alert"]:not(#editor-error)')?.remove();
-    if (dialog.id === 'pair-dialog' && !dialog.open) releasePair();
+    if (dialog.id === 'pair-dialog' && !dialog.open) { releasePair(); scheduleRelay(); }
     renderWheel();
   }));
   document.addEventListener('keydown',event => {
@@ -1592,7 +1715,10 @@
   document.querySelectorAll('[data-dismiss]').forEach(button=>button.onclick=() =>
     button.dataset.dismiss === 'pair-dialog' ? closePhoneInvite() : $(button.dataset.dismiss).close());
   document.addEventListener('visibilitychange',updateVisibility);
-  window.addEventListener('pagehide',()=>{disposed=true;releasePair();liveVideo.stop();closePreviewPeer();stopBoardCamera();clearTimeout(relayTimer);clearTimeout(syncTimer);});
+  window.addEventListener('pagehide',()=>{
+    disposed=true;releasePair();liveVideo.stop();closePreviewPeer();stopBoardCamera();clearTimeout(relayTimer);clearTimeout(syncTimer);
+    if (renderFrame !== undefined) cancelAnimationFrame(renderFrame);
+  });
   if (native) native.addEventListener('message',event=>{
     const value = event.data; if (!value || typeof value !== 'object') return;
     if (value.type === 'response') { const task = pending.get(value.id); if (!task) return; clearTimeout(task.timeout); pending.delete(value.id); value.error ? task.reject(new Error(value.error)) : task.resolve(value.value); }
@@ -1607,6 +1733,7 @@
       hostVisible = value.visible === true; updateVisibility();
     }
     else if (value.type === 'authorization' && value.revoked) {
+      authorizationRevision++;
       stopBoardCamera();
       if (data?.context) data.context.revoked = true;
       if ($('pair-dialog').open) closePhoneInvite();
@@ -1677,7 +1804,7 @@
       const error = data.errors?.join(' ') || data.error;
       feedback(error || '',error?'warning':'');
       try {
-        mergeSync(await request('bootstrap'));
+        await requestSync('bootstrap');
         const issue = data.errors?.join(' ') || data.error;
         if (!controller && !operation && !frozen) feedback(issue || '',issue?'warning':'');
       } catch(error) { if (!controller && !operation && !frozen) feedback(error.message,'warning'); }

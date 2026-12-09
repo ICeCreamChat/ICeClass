@@ -99,7 +99,7 @@ internal sealed class VideoBoothPlacementWindow : Window
         var standard = PlacementButton("默认大小", primary: true);
         var cancel = PlacementButton("取消");
         standard.Margin = new Thickness(0, 0, 4, 0);
-        standard.Click += (_, _) => Confirm(DefaultBounds(area, _scale));
+        standard.Click += (_, _) => Confirm(DefaultBounds(screen.WorkingArea, _scale));
         cancel.Click += (_, _) => Close();
         var controls = new Border
         {

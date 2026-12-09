@@ -15,10 +15,10 @@ after(async () => { await browser?.close(); });
 function initialConfig() {
   return { room: 'synthetic-room', key: 'synthetic-key', signalUrl: 'ws://127.0.0.1/signal', iceServers: [], joinUrl: 'http://127.0.0.1/phone?room=synthetic-room&join=synthetic-join', qrUrl: '/api/qr', wifiQrUrl: '/api/wifi-qr', networkAvailable: true, localOnly: true, equipment: { certificateReady: false }, publicPhone: { enabled: false, generation: 'first', ready: false }, connection: { ready: true } };
 }
-async function environment(t, { width = 1200, height = 780, managed = true, forcedColors = 'none', hasTouch = false, deviceScaleFactor = 1, preparedFloat = false } = {}) {
+async function environment(t, { width = 580, height = 440, managed = true, forcedColors = 'none', hasTouch = false, deviceScaleFactor = 1, preparedFloat = false, desktopConfig = initialConfig() } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, reducedMotion: 'reduce', forcedColors, hasTouch, deviceScaleFactor });
   t.after(() => context.close());
-  let config = initialConfig(), configError = false, publicAnswer = null;
+  let config = desktopConfig, configError = false, publicAnswer = null;
   const requests = [], sockets = new Map(), errors = [];
   await context.route('**/*', async route => {
     const url = new URL(route.request().url());
@@ -36,9 +36,13 @@ async function environment(t, { width = 1200, height = 780, managed = true, forc
       if (url.pathname.endsWith('qr')) return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="152" height="152"><rect width="152" height="152" fill="white"/><text x="12" y="78">合成二维码</text></svg>' });
       return route.fulfill({ json: {} });
     }
-    if (url.pathname === '/assets/workbench-art.webp') return route.fulfill({ contentType: 'image/webp',
-      path: path.resolve(__dirname, '../web_controller/homework/classroom/illustrations/video-booth.webp') });
-    let filename = url.pathname === '/desktop' ? 'desktop.html' : url.pathname === '/phone' ? 'phone.html' : url.pathname.startsWith('/assets/') ? url.pathname.slice(8) : url.pathname.slice(1);
+    if (url.pathname === '/assets/banban-portrait.webp') return route.fulfill({ contentType: 'image/webp',
+      path: path.resolve(__dirname, '../web_controller/assets/banban/portrait.webp') });
+    const entryPages = {
+      '/desktop': 'desktop.html', '/phone': 'phone.html', '/setup': 'setup.html', '/connect': 'connect.html',
+      '/phone-preparation/return': 'phone-preparation-return.html'
+    };
+    const filename = entryPages[url.pathname] ?? url.pathname.replace(/^\/(?:assets\/)?/, '');
     const file = path.resolve(root, filename);
     assert.ok(file.startsWith(root + path.sep));
     if (!fs.existsSync(file)) return route.fulfill({ status: 404 });
@@ -59,7 +63,7 @@ async function environment(t, { width = 1200, height = 780, managed = true, forc
     socket.onClose(() => { if (sockets.get(role) === socket) { sockets.delete(role); other()?.send(JSON.stringify({ type: 'peer', present: false })); } });
   });
   await context.addInitScript(preparedFloat => {
-    if (preparedFloat) window.nativeBooth = { floating: true, hostCamera: true };
+    if (preparedFloat) window.nativeBooth = { hostCamera: true };
     window.__messages = []; window.__captures = []; window.__cameraCalls = 0; window.__cameraEnumerations = 0;
     window.__synthRunning = true; window.__cameraLabel = '合成摄像头'; window.__cameraError = null; window.__delayCamera = false;
     window.chrome ||= {};
@@ -72,11 +76,14 @@ async function environment(t, { width = 1200, height = 780, managed = true, forc
       ++window.__cameraCalls;
       if (window.__cameraError) throw new DOMException('合成摄像头错误', window.__cameraError);
       const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 480;
+      window.__cameraCanvas = canvas;
       const ctx = canvas.getContext('2d'); let counter = 0;
       const draw = () => { if (!window.__synthRunning) return; ctx.fillStyle = '#fffefa'; ctx.fillRect(0, 0, 640, 480); ctx.fillStyle = '#be2736'; ctx.fillRect(0, 0, 200, 130); ctx.fillStyle = '#194f91'; ctx.font = '30px sans-serif'; ctx.fillText('合成视频 · 非真实学生作答', 40, 200); ctx.fillText('x² - 5x + 6 = 0', 90, 285); ctx.fillText('x = 2 或 x = 3', 90, 345); ctx.fillText(String(counter++), 520, 440); };
       draw(); const timer = setInterval(draw, 40), stream = canvas.captureStream(24);
       const track = stream.getVideoTracks()[0], stop = track.stop.bind(track);
       Object.defineProperty(track, 'label', { value: window.__cameraLabel });
+      const settings = track.getSettings.bind(track);
+      track.getSettings = () => ({ ...settings(), deviceId: 'synthetic-camera' });
       track.stop = () => { clearInterval(timer); stop(); };
       window.__captures.push(stream);
       if (window.__delayCamera) await new Promise(resolve => { window.__resolveCamera = resolve; });
@@ -89,8 +96,17 @@ async function environment(t, { width = 1200, height = 780, managed = true, forc
   await page.waitForFunction(() => window.booth?.ready, null, { timeout: 5000 }).catch(async error => { throw new Error(`Page readiness: ${errors.join('; ')}; ${await page.locator('#status').textContent()}; ${error.message}`); });
   return { context, page, requests, sockets, setConfig(value) { config = value; }, getConfig() { return config; }, failConfig(value) { configError = value; }, setAnswer(value) { publicAnswer = value; } };
 }
-async function start(page) { await page.locator('#startCamera').click(); await page.waitForFunction(() => !document.getElementById('requestReview').disabled); }
+async function showTools(page) {
+  const show = page.getByRole('button', { name: '显示展台工具栏' });
+  if (await show.isVisible()) await show.press('Enter');
+}
+async function start(page, { clean = false } = {}) {
+  await page.locator('#startCamera').click();
+  await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
+  if (!clean) await showTools(page);
+}
 async function request(page) {
+  await showTools(page);
   await page.locator('#requestReview').click();
   return page.evaluate(() => window.__messages.findLast(message => message.type === 'review_requested').payload.generation);
 }
@@ -108,9 +124,9 @@ test('opt-in capture, synchronous bridge, frozen image, manual continuation and 
   assert.equal(await page.evaluate(() => window.__cameraCalls), 0);
   assert.equal(requests.filter(url => url.includes('preparation')).length, 0);
   assert.equal(await page.locator('video').count(), 1);
-  assert.equal(await page.locator('#frameState').getAttribute('data-state'), 'idle');
+  assert.equal(await page.locator('#empty').isVisible(), true);
   await start(page); const generation = await request(page), frame = await freeze(page, generation);
-  assert.equal(await page.locator('#frameState').getAttribute('data-state'), 'frozen');
+  assert.equal(await page.locator('#stage.is-frozen').count(), 1);
   assert.equal(await page.locator('#reviewPhase').textContent(), '分析中…');
   assert.equal(frame.width, 640); assert.equal(frame.height, 480); assert.equal(frame.generation, generation);
   assert.ok(Number.isSafeInteger(frame.capturedAt)); assert.ok(Buffer.from(frame.dataUrl.split(',')[1], 'base64').length <= 2 * 1024 * 1024);
@@ -178,7 +194,7 @@ async function replyWithDevices(page, id, devices, error) {
 }
 test('host camera discovery keeps selection by ID and reports refresh, unplug and empty states without capture', async t => {
   const { page } = await environment(t, { width: 360, height: 280 });
-  await page.evaluate(() => { window.nativeBooth = { hostCamera: true }; window.booth.setFloating(true); });
+  await page.evaluate(() => { window.nativeBooth = { hostCamera: true }; });
   await page.locator('#chooseCamera').press('Enter');
   const first = await hostedMessage(page, 'list_cameras', 0);
   assert.equal(await page.locator('#localSource').evaluate(el => el === document.activeElement), true);
@@ -209,34 +225,61 @@ test('host camera discovery keeps selection by ID and reports refresh, unplug an
   await refresh.press('Enter');
   const failed = await hostedMessage(page, 'list_cameras', 2);
   await replyWithDevices(page, failed.id, null, '无法读取摄像头名称，请检查摄像头权限后刷新。');
-  assert.match(await page.locator('#cameraStatus').textContent(), /摄像头权限/);
+  assert.match(await page.locator('#cameraStatus.error').textContent(), /摄像头权限/);
   assert.equal(await picker.inputValue(), usb.id);
   await refresh.press('Enter');
   const unplugged = await hostedMessage(page, 'list_cameras', 3);
   await replyWithDevices(page, unplugged.id, [onboard]);
-  assert.match(await page.locator('#cameraStatus').textContent(), /所选摄像头已不可用/);
+  assert.match(await page.locator('#cameraStatus.error').textContent(), /所选摄像头已不可用/);
   assert.equal(await picker.inputValue(), '');
   assert.equal(await page.locator('#connectCamera').textContent(), '开始展示');
   assert.equal(await page.locator('#startCamera').textContent(), '打开摄像头');
   await refresh.press('Enter');
   const empty = await hostedMessage(page, 'list_cameras', 4);
   await replyWithDevices(page, empty.id, []);
-  assert.match(await page.locator('#cameraStatus').textContent(), /未找到可用摄像头/);
+  assert.match(await page.locator('#cameraStatus.error').textContent(), /未找到可用摄像头/);
   assert.equal(await picker.locator('option').count(), 1);
 
   await page.locator('#phoneSource').click();
   await page.locator('#localSource').click();
   const back = await hostedMessage(page, 'list_cameras', 5);
   await replyWithDevices(page, back.id, [onboard, usb]);
+  assert.equal(await page.locator('#cameraStatus.error').count(), 0);
   assert.deepEqual(await page.evaluate(() => [
     window.__cameraCalls, window.__cameraEnumerations, document.getElementById('video').srcObject,
     window.__messages.filter(m => /^camera_(requested|settled|stopped)$/.test(m.type)).length
   ]), [0, 0, null, 0]);
   if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, 'hosted-camera-picker-360x280.png') });
 });
+test('a placed booth restores its saved USB choice without requesting capture', async t => {
+  const { page } = await environment(t, { preparedFloat: true });
+  await page.evaluate(camera => localStorage.setItem('iceclass.video-booth.camera-preferences',
+    JSON.stringify([{ ...camera, rotation: 90, mirrored: true }])), usb);
+  await page.reload();
+  await page.waitForFunction(() => window.booth?.ready);
+  await page.evaluate(() => { window.booth.restoreCameraPreference(); window.booth.restoreCameraPreference(); });
+  const list = await hostedMessage(page, 'list_cameras', 0);
+  const renamed = { ...usb, label: '教室 USB 高拍仪' };
+  await replyWithDevices(page, list.id, [onboard, { id: 'another-usb', label: usb.label }, renamed]);
+  assert.equal(await page.locator('#startCamera').getAttribute('aria-label'), '打开 ' + renamed.label);
+  assert.deepEqual(await page.evaluate(() => [
+    window.__messages.filter(m => m.type === 'list_cameras').length,
+    window.__messages.filter(m => m.type === 'camera_requested').length, window.__cameraCalls, document.activeElement?.id
+  ]), [1, 0, 0, 'startCamera']);
+  await page.evaluate(() => {
+    document.getElementById('startCamera').addEventListener('click', () => performance.mark('test-camera-start'), { capture: true, once: true });
+    const bridge = window.chrome.webview, post = bridge.postMessage;
+    bridge.postMessage = message => {
+      if (message.type === 'camera_requested') performance.measure('test-hosted-offer', 'test-camera-start');
+      post.call(bridge, message);
+    };
+  });
+  await page.keyboard.press('Enter');
+  assert.equal((await hostedMessage(page, 'camera_requested', 0)).deviceId, renamed.id);
+  t.diagnostic('Local SDP offer after click: ' + await page.evaluate(() => Math.round(performance.getEntriesByName('test-hosted-offer')[0].duration)) + ' ms');
+});
 test('placement waits for a manual camera start, supports a refreshed USB selection and releases a disconnected stream', async t => {
   const { page } = await environment(t, { preparedFloat: true });
-  const denied = 'Windows 未允许教室端使用摄像头。';
   assert.deepEqual(await page.evaluate(() => [
     document.body.classList.contains('floating'), window.__messages.some(m => m.type === 'camera_requested'), window.__cameraCalls,
     document.activeElement?.id
@@ -246,9 +289,19 @@ test('placement waits for a manual camera start, supports a refreshed USB select
   assert.match(first.offer, /a=recvonly/);
   assert.equal(first.deviceId, '');
   assert.equal(await page.evaluate(() => window.__cameraCalls), 0);
+  const assertCameraError = async message => {
+    await page.waitForFunction(message => document.querySelector('#status.error')?.textContent === message, message);
+    assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'none');
+    assert.equal(await page.locator('#startCamera').isEnabled(), true);
+  };
+  const denied = 'Windows 未允许教室端使用摄像头。';
   await page.evaluate(({ id, error }) => window.booth.cameraAccess({ id, error }), { id: first.id, error: denied });
-  await page.waitForFunction(message => document.getElementById('status').textContent === message, denied);
-  assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'camera_requested').length), 1);
+  await assertCameraError(denied);
+  await page.locator('#startCamera').click();
+  const missing = await hostedMessage(page, 'camera_requested', 1);
+  const noCamera = '没有找到摄像头。接入摄像头后重试。';
+  await page.evaluate(({ id, error }) => window.booth.cameraAccess({ id, error }), { id: missing.id, error: noCamera });
+  await assertCameraError(noCamera);
   await page.locator('#chooseCamera').click();
   const list = await hostedMessage(page, 'list_cameras', 0);
   await replyWithDevices(page, list.id, [onboard, usb]);
@@ -256,9 +309,9 @@ test('placement waits for a manual camera start, supports a refreshed USB select
   const refreshed = await hostedMessage(page, 'list_cameras', 1);
   await replyWithDevices(page, refreshed.id, [usb, onboard]);
   await page.locator('#cameraSelect').selectOption({ label: usb.label });
-  assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'camera_requested').length), 1);
+  assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'camera_requested').length), 2);
   await page.locator('#connectCamera').click();
-  const second = await hostedMessage(page, 'camera_requested', 1);
+  const second = await hostedMessage(page, 'camera_requested', 2);
   assert.equal(second.deviceId, usb.id);
   assert.equal(second.label, usb.label);
   assert.equal(await page.evaluate(() => window.__cameraCalls), 0);
@@ -274,11 +327,24 @@ test('placement waits for a manual camera start, supports a refreshed USB select
       function check() { if (peer.iceGatheringState === 'complete') finish(); }
       peer.addEventListener('icegatheringstatechange', check);
     });
-    window.booth.cameraAccess({ id, capture: { sdp: peer.localDescription.sdp, label: 'USB 高拍仪' } });
+    window.booth.cameraAccess({ id, capture: { sdp: peer.localDescription.sdp, label: 'USB 高拍仪', canSample: true } });
   }, second);
   await page.waitForFunction(() => !document.getElementById('pauseVideo').disabled);
   assert.equal(await page.locator('#sourceName').textContent(), usb.label);
-  await page.evaluate(() => window.booth.setFloating(true));
+  await page.evaluate(() => { window.__hostDiagnostics = window.booth.diagnostics(); });
+  const sample = await hostedMessage(page, 'camera_stats', 0);
+  assert.equal(sample.id, second.id);
+  const stats = await page.evaluate(sample => {
+    window.booth.cameraStats({ ...sample, sampleId: 'old', stats: { qualityLimitationReason: 'cpu' } });
+    window.booth.cameraStats({ ...sample, stats: { qualityLimitationReason: 'none', implementation: 'fixture encoder',
+      frameWidth: 640, frameHeight: 480, h264ProfileLevelId: '42E01F', fps: '192.0.2.10', nackCount: -1 } });
+    return window.__hostDiagnostics;
+  }, sample);
+  assert.equal(stats.source, 'host-camera');
+  assert.equal(stats.qualityLimitationReason, 'none');
+  assert.equal(stats.encoderImplementation, 'fixture encoder');
+  assert.deepEqual([stats.senderFrameWidth, stats.senderFrameHeight, stats.senderH264ProfileLevelId, stats.senderFps, stats.senderNackCount],
+    [640, 480, '42e01f', null, null]);
   await page.evaluate(id => window.booth.cameraAccess({ id, error: '过期错误' }), first.id);
   assert.equal(await page.locator('#pauseVideo').isEnabled(), true);
   await page.evaluate(() => { window.__liveHostedStream = document.getElementById('video').srcObject; });
@@ -303,10 +369,13 @@ test('placement waits for a manual camera start, supports a refreshed USB select
   }, second.id);
   await page.waitForFunction(id => !document.getElementById('video').srcObject &&
     window.__messages.some(m => m.type === 'camera_stopped' && m.payload.id === id), second.id);
-  assert.equal(await page.locator('#startCamera').isEnabled(), true);
+  await assertCameraError('教室端摄像头已断开，请重试。');
 });
 test('two seconds without decoded frames invalidates once and rejects old completion', async t => {
   const { page } = await environment(t); await start(page); const generation = await request(page); await freeze(page, generation);
+  const ratios = () => page.evaluate(() => window.__messages.filter(message =>
+    message.type === 'window' && message.payload.action === 'picture_aspect').map(message => message.payload.ratio));
+  const before = await ratios();
   await page.evaluate(() => { window.__synthRunning = false; });
   await page.waitForFunction(() => document.getElementById('status').textContent.includes('画面已中断'));
   const count = await page.evaluate(() => window.__messages.filter(message => message.type === 'review_invalidated').length);
@@ -315,6 +384,9 @@ test('two seconds without decoded frames invalidates once and rejects old comple
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
   assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'review_invalidated').length), count);
   assert.equal(await page.locator('#reviewPanel').isVisible(), false);
+  assert.deepEqual(await ratios(), before);
+  await page.evaluate(() => window.booth.stop());
+  assert.equal((await ratios()).at(-1), 0);
 });
 test('permissions, no devices, track end and canceled pending camera remain recoverable', async t => {
   const { page } = await environment(t);
@@ -332,26 +404,215 @@ test('permissions, no devices, track end and canceled pending camera remain reco
   await page.evaluate(() => window.__captures.at(-1).getVideoTracks()[0].dispatchEvent(new Event('ended')));
   await rejectOld(page, generation); assert.match(await page.locator('#status').textContent(), /已断开/);
 });
-test('phone selection releases local camera, preparation and polling replace QR without fake success', async t => {
+function preparationAttempts(page) {
+  return page.evaluate(() => window.__messages.filter(message => message.type === 'prepare_phone').length);
+}
+test('phone selection releases the local camera and allows manual retry after auto preparation fails', async t => {
   const env = await environment(t), { page } = env; await start(page);
   const generation = await request(page); await freeze(page, generation);
+  assert.equal(await preparationAttempts(page), 0);
   await page.locator('#sourceButton').click(); await page.locator('#phoneSource').click();
   assert.equal(await page.evaluate(() => window.__captures[0].getVideoTracks()[0].readyState), 'ended'); await rejectOld(page, generation);
-  await page.locator('#preparePhone').click(); assert.equal(await page.locator('#preparePhone').isDisabled(), true);
-  assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'prepare_phone').length), 1);
+  assert.equal(await page.getByRole('button', { name: '正在准备…' }).isDisabled(), true);
+  assert.equal(await preparationAttempts(page), 1);
   await page.evaluate(() => window.booth.setNativeStatus('手机连接准备失败：合成网络错误'));
-  assert.equal(await page.locator('#preparePhone').isEnabled(), true); assert.match(await page.locator('#status').textContent(), /准备失败/);
+  const retry = page.getByRole('button', { name: '重试', exact: true });
+  assert.equal(await retry.isEnabled(), true);
+  assert.match(await page.locator('#phoneStatus').textContent(), /准备失败.*合成网络错误/);
   assert.equal(await page.locator('#cameraFigure').isVisible(), false);
+  // Revisiting the phone tab after a failure leaves retry in the teacher's control.
+  await page.locator('#localSource').click();
+  await page.locator('#phoneSource').click();
+  assert.equal(await retry.isEnabled(), true);
+  assert.equal(await preparationAttempts(page), 1);
+  await retry.click();
+  assert.equal(await preparationAttempts(page), 2);
+  assert.equal(await page.getByRole('button', { name: '正在准备…' }).isDisabled(), true);
   env.setConfig({ ...env.getConfig(), equipment: { certificateReady: true }, joinUrl: 'http://127.0.0.1/phone?room=second', room: 'second' });
   await page.evaluate(() => window.booth.setNativeStatus('手机连接已准备，请扫码。'));
-  await page.waitForFunction(() => document.getElementById('phoneQr').src.includes('second'));
+  await page.waitForFunction(() => document.getElementById('phoneQr').naturalWidth > 0);
+  const image = new URL(await page.locator('#phoneQr').getAttribute('src'));
+  assert.match(image.searchParams.get('revision'), /^\d+$/);
+  assert.equal(image.searchParams.has('join'), false);
   env.failConfig(true); await page.waitForFunction(() => document.getElementById('phoneStatus').textContent.includes('未能更新'));
   assert.equal(await page.locator('#cameraFigure').isVisible(), false);
 });
-test('actual WebRTC phone stream, front/back switch invalidation and phone manual start', async t => {
+test('the phone tab automatically prepares one online QR with Wi-Fi and 5G copy', async t => {
+  const desktopConfig = { ...initialConfig(), onlineServiceConfigured: true,
+    equipment: { certificateReady: true }, connection: { ready: true, ssid: '测试 Wi-Fi' } };
+  const env = await environment(t, { desktopConfig }), { page, requests, sockets } = env;
+  await page.clock.install();
+  assert.equal(await preparationAttempts(page), 0);
+  await page.locator('#choosePhone').press('Enter');
+  assert.equal(await preparationAttempts(page), 1);
+  assert.equal(await page.locator('#phoneStatus').textContent(), '正在生成二维码…');
+  assert.equal(await page.locator('#cameraFigure').isVisible(), false);
+  await page.clock.runFor(4300);
+  assert.equal(await preparationAttempts(page), 1);
+  const error = '手机连接准备失败：当前电脑无法连接在线展台服务。请检查网络后点重试。本地 USB 摄像头仍可使用。';
+  await page.evaluate(message => window.booth.setNativeStatus(message), error);
+  assert.equal(await page.locator('#phoneStatus').textContent(), error);
+  assert.equal(await page.locator('#phoneStatus').getAttribute('role'), 'status');
+  assert.equal(await page.locator('#status.error').count(), 0);
+  await page.locator('#localSource').press('Enter');
+  assert.equal(await page.locator('#phoneStatus').isVisible(), false);
+  assert.equal(await page.locator('#status.error').count(), 0);
+  await page.locator('#phoneSource').press('Enter');
+  assert.equal(await page.locator('#phoneStatus').textContent(), error);
+  assert.equal(requests.includes('/api/qr') || requests.includes('/api/wifi-qr'), false);
+  await page.getByRole('button', { name: '重试', exact: true }).press('Enter');
+  assert.equal(await preparationAttempts(page), 2);
+  const relayUrl = 'https://videobooth.example.test/videobooth-connect';
+  const next = { ...desktopConfig, relayUrl, localOnly: false, room: 'online-room',
+    joinUrl: relayUrl + '/phone?room=online-room&join=online-key' };
+  env.setConfig(next);
+  await page.evaluate(next => window.booth.setNativeStatus('手机连接已准备，请扫码。', next), next);
+  await page.waitForFunction(() => document.getElementById('phoneQr').naturalWidth > 0);
+  await page.waitForFunction(() => document.getElementById('status').textContent.includes('等待手机扫码'));
+  sockets.get('viewer').send(JSON.stringify({ type: 'peer', present: false }));
+  await page.clock.runFor(100);
+  assert.equal(await page.locator('#status.error').count(), 0);
+  const refresh = page.getByRole('button', { name: '刷新二维码', exact: true });
+  assert.equal(await refresh.evaluate(button => button.classList.contains('secondary') && !button.classList.contains('primary') && !button.classList.contains('wide')), true);
+  assert.equal(await page.locator('#phoneStatus').textContent(), '微信或相机扫码，手机可用 Wi-Fi 或 5G。');
+  assert.equal(await page.locator('#phonePanel figure:visible').count(), 1);
+  assert.equal(await page.locator('#cameraFigure figcaption').isVisible(), false);
+  assert.equal(await page.locator('#qrSteps').isVisible(), false);
+  assert.equal(await page.locator('#wifiFigure').isVisible(), false);
+  assert.equal(requests.includes('/api/wifi-qr'), false);
+  assert.equal(await page.evaluate(() => window.__cameraCalls), 0);
+  await page.keyboard.press('Escape');
+  await page.locator('#choosePhone').press('Enter');
+  assert.equal(await page.locator('#cameraFigure').isVisible(), true);
+  assert.equal(await preparationAttempts(page), 2);
+  await page.setViewportSize({ width: 360, height: 280 });
+  if (!(await refresh.isVisible())) await page.locator('#choosePhone').press('Enter');
+  assert.ok(await inFirstView(page, 'preparePhone'));
+  assert.ok(await inFirstView(page, 'phoneQr', 152));
+  await refresh.press('Enter');
+  assert.equal(await preparationAttempts(page), 3);
+  assert.equal(await page.locator('#cameraFigure').isVisible(), false);
+});
+test('a broken QR stays hidden until the connection changes, with a short cache revision', async t => {
+  const config = { ...initialConfig(), equipment: { certificateReady: true }, joinUrl: 'http://127.0.0.1/setup?value=' + 'a'.repeat(2300),
+    connection: { ready: true, ssid: '测试 Wi-Fi' } };
+  const env = await environment(t, { desktopConfig: config }), { page, context } = env;
+  const primaryRequests = [];
+  let fail = true;
+  await context.route(url => url.pathname === '/api/qr', async route => {
+    primaryRequests.push(route.request().url());
+    if (fail) await route.fulfill({ status: 404 });
+    else await route.fallback();
+  });
+  await page.locator('#choosePhone').click();
+  await page.locator('#phoneStatus').filter({ hasText: '二维码未能加载' }).waitFor();
+  assert.equal(await page.locator('#phoneQr').getAttribute('src'), null);
+  for (let count = 0; count < 2; count++) {
+    const polled = page.waitForResponse(response => new URL(response.url()).pathname === '/api/desktop');
+    if (!count) await page.evaluate(() => window.booth.setNativeStatus('无法读取其他摄像头。'));
+    await polled;
+  }
+  assert.equal(primaryRequests.length, 1, primaryRequests.join('\n'));
+  fail = false;
+  env.setConfig({ ...config, connection: { ...config.connection, ssid: '教师 Wi-Fi' } });
+  await page.waitForFunction(() => document.getElementById('phoneQr').naturalWidth > 0 && !document.getElementById('cameraFigure').hidden);
+  const revision = new URL(await page.locator('#phoneQr').getAttribute('src')).searchParams.get('revision');
+  assert.match(revision, /^\d{1,4}$/);
+  assert.equal(primaryRequests.length, 2, primaryRequests.join('\n'));
+});
+test('online QR stays open until a presented frame and a delayed frame clears the timeout', async t => {
+  const env = await environment(t, { width: 360, height: 280, desktopConfig: {
+    ...initialConfig(), online: true, relayUrl: 'https://videobooth.example.test/videobooth-connect',
+    onlineServiceConfigured: true, iceRefreshUrl: '/api/desktop-ice'
+  } });
+  const { page, context, requests } = env;
+  await page.clock.install();
+  await page.evaluate(() => {
+    const requestFrame = HTMLVideoElement.prototype.requestVideoFrameCallback;
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function(callback) {
+      if (this.id !== 'video' || window.__presentFrame) return requestFrame.call(this, callback);
+      window.__releaseFrame = () => { window.__presentFrame = true; requestFrame.call(this, callback); };
+      return -1;
+    };
+  });
+  await page.locator('#choosePhone').click();
+  await page.locator('#cameraFigure').waitFor();
+  const phone = await context.newPage();
+  await phone.goto('http://127.0.0.1/phone?room=synthetic-room&join=synthetic-join');
+  await page.waitForFunction(() => document.getElementById('video').currentTime > 0);
+  assert.equal(await page.locator('#cameraFigure').isVisible(), true, 'track and playback are not the first presented frame');
+  assert.equal(await phone.locator('#phoneOnBoard').isVisible(), false);
+  await page.clock.fastForward(11500);
+  await page.locator('#status.error').waitFor();
+  assert.match(await page.locator('#phoneStatus').textContent(), /收不到手机画面.*系统相机/);
+  assert.equal(await page.locator('#cameraFigure').isVisible(), true);
+  await page.waitForFunction(() => window.__releaseFrame);
+  await page.evaluate(() => window.__releaseFrame());
+  await page.waitForFunction(() => document.body.classList.contains('controls-collapsed'));
+  assert.equal(await page.locator('#sourcePanel').isVisible(), false);
+  assert.equal(await page.locator('#status.error').count(), 0);
+  await phone.getByText('正在展示', { exact: true }).waitFor();
+  const polls = () => requests.filter(path => path === '/api/desktop').length;
+  await page.bringToFront();
+  await page.waitForTimeout(600);
+  const settled = polls();
+  await page.waitForTimeout(4200);
+  assert.equal(await page.locator('#stage.has-video').count(), 1, 'steady playback is present throughout the polling check');
+  assert.equal(polls(), settled, 'stable display does not poll the desktop config');
+  await showTools(page);
+  await page.locator('#sourceButton').click();
+  await page.clock.runFor(2300);
+  assert.ok(polls() > settled, 'opening sources refreshes the desktop config');
+});
+
+for (const deviceScaleFactor of [1, 1.5]) {
+  test(`picture aspect follows the first frame, resize and rotation and preserves the frozen edges at DPR ${deviceScaleFactor}`, async t => {
+    const { page } = await environment(t, { deviceScaleFactor });
+    const aspect = value => page.waitForFunction(ratio => window.__messages.findLast(message =>
+      message.type === 'window' && message.payload.action === 'picture_aspect')?.payload.ratio === ratio, value);
+    const fill = selector => page.locator(selector).evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      return getComputedStyle(node).objectFit === 'fill' &&
+        [rect.left, rect.top, rect.right - innerWidth, rect.bottom - innerHeight].every(value => Math.abs(value) < 0.1);
+    });
+    await start(page, { clean: true });
+    await aspect(4 / 3);
+    await page.setViewportSize({ width: 501, height: 376 });
+    await page.locator('#stage.fills-picture').waitFor();
+    assert.equal(await fill('#video'), true);
+    assert.equal(await page.locator('#video').evaluate(node => getComputedStyle(node).transform), 'none');
+    await page.evaluate(() => { __cameraCanvas.width = 642; });
+    await page.waitForFunction(() => document.getElementById('video').videoWidth === 642);
+    assert.equal(await page.evaluate(() => window.__messages.filter(message =>
+      message.type === 'window' && message.payload.action === 'picture_aspect').length), 1);
+    await page.evaluate(() => { __cameraCanvas.width = 640; });
+    await page.waitForFunction(() => document.getElementById('video').videoWidth === 640);
+    await showTools(page);
+    await page.locator('#moreButton').click();
+    await page.locator('#rotateVideo').click();
+    await aspect(3 / 4);
+    await page.setViewportSize({ width: 360, height: 481 });
+    await page.locator('#stage.fills-picture').waitFor();
+    assert.equal(await fill('#video'), true);
+    await page.evaluate(() => { __cameraCanvas.width = 480; __cameraCanvas.height = 640; });
+    await aspect(4 / 3);
+    await page.setViewportSize({ width: 451, height: 338 });
+    await page.locator('#stage.fills-picture').waitFor();
+    assert.equal(await fill('#video'), true);
+    await showTools(page);
+    await page.locator('#pauseVideo').click();
+    await page.locator('#frozenFrame').waitFor();
+    assert.equal(await fill('#frozenFrame'), true);
+    assert.deepEqual(await page.locator('#frozenFrame').evaluate(node => [node.naturalWidth, node.naturalHeight]), [640, 480]);
+    await page.locator('#stopVideo').click();
+    await aspect(0);
+  });
+}
+
+test('LAN WebRTC camera replacement keeps live status off the picture and reports camera errors', async t => {
   const env = await environment(t), { page, context } = env;
   await page.locator('#choosePhone').click();
-  await page.locator('#preparePhone').click();
+  assert.equal(await preparationAttempts(page), 1);
   env.setConfig({ ...env.getConfig(), equipment: { certificateReady: true } });
   await page.evaluate(() => window.booth.setNativeStatus('手机连接已准备，请扫码。'));
   await page.locator('#cameraFigure').waitFor();
@@ -360,11 +621,464 @@ test('actual WebRTC phone stream, front/back switch invalidation and phone manua
   assert.equal(await phone.evaluate(() => window.__cameraCalls), 0);
   await phone.locator('#startPhone').click();
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
+  const video = page.locator('#video'), streamId = await video.evaluate(node => node.srcObject.id);
+  await showTools(page);
+  await page.locator('#moreButton').click();
+  await page.locator('#rotateVideo').click();
+  await phone.waitForFunction(() => document.querySelector('video').style.getPropertyValue('--video-angle') === '90deg');
+  await page.waitForFunction(() => document.getElementById('video').style.getPropertyValue('--video-angle') === '90deg');
   const generation = await request(page); await freeze(page, generation);
   await phone.locator('#frontCamera').click(); await page.waitForFunction(() => document.getElementById('reviewPanel').hidden);
   await rejectOld(page, generation);
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
+  assert.equal(await video.evaluate(node => node.srcObject.id), streamId);
+  const routine = async message => {
+    await page.waitForFunction(message => document.getElementById('status').textContent === message, message);
+    assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'inset(50%)');
+  };
+  await routine('手机正在展示。');
+  const report = payload => env.sockets.get('viewer').send(JSON.stringify({ type: 'state', payload }));
+  report({ streaming: true, message: '手机画面连接已建立。' });
+  await routine('手机画面连接已建立。');
+  report({ stage: 'camera-error', streaming: false, message: '手机摄像头权限未获允许。' });
+  await page.locator('#status.error').waitFor();
+  assert.equal(await page.locator('#status').textContent(), '手机摄像头权限未获允许。');
+  assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'none');
   await page.locator('#stopVideo').click(); await phone.waitForFunction(() => !window.phoneBooth.diagnostics().live);
+});
+async function openStatsPhone(t, options = {}) {
+  const env = await environment(t, { ...options, desktopConfig: { ...initialConfig(), equipment: { certificateReady: true } } });
+  await env.page.locator('#choosePhone').click();
+  const phone = await env.context.newPage();
+  await phone.goto('http://127.0.0.1/phone?room=synthetic-room&join=synthetic-join');
+  await phone.waitForFunction(() => window.phoneBooth?.diagnostics().ready);
+  return { ...env, phone };
+}
+test('phone stats show the selected route and report sanitized rates even with the panel closed', async t => {
+  const { page, phone } = await openStatsPhone(t, { width: 360, height: 280, deviceScaleFactor: 1.5 });
+  await page.evaluate(() => {
+    const now = performance.now.bind(performance);
+    window.__statsTimeAdvance = 0;
+    Object.defineProperty(performance, 'now', { value: () => now() + window.__statsTimeAdvance });
+    window.__linkStats = { type: 'host', fps: 24, freezeCount: 4, totalFreezesDuration: 1 };
+    let timestamp = 0, framesDecoded = 0;
+    RTCPeerConnection.prototype.getStats = async () => {
+      const { type, fps, freezeCount, totalFreezesDuration } = window.__linkStats;
+      timestamp += 500; framesDecoded += fps / 2;
+      return new Map([
+        ['transport', { type: 'transport', selectedCandidatePairId: 'pair' }],
+        ['pair', { type: 'candidate-pair', localCandidateId: 'local', remoteCandidateId: 'remote' }],
+        ['local', { candidateType: 'host', address: '192.0.2.100' }], ['remote', { candidateType: type }],
+        ['codec', { mimeType: 'video/H264', sdpFmtpLine: 'packetization-mode=1; profile-level-id=640028' }],
+        ['inbound', { id: 'inbound', type: 'inbound-rtp', kind: 'video', transportId: 'transport', codecId: 'codec',
+          timestamp, bytesReceived: timestamp * 1000, framesDecoded, framesPerSecond: fps, frameWidth: 1920, frameHeight: 1080,
+          framesDropped: 3, freezeCount, totalFreezesDuration, jitterBufferDelay: 8, jitterBufferEmittedCount: 100,
+          packetsLost: 2, nackCount: 5, pliCount: 1 }]
+      ]);
+    };
+  });
+  await phone.evaluate(() => {
+    window.__sendLimit = 'bandwidth';
+    RTCPeerConnection.prototype.getStats = async () => new Map([
+      ['transport', { type: 'transport', selectedCandidatePairId: 'pair' }],
+      ['pair', { type: 'candidate-pair', localCandidateId: 'local', remoteCandidateId: 'remote' }],
+      ['local', { candidateType: 'relay', relayProtocol: 'udp', address: '192.0.2.101' }], ['remote', { candidateType: 'host' }],
+      ['codec', { mimeType: 'video/H264', sdpFmtpLine: 'profile-level-id=42E01F' }],
+      ['receiving', { type: 'remote-inbound-rtp', localId: 'outbound', packetsLost: -1 }],
+      ['source', { type: 'media-source', kind: 'video', width: 1920, height: 1080, framesPerSecond: 30 }],
+      ['outbound', { id: 'outbound', type: 'outbound-rtp', kind: 'video', transportId: 'transport', codecId: 'codec',
+        mediaSourceId: 'source', frameWidth: 1920, frameHeight: 1080, framesPerSecond: 28, bytesSent: 2000000, framesEncoded: 720,
+        framesDropped: 0, freezeCount: 2, totalFreezesDuration: 0.5, jitterBufferDelay: 1, jitterBufferEmittedCount: 20,
+        nackCount: 3, pliCount: 1, qualityLimitationReason: window.__sendLimit, encoderImplementation: 'private candidate 192.0.2.101' }]
+    ]);
+  });
+  await phone.locator('#startPhone').click();
+  await page.waitForFunction(() => document.getElementById('stage').classList.contains('has-video') && document.getElementById('sourcePanel').hidden);
+  const line = page.locator('#sourceStats');
+  assert.equal(await line.isVisible(), false);
+  await showTools(page);
+  await page.locator('#sourceButton').press('Enter');
+  await line.filter({ hasText: '局域网直连 · 1920×1080 · 24 fps · 8 Mbps · H.264 · 网络受限' }).waitFor();
+  assert.ok(await inFirstView(page, 'sourceStats', 12), 'stats visible in the narrow phone panel');
+  assert.equal(await page.locator('#sourcePanel').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  await page.evaluate(() => { window.__linkStats.type = 'srflx'; });
+  await line.filter({ hasText: '跨网直连' }).waitFor();
+  await phone.evaluate(() => { window.__sendLimit = 'cpu'; });
+  await page.evaluate(() => { window.__linkStats.type = 'relay'; });
+  await line.filter({ hasText: '上海中转 · 1920×1080 · 24 fps · 8 Mbps · H.264 · 手机性能受限' }).waitFor();
+  const stats = await page.evaluate(() => window.booth.diagnostics());
+  assert.deepEqual([
+    stats.frameWidth, stats.frameHeight, stats.senderFrameWidth, stats.senderFrameHeight,
+    stats.framesDropped, stats.freezeCount, stats.totalFreezesDuration, stats.jitterBufferDelayMs, stats.packetsLost,
+    stats.nackCount, stats.pliCount, stats.relayProtocol, stats.h264ProfileLevelId, stats.senderH264ProfileLevelId
+  ], [1920, 1080, 1920, 1080, 3, 4, 1, 80, 2, 5, 1, 'udp', '640028', '42e01f']);
+  assert.deepEqual([
+    stats.senderRoute, stats.senderRelayProtocol, stats.senderCodec, stats.senderFps, stats.senderBytes, stats.senderFrames,
+    stats.senderFramesDropped, stats.senderFreezeCount, stats.senderTotalFreezesDuration, stats.senderJitterBufferDelayMs,
+    stats.senderPacketsLost, stats.senderNackCount, stats.senderPliCount
+  ], ['relay', 'udp', 'video/H264', 28, 2000000, 720, 0, 2, 0.5, 50, -1, 3, 1]);
+  assert.deepEqual([stats.sourceFps, stats.sourceWidth, stats.sourceHeight, stats.senderFramesEncoded], [30, 1920, 1080, 720]);
+  assert.deepEqual([stats.width, stats.height], await page.locator('#video').evaluate(video => [video.videoWidth, video.videoHeight]));
+  await page.setViewportSize({ width: 275, height: 280 });
+  await page.waitForFunction(() => document.getElementById('sourceStats').tabIndex === 0);
+  assert.equal(await line.getAttribute('title'), await line.textContent());
+  const getTextStyle = () => line.evaluate(node => {
+    const css = getComputedStyle(node);
+    return [css.fontFamily === getComputedStyle(document.documentElement).fontFamily, css.fontWeight, css.fontSize, css.whiteSpace, css.textOverflow];
+  });
+  assert.deepEqual(await getTextStyle(), [true, '400', '12px', 'nowrap', 'ellipsis']);
+  await page.locator('#preparePhone').focus();
+  await page.keyboard.press('Tab');
+  await page.locator('#sourceStats:focus-visible').waitFor();
+  assert.equal((await getTextStyle()).at(-1), 'clip');
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(() => document.getElementById('sourceStats').scrollLeft > 0);
+  await page.keyboard.press('Escape');
+  await page.locator('#sourceButton:focus').waitFor();
+  assert.equal(await line.isVisible(), false);
+  assert.equal(await page.evaluate(() => window.__messages.some(m => m.type === 'report_status')), false);
+  await page.evaluate(() => {
+    Object.assign(window.__linkStats, { fps: 0, freezeCount: 6, totalFreezesDuration: 2.5 });
+    window.__statsTimeAdvance = 60001;
+  });
+  const report = await page.waitForFunction(() => window.__messages.find(m => m.type === 'report_status')?.payload).then(result => result.jsonValue());
+  assert.ok(report.averageFps > 0 && report.averageFps < 24);
+  const { recoveries, ...legacyFields } = report;
+  assert.ok(recoveries === undefined || recoveries === 0);
+  assert.deepEqual({ ...legacyFields, averageFps: 0 }, {
+    event: 'periodic', route: 'relay', width: 1920, height: 1080, averageFps: 0, minimumFps: 0,
+    sourceFps: 30, senderFps: 28, mbps: 8, freezeCount: 2, totalFreezesDuration: 1.5, qualityLimitationReason: 'cpu'
+  });
+  assert.equal(await line.isVisible(), false);
+  const [close, repeated, reports] = await page.evaluate(() => [
+    window.booth.stop({ reason: 'close', returnPhoneSummary: true }), window.booth.stop({ reason: 'close', returnPhoneSummary: true }),
+    window.__messages.filter(m => m.type === 'report_status').length
+  ]);
+  assert.deepEqual(close.phoneSummary, { ...report, event: 'close' });
+  assert.deepEqual(repeated, {});
+  assert.equal(reports, 1, 'native stop returns the final summary without relying on another posted message');
+});
+async function openRecoveryPhone(t, { autoSwitch = true } = {}) {
+  const { page, requests } = await environment(t, { desktopConfig: {
+    ...initialConfig(), online: true, localOnly: false, relayUrl: 'https://videobooth.example.test/videobooth-connect',
+    iceRefreshUrl: '/api/desktop-ice'
+  } });
+  await page.locator('#choosePhone').click();
+  await page.evaluate(async autoSwitch => {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    const socket = new WebSocket('ws://127.0.0.1/signal?role=sender');
+    const peers = new Map();
+    const send = (type, payload) => socket.send(JSON.stringify({ type, payload }));
+    const fixture = window.__r2 = {
+      send, acks: [], answers: [], recoveryFrames: [], rejections: [], ready: null, readyCount: 0, clockOffset: 0,
+      firstFreezeCount: 7, firstReads: 0,
+      stats: { availableOutgoingBitrate: 320000, recoveries: 0, implementation: 'fixture-private-room' },
+      async offer(id, recovery = true) {
+        const peer = new RTCPeerConnection();
+        const { sender } = peer.addTransceiver(stream.getVideoTracks()[0], {
+          direction: 'sendonly', streams: [stream], sendEncodings: [{ active: !recovery }]
+        });
+        peers.set(id, { peer, sender, candidates: [] });
+        peer.onicecandidate = ({ candidate }) => { if (candidate) send('candidate', { id, candidate }); };
+        await peer.setLocalDescription(await peer.createOffer());
+        send('offer', { id, description: peer.localDescription, recovery });
+      },
+      async startFrames(id) {
+        const { sender } = peers.get(id);
+        const parameters = sender.getParameters();
+        parameters.encodings[0].active = true;
+        await sender.setParameters(parameters);
+      },
+      retire(id) { peers.get(id).peer.close(); }
+    };
+    socket.onmessage = async ({ data }) => {
+      const { type, payload } = JSON.parse(data);
+      if (type === 'ready') {
+        fixture.ready = payload;
+        ++fixture.readyCount;
+      }
+      if (type === 'state' && payload.stage === 'recovery-frame') {
+        fixture.recoveryFrames.push(payload.id);
+        if (autoSwitch) send('state', { stage: 'recovery-switch', id: payload.id });
+      }
+      if (type === 'state' && payload.stage === 'frame-received') fixture.acks.push(payload.id);
+      if (type === 'state' && payload.stage === 'recovery-rejected') fixture.rejections.push(payload);
+      if (type === 'orientation' && payload.action === 'rotate') {
+        send('orientation', { state: { locked: false, rotation: 90, baseAngle: 0, sourceAngle: 0 } });
+      }
+      if (type === 'media-stats' && payload.request) send('media-stats', { id: payload.id, stats: fixture.stats });
+      if (type === 'answer' || type === 'candidate') {
+        const offer = peers.get(payload.id);
+        if (type === 'answer') {
+          await offer.peer.setRemoteDescription(payload.description);
+          for (const candidate of offer.candidates.splice(0)) await offer.peer.addIceCandidate(candidate);
+          fixture.answers.push(payload.id);
+        } else if (offer.peer.remoteDescription) await offer.peer.addIceCandidate(payload.candidate);
+        else offer.candidates.push(payload.candidate);
+      }
+    };
+    const now = performance.now.bind(performance);
+    Object.defineProperty(performance, 'now', { value: () => now() + fixture.clockOffset });
+    const originalStats = RTCPeerConnection.prototype.getStats, samples = new WeakMap();
+    let nextReceiver = 0;
+    RTCPeerConnection.prototype.getStats = async function (...args) {
+      if (this.remoteDescription?.type !== 'offer') return originalStats.apply(this, args);
+      if (!samples.has(this)) samples.set(this, { index: nextReceiver++, time: 0 });
+      const sample = samples.get(this);
+      sample.time += 500;
+      const initial = sample.index === 0;
+      if (initial) ++fixture.firstReads;
+      const freezeCount = initial ? fixture.firstFreezeCount : 50;
+      return new Map([['video', { id: 'video', type: 'inbound-rtp', kind: 'video',
+        timestamp: sample.time, bytesReceived: sample.time * 100, framesDecoded: sample.time * 24 / 1000,
+        freezeCount, totalFreezesDuration: freezeCount / 2 }]]);
+    };
+  }, autoSwitch);
+  await page.waitForFunction(() => window.__r2.ready);
+  assert.deepEqual(await page.evaluate(() => window.__r2.ready), { frameAck: true, softRecovery: true });
+  await page.evaluate(() => window.__r2.offer('original', false));
+  await page.waitForFunction(() => window.__r2.acks.includes('original'));
+  return { page, requests };
+}
+
+async function flushRecoverySignals(page, state) {
+  const previous = await page.evaluate(state => {
+    const { send, readyCount } = window.__r2;
+    if (state) send('state', state);
+    // The ready reply arrives after the desktop's earlier messages on the same socket.
+    send('state', { requestStart: true });
+    return readyCount;
+  }, state);
+  await page.waitForFunction(previous => window.__r2.readyCount > previous, previous);
+}
+
+function visiblePhonePixels(page) {
+  return page.locator('#video').evaluate(node => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(node, 64, 64, 1, 1, 0, 0, 1, 1);
+    const [red, green] = ctx.getImageData(0, 0, 1, 1).data;
+    return getComputedStyle(node).visibility === 'visible' && red > 100 && green < red / 2;
+  });
+}
+
+test('R2 waits for the new frame and switch, keeping the picture, transforms, held review and periodic summary', async t => {
+  const { page, requests } = await openRecoveryPhone(t, { autoSwitch: false });
+  await page.waitForFunction(() => window.__r2.firstReads >= 2);
+  await page.evaluate(() => { window.__r2.firstFreezeCount = 9; window.__r2.clockOffset += 60001; });
+  const first = await page.waitForFunction(() => window.__messages.find(message =>
+    message.type === 'report_status' && message.payload.event === 'periodic')?.payload).then(handle => handle.jsonValue());
+  assert.deepEqual([first.freezeCount, first.totalFreezesDuration, first.availKbps, first.recoveries], [2, 1, 320, 0]);
+  assert.equal((await page.evaluate(() => window.booth.diagnostics())).encoderImplementation, null);
+  assert.equal(await page.evaluate(async () => {
+    window.__r2.stats.recoveries = 1;
+    return (await window.booth.diagnostics()).recoveries;
+  }), 1, 'the sender can report the attempt before its offer arrives');
+  await showTools(page);
+  await page.locator('#moreButton').click();
+  await page.locator('#rotateVideo').click();
+  await page.waitForFunction(() => document.getElementById('video').style.getPropertyValue('--video-angle') === '90deg');
+  await page.locator('#moreButton').click();
+  await page.locator('#mirrorVideo').click();
+  const stage = page.locator('#stage');
+  for (let i = 0; i < 4; i++) await stage.press('=');
+  await stage.press('ArrowRight');
+  const [transform, panned] = await page.locator('#mediaPlane').evaluate(layer => {
+    const matrix = new DOMMatrix(layer.style.transform);
+    return [layer.style.transform, matrix.a > 1 && matrix.e !== 0];
+  });
+  assert.ok(panned, 'the starting picture has zoom and pan applied');
+  await page.evaluate(async () => {
+    window.__originalVideo = document.getElementById('video');
+    const requestFrame = HTMLVideoElement.prototype.requestVideoFrameCallback;
+    if (!requestFrame || !Function.prototype.toString.call(requestFrame).includes('[native code]'))
+      throw new Error('The R2 fixture needs the native Chromium video frame callback');
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function (callback) {
+      if (this.isConnected) return requestFrame.call(this, callback);
+      return requestFrame.call(this, (now, metadata) => {
+        window.__r2.detachedFrame = { video: this, detached: !this.isConnected, presentedFrames: metadata.presentedFrames };
+        callback(now, metadata);
+      });
+    };
+    window.__handoffProblems = [];
+    const stage = document.getElementById('stage'), empty = document.getElementById('empty'), status = document.getElementById('status');
+    const observer = new MutationObserver(() => {
+      if (!empty.hidden || !stage.matches('.has-video, .is-frozen')) window.__handoffProblems.push('blank');
+      if (status.textContent.includes('正在连接')) window.__handoffProblems.push('connecting');
+    });
+    observer.observe(empty, { attributes: true });
+    observer.observe(stage, { attributes: true });
+    observer.observe(status, { childList: true });
+    window.__r2.send('state', { streaming: true, stage: 'connecting', message: '正在连接手机画面…' });
+    await window.__r2.offer('recovery');
+  });
+  await page.waitForFunction(() => window.__r2.answers.includes('recovery'));
+  assert.equal(await page.locator('#video').evaluate(node => node === window.__originalVideo && getComputedStyle(node).visibility === 'visible'), true);
+  assert.equal(await visiblePhonePixels(page), true, 'the original video still presents its pixels while waiting for the replacement');
+  assert.equal(requests.filter(path => path === '/api/desktop-ice').length, 1, 'R2 reuses the recently refreshed ICE credentials');
+  assert.deepEqual(await page.evaluate(() => window.__r2.acks), ['original']);
+  await showTools(page);
+  await page.locator('#pauseVideo').click();
+  const generation = await request(page);
+  const held = await freeze(page, generation, true);
+  assert.deepEqual([held.rotation, held.mirrored], [90, true]);
+  await page.evaluate(() => {
+    window.__synthRunning = false;
+    window.__r2.clockOffset += 2200;
+  });
+  await page.waitForTimeout(350); // Exercise the frame watchdog while both connections have no fresh frames.
+  await page.locator('#reviewPanel').waitFor();
+  await page.evaluate(async () => {
+    Object.assign(window.__r2.stats, { availableOutgoingBitrate: 1888125, recoveries: 0, implementation: 'D3D12VideoEncodeAccelerator' });
+    await window.__r2.startFrames('recovery');
+    window.__synthRunning = true;
+  });
+  await page.waitForFunction(() => window.__r2.recoveryFrames.includes('recovery'));
+  await flushRecoverySignals(page);
+  assert.equal(await page.locator('#video').evaluate(node => node === window.__originalVideo), true,
+    'decoding the candidate leaves the original video on the stage until the switch');
+  assert.deepEqual(await page.evaluate(() => window.__r2.acks), ['original']);
+  await page.evaluate(() => window.__r2.send('state', { stage: 'recovery-switch', id: 'recovery' }));
+  await page.waitForFunction(() => window.__r2.acks.includes('recovery'));
+  assert.equal(await page.locator('#video').evaluate(node => {
+    const frame = window.__r2.detachedFrame;
+    return frame?.video === node && frame.detached && frame.presentedFrames > 0;
+  }), true, 'the native callback presents a frame while detached and that video takes over the stage');
+  assert.deepEqual(await page.locator('#video').evaluate(node => [
+    node === window.__originalVideo, node.style.getPropertyValue('--video-angle'), node.style.getPropertyValue('--video-mirror')
+  ]), [false, '90deg', '-1']);
+  assert.equal(await page.locator('#mediaPlane').evaluate(layer => layer.style.transform), transform);
+  assert.ok((await freeze(page, generation, true)).dataUrl === held.dataUrl, 'the frozen review is still the same answer');
+  assert.deepEqual(await page.evaluate(() => window.__handoffProblems), []);
+  await flushRecoverySignals(page, { stage: 'recovery-cancel', id: 'recovery' });
+  assert.deepEqual(await page.evaluate(() => [window.__r2.acks, window.__r2.rejections]),
+    [['original', 'recovery', 'recovery'], []], 'cancelling an already presented candidate repeats its frame ACK');
+  await page.evaluate(() => { window.__r2.clockOffset += 60001; });
+  const reports = await page.waitForFunction(() => {
+    const reports = window.__messages.filter(message => message.type === 'report_status').map(message => message.payload);
+    return reports.length >= 2 && reports;
+  }).then(handle => handle.jsonValue());
+  assert.deepEqual(reports.map(report => report.event), ['periodic', 'periodic']);
+  assert.deepEqual([reports[1].freezeCount, reports[1].totalFreezesDuration, reports[1].availKbps, reports[1].recoveries], [2, 1, 1888.125, 1]);
+  const latest = await page.evaluate(() => window.booth.diagnostics());
+  assert.deepEqual([latest.availKbps, latest.recoveries, latest.encoderImplementation], [1888.125, 1, 'D3D12VideoEncodeAccelerator']);
+  await page.locator('#resumeReview').click();
+  assert.equal(await visiblePhonePixels(page), true, 'resuming review shows actual pixels from the replacement stream');
+});
+
+test('R2 keeps the last visible frame after the sender retires its original peer on answer', async t => {
+  const { page, requests } = await openRecoveryPhone(t);
+  await page.evaluate(() => {
+    const now = Date.now.bind(Date);
+    Date.now = () => now() + 3601000;
+    return window.__r2.offer('replacement');
+  });
+  await page.waitForFunction(() => window.__r2.answers.includes('replacement'));
+  assert.equal(requests.filter(path => path === '/api/desktop-ice').length, 2, 'R2 refreshes ICE credentials older than one hour');
+  await page.evaluate(() => window.__r2.retire('original'));
+  await page.waitForTimeout(2300); // The last-frame watchdog must run while neither peer sends frames.
+  assert.equal(await visiblePhonePixels(page), true);
+  assert.equal(await page.locator('#empty').isVisible(), false);
+  assert.deepEqual(await page.evaluate(() => window.__r2.acks), ['original']);
+  await page.evaluate(() => window.__r2.startFrames('replacement'));
+  await page.waitForFunction(() => window.__r2.acks.includes('replacement'));
+  assert.equal(await visiblePhonePixels(page), true);
+});
+
+test('R2 exit summary counts the accepted offer before the next sender sample', async t => {
+  const { page } = await openRecoveryPhone(t);
+  await page.evaluate(() => {
+    // The next sender snapshot is unavailable while the teacher exits.
+    window.__r2.stats = null;
+    return window.__r2.offer('close-during-recovery');
+  });
+  await page.waitForFunction(() => window.__r2.answers.includes('close-during-recovery'));
+  const { phoneSummary } = await page.evaluate(() => window.booth.stop({ reason: 'close', returnPhoneSummary: true }));
+  assert.equal(phoneSummary?.event, 'close');
+  assert.equal(phoneSummary?.recoveries, 1);
+});
+
+test('R2 failure keeps active video and phone stop cancels a pending handoff', async t => {
+  const { page } = await openRecoveryPhone(t, { autoSwitch: false });
+  const assertOriginalVideo = async () => {
+    assert.equal(await page.locator('#video').evaluate(video => video === window.__originalVideo), true);
+    assert.equal(await visiblePhonePixels(page), true);
+  };
+  await page.evaluate(() => {
+    window.__originalVideo = document.getElementById('video');
+    window.__r2.send('offer', { id: 'broken', recovery: true, description: { type: 'offer', sdp: 'invalid' } });
+  });
+  await page.locator('#status.error').filter({ hasText: '仍在展示原画面' }).waitFor();
+  await page.waitForFunction(() => window.__r2.rejections.length > 0);
+  assert.deepEqual(await page.evaluate(() => window.__r2.rejections), [{ stage: 'recovery-rejected', id: 'broken' }]);
+  await assertOriginalVideo();
+
+  await page.evaluate(() => window.__r2.offer('cancelled'));
+  await page.waitForFunction(() => window.__r2.answers.includes('cancelled'));
+  await page.evaluate(() => window.__r2.startFrames('cancelled'));
+  await page.waitForFunction(() => window.__r2.recoveryFrames.includes('cancelled'));
+  await flushRecoverySignals(page, { stage: 'recovery-cancel', id: 'cancelled' });
+  assert.deepEqual(await page.evaluate(() => window.__r2.rejections.at(-1)), { stage: 'recovery-rejected', id: 'cancelled' });
+  await flushRecoverySignals(page, { stage: 'recovery-switch', id: 'cancelled' });
+  assert.deepEqual(await page.evaluate(() => window.__r2.acks), ['original']);
+  await assertOriginalVideo();
+
+  const timeout = await page.evaluate(async () => (await import('/assets/shared.js')).RECOVERY_FRAME_TIMEOUT_MS);
+  assert.equal(timeout, 4500);
+  for (const [id, decode] of [['no-first-frame', false], ['no-switch', true]]) {
+    await page.evaluate(id => window.__r2.offer(id), id);
+    await page.waitForFunction(id => window.__r2.answers.includes(id), id);
+    if (decode) {
+      await page.evaluate(id => window.__r2.startFrames(id), id);
+      await page.waitForFunction(id => window.__r2.recoveryFrames.includes(id), id);
+    }
+    await page.waitForFunction(id => window.__r2.rejections.some(rejection => rejection.id === id), id, { timeout: timeout + 1000 });
+    await flushRecoverySignals(page, { stage: 'recovery-switch', id });
+    assert.equal(await page.evaluate(id => window.__r2.recoveryFrames.includes(id), id), decode);
+    assert.deepEqual(await page.evaluate(() => window.__r2.acks), ['original']);
+    await assertOriginalVideo();
+  }
+
+  await page.evaluate(() => {
+    const requestFrame = HTMLVideoElement.prototype.requestVideoFrameCallback;
+    HTMLVideoElement.prototype.requestVideoFrameCallback = function (callback) {
+      if (this.id || this.isConnected) return requestFrame.call(this, callback);
+      return requestFrame.call(this, (...args) => { window.__deliverReplacementFrame = () => callback(...args); });
+    };
+    return window.__r2.offer('late');
+  });
+  await page.waitForFunction(() => window.__r2.answers.includes('late'));
+  await page.evaluate(() => window.__r2.startFrames('late'));
+  await page.waitForFunction(() => window.__deliverReplacementFrame);
+  await page.evaluate(() => window.__r2.send('state', { stage: 'stopped', streaming: false }));
+  await page.locator('#empty').waitFor();
+  await page.evaluate(() => window.__deliverReplacementFrame());
+  await flushRecoverySignals(page);
+  const summary = await page.waitForFunction(() => window.__messages.find(message => message.type === 'report_status')?.payload).then(handle => handle.jsonValue());
+  assert.equal(summary.event, 'phone-off');
+  assert.deepEqual(await page.evaluate(() => [
+    document.getElementById('video').srcObject, window.__r2.acks,
+    window.__r2.recoveryFrames.includes('late'), window.__r2.rejections.some(({ id }) => id === 'late'),
+    window.__messages.filter(message => message.type === 'report_status').length
+  ]), [null, ['original'], false, false, 1]);
+});
+for (const ending of ['stop', 'phone-off', 'source-switch', 'disconnect']) test(`phone summary ends once on ${ending}`, async t => {
+  const { page, phone, sockets } = await openStatsPhone(t);
+  await phone.locator('#startPhone').click();
+  await page.waitForFunction(() => document.getElementById('stage').classList.contains('has-video') && document.getElementById('sourcePanel').hidden);
+  const resolution = await page.locator('#video').evaluate(video => [video.videoWidth, video.videoHeight]);
+  if (ending === 'stop') { await showTools(page); await page.locator('#stopVideo').click(); }
+  if (ending === 'phone-off') await phone.locator('#stopPhone').click();
+  if (ending === 'source-switch') {
+    await showTools(page); await page.locator('#sourceButton').click(); await page.locator('#localSource').click();
+  }
+  if (ending === 'disconnect') sockets.get('viewer').send(JSON.stringify({ type: 'peer', present: false }));
+  const summary = await page.waitForFunction(() => window.__messages.find(m => m.type === 'report_status')?.payload).then(result => result.jsonValue());
+  assert.equal(summary.event, ending);
+  assert.deepEqual([summary.width, summary.height], resolution);
+  assert.equal(await page.evaluate(() => {
+    window.booth.stop();
+    return window.__messages.filter(m => m.type === 'report_status').length;
+  }), 1);
 });
 test('independent preview explains managed AI rather than fabricating results', async t => {
   const { page } = await environment(t, { managed: false }); await start(page); await page.locator('#requestReview').click();
@@ -373,7 +1087,8 @@ test('independent preview explains managed AI rather than fabricating results', 
 });
 test('public receiver keeps same stream across replaceTrack and invalidates frozen review', async t => {
   const env = await environment(t), { page } = env;
-  await page.locator('#choosePhone').click(); await page.locator('#preparePhone').click();
+  await page.locator('#choosePhone').click();
+  assert.equal(await preparationAttempts(page), 1);
   const published = page.waitForResponse(response => response.ok() && response.request().method() === 'POST' &&
     new URL(response.url()).pathname === '/api/public-phone/offer', { timeout: 5000 });
   env.setConfig({ ...env.getConfig(), publicPhone: { enabled: true, generation: 'public-first', ready: false } });
@@ -395,15 +1110,27 @@ test('public receiver keeps same stream across replaceTrack and invalidates froz
   const streamId = await page.locator('#video').evaluate(video => video.srcObject.id);
   const generation = await request(page); await freeze(page, generation);
   await page.evaluate(async () => {
-    window.__publicControl.send(JSON.stringify({ type: 'state', payload: { streaming: false, message: '正在切换手机摄像头…' } }));
+    window.__publicControl.send(JSON.stringify({ type: 'state', payload: { stage: 'switching', streaming: true, message: '正在切换手机摄像头…' } }));
     const next = await navigator.mediaDevices.getUserMedia({ video: true });
     await window.__publicVideoSender.replaceTrack(next.getVideoTracks()[0]);
-    window.__publicControl.send(JSON.stringify({ type: 'state', payload: { streaming: true } }));
+    window.__publicControl.send(JSON.stringify({ type: 'state', payload: { stage: 'live', streaming: true, message: '手机摄像头已打开。' } }));
   });
   await page.waitForFunction(() => document.getElementById('reviewPanel').hidden);
   await rejectOld(page, generation);
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
   assert.equal(await page.locator('#video').evaluate(video => video.srcObject.id), streamId);
+  await page.waitForFunction(() => document.getElementById('status').textContent === '手机摄像头已打开。');
+  assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'inset(50%)');
+  await page.evaluate(() => window.__publicControl.send(JSON.stringify({ type: 'state', payload: {
+    stage: 'camera-error', streaming: false, message: '手机摄像头权限未获允许。'
+  } })));
+  await page.locator('#status.error').waitFor();
+  const lateReport = page.waitForRequest(request => new URL(request.url()).pathname === '/api/public-phone/state');
+  await page.evaluate(() => window.__publicControl.send(JSON.stringify({ type: 'state', payload: {
+    streaming: false, message: '手机已连接，等待画面…', report: { stage: 'ready' }
+  } })));
+  await lateReport;
+  assert.equal(await page.locator('#status.error').textContent(), '手机摄像头权限未获允许。');
   await page.evaluate(() => { window.__publicSender.close(); window.__captures.forEach(stream => stream.getTracks().forEach(track => track.stop())); });
 });
 async function openPortalForStartup(t) {
@@ -529,7 +1256,24 @@ async function assertPortalTerminated(page) {
   assert.equal(await page.locator('#phoneStatus').textContent(), '请在电脑上点“停止”，再点“连接手机”并重新扫码。');
   assert.doesNotMatch(await page.locator('#phoneStatus').textContent(), /更换配对/);
 }
-for (const state of ['failed', 'disconnected', 'closed']) {
+test('public portal keeps capture on brief disconnection and releases it after a sustained outage', async t => {
+  const page = await portalWithFailureEvents(t);
+  await page.evaluate(() => {
+    window.__installControl();
+    window.__failPeer('connected');
+    window.__failPeer('disconnected');
+  });
+  assert.equal(await page.evaluate(() => window.phoneBooth.diagnostics().live), true);
+  await page.waitForTimeout(250);
+  await page.evaluate(() => window.__failPeer('connected'));
+  await page.waitForTimeout(5100);
+  assert.deepEqual(await page.evaluate(() => [window.phoneBooth.diagnostics().live, window.__trackStops, window.__wakeReleases]), [true, 0, 0]);
+  await page.evaluate(() => window.__failPeer('disconnected'));
+  await page.waitForFunction(() => window.phoneBooth.diagnostics().fatal, null, { timeout: 7000 });
+  await assertPortalTerminated(page);
+  assert.deepEqual(await page.evaluate(() => [window.__trackStops, window.__wakeReleases]), [1, 1]);
+});
+for (const state of ['failed', 'closed']) {
   test(`public portal terminal peer ${state} releases capture and wake lock idempotently`, async t => {
     const page = await portalWithFailureEvents(t);
     await page.evaluate(() => { window.__installControl(); window.__latePeerState = window.__portalPeer.onconnectionstatechange; window.__failPeer('connected'); });
@@ -597,7 +1341,54 @@ test('review question label names the existing read-only question action', async
   assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'review_requested').length), 1);
 });
 
-test('capture algorithm rejects stale frames and PNG over 2 MiB; longest edge is 1920', async t => {
+test('review retry keeps the current frozen frame and rejects replies from the failed attempt', async t => {
+  const { page } = await environment(t, { width: 360, height: 280 });
+  await start(page);
+  const generation = await request(page), frame = await freeze(page, generation);
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'error', message: '学校服务暂时不可用。' }), generation);
+  const retry = page.getByRole('button', { name: '重试', exact: true });
+  assert.equal(await retry.isVisible(), true);
+  assert.ok((await retry.boundingBox()).height >= 44);
+  assert.equal(await page.locator('#reviewQuestion').isVisible(), false);
+  await retry.press('Enter');
+  const payload = await page.evaluate(() => window.__messages.findLast(message => message.type === 'review_requested').payload);
+  assert.equal(payload.generation, generation + 1);
+  assert.equal(payload.heldAnswer.capturedAt, frame.capturedAt);
+  assert.equal(await retry.isVisible(), false);
+  assert.equal(await page.locator('#toggleReview').evaluate(button => button === document.activeElement), true);
+  const retried = await freeze(page, payload.generation, true);
+  assert.deepEqual(retried, { ...frame, generation: payload.generation });
+  await rejectOld(page, generation);
+  assert.equal(await page.evaluate(() => window.__messages.some(message => message.type === 'resume_requested')), false);
+});
+
+test('single-image review hides the question and sends an explicit PPT comparison for the current generation', async t => {
+  const { page } = await environment(t, { width: 360, height: 280 });
+  await start(page);
+  const generation = await request(page);
+  await freeze(page, generation);
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete', hasQuestion: false,
+    verdict: 'uncertain', nextStep: '请将完整题目拍进画面，或点「对照 PPT 题目点评」。', knowledgePoints: [] }), generation);
+  const compare = page.getByRole('button', { name: '对照 PPT 题目点评', exact: true });
+  assert.equal(await page.locator('#reviewQuestion').isVisible(), false);
+  assert.equal(await compare.isVisible(), true);
+  const bounds = await compare.boundingBox();
+  assert.ok(bounds.width >= 44 && bounds.height >= 44 && bounds.x + bounds.width <= 360 && bounds.y + bounds.height <= 280);
+  assert.equal(await page.evaluate(() => window.__messages.some(message => message.type === 'compare_review_requested')), false);
+  await page.locator('#toggleReview').press('Enter');
+  assert.equal(await compare.isVisible(), false);
+  await page.locator('#toggleReview').press('Enter');
+  await compare.press('Enter');
+  assert.deepEqual(await page.evaluate(() => window.__messages.filter(message => message.type === 'compare_review_requested')), [
+    { type: 'compare_review_requested', payload: { generation } }
+  ]);
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete', hasQuestion: true,
+    verdict: 'correct', strength: '等价变形正确。', knowledgePoints: ['等价变形'] }), generation);
+  assert.equal(await page.locator('#reviewQuestion').isVisible(), true);
+  assert.equal(await compare.isVisible(), false);
+});
+
+test('capture keeps the 2 MiB PNG and freshness limits with adaptive downscaling', async t => {
   const { page } = await environment(t); await start(page);
   const results = await page.evaluate(async () => {
     const { captureFrame } = await import('/assets/managed-review.js'); const now = performance.now(), source = document.getElementById('video');
@@ -607,14 +1398,327 @@ test('capture algorithm rejects stale frames and PNG over 2 MiB; longest edge is
     try { captureFrame(source, { lastFrameAt: now, now, createCanvas: fake }); } catch (error) { large = error.message; }
     const minimal = () => ({ ...fake(), toDataURL: () => 'data:image/png;base64,AA==' });
     const scaled = captureFrame({ videoWidth: 4000, videoHeight: 3000 }, { lastFrameAt: now, now, createCanvas: minimal });
-    return { stale, large, width: scaled.width, height: scaled.height };
+    const attempts = [];
+    const adaptive = () => ({ ...fake(), toDataURL() {
+      attempts.push(this.height);
+      return 'data:image/png;base64,' + (this.height > 1280 ? 'A'.repeat(3 * 1024 * 1024) : 'AA==');
+    } });
+    const rotated = captureFrame({ videoWidth: 1920, videoHeight: 1080 }, { rotation: 90, mirrored: true, lastFrameAt: now, now, createCanvas: adaptive });
+    const detailed = document.createElement('canvas');
+    detailed.width = detailed.videoWidth = 1920; detailed.height = detailed.videoHeight = 1080;
+    const context = detailed.getContext('2d', { alpha: false });
+    const pixels = context.createImageData(detailed.width, detailed.height);
+    let noise = 123456789;
+    for (let index = 0; index < pixels.data.length; index += 4) {
+      noise ^= noise << 13; noise ^= noise >>> 17; noise ^= noise << 5;
+      pixels.data[index] = noise >>> 24; pixels.data[index + 1] = noise >>> 16 & 255;
+      pixels.data[index + 2] = noise >>> 8 & 255; pixels.data[index + 3] = 255;
+    }
+    context.putImageData(pixels, 0, 0);
+    const started = performance.now(), actual = captureFrame(detailed, { lastFrameAt: started, now: started });
+    const encodeMs = Math.round(performance.now() - started);
+    const size = dataUrl => atob(dataUrl.split(',')[1]).length;
+    const actualPng = { before: size(detailed.toDataURL()), after: size(actual.dataUrl), width: actual.width, height: actual.height, encodeMs };
+    return { stale, large, width: scaled.width, height: scaled.height, attempts, output: [rotated.width, rotated.height, rotated.rotation, rotated.mirrored], actualPng };
   });
   assert.match(results.stale, /新鲜画面/); assert.match(results.large, /2 MiB/); assert.equal(results.width, 1920); assert.equal(results.height, 1440);
+  assert.deepEqual(results.attempts, [1920, 1600, 1280]);
+  assert.deepEqual(results.output, [720, 1280, 90, true]);
+  assert.ok(results.actualPng.before > 2 * 1024 * 1024 && results.actualPng.after <= 2 * 1024 * 1024 && results.actualPng.width < 1920);
+  t.diagnostic('1080p detail-stress PNG: ' + JSON.stringify(results.actualPng));
+});
+
+test('a successful USB selection and its orientation are preselected on reload without opening the camera', async t => {
+  const { page } = await environment(t);
+  await page.locator('#chooseCamera').click();
+  await page.locator('#cameraSelect').selectOption('synthetic-camera');
+  await page.locator('#connectCamera').click();
+  await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
+  await showTools(page);
+  await page.locator('#moreButton').click();
+  await page.locator('#rotateVideo').click();
+  await page.locator('#moreButton').click();
+  await page.locator('#mirrorVideo').click();
+  await page.evaluate(() => {
+    const key = 'iceclass.video-booth.camera-preferences';
+    const saved = JSON.parse(localStorage.getItem(key));
+    saved[0].id = 'old-device-id';
+    localStorage.setItem(key, JSON.stringify(saved));
+  });
+  await page.reload();
+  await page.getByRole('button', { name: '打开 合成摄像头' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => [window.__cameraCalls, document.getElementById('cameraSelect').value]), [0, 'synthetic-camera']);
+  await start(page);
+  assert.deepEqual(await page.locator('#video').evaluate(node => {
+    const { a, b, c, d } = new DOMMatrix(getComputedStyle(node).transform);
+    return [a, b, c, d];
+  }), [0, -1, -1, 0]);
+});
+
+test('restoring a minimized window keeps live state and still rejects stale snapshots', async t => {
+  const { page } = await environment(t); await start(page);
+  await page.evaluate(() => {
+    window.__synthRunning = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(2100);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.equal(await page.locator('#empty').isVisible(), false);
+  await page.evaluate(() => document.getElementById('requestReview').click());
+  const generation = await page.evaluate(() => window.__messages.findLast(message => message.type === 'review_requested').payload.generation);
+  await assert.rejects(freeze(page, generation), /新鲜画面/);
+  await page.evaluate(() => { window.__synthRunning = true; });
+  await page.waitForFunction(() => document.getElementById('stage').classList.contains('has-video'));
+});
+
+function windowMoves(page) {
+  return page.evaluate(() => window.__messages
+    .filter(({ type, payload }) => type === 'window' && ['drag', 'move'].includes(payload.action))
+    .map(({ payload }) => payload));
+}
+function touchInput(cdp, type, ...points) {
+  return cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([id, x, y]) => ({ id, x, y })) });
+}
+function assertWindowMove(messages, dx, dy) {
+  assert.deepEqual(messages[0], { action: 'move', phase: 'start', dx: 0, dy: 0 });
+  assert.ok(messages.slice(1, -1).every(message => message.action === 'move' && message.phase === 'move'));
+  assert.deepEqual(messages.at(-1), { action: 'move', phase: 'end', dx, dy });
+}
+
+test('a second touch ends the window drag before pinching, and a zoomed picture pans without moving the window', async t => {
+  const { page, context } = await environment(t, { width: 360, height: 280, hasTouch: true });
+  await start(page, { clean: true });
+  const cdp = await context.newCDPSession(page);
+  const input = (type, ...points) => touchInput(cdp, type, ...points);
+  await input('touchStart', [1, 120, 125]);
+  await input('touchMove', [1, 145, 140]);
+  await page.waitForFunction(() => window.__messages.some(({ payload }) => payload.action === 'move' && payload.phase === 'move'));
+  await input('touchStart', [2, 215, 140]);
+  const drag = await windowMoves(page);
+  assertWindowMove(drag, 25, 15);
+  await input('touchMove', [1, 90, 140], [2, 270, 140]);
+  await input('touchEnd');
+  const transform = () => page.locator('#mediaPlane').evaluate(node => {
+    const matrix = new DOMMatrix(getComputedStyle(node).transform);
+    return [matrix.a, matrix.e];
+  });
+  const zoomed = await transform();
+  assert.ok(zoomed[0] > 2 && zoomed[0] < 4, `pinch scale ${zoomed[0]}`);
+  await input('touchStart', [3, 180, 140]);
+  await input('touchMove', [3, 215, 140]);
+  await input('touchEnd');
+  const panned = await transform();
+  assert.equal(panned[0], zoomed[0]);
+  assert.ok(panned[1] > zoomed[1]);
+  assert.equal(await page.locator('#stopVideo').isVisible(), false);
+  assert.deepEqual(await windowMoves(page), drag);
+});
+
+test('touch and pen drag the handle while zoomed, with capture, cancellation and a full hide delay after release', async t => {
+  const { page, context } = await environment(t, { width: 360, height: 280, hasTouch: true, deviceScaleFactor: 1.5 });
+  const cdp = await context.newCDPSession(page);
+  await start(page, { clean: true });
+  await page.locator('#toggleControls').tap();
+  await page.mouse.move(180, 140);
+  await page.mouse.wheel(0, -180);
+  await page.locator('#zoomBadge').waitFor();
+  const layer = page.locator('#mediaPlane'), transform = await layer.evaluate(node => node.style.transform);
+  // The native viewport would follow the pointer. Move outside the handle to check that capture keeps routing input.
+  await touchInput(cdp, 'touchStart', [1, 28, 28]);
+  await touchInput(cdp, 'touchMove', [1, 98, 63]);
+  await page.waitForFunction(() => window.__messages.some(({ payload }) => payload.action === 'move' && payload.phase === 'move'));
+  await new Promise(resolve => setTimeout(resolve, 3650));
+  assert.equal(await page.locator('#toggleControls').getAttribute('aria-expanded'), 'true');
+  await touchInput(cdp, 'touchCancel');
+  const touch = await windowMoves(page);
+  assertWindowMove(touch, 70, 35);
+  assert.equal(await page.locator('#toggleControls').getAttribute('aria-expanded'), 'true');
+
+  const pen = (type, x, y, buttons) => cdp.send('Input.dispatchMouseEvent', { type, x, y, button: buttons || type === 'mouseReleased' ? 'left' : 'none', buttons, pointerType: 'pen' });
+  await pen('mousePressed', 28, 28, 1);
+  await pen('mouseMoved', 84, 110, 1);
+  await pen('mouseReleased', 90, 115, 0);
+  const stylus = (await windowMoves(page)).slice(touch.length);
+  assertWindowMove(stylus, 62, 87);
+  await page.waitForFunction(() => document.getElementById('toggleControls').getAttribute('aria-expanded') === 'false', null, { timeout: 5500 });
+  assert.equal(await layer.evaluate(node => node.style.transform), transform);
+});
+
+test('touch at 100% moves the window with clean or expanded tools, while a short tap still toggles or dismisses', async t => {
+  const { page, context } = await environment(t, { width: 360, height: 280, hasTouch: true });
+  const cdp = await context.newCDPSession(page);
+  await start(page, { clean: true });
+  const expanded = () => page.locator('#toggleControls').getAttribute('aria-expanded');
+  await page.touchscreen.tap(180, 128);
+  assert.equal(await expanded(), 'true');
+  await page.touchscreen.tap(180, 128);
+  assert.equal(await expanded(), 'false');
+  for (const [id, initial] of [[1, 'false'], [2, 'true']]) {
+    if (initial === 'true') await showTools(page);
+    assert.equal(await expanded(), initial);
+    const count = (await windowMoves(page)).length;
+    await touchInput(cdp, 'touchStart', [id, 180, 128]);
+    await touchInput(cdp, 'touchMove', [id, 187, 128]);
+    assert.equal((await windowMoves(page)).length, count);
+    await touchInput(cdp, 'touchMove', [id, 225, 150]);
+    await touchInput(cdp, 'touchEnd');
+    assertWindowMove((await windowMoves(page)).slice(count), 45, 22);
+    assert.equal(await expanded(), initial);
+  }
+  await page.locator('#moreButton').click();
+  await page.mouse.click(35, 115);
+  assert.equal(await page.locator('#morePanel').isVisible(), false);
+  assert.equal(await expanded(), 'true');
+});
+
+test('the idle canvas moves independently of camera and source controls', async t => {
+  const { page, context } = await environment(t, { width: 360, height: 280, hasTouch: true });
+  const cdp = await context.newCDPSession(page);
+  await page.locator('#chooseCamera').tap();
+  await page.locator('#closeSource').tap();
+  await touchInput(cdp, 'touchStart', [1, 30, 120]);
+  await touchInput(cdp, 'touchMove', [1, 75, 153]);
+  await touchInput(cdp, 'touchEnd');
+  const drag = await windowMoves(page);
+  assertWindowMove(drag, 45, 33);
+  assert.equal(await page.evaluate(() => window.__cameraCalls), 0);
+  await page.locator('#chooseCamera').click();
+  await page.locator('#closeSource').click();
+  await page.locator('#startCamera').click();
+  await page.waitForFunction(() => window.__cameraCalls === 1 && document.getElementById('empty').hidden);
+  assert.deepEqual(await windowMoves(page), drag);
+});
+
+test('narrow floating picture supports wheel, Ctrl+wheel, and viewport arrow steps through freeze', async t => {
+  const { page } = await environment(t, { width: 360, height: 280, deviceScaleFactor: 1.5 });
+  await start(page, { clean: true });
+  const layer = page.locator('#mediaPlane');
+  const viewport = () => layer.evaluate(node => {
+    const matrix = new DOMMatrix(getComputedStyle(node).transform);
+    return [matrix.a, matrix.e, matrix.f];
+  });
+  await page.mouse.move(180, 140);
+  await page.mouse.wheel(0, -180);
+  await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.getElementById('mediaPlane')).transform).a > 1);
+  for (const delta of [-120, -6]) {
+    const [wheelScale] = await viewport();
+    await page.keyboard.down('Control');
+    await page.mouse.wheel(0, delta);
+    await page.keyboard.up('Control');
+    await page.waitForFunction(scale => new DOMMatrix(getComputedStyle(document.getElementById('mediaPlane')).transform).a > scale, wheelScale);
+  }
+  assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight, visualViewport.scale]), [360, 280, 1]);
+  await page.getByRole('button', { name: '显示展台工具栏' }).press('Enter');
+  await page.locator('#stage').focus();
+  for (let counter = 0; counter < 4; counter++) await page.keyboard.press('=');
+  const [scale] = await viewport();
+  assert.deepEqual((await viewport()).slice(1), [0, 0]);
+  for (const [key, x, y] of [['ArrowLeft', 24, 0], ['ArrowRight', 0, 0], ['ArrowUp', 0, 24], ['ArrowDown', 0, 0]]) {
+    await page.keyboard.press(key);
+    assert.deepEqual(await viewport(), [scale, x, y], key);
+  }
+  await page.mouse.move(180, 140);
+  await page.mouse.down();
+  await page.mouse.move(212, 163);
+  await page.mouse.up();
+  const panned = [scale, 32, 23];
+  assert.deepEqual(await viewport(), panned);
+  await page.locator('#pauseVideo').click();
+  assert.deepEqual(await viewport(), panned);
+  assert.equal(await page.locator('#frozenFrame').isVisible(), true);
+  const frozen = await page.locator('#frozenFrame').getAttribute('src');
+  await page.setViewportSize({ width: 580, height: 440 });
+  assert.deepEqual(await viewport(), panned);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen);
+  assert.deepEqual(await layer.evaluate(node => [node.clientWidth, node.clientHeight]), [580, 440]);
+  await page.setViewportSize({ width: 360, height: 280 });
+  await page.locator('#stage').focus();
+  await page.keyboard.press('0');
+  assert.equal(await layer.evaluate(node => node.style.transform), '');
+});
+test('pixel, line and page wheels remain proportional and the toolbar zoom badge resets the view', async t => {
+  const { page } = await environment(t, { width: 360, height: 280, deviceScaleFactor: 1.5, forcedColors: 'active' });
+  await start(page);
+  const badge = page.locator('#zoomBadge');
+  const scale = () => page.locator('#mediaPlane').evaluate(node => new DOMMatrix(node.style.transform).a);
+  const wheel = (deltaY, deltaMode) => page.locator('#stage').dispatchEvent('wheel', {
+    deltaY, deltaMode, clientX: 180, clientY: 140, bubbles: true, cancelable: true,
+  });
+  assert.equal(await badge.isVisible(), false);
+  await wheel(-4, 0);
+  await badge.waitFor();
+  const smallStep = await scale();
+  assert.ok(smallStep > 1.01 && smallStep < 1.02, `one -4 CSS-pixel step gave ${smallStep}×`);
+  assert.equal(await badge.textContent(), '101%');
+  assert.ok(await inFirstView(page, 'zoomBadge'));
+  assert.ok(await inFirstView(page, 'sourceButton'));
+  await badge.press('Enter');
+  assert.equal(await scale(), 1);
+  assert.equal(await badge.isVisible(), false);
+  assert.equal(await page.locator('#stage').evaluate(node => node === document.activeElement), true);
+  for (const mode of [1, 2]) {
+    await wheel(-1, mode);
+    assert.ok(await scale() > 1.10 && await scale() < 1.12);
+    await badge.click();
+  }
+  await wheel(-2000, 0);
+  assert.equal(await scale(), 1.25);
+  await page.locator('#toggleControls').click();
+  assert.equal(await badge.isVisible(), false);
+  await showTools(page);
+  assert.equal(await badge.textContent(), '125%');
+});
+test('picture drags at 100% leave tools alone and double-click resets zoom in pure view', async t => {
+  const { page } = await environment(t, { width: 360, height: 280 });
+  await start(page, { clean: true });
+  const toggle = page.locator('#toggleControls'), layer = page.locator('#mediaPlane');
+  const drag = async () => {
+    await page.mouse.move(180, 140);
+    await page.mouse.down();
+    await page.mouse.move(212, 163, { steps: 4 });
+    await page.mouse.up();
+  };
+  await drag();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await layer.evaluate(node => node.style.transform), '');
+  assertWindowMove(await windowMoves(page), 32, 23);
+  await page.mouse.click(180, 140);
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await drag();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await page.mouse.click(180, 140);
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  await page.mouse.wheel(0, -180);
+  await page.locator('#mediaPlane.zoomed').waitFor();
+  await page.mouse.dblclick(180, 140);
+  assert.equal(await layer.evaluate(node => node.style.transform), '');
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+
+  await page.mouse.wheel(0, -180);
+  await page.locator('#mediaPlane.zoomed').waitFor();
+  await page.mouse.click(180, 140);
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await page.mouse.click(180, 140);
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  await page.mouse.click(180, 140);
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await page.locator('#moreButton').click();
+  const reset = page.locator('#zoomReset');
+  assert.equal(await reset.isEnabled(), true);
+  await reset.press('Enter');
+  assert.equal(await reset.isEnabled(), false);
+  assert.equal(await reset.textContent(), '100%');
+  assert.equal(await layer.evaluate(node => node.style.transform), '');
+  await page.locator('#zoomIn:focus-visible').waitFor();
 });
 function inFirstView(page, id, size = 44) {
   return page.locator('#' + id).evaluate((node, minimum) => {
     const r = node.getBoundingClientRect();
-    const panel = node.closest('#sourcePanel')?.getBoundingClientRect();
+    const panel = node.closest('.popover')?.getBoundingClientRect();
     if (r.width < minimum || r.height < minimum || r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight) return false;
     if (panel && (r.left < panel.left || r.right > panel.right || r.top < panel.top || r.bottom > panel.bottom)) return false;
     const x = r.x + r.width / 2, y = r.y + r.height / 2;
@@ -622,11 +1726,28 @@ function inFirstView(page, id, size = 44) {
     return points.every(([px, py]) => node.contains(document.elementFromPoint(px, py)));
   }, size);
 }
+async function assertPicturePanelFits(page) {
+  for (const id of ['rotateVideo', 'mirrorVideo', 'zoomOut', 'zoomReset', 'zoomIn', 'openWorkshop']) {
+    assert.ok(await inFirstView(page, id), `${id} has a fully reachable 44px target`);
+  }
+  const layout = await page.locator('#morePanel').evaluate(panel => {
+    const bounds = panel.getBoundingClientRect();
+    const top = document.querySelector('.topbar').getBoundingClientRect();
+    const bottom = document.querySelector('.display-tools').getBoundingClientRect();
+    return {
+      fits: bounds.top >= top.bottom && bounds.bottom <= bottom.top,
+      height: panel.clientHeight, contentHeight: panel.scrollHeight,
+      width: panel.clientWidth, contentWidth: panel.scrollWidth
+    };
+  });
+  assert.equal(layout.fits, true, 'panel is between the two docks');
+  assert.equal(layout.contentHeight, layout.height, 'panel fits without a vertical scrollbar');
+  assert.equal(layout.contentWidth, layout.width, 'panel fits without a horizontal scrollbar');
+}
 
 for (const [width, height] of [[360, 280], [580, 440]]) test(`floating source first view and QR access ${width}x${height}`, async t => {
   const env = await environment(t, { width, height });
   const { page } = env;
-  await page.evaluate(() => window.booth.setFloating(true));
   await page.locator('#chooseCamera').focus();
   await page.keyboard.press('Enter');
   await page.locator('#localSource:focus').waitFor();
@@ -639,8 +1760,8 @@ for (const [width, height] of [[360, 280], [580, 440]]) test(`floating source fi
   await page.locator('#choosePhone').focus();
   await page.keyboard.press('Enter');
   await page.locator('#phoneSource:focus').waitFor();
-  assert.ok(await inFirstView(page, 'preparePhone'), 'initial preparation button');
-  await page.locator('#preparePhone').click();
+  assert.equal(await page.getByRole('button', { name: '正在准备…' }).isDisabled(), true);
+  assert.equal(await preparationAttempts(page), 1);
   env.setConfig({ ...env.getConfig(), equipment: { certificateReady: true }, connection: { ready: true, ssid: 'SyntheticClassroomAccessPoint_01' } });
   await page.evaluate(() => window.booth.setNativeStatus('手机连接已准备，请扫码。'));
   await page.locator('#wifiQr').waitFor();
@@ -672,16 +1793,31 @@ for (const [width, height] of [[360, 280], [580, 440]]) test(`floating source fi
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
 });
 
-test('floating resize grip captures primary pointer and sends logical screen deltas and keyboard steps', async t => {
-  const { page } = await environment(t, { width: 360, height: 280, deviceScaleFactor: 1.5 });
+for (const [width, height, deviceScaleFactor] of [[580, 440, 1], [360, 280, 1], [580, 440, 1.5], [360, 280, 1.5]]) test(`local camera stats stay in the source panel at ${width}x${height} DPR ${deviceScaleFactor}`, async t => {
+  const { page } = await environment(t, { width, height, deviceScaleFactor });
+  const stats = page.locator('#sourceStats');
+  await page.locator('#chooseCamera').click();
+  assert.equal(await stats.isVisible(), false);
+  await page.locator('#connectCamera').click();
+  await page.locator('#sourcePanel').waitFor({ state: 'hidden' });
+  await showTools(page);
+  await page.locator('#sourceButton').click();
+  await stats.filter({ hasText: /电脑 \/ USB · 640×480 · [\d.]+\s+fps/ }).waitFor({ timeout: 5000 });
+  assert.ok(await inFirstView(page, 'sourceStats', 12));
+  assert.equal(await stats.getAttribute('tabindex'), null);
+  assert.equal(await page.locator('#sourcePanel').evaluate(node => node.scrollHeight <= node.clientHeight), true);
+  await page.locator('#closeSource').press('Enter');
+  assert.equal(await stats.isVisible(), false);
+});
+
+test('floating resize grip uses one native mouse request and keeps touch deltas and keyboard steps', async t => {
+  const { page, context } = await environment(t, { width: 360, height: 280, deviceScaleFactor: 1.5, hasTouch: true });
   const grip = page.getByRole('button', { name: '调整浮窗大小' });
-  assert.equal(await grip.isVisible(), false);
-  await page.evaluate(() => window.booth.setFloating(true));
-  assert.ok(await inFirstView(page, 'resizeGrip'));
+  assert.ok(await inFirstView(page, 'resizeGrip', 48));
   const { x, y, width, height } = await grip.boundingBox();
-  assert.deepEqual([width, height], [44, 44]);
+  assert.deepEqual([width, height], [48, 48]);
   const cx = x + width / 2, cy = y + height / 2;
-  const messages = () => page.evaluate(() => window.__messages.filter(message => message.type === 'window' && message.payload.action === 'resize').map(message => message.payload));
+  const messages = () => page.evaluate(() => window.__messages.filter(message => message.type === 'window' && message.payload.action.startsWith('resize')).map(message => message.payload));
 
   await page.mouse.click(cx, cy, { button: 'right' });
   assert.deepEqual(await messages(), []);
@@ -690,26 +1826,44 @@ test('floating resize grip captures primary pointer and sends logical screen del
   await page.mouse.move(cx - 24, cy - 16);
   await page.mouse.move(cx - 60, cy - 39);
   await page.mouse.up();
-  assert.deepEqual(await messages(), [
-    { action: 'resize', phase: 'start', dx: 0, dy: 0 },
-    { action: 'resize', phase: 'move', dx: -24, dy: -16 },
-    { action: 'resize', phase: 'move', dx: -60, dy: -39 },
-    { action: 'resize', phase: 'end', dx: -60, dy: -39 }
-  ]);
+  assert.deepEqual(await messages(), [{ action: 'resize_mouse', hit: 17 }]);
+
+  const cdp = await context.newCDPSession(page);
+  const touch = (type, ...points) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y]) => ({ x, y })) });
+  await touch('touchStart', [cx, cy]);
+  await touch('touchMove', [cx - 24, cy - 16]);
+  await touch('touchMove', [cx - 60, cy - 39]);
+  await touch('touchEnd');
+  const dragMessages = (await messages()).slice(1);
+  assert.deepEqual(dragMessages[0], { action: 'resize', phase: 'start', dx: 0, dy: 0 });
+  assert.deepEqual(dragMessages.at(-1), { action: 'resize', phase: 'end', dx: -60, dy: -39 });
+  assert.ok(dragMessages.slice(1, -1).every(message => message.phase === 'move'));
+  assert.ok(dragMessages.length <= 4);
   await page.locator('#chooseCamera').focus();
   await page.keyboard.press('Tab');
   await page.locator('#resizeGrip:focus-visible').waitFor();
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowUp');
-  assert.deepEqual((await messages()).slice(4), [
+  assert.deepEqual((await messages()).slice(1 + dragMessages.length), [
     { action: 'resize', phase: 'step', dx: 16, dy: 0 },
     { action: 'resize', phase: 'step', dx: 0, dy: -16 }
   ]);
+  await page.mouse.move(1, 120);
+  assert.equal(await page.locator('#stage').evaluate(node => getComputedStyle(node).cursor), 'ew-resize');
+  await page.mouse.click(1, 120);
+  assert.deepEqual((await messages()).at(-1), { action: 'resize_mouse', hit: 10 });
+
+  await page.locator('#chooseCamera').click();
+  assert.ok(await inFirstView(page, 'closeSource'));
+  await page.keyboard.press('Escape');
+  await page.locator('#chooseCamera:focus').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__messages
+    .filter(message => message.type === 'window' && message.payload.action === 'source_panel')
+    .map(message => message.payload.open)), [true, false]);
 });
 
-for (const [width, height, floating] of [[1200,780,false],[900,620,false],[580,440,true],[360,280,true]]) test(`layout, keyboard and visible actions ${width}x${height}`, async t => {
-  const { page } = await environment(t, { width, height, hasTouch: floating, deviceScaleFactor: floating ? 1.5 : 1 });
-  if (floating) await page.evaluate(() => window.booth.setFloating(true));
+for (const [width, height] of [[580, 440], [360, 280]]) test(`layout, keyboard and visible actions ${width}x${height}`, async t => {
+  const { page } = await environment(t, { width, height, hasTouch: true, deviceScaleFactor: 1.5 });
   const reachable = id => inFirstView(page, id);
   const assertBorderless = async () => {
     const layout = await page.locator('#stage').evaluate(stage => {
@@ -720,123 +1874,122 @@ for (const [width, height, floating] of [[1200,780,false],[900,620,false],[580,4
     });
     assert.deepEqual(layout, { bounds: [0, 0, width, height], border: '0px', radius: '0px', stageAtEdges: true });
   };
-  assert.ok(await reachable(floating ? 'restoreWindow' : 'floatWindow'));
-  if (floating) {
-    await assertBorderless();
-    assert.equal(await page.evaluate(() => window.__cameraCalls), 0);
-    assert.equal(await page.locator('#startCamera').evaluate(node => node === document.activeElement), true);
-    for (const id of ['startCamera', 'choosePhone', 'chooseCamera', 'minimizeWindow', 'closeWindow', 'openWorkshopEmpty', 'resizeGrip']) {
-      assert.ok(await reachable(id), id);
-    }
-    assert.equal(await page.locator('#moreButton').isVisible(), false);
-    await page.locator('#openWorkshopEmpty').click();
-    assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'open_workshop').length), 1);
-    assert.equal(await page.locator('#requestReview').isVisible(), false);
-    if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, `floating-ready-${width}x${height}.png`) });
-    await page.locator('#chooseCamera').focus();
-    await page.keyboard.press('Enter');
-    assert.ok(await reachable('closeSource'));
-    await page.keyboard.press('Escape');
-    assert.equal(await page.locator('#chooseCamera').evaluate(node => node === document.activeElement), true);
+  assert.equal(await page.locator('#restoreWindow, #floatWindow, .workbench-illustration').count(), 0);
+  assert.equal(await page.evaluate(() => typeof window.booth.setFloating), 'undefined');
+  await assertBorderless();
+  assert.equal(await page.evaluate(() => window.__cameraCalls), 0);
+  assert.equal(await page.locator('#startCamera').evaluate(node => node === document.activeElement), true);
+  for (const id of ['startCamera', 'choosePhone', 'chooseCamera', 'minimizeWindow', 'closeWindow', 'openWorkshopEmpty', 'resizeGrip']) {
+    assert.ok(await reachable(id), id);
+  }
+  assert.equal(await page.locator('#moreButton').isVisible(), false);
+  await page.locator('#openWorkshopEmpty').click();
+  assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'open_workshop').length), 1);
+  assert.equal(await page.locator('#requestReview').isVisible(), false);
+  if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, `floating-ready-${width}x${height}.png`) });
+  await page.locator('#chooseCamera').focus();
+  await page.keyboard.press('Enter');
+  assert.ok(await reachable('closeSource'));
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#chooseCamera').evaluate(node => node === document.activeElement), true);
 
-    await page.evaluate(() => { window.__cameraError = 'NotAllowedError'; });
-    await page.locator('#startCamera').click();
-    await page.locator('#status.error').waitFor();
-    assert.match(await page.locator('#status').textContent(), /摄像头权限/);
-    const error = await page.locator('#status').boundingBox(), retry = await page.locator('#startCamera').boundingBox();
-    assert.ok(error.y + error.height <= retry.y);
-    await page.evaluate(() => { window.__cameraError = null; });
+  await page.evaluate(() => { window.__cameraError = 'NotAllowedError'; });
+  await page.locator('#startCamera').click();
+  await page.locator('#status.error').waitFor();
+  assert.match(await page.locator('#status').textContent(), /摄像头权限/);
+  const error = await page.locator('#status').boundingBox(), retry = await page.locator('#startCamera').boundingBox();
+  assert.ok(error.y + error.height <= retry.y);
+  await page.evaluate(() => { window.__cameraError = null; });
+  await start(page, { clean: true });
+  await assertBorderless();
+  const show = page.getByRole('button', { name: '显示展台工具栏' });
+  await show.waitFor();
+  assert.equal(await page.locator('#stopVideo').isVisible(), false);
+  assert.ok(await reachable('resizeGrip'));
+  assert.ok(await reachable('toggleControls'));
+  assert.equal(await show.getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(await show.evaluate(node => {
+    const rect = node.getBoundingClientRect(), hint = getComputedStyle(node, '::before');
+    return [rect.left + rect.width / 2, hint.width, hint.height, hint.opacity];
+  }), [width / 2, '36px', '4px', '0']);
+  assert.equal(await page.locator('#resizeGrip svg').evaluate(node => getComputedStyle(node).visibility), 'hidden');
+  assert.equal(await page.locator('#stage').evaluate(node => getComputedStyle(node, '::after').content), 'none');
+  await page.touchscreen.tap(width / 2, height / 2);
+  for (const group of ['.movement-tools', '.source-and-window', '.display-tools', '.primary-tools']) {
+    assert.equal(await page.locator(group).evaluate(node => {
+      const glass = getComputedStyle(node, '::before');
+      return glass.borderWidth === '1px' && glass.backdropFilter === 'none';
+    }), true, group);
   }
-  if (process.env.BOOTH_SCREENSHOTS === '1' && width === 1200) await page.screenshot({ path: path.join(shots, 'workbench-empty-1200.png') });
-  await start(page);
-  if (floating) {
-    await assertBorderless();
-    const show = page.getByRole('button', { name: '显示展台工具栏' });
-    await show.waitFor();
-    assert.equal(await page.locator('#stopVideo').isVisible(), false);
-    assert.equal(await page.locator('#restoreWindow').isVisible(), false);
-    assert.ok(await reachable('resizeGrip'));
-    assert.ok(await reachable('toggleControls'));
-    assert.equal(await show.getAttribute('aria-expanded'), 'false');
-    assert.deepEqual(await show.evaluate(node => {
-      const rect = node.getBoundingClientRect(), hint = getComputedStyle(node, '::before');
-      return [rect.left + rect.width / 2, hint.width, hint.height];
-    }), [width / 2, '36px', '4px']);
-    assert.equal(await page.locator('#resizeGrip svg').evaluate(node => getComputedStyle(node).visibility), 'hidden');
-    assert.equal(await page.locator('#stage').evaluate(node => getComputedStyle(node, '::after').content), 'none');
-    await page.touchscreen.tap(width / 2, height / 2);
-    for (const group of ['.movement-tools', '.source-and-window', '.display-tools', '.primary-tools']) {
-      assert.equal(await page.locator(group).evaluate(node => {
-        const glass = getComputedStyle(node, '::before');
-        return glass.borderWidth === '1px' && glass.backdropFilter === 'blur(14px)';
-      }), true, group);
-    }
-    for (const id of ['dragHandle', 'toggleControls', 'sourceButton', 'restoreWindow', 'minimizeWindow', 'closeWindow', 'pauseVideo', 'moreButton', 'requestReview', 'stopVideo', 'resizeGrip']) {
-      assert.ok(await reachable(id), id);
-      assert.equal(await page.locator('#' + id).evaluate(node => getComputedStyle(node).borderWidth), '0px', id);
-    }
-    assert.equal(await page.locator('#stopVideo span').isVisible(), true);
-    assert.equal(await page.getByRole('button', { name: '停止展示' }).count(), 1);
-    await page.touchscreen.tap(width / 2, height / 2);
-    assert.equal(await page.locator('#stopVideo').isVisible(), false);
-    assert.equal(await page.locator('#restoreWindow').isVisible(), false);
-    await page.locator('#resizeGrip').focus();
-    await page.keyboard.press('Shift+Tab');
-    await page.locator('#toggleControls:focus-visible').waitFor();
-    await page.keyboard.press('Enter');
-    assert.ok(await reachable('stopVideo'));
+  for (const id of ['dragHandle', 'toggleControls', 'sourceButton', 'minimizeWindow', 'closeWindow', 'pauseVideo', 'moreButton', 'requestReview', 'stopVideo', 'resizeGrip']) {
+    assert.ok(await reachable(id), id);
+    assert.equal(await page.locator('#' + id).evaluate(node => getComputedStyle(node).borderWidth), '0px', id);
   }
+  assert.equal(await page.locator('#stopVideo span').isVisible(), true);
+  assert.equal(await page.getByRole('button', { name: '停止展示' }).count(), 1);
+  await page.touchscreen.tap(width / 2, height / 2);
+  assert.equal(await page.locator('#stopVideo').isVisible(), false);
+  await page.locator('#resizeGrip').focus();
+  await page.keyboard.press('Shift+Tab');
+  await page.locator('#toggleControls:focus-visible').waitFor();
+  assert.equal(await show.evaluate(node => getComputedStyle(node, '::before').opacity), '1');
+  await page.keyboard.press('Enter');
+  assert.ok(await reachable('stopVideo'));
   assert.ok(await reachable('requestReview')); assert.ok(await reachable('stopVideo'));
   const generation = await request(page); await freeze(page, generation);
   assert.ok(await reachable('resumeReview')); assert.ok(await reachable('stopVideo'));
-  if (floating) {
-    await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete',
-      verdict: 'correct', strength: '写出两个根，再逐一代回原式检验。'.repeat(7), knowledgePoints: ['一元二次不等式求解', '代入原式检验方程的根'] }), generation);
-    assert.ok(await reachable('reviewQuestion'));
-    assert.ok(await reachable('toggleReview'));
-    const review = await page.locator('#reviewPanel').boundingBox(), resume = await page.locator('#resumeReview').boundingBox();
-    assert.ok(review.y + review.height <= resume.y);
-    const tools = await page.locator('.primary-tools').boundingBox();
-    assert.equal(review.x + review.width, tools.x + tools.width, 'review card aligns with the primary controls');
-    assert.ok(await reachable('resumeReview'));
-    assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'inset(50%)');
-    if (width === 360) {
-      await page.locator('#reviewDetails.has-more').waitFor();
-      assert.equal(await page.locator('#reviewCopy').getAttribute('tabindex'), '0');
-      await page.locator('#reviewCopy').focus();
-      await page.keyboard.press('End');
-      await page.locator('#reviewDetails.has-more').waitFor({ state: 'detached' });
-      assert.equal(await page.locator('#reviewKnowledge li').last().evaluate(node => {
-        const text = node.getBoundingClientRect(), scroll = node.closest('#reviewCopy').getBoundingClientRect();
-        return text.bottom <= scroll.bottom && text.top >= scroll.top;
-      }), true);
-    }
-    const frozen = await page.locator('#frozenFrame').getAttribute('src');
-    const collapse = page.getByRole('button', { name: '收起点评' });
-    await collapse.focus(); await page.keyboard.press('Enter');
-    await page.locator('#toggleReview:focus').waitFor();
-    assert.equal(await page.locator('#reviewCopy').isVisible(), false);
-    assert.equal(await page.locator('#reviewQuestion').isVisible(), false);
-    assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen);
-    assert.equal(await page.evaluate(() => window.__messages.some(message => message.type === 'resume_requested')), false);
-    assert.ok(await reachable('resumeReview'));
-    await page.getByRole('button', { name: '展开点评' }).click();
-    assert.ok(await reachable('reviewQuestion'));
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete',
+    verdict: 'correct', strength: '写出两个根，再逐一代回原式检验。'.repeat(7), knowledgePoints: ['一元二次不等式求解', '代入原式检验方程的根'] }), generation);
+  assert.ok(await reachable('reviewQuestion'));
+  assert.ok(await reachable('toggleReview'));
+  const review = await page.locator('#reviewPanel').boundingBox(), resume = await page.locator('#resumeReview').boundingBox();
+  assert.ok(review.y + review.height <= resume.y);
+  const tools = await page.locator('.primary-tools').boundingBox();
+  assert.equal(review.x + review.width, tools.x + tools.width, 'review card aligns with the primary controls');
+  assert.ok(await reachable('resumeReview'));
+  assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'inset(50%)');
+  if (width === 360) {
+    await page.locator('#reviewDetails.has-more').waitFor();
+    assert.equal(await page.locator('#reviewCopy').getAttribute('tabindex'), '0');
+    await page.locator('#reviewCopy').focus();
+    await page.keyboard.press('End');
+    await page.locator('#reviewDetails.has-more').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('#reviewKnowledge li').last().evaluate(node => {
+      const text = node.getBoundingClientRect(), scroll = node.closest('#reviewCopy').getBoundingClientRect();
+      return text.bottom <= scroll.bottom && text.top >= scroll.top;
+    }), true);
   }
+  const frozen = await page.locator('#frozenFrame').getAttribute('src');
+  const collapse = page.getByRole('button', { name: '收起点评' });
+  await collapse.focus(); await page.keyboard.press('Enter');
+  await page.locator('#toggleReview:focus').waitFor();
+  assert.equal(await page.locator('#reviewCopy').isVisible(), false);
+  assert.equal(await page.locator('#reviewQuestion').isVisible(), false);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen);
+  assert.equal(await page.evaluate(() => window.__messages.some(message => message.type === 'resume_requested')), false);
+  assert.ok(await reachable('resumeReview'));
+  await page.getByRole('button', { name: '展开点评' }).click();
+  assert.ok(await reachable('reviewQuestion'));
   if (process.env.BOOTH_SCREENSHOTS === '1' && width === 360) await page.screenshot({ path: path.join(shots, 'workbench-review-360.png') });
   await page.locator('#resumeReview').focus(); await page.keyboard.press('Enter');
   assert.equal(await page.locator('#reviewPanel').isVisible(), false);
-  if (floating) await page.getByRole('button', { name: '显示展台工具栏' }).press('Enter');
-  await page.locator('#moreButton').focus(); await page.keyboard.press('Enter'); await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '显示展台工具栏' }).press('Enter');
+  await page.locator('#moreButton').focus(); await page.keyboard.press('Enter');
+  await assertPicturePanelFits(page);
+  await page.locator('#openWorkshop').focus();
+  assert.notEqual(await page.locator('#openWorkshop').evaluate(node => getComputedStyle(node).outlineWidth), '0px');
+  await page.keyboard.press('Escape');
   assert.equal(await page.locator('#moreButton').evaluate(node => node === document.activeElement), true);
   const ring = await page.locator('#moreButton').evaluate(node => getComputedStyle(node).outlineWidth); assert.notEqual(ring, '0px');
+  await page.keyboard.press('Enter');
+  await page.locator('#openWorkshop').click();
+  assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'open_workshop').length), 2);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.documentElement.scrollHeight <= innerHeight));
   if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, `workbench-${width}x${height}.png`) });
 });
 test('floating controls time out only on an unobstructed live picture', async t => {
   const { page } = await environment(t, { width: 580, height: 440 });
-  await page.evaluate(() => window.booth.setFloating(true));
-  await start(page);
+  await start(page, { clean: true });
   const show = page.getByRole('button', { name: '显示展台工具栏' });
   const tapPaper = () => page.mouse.click(110, 215);
   const afterHideDelay = () => new Promise(resolve => setTimeout(resolve, 3700));
@@ -869,8 +2022,7 @@ test('floating controls time out only on an unobstructed live picture', async t 
 test('touch and mouse tool actions still time out while keyboard navigation holds the tools open', { timeout: 40000 }, async t => {
   const { page } = await environment(t, { width: 360, height: 280, hasTouch: true, deviceScaleFactor: 1.5 });
   page.setDefaultTimeout(5500);
-  await page.evaluate(() => window.booth.setFloating(true));
-  await start(page);
+  await start(page, { clean: true });
   const show = page.getByRole('button', { name: '显示展台工具栏' });
   const hide = page.getByRole('button', { name: '隐藏工具栏' });
   const control = id => page.locator('#' + id);
@@ -904,8 +2056,7 @@ test('touch and mouse tool actions still time out while keyboard navigation hold
   await page.mouse.down();
   await page.mouse.move(grip.x + 39, grip.y + 38);
   await page.mouse.up();
-  assert.deepEqual(await page.evaluate(() => window.__messages
-    .filter(message => message.payload.action === 'resize').map(message => message.payload.phase)), ['start', 'move', 'end']);
+  assert.deepEqual(await page.evaluate(() => window.__messages.filter(message => message.payload.action?.startsWith('resize')).map(message => message.payload.action)), ['resize_mouse']);
   await timesOut('resizeGrip');
 
   // Navigate from the still-focused resize handle back to the wake target by keyboard.
@@ -928,10 +2079,9 @@ test('high contrast, untrusted review text and error are readable', async t => {
 });
 test('narrow float keeps the USB camera label and inset keyboard outline within their targets', async t => {
   const { page } = await environment(t, { width: 360, height: 280, deviceScaleFactor: 1.5 });
-  await page.evaluate(() => window.booth.setFloating(true));
   for (const [label, truncated] of [[usb.label, false], ['USB 高拍仪 · 教室后排外接超高清实物展示专用摄像头', true]]) {
     await page.evaluate(value => { window.__cameraLabel = value; }, label);
-    await start(page);
+    await start(page, { clean: true });
     const wake = page.getByRole('button', { name: '显示展台工具栏' });
     await wake.click();
     const source = page.locator('#sourceButton');
@@ -952,9 +2102,8 @@ test('narrow float keeps the USB camera label and inset keyboard outline within 
 });
 test('narrow forced-color float keeps its borderless stage and keyboard targets', async t => {
   const { page } = await environment(t, { width: 360, height: 280, deviceScaleFactor: 1.5, forcedColors: 'active' });
-  await page.evaluate(() => window.booth.setFloating(true));
   await page.evaluate(label => { window.__cameraLabel = label; }, usb.label);
-  await start(page);
+  await start(page, { clean: true });
   const wake = await page.locator('#toggleControls').evaluate(node => {
     const bar = getComputedStyle(node, '::before');
     return [getComputedStyle(node).borderTopWidth, bar.width, bar.height, bar.display];
@@ -965,6 +2114,9 @@ test('narrow forced-color float keeps its borderless stage and keyboard targets'
     .evaluateAll(groups => groups.map(group => getComputedStyle(group, '::before').display)), Array(5).fill('none'));
   assert.equal(await page.locator('#sourceButton').evaluate(node => getComputedStyle(node).borderTopWidth), '1px');
   assert.equal(await page.locator('#sourceName').evaluate(name => name.scrollWidth > name.clientWidth), false);
+  await page.locator('#moreButton').press('Enter');
+  await assertPicturePanelFits(page);
+  await page.keyboard.press('Escape');
   const generation = await request(page);
   await freeze(page, generation);
   const bounds = await page.locator('#stage').evaluate(node => {
@@ -979,39 +2131,36 @@ test('narrow forced-color float keeps its borderless stage and keyboard targets'
     assert.notEqual(await page.locator('#' + id).evaluate(node => getComputedStyle(node).outlineWidth), '0px', id);
   }
 });
-for (const [width, height] of [[900, 620], [1200, 780]]) {
-  test(`high contrast workbench keeps independent control borders ${width}x${height}`, async t => {
-    const { page } = await environment(t, { width, height, forcedColors: 'active', deviceScaleFactor: 1.5 });
-    const separator = await page.locator('.window-controls').evaluate(node => getComputedStyle(node, '::before').display);
-    assert.equal(separator, 'none');
-    assert.ok(await inFirstView(page, 'sourceButton'));
-    assert.equal(await page.locator('#sourceButton').evaluate(node => getComputedStyle(node).borderTopWidth), '1px');
-    assert.deepEqual(await page.locator('.source-and-window, .display-tools, .primary-tools')
-      .evaluateAll(groups => groups.map(group => getComputedStyle(group).boxShadow)), ['none', 'none', 'none']);
-  });
-}
 test('phone entry pages and module graph load locally with new brand and no camera on open', async t => {
   const { context } = await environment(t, { width: 390, height: 844 });
   const ready = {
-    phone: '#phoneConnection:text-is("等待电脑就绪")',
-    'portal.html': '#phoneConnection:text-is("暂时无法连接")',
-    'setup.html': '#certificateSetup',
-    'connect.html': '#retryConnect',
+    phone: '#phoneConnection:text-is("未连接")',
+    'portal.html': '#phoneConnection:text-is("未连接")',
+    setup: '#certificateSetup',
+    connect: '#retryConnect',
     'preparation-phone.html': '#preparationRetry',
-    'phone-preparation-return.html': '#preparationRetry'
+    'phone-preparation/return': '#preparationRetry'
   };
   for (const [route, initialized] of Object.entries(ready)) {
-    const page = await context.newPage(), errors = []; page.on('pageerror', error => errors.push(error.message));
+    const page = await context.newPage(), errors = [], missing = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('response', response => {
+      if (!response.ok() && new URL(response.url()).pathname.includes('/assets/')) missing.push(response.url());
+    });
     await page.goto('http://127.0.0.1/' + route);
     await page.locator(initialized).waitFor({ timeout: 5000 });
     assert.match(await page.title(), /视频展台/); assert.doesNotMatch(await page.locator('body').textContent(), /善忠/);
     assert.equal(await page.evaluate(() => window.__cameraCalls), 0); assert.deepEqual(errors, [], route);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), route);
-    if (route === 'phone') {
-      assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#e7f4fc');
-      assert.equal(await page.locator('#phoneConnection').getAttribute('data-state'), 'connecting');
-      assert.equal(await page.getByText('仅画面 · 静音').isVisible(), true);
-    } else if (route === 'setup.html') {
+    assert.equal(await page.locator('.masthead img').evaluate(image => image.naturalWidth > 0), true, route);
+    assert.deepEqual(missing, [], route);
+    assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#e4f2fc');
+    if (route === 'phone' || route === 'portal.html') {
+      assert.equal(await page.locator('#phoneConnection').getAttribute('data-state'), 'waiting');
+      assert.equal(await page.locator('.phone-notice').isVisible(), true);
+      assert.equal(await page.locator('#phoneVideo').isVisible(), false);
+      assert.equal(await page.getByRole('button').count(), 0);
+    } else if (route === 'setup') {
       await page.locator('#appleTab').press('Enter');
       assert.equal(await page.locator('#appleTab').getAttribute('aria-pressed'), 'true');
       assert.match(await page.locator('#appleSteps').textContent(), /VPN 与设备管理[\s\S]*证书信任设置/);

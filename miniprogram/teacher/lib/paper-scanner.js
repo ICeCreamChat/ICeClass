@@ -4,11 +4,13 @@ const AR = require('./paper-vendor/aruco');
 const confirmInterval = 75, searchInterval = 150;
 function answerFromCorners(corners) {
   if (!Array.isArray(corners) || corners.length !== 4) return '';
-  const dx = corners[0].x - corners[2].x, dy = corners[0].y - corners[2].y;
-  if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.hypot(dx, dy) < 1) return '';
-  const angle = Math.atan2(dy, dx) * 180 / Math.PI;
-  if (Math.abs(angle - Math.round(angle / 90) * 90) < 8) return '';
-  return angle > 0 ? angle < 90 ? 'C' : 'B' : angle > -90 ? 'D' : 'A';
+  const [a, b, c, d] = corners;
+  const ux = a.x + b.x - c.x - d.x, uy = a.y + b.y - c.y - d.y;
+  if (!Number.isFinite(ux) || !Number.isFinite(uy) || Math.hypot(ux, uy) < 2) return '';
+  const angle = Math.atan2(uy, ux) * 180 / Math.PI;
+  const axis = Math.round(angle / 90);
+  if (Math.abs(angle - axis * 90) > 37) return '';
+  return 'BADCB'[axis + 2];
 }
 class Stabilizer {
   constructor() { this.reset(); }

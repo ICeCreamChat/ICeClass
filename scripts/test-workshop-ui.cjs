@@ -18,7 +18,7 @@ async function open(t,{native=true,width=1280,height=780,forcedColors='none',ins
     return fs.existsSync(file)?route.fulfill({path:file}):route.fulfill({status:404});
   });
   if(native)await context.addInitScript(installed=>{
-    window.ICeClassNativeHome=true;const listeners=[];window.__workshopCalls=[];window.__cardQuizCalls=0;
+    window.ICeClassNativeHome=true;const listeners=[];window.__workshopCalls=[];window.__cardQuizCalls=0;window.__cancelVoiceCalls=0;
     window.__emit=data=>listeners.forEach(listener=>listener({data}));
     window.__plugin={installed,enabled:installed,version:installed?'1.0.1':null,running:false,starting:false,busy:false,ready:false,
       name:'视频展台',message:installed?'已启用，可以打开视频展台。':'导入本机插件包，开始课堂展示。'};
@@ -26,12 +26,20 @@ async function open(t,{native=true,width=1280,height=780,forcedColors='none',ins
       if(message.type==='classroom-ready')return queueMicrotask(()=>window.__emit({type:'home-state',state:{className:'虚构验收班',deviceCaption:'隔离测试',connected:true,connectionText:'已连接',capabilities:{reading:true,plan:true,banban:true,workshop:true,cardQuiz:true},voice:{recording:false,sending:false}}}));
       if(!message.id)return;
       if(message.action==='card-quiz')window.__cardQuizCalls++;
+      if(message.action==='cancel-voice')window.__cancelVoiceCalls++;
       if(message.action==='workshop'){
         const op=message.operation;window.__workshopCalls.push(op);
         if(window.__workshopError)return queueMicrotask(()=>window.__emit({type:'response',id:message.id,error:window.__workshopError}));
         if(op==='install')Object.assign(window.__plugin,{installed:true,version:'1.0.0',message:'已安装，启用后即可使用。'});
         if(op==='enable')Object.assign(window.__plugin,{enabled:true,message:'已启用，可以打开视频展台。'});
-        if(op==='open')Object.assign(window.__plugin,{running:true,ready:true,message:'视频展台已打开。'});
+        if(op==='open'){
+          const finish=placed=>{
+            if(placed)Object.assign(window.__plugin,{running:true,ready:true,message:'视频展台已打开。'});
+            window.__emit({type:'response',id:message.id,value:{state:window.__plugin,placed}});
+          };
+          if(window.__deferBoothPlacement){window.__finishBoothPlacement=finish;return;}
+          return queueMicrotask(()=>finish(true));
+        }
         if(op==='stop')Object.assign(window.__plugin,{running:false,ready:false,message:'展示已停止。'});
         if(op==='disable')Object.assign(window.__plugin,{enabled:false,running:false,ready:false,message:'已禁用，展示已停止。'});
         if(op==='uninstall')Object.assign(window.__plugin,{installed:false,enabled:false,version:null,running:false,ready:false,message:'已卸载，展台配对和连接资料已保留。'});
@@ -46,6 +54,28 @@ async function open(t,{native=true,width=1280,height=780,forcedColors='none',ins
   else await page.locator('[data-action="workshop"]').dispatchEvent('click');
   return page;
 }
+
+test('returning from the booth can reopen the workshop and safely leave an active recording',async t=>{
+  const page=await open(t,{installed:true});
+  const dialog=page.locator('#detail-dialog');
+  const workshop=page.locator('#workshop-primary');
+  await workshop.locator('.workshop-entry-hint').waitFor({state:'hidden'});
+  await dialog.evaluate(element=>{
+    const original=element.showModal.bind(element);
+    element.showModal=()=>{if(element.open)throw new DOMException('already open','InvalidStateError');original();};
+  });
+  await page.evaluate(()=>window.__emit({type:'open-workshop'}));
+  await page.waitForFunction(()=>window.__workshopCalls.filter(operation=>operation==='status').length===2);
+  await workshop.locator('.workshop-entry-hint').waitFor({state:'hidden'});
+  await dialog.locator('[data-action="close-detail"]').click();
+  await page.locator('[data-action="voice"]').click();
+  await page.evaluate(()=>window.__emit({type:'voice-state',state:{recording:true,sending:false,duration:'00:01'}}));
+  await page.locator('[data-action="voice-toggle"]').filter({hasText:'结束并发送'}).waitFor();
+  await page.evaluate(()=>window.__emit({type:'open-workshop'}));
+  await workshop.waitFor();
+  await workshop.locator('.workshop-entry-hint').waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(()=>window.__cancelVoiceCalls),1);
+});
 for(const width of [1280,720,523,390,320])test(`Illustrated workshop entries and keyboard at ${width}px`,async t=>{
   const page=await open(t,{width,installed:true});
   const booth=page.getByRole('button',{name:'打开视频展台',exact:true});
@@ -92,8 +122,11 @@ for(const width of [1280,720,523,390,320])test(`Illustrated workshop entries and
   await page.getByRole('button',{name:'关闭弹窗'}).focus();
   await page.keyboard.press('Tab');
   assert.equal(await booth.evaluate(button=>document.activeElement===button&&getComputedStyle(button).outlineStyle==='solid'),true);
+  await page.evaluate(()=>window.__deferBoothPlacement=true);
   await page.keyboard.press('Enter');
   assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open']);
+  assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false);
+  await page.evaluate(()=>{window.__finishBoothPlacement(false);window.__deferBoothPlacement=false;});
   assert.equal(await booth.evaluate(button=>document.activeElement===button),true);
   await page.keyboard.press('Tab');
   await page.keyboard.press('Enter');
@@ -104,8 +137,26 @@ for(const width of [1280,720,523,390,320])test(`Illustrated workshop entries and
   assert.equal(await page.evaluate(()=>window.__cardQuizCalls),3);
   await booth.locator('img').click();
   assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open','open']);
-  await page.keyboard.press('Escape');
   assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false);
+});
+test('A slow screen selection can be cancelled without a timeout and the card opens again',async t=>{
+  const page=await open(t,{installed:true});
+  const dialog=page.locator('#detail-dialog'),booth=page.locator('#workshop-primary');
+  await booth.getByText('视频展台').waitFor();
+  await page.clock.install();
+  await page.evaluate(()=>window.__deferBoothPlacement=true);
+  await booth.click();
+  await dialog.waitFor({state:'hidden'});
+  await page.clock.runFor(31000);
+  assert.equal(await dialog.isVisible(),false);
+  await page.evaluate(()=>window.__finishBoothPlacement(false));
+  await booth.waitFor();
+  assert.equal(await booth.isEnabled(),true);
+  assert.equal(await booth.evaluate(button=>document.activeElement===button),true);
+  assert.equal(await page.locator('#workshop-status').textContent(),'');
+  await booth.click();
+  await page.evaluate(()=>window.__finishBoothPlacement(true));
+  assert.equal(await dialog.isVisible(),false);
 });
 test('Manual install, enable, stop, disable and uninstall keep their existing operations',async t=>{
   const page=await open(t,{width:390});

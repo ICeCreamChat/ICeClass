@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import app as service
 from card_quiz_events import public_state
+from card_quiz_sessions import SessionHandlers
 from homework import defaults
 from teacher_capabilities import actions, reads, undeclared_routes
 from test_app import ServerTestCase
@@ -400,6 +401,33 @@ class CardQuizTests(CardQuizHttpCase):
         self.assertEqual((s1['samples'], s1['correct'], s1['wrong']), (1, 1, 0))
         self.assertEqual(report['knowledge'][0]['samples'], 2)
         self.assertEqual(report['knowledge'][0]['wrong'], 1)
+
+    async def test_report_paging_reuses_complete_summary_and_revisions_invalidate_it(self):
+        await self.initialize()
+        await self.sync(self.session(sid='old'))
+        await self.sync(self.session(sid='new'))
+        report_path = '/report?classId=' + self.cid + '&subjectId=math&limit=1'
+        with patch.object(SessionHandlers, 'report_data', autospec=True, side_effect=SessionHandlers.report_data) as aggregate:
+            first = await self.api('GET', report_path)
+            cursor = first['nextCursor']
+            second = await self.api('GET', report_path + f"&beforeStartedAt={cursor['beforeStartedAt']}&beforeId={cursor['beforeId']}")
+            self.assertEqual(aggregate.call_count, 1)
+            self.assertNotEqual(first['sessions'][0]['id'], second['sessions'][0]['id'])
+            self.assertEqual(first['students'], second['students'])
+            self.assertEqual(first['knowledge'], second['knowledge'])
+            await self.api('PUT', '/sessions/old', {'revision': 1, 'questions': [{'id': 'q1', 'answer': None}]})
+            updated = await self.api('GET', report_path)
+            self.assertEqual(aggregate.call_count, 2)
+            self.assertEqual(updated['knowledge'][0]['samples'], first['knowledge'][0]['samples'] - 2)
+
+    async def test_json_keeps_valid_unicode_and_rejects_unpaired_surrogates(self):
+        payload = json.dumps({'value': question(text='课📚'), 'extra': '📚'})
+        for data, status in ((payload.encode('utf-8'), 200), (payload.encode('utf-16'), 200),
+                             (payload.replace(r'\ud83d\udcda"}', r'\ud800"}').encode('utf-8'), 400),
+                             (payload.replace(r'\ud83d\udcda"}', r'\ud800"}').encode('utf-16'), 400)):
+            response = await self.client.post(PREFIX + '/questions', data=data,
+                headers={**self.admin, 'Content-Type': 'application/json'})
+            self.assertEqual(response.status, status, await response.text())
 
     async def test_report_same_bank_version_uses_latest_valid_formal_answer(self):
         await self.initialize()
@@ -955,9 +983,19 @@ class CardQuizTests(CardQuizHttpCase):
         body = self.session(bank=q)
         await self.sync(body)
         await self.api('DELETE', '/publications/' + pub['id'])
-        self.assertEqual(await self.api('GET', '/images/' + image['id'], headers=self.dh), PNG)
+        path = PREFIX + '/images/' + image['id']
+        response = await self.client.get(path, headers=self.dh)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.read(), PNG)
+        self.assertEqual(response.headers['Cache-Control'], 'private, no-cache')
+        tag = response.headers['ETag']
+        with patch.object(self.db, 'one', wraps=self.db.one) as select:
+            self.assertEqual((await self.client.get(path, headers={**self.dh, 'If-None-Match': 'W/' + tag})).status, 304)
+            self.assertFalse(any('mime,data' in call.args[0] for call in select.call_args_list))
         _, other = await self.account('outside-reader', teaching=[await self.other_class()])
-        await self.api('GET', '/images/' + image['id'], status=403, headers=other)
+        with patch.object(self.db, 'one', wraps=self.db.one) as select:
+            self.assertEqual((await self.client.get(path, headers={**other, 'If-None-Match': tag})).status, 403)
+            self.assertFalse(any('mime,data' in call.args[0] for call in select.call_args_list))
         await self.api('GET', '/sessions/session-1', status=403, headers=other)
         await self.api('PUT', '/sessions/session-1', {'revision': 1, 'questions': []}, 403, other)
 

@@ -24,7 +24,8 @@ internal sealed class BanbanCardOverview : Canvas
     private readonly TextBlock _title = Text("", 14, true), _count = Text("", 23, true), _total = Text("", 13);
     private readonly TextBlock _pageLabel = Text("", 12, muted: true);
     private readonly StackPanel _key = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Spacing = 4 };
-    private readonly List<(int Number, BanbanToolSector Button)> _cards = [];
+    private readonly List<BanbanToolSector> _cardPool = [];
+    private readonly List<(int Number, int FirstCard, BanbanToolSector Button)> _cards = [];
     private CardQuizCardPanel? _panel;
     private CardQuizLesson? _lesson;
     private int _groupPage;
@@ -127,6 +128,7 @@ internal sealed class BanbanCardOverview : Canvas
     {
         static int Start(int n) => (n - 1) / 10 * 10 + 1;
         var entered = !IsVisible || _panel?.Overview != panel.Overview;
+        var actionChanged = CardAction(_panel, _lesson) != CardAction(panel, lesson);
         var detailDelta = !entered && !panel.Overview ? panel.Page - _panel!.Page : 0;
         var focused = _cards.FirstOrDefault(entry => entry.Button.IsFocused).Number;
         var hadCardFocus = focused > 0;
@@ -161,20 +163,17 @@ internal sealed class BanbanCardOverview : Canvas
         _lesson = lesson;
         if (rebuild)
         {
-            _ring.Children.Clear(); _cards.Clear();
+            _cards.Clear();
             var numbers = panel.Grouped ? groups.Select(g => Start(g[0].Number)).ToArray() : visibleNumbers;
+            while (_ring.Children.Count > numbers.Length)
+                _ring.Children.RemoveAt(_ring.Children.Count - 1);
             for (var i = 0; i < numbers.Length; i++)
             {
-                var sector = new BanbanToolSector("card", BanbanToolSector.Band.Setup) { IsVisible = true };
+                if (i == _cardPool.Count) _cardPool.Add(CreateCardSector(i));
+                var sector = _cardPool[i];
                 var firstCard = panel.Grouped ? groups[i][0].Number : numbers[i];
-                sector.Click += (_, _) => {
-                    var number = sector.ClickedCard ?? firstCard;
-                    if (number == 0 || !IsEffectivelyVisible || sector.Parent != _ring) return;
-                    if (_panel is { Overview:true }) ActionRequested?.Invoke("card-locate", number);
-                    else if (_panel is { Overview:false, PendingOnly:false, ReadOnly:false } &&
-                        _lesson is { Busy:false, Phase:"collect" or "paused" }) ActionRequested?.Invoke("card-toggle", number);
-                };
-                _cards.Add((numbers[i], sector)); _ring.Children.Add(sector);
+                _cards.Add((numbers[i], firstCard, sector));
+                if (i == _ring.Children.Count) _ring.Children.Add(sector);
             }
         }
         _previous.IsEnabled = _previous.IsVisible = page > 0;
@@ -182,9 +181,10 @@ internal sealed class BanbanCardOverview : Canvas
         var slots = _cards.Count + (_previous.IsVisible ? 1 : 0) + (_next.IsVisible ? 1 : 0);
         for (var i = 0; i < _cards.Count; i++)
         {
-            var (number, sector) = _cards[i];
+            var (number, _, sector) = _cards[i];
             sector.Place(i, slots);
             sector.TabIndex = i;
+            if (actionChanged) sector.InvalidateCardBinding();
             if (panel.Grouped) sector.SetCardGroup(number, groups[i]);
             else sector.SetCard(number, panel.Cards[i].State);
             AutomationProperties.SetHelpText(sector, panel.Overview ? "查看卡号" : panel.ReadOnly ? "只读" : lesson.Busy ? "正在处理" : "切换本轮免答");
@@ -205,6 +205,26 @@ internal sealed class BanbanCardOverview : Canvas
             FocusCard(delta > 0 || detailDelta > 0 ? _cards.FirstOrDefault().Number : _cards.LastOrDefault().Number);
         else if (rebuild && hadCardFocus) FocusCard(focused);
     }
+
+    private BanbanToolSector CreateCardSector(int index)
+    {
+        var sector = new BanbanToolSector("card", BanbanToolSector.Band.Setup) { IsVisible = true };
+        sector.Click += (_, _) =>
+        {
+            if (!IsEffectivelyVisible || sector.Parent != _ring || index >= _cards.Count) return;
+            var number = sector.ClickedCard ?? _cards[index].FirstCard;
+            if (number != 0 && CardAction(_panel, _lesson) is { } action) ActionRequested?.Invoke(action, number);
+        };
+        return sector;
+    }
+
+    private static string? CardAction(CardQuizCardPanel? panel, CardQuizLesson? lesson) => panel switch
+    {
+        { Overview: true } => "card-locate",
+        { Overview: false, PendingOnly: false, ReadOnly: false }
+            when lesson is { Busy: false, Phase: "collect" or "paused" } => "card-toggle",
+        _ => null
+    };
 
     private void UpdateHub(CardQuizCardPanel panel, CardQuizLesson lesson, int page, int pages)
     {

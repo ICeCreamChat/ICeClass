@@ -154,6 +154,8 @@
 .student-record summary { cursor: pointer; min-height: 44px; padding-block: 10px; }
 .student-record summary::marker { color: var(--blue); }
 .student-record-title { font-weight: 600; }
+.student-record summary { overflow-wrap: anywhere; }
+.student-record summary math { max-width: 100%; overflow-x: auto; }
 .student-record-state { display: inline-flex; gap: 6px; align-items: center; margin-inline-start: 8px; color: var(--muted); font-size: .8125rem; }
 .student-status { padding: 2px 8px; border-radius: 6px; color: #284d6d; background: #e1edf9; font-weight: 600; white-space: nowrap; }
 .student-status[data-status="wrong"] { color: var(--wrong); background: #ffedeb; }
@@ -206,6 +208,7 @@
   .student-exercise-options [aria-pressed="true"]::before { border-color: Highlight; }
 }
 @media print {
+  .student-page #cards[data-verifying] { display: none !important; }
   .student-header, .student-skip, #student-feedback, #student-session-retry, #student-workspace { display: none !important; }
   .student-page, .student-main, .student-page #cards:not(:empty) { background: #fff; margin: 0; padding: 0; max-width: none; }
 }

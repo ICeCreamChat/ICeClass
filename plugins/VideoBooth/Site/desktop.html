@@ -1,14 +1,12 @@
 <!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#e7f4fc"><title>视频展台</title><link rel="stylesheet" href="/assets/styles.css"><link rel="stylesheet" href="/assets/control-focus.css"><script type="module" src="/assets/desktop.js"></script></head>
-<body class="workbench">
+<body class="floating">
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
 <symbol id="i-camera" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></symbol>
 <symbol id="i-grip" viewBox="0 0 24 24"><path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" stroke-width="3"/></symbol>
 <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/></symbol>
 <symbol id="i-down" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
-<symbol id="i-float" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="12" y="11" width="9" height="9" rx="2"/></symbol>
-<symbol id="i-restore" viewBox="0 0 24 24"><path d="M8 8V4h12v12h-4"/><rect x="3" y="9" width="12" height="12" rx="2"/></symbol>
 <symbol id="i-resize" viewBox="0 0 24 24"><path d="m5 19 14-14m-7 14 7-7"/></symbol>
 <symbol id="i-hide-tools" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/></symbol>
 <symbol id="i-show-tools" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-5 2v4"/></symbol>
@@ -26,6 +24,7 @@
 <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M3 8a14 14 0 0 1 18 0M6 12a9 9 0 0 1 12 0m-9 4a4 4 0 0 1 6 0m-3 4h.01"/></symbol>
 <symbol id="i-scan" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M7 12h10"/></symbol>
 <symbol id="i-up" viewBox="0 0 24 24"><path d="m7 14 5-5 5 5"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></symbol>
 <symbol id="i-question" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h3"/></symbol>
 <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
 <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></symbol>
@@ -34,21 +33,23 @@
 <main class="workspace">
   <header class="topbar">
     <div class="movement-tools">
-      <div id="dragHandle" class="brand" title="拖动窗口"><span class="workbench-mark" aria-hidden="true"><svg><use href="#i-camera"/></svg></span><svg aria-hidden="true" class="float-grip"><use href="#i-grip"/></svg><h1>视频展台</h1></div>
-      <button id="toggleControls" class="icon-button" type="button" aria-label="隐藏工具栏" title="隐藏工具栏" aria-expanded="true" aria-controls="dragHandle sourceButton windowControls toolbar" hidden><svg aria-hidden="true"><use href="#i-hide-tools"/></svg></button>
+      <div id="dragHandle" class="brand" title="拖动窗口"><svg aria-hidden="true" class="float-grip"><use href="#i-grip"/></svg><h1 class="sr-only">视频展台</h1></div>
+      <button id="toggleControls" class="icon-button" type="button" aria-label="隐藏工具栏" title="隐藏工具栏" aria-expanded="true" aria-controls="dragHandle sourceButton windowControls toolbar zoomBadge" hidden><svg aria-hidden="true"><use href="#i-hide-tools"/></svg></button>
+      <button id="zoomBadge" class="zoom-badge" type="button" title="还原画面" aria-label="还原画面，当前 100%" hidden>100%</button>
       <button id="openWorkshopEmpty" class="icon-button" type="button" aria-label="打开创意工坊" title="打开创意工坊" hidden><svg aria-hidden="true"><use href="#i-workshop"/></svg></button>
     </div>
     <div class="source-and-window">
-      <button id="sourceButton" class="source-button" type="button" aria-label="选择画面来源" aria-expanded="false" aria-controls="sourcePanel" title="选择画面来源"><span id="sourceName">选择来源</span><svg aria-hidden="true"><use href="#i-down"/></svg></button>
-      <div id="windowControls" class="window-controls"><button id="floatWindow" class="icon-button" type="button" aria-label="切换置顶浮窗" title="切换置顶浮窗"><svg aria-hidden="true"><use href="#i-float"/></svg></button><button id="restoreWindow" class="icon-button" type="button" aria-label="返回工作台" title="返回工作台" hidden><svg aria-hidden="true"><use href="#i-restore"/></svg></button><button id="minimizeWindow" class="icon-button" type="button" aria-label="最小化" title="最小化"><svg aria-hidden="true"><use href="#i-minus"/></svg></button><button id="closeWindow" class="icon-button close-window" type="button" aria-label="关闭视频展台" title="关闭视频展台"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <button id="sourceButton" class="source-button" type="button" aria-label="选择画面来源" aria-expanded="false" aria-controls="sourcePanel" title="选择画面来源" hidden><span id="sourceName">选择来源</span><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+      <div id="windowControls" class="window-controls"><button id="minimizeWindow" class="icon-button" type="button" aria-label="收起展台" title="收起展台"><svg aria-hidden="true"><use href="#i-minus"/></svg></button><button id="closeWindow" class="icon-button close-window" type="button" aria-label="关闭视频展台" title="关闭视频展台"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
     </div>
   </header>
-  <section id="stage" class="stage" aria-label="展示画面">
-    <video id="video" autoplay muted playsinline></video>
-    <img id="frozenFrame" class="frozen-frame" alt="已固定的本次作答" hidden>
+  <section id="stage" class="stage" aria-label="展示画面" aria-keyshortcuts="+ - 0 ArrowLeft ArrowRight ArrowUp ArrowDown">
+    <div id="mediaPlane" class="media-plane">
+      <video id="video" autoplay muted playsinline></video>
+      <img id="frozenFrame" class="frozen-frame" alt="已固定的本次作答" draggable="false" hidden>
+    </div>
     <p id="status" class="stage-status routine" role="status" aria-live="polite">尚未开始展示</p>
     <div id="empty" class="empty-state">
-      <img class="workbench-illustration" src="/assets/workbench-art.webp" width="480" height="320" alt="" decoding="async">
       <span class="empty-emblem" aria-hidden="true"><svg><use href="#i-camera"/></svg></span>
       <h2 id="emptyTitle" class="sr-only">选择画面来源</h2>
       <div class="empty-actions">
@@ -65,16 +66,18 @@
         </div>
       </div>
       <div class="review-actions">
-        <button id="toggleReview" type="button" class="secondary" title="收起点评" aria-label="收起点评" aria-expanded="true" aria-controls="reviewDetails reviewQuestion" hidden><svg aria-hidden="true"><use href="#i-down"/></svg><span>收起</span></button>
-        <button id="reviewQuestion" type="button" class="secondary" title="查看本次题目" aria-label="本次题目" disabled><svg aria-hidden="true"><use href="#i-question"/></svg>题目</button>
+        <button id="toggleReview" type="button" class="secondary" title="收起点评" aria-label="收起点评" aria-expanded="true" aria-controls="reviewDetails reviewQuestion reviewRetry reviewCompare"><svg aria-hidden="true"><use href="#i-down"/></svg><span>收起</span></button>
+        <button id="reviewQuestion" type="button" class="secondary" title="查看本次题目" aria-label="本次题目" hidden disabled><svg aria-hidden="true"><use href="#i-question"/></svg>题目</button>
+        <button id="reviewRetry" type="button" class="secondary" hidden>重试</button>
+        <button id="reviewCompare" type="button" class="secondary" title="对照 PPT 题目点评" aria-label="对照 PPT 题目点评" hidden>对照 PPT</button>
       </div>
     </section>
   </section>
   <footer id="toolbar" class="toolbar">
-    <div class="display-tools"><button id="pauseVideo" type="button" class="icon-button" aria-label="定格画面" title="定格画面" disabled><svg aria-hidden="true"><use href="#i-pause"/></svg></button><button id="moreButton" type="button" class="icon-button" aria-label="画面操作" title="画面操作" aria-expanded="false" aria-controls="morePanel"><svg aria-hidden="true"><use href="#i-more"/></svg></button><span id="frameState" class="state-badge" data-state="idle" title="准备就绪"><svg aria-hidden="true"><use href="#i-pause"/></svg><span id="frameLabel">待机</span></span></div>
+    <div class="display-tools"><button id="pauseVideo" type="button" class="icon-button" aria-label="定格画面" title="定格画面" disabled><svg aria-hidden="true"><use href="#i-pause"/></svg></button><button id="moreButton" type="button" class="icon-button" aria-label="画面操作" title="画面操作" aria-expanded="false" aria-controls="morePanel" hidden><svg aria-hidden="true"><use href="#i-more"/></svg></button></div>
     <div class="primary-tools"><button id="requestReview" type="button" class="primary" disabled><svg aria-hidden="true"><use href="#i-review"/></svg><span>AI 点评</span></button><button id="resumeReview" type="button" class="primary" hidden><svg aria-hidden="true"><use href="#i-play"/></svg><span>继续展示</span></button><button id="stopVideo" type="button" class="secondary stop-button" disabled aria-label="停止展示" title="停止展示"><svg aria-hidden="true"><use href="#i-stop"/></svg><span>停止</span></button></div>
   </footer>
-  <button id="resizeGrip" class="resize-grip icon-button" type="button" aria-label="调整浮窗大小" title="拖动或按方向键调整浮窗大小" aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown" hidden><svg aria-hidden="true"><use href="#i-resize"/></svg></button>
+  <button id="resizeGrip" class="resize-grip icon-button" type="button" aria-label="调整浮窗大小" title="拖动或按方向键调整浮窗大小" aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown"><svg aria-hidden="true"><use href="#i-resize"/></svg></button>
   <section id="sourcePanel" class="popover source-panel" aria-labelledby="sourceHeading" hidden>
     <h2 id="sourceHeading" class="sr-only">画面来源</h2>
     <div class="panel-heading">
@@ -97,9 +100,19 @@
           <button id="wifiStep" type="button" class="secondary" title="第 1 步：连接展台 Wi-Fi" aria-label="第 1 步：连接展台 Wi-Fi" aria-controls="wifiFigure" aria-pressed="true"><span class="qr-order" aria-hidden="true">1</span><svg aria-hidden="true"><use href="#i-wifi"/></svg>连 Wi-Fi</button>
           <button id="cameraStep" type="button" class="secondary" title="第 2 步：扫码打开展台摄像头" aria-label="第 2 步：扫码打开展台摄像头" aria-controls="cameraFigure" aria-pressed="false"><span class="qr-order" aria-hidden="true">2</span><svg aria-hidden="true"><use href="#i-scan"/></svg>扫码</button>
         </div>
-        <p id="phoneStatus" class="panel-status" role="status"></p><button id="preparePhone" class="primary wide" type="button">准备手机连接</button>
+        <p id="phoneStatus" class="panel-status" role="status"></p><button id="preparePhone" class="primary wide" type="button">获取二维码</button>
       </div>
     </div>
+    <p id="sourceStats" class="source-stats" hidden></p>
   </section>
-  <section id="morePanel" class="popover more-panel" aria-label="画面操作" hidden><button id="rotateVideo" type="button" disabled><svg aria-hidden="true"><use href="#i-rotate"/></svg>旋转 90°</button><button id="mirrorVideo" type="button" aria-pressed="false" disabled><svg aria-hidden="true"><use href="#i-mirror"/></svg>镜像画面</button><button id="openWorkshop" type="button" title="打开创意工坊" aria-label="打开创意工坊"><svg aria-hidden="true"><use href="#i-workshop"/></svg>创意工坊</button></section>
+  <section id="morePanel" class="popover more-panel" aria-label="画面操作" hidden>
+    <button id="rotateVideo" type="button" disabled><svg aria-hidden="true"><use href="#i-rotate"/></svg>旋转 90°</button>
+    <button id="mirrorVideo" type="button" aria-pressed="false" disabled><svg aria-hidden="true"><use href="#i-mirror"/></svg>镜像画面</button>
+    <div id="pictureZoom" class="picture-zoom" role="group" aria-label="画面缩放" hidden>
+      <button id="zoomOut" class="icon-button" type="button" title="缩小画面" aria-label="缩小画面"><svg aria-hidden="true"><use href="#i-minus"/></svg></button>
+      <button id="zoomReset" type="button" title="还原画面（也可双击画面）" aria-label="还原画面，当前 100%" disabled>100%</button>
+      <button id="zoomIn" class="icon-button" type="button" title="放大画面" aria-label="放大画面"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
+    </div>
+    <button id="openWorkshop" type="button" title="打开创意工坊" aria-label="打开创意工坊"><svg aria-hidden="true"><use href="#i-workshop"/></svg>创意工坊</button>
+  </section>
 </main></body></html>

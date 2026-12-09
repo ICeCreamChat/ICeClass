@@ -32,7 +32,8 @@
     if(!native)return Promise.reject(new Error('请从教室客户端打开此功能。'));
     const id=++sequence;
     return new Promise((resolve,reject)=>{
-      const timeout=setTimeout(()=>{pending.delete(id);reject(new Error('操作超时，请检查连接后重试。'));},action==='workshop'&&value.operation==='install'?300000:30000);
+      const timeout=action==='workshop'&&value.operation==='open'?null:
+        setTimeout(()=>{pending.delete(id);reject(new Error('操作超时，请检查连接后重试。'));},action==='workshop'&&value.operation==='install'?300000:30000);
       pending.set(id,{resolve,reject,timeout});
       window.chrome.webview.postMessage({id,action,...value});
     });
@@ -51,7 +52,24 @@
     if(next==='management')document.querySelector('[data-action="homework"]').focus({preventScroll:true});
     window.dispatchEvent(new CustomEvent('classroom-view-change',{detail:next}));
   }
-  function showDetail(title,content){voicePanel=false;$('detail-title').textContent=title;$('detail-body').innerHTML=content;$('detail-dialog').showModal();}
+  let detailRevision=0,cancelVoiceRequest;
+  function cancelDetailVoice(){
+    if(!voicePanel||!voice.recording)return;
+    cancelVoiceRequest??=request('cancel-voice').finally(()=>{cancelVoiceRequest=null;});
+    return cancelVoiceRequest;
+  }
+  async function showDetail(title,content){
+    const revision=++detailRevision;
+    const cancellation=cancelDetailVoice();
+    if(cancellation)await cancellation;
+    if(revision!==detailRevision)return false;
+    const dialog=$('detail-dialog');
+    voicePanel=title==='语音留言';
+    $('detail-title').textContent=title;
+    $('detail-body').innerHTML=content;
+    if(!dialog.open)dialog.showModal();
+    return true;
+  }
   const workshopAvailable=()=>native&&home?.capabilities?.workshop;
   const boothActionLabels={open:'打开',enable:'启用',install:'安装'};
   const workshopRequests=new Set();
@@ -114,13 +132,17 @@
       ${hint}`;
   }
   async function openWorkshop(){
+    if($('detail-dialog').open&&document.querySelector('.workshop-entries')){
+      if(workshopAvailable())await refreshWorkshop();
+      return;
+    }
     const videoAvailable=workshopAvailable();
     const quizAvailable=native&&home?.capabilities?.cardQuiz;
     const unavailable='<span class="workshop-entry-hint">需使用 Windows 教室端</span>';
     const booth=workshopArtwork('video-booth','视频展台',videoAvailable?
       '<span class="workshop-entry-hint" id="workshop-entry-hint">读取中…</span>':unavailable);
     const quiz=workshopArtwork('paper-card-quiz','纸卡答题',quizAvailable?'':unavailable);
-    showDetail('创意工坊',`
+    const opened=await showDetail('创意工坊',`
       <div class="workshop-entries">
         ${videoAvailable?`<button type="button" class="workshop-entry" id="workshop-primary"
           data-workshop="open" aria-label="打开视频展台" aria-describedby="workshop-status" aria-disabled="true">
@@ -130,10 +152,10 @@
           `<div class="workshop-entry">${quiz}</div>`}
       </div>
       <p class="workshop-status workshop-entry-status" id="workshop-status" role="status" aria-atomic="true"></p>`);
-    if(videoAvailable)await refreshWorkshop();
+    if(opened&&videoAvailable)await refreshWorkshop();
   }
-  function openSettings(){
-    showDetail('教室设置',`
+  async function openSettings(){
+    const opened=await showDetail('教室设置',`
       <div class="settings-row">
         <span>教室外观</span>
         <div class="material-switch" role="group" aria-label="教室外观">
@@ -157,7 +179,7 @@
         <button type="button" class="button soft" data-action="binding">教室绑定与连接</button>
         <button type="button" class="button soft" data-action="island">教室浮岛</button>
       </div>`);
-    $('workshop-panel')?.addEventListener('toggle',event=>{
+    if(opened)$('workshop-panel')?.addEventListener('toggle',event=>{
       if(event.currentTarget.open)void refreshWorkshop();
     });
   }
@@ -253,11 +275,19 @@
       const operation=workshopButton.dataset.workshop;
       workshopRequests.add(operation);
       renderWorkshop(workshopState);
+      const dialog=$('detail-dialog');
+      let restoreCard=operation==='open';
+      if(restoreCard)dialog.close();
       let feedback='';
-      try{workshopState=await request('workshop',{operation});}
+      try{
+        const result=await request('workshop',{operation});
+        if(operation==='open'){workshopState=result.state;restoreCard=!result.placed;}
+        else workshopState=result;
+      }
       catch(error){feedback=error.message;}
       finally{
         workshopRequests.delete(operation);
+        if(restoreCard&&!dialog.open&&workshopButton.isConnected){dialog.showModal();workshopButton.focus({preventScroll:true});}
         renderWorkshop(workshopState,feedback);
       }
       return;
@@ -271,9 +301,10 @@
       else if(action==='management')showView('management');
       else if(action==='close-detail')$('detail-dialog').close();
       else if(action==='workshop')await openWorkshop();
-      else if(action==='settings')openSettings();
+      else if(action==='settings')await openSettings();
       else if(action==='voice'){
-        showDetail('语音留言',`<div class="voice-message">
+        if($('detail-dialog').open&&voicePanel)return;
+        const opened=await showDetail('语音留言',`<div class="voice-message">
           <div class="detail-voice">${icon('mic')}</div>
           <p class="voice-prompt">想说的话，安心告诉老师。</p>
           <p class="recording-time" id="voice-panel-time">最长 30 秒</p>
@@ -281,7 +312,7 @@
           <p class="voice-feedback" id="voice-panel-status" role="status" aria-atomic="true"></p>
           <div class="voice-privacy"><span class="voice-access">${icon('lock')}<span>仅本班授权老师可收听</span></span><span class="voice-retention">留言最长保留 30 分钟</span></div>
         </div>`);
-        voicePanel=true;renderVoice();
+        if(opened)renderVoice();
       }else if(action==='voice-toggle'){await request('voice');}
       else if(action==='acknowledge')await request('acknowledge',{sequence:island?.notice?.sequence});
       else if(['reading','plan','banban','binding','island','about','card-quiz'].includes(action)){
@@ -292,7 +323,12 @@
     }catch(error){notify(error.message);if(action==='reading')$('reading-status').querySelector('span').textContent=error.message;}
   });
   document.addEventListener('change',event=>{if(event.target.id==='clear-setting'){preference.reduceTransparency=event.target.checked;saveAppearance();}});
-  $('detail-dialog').addEventListener('close',()=>{if(voicePanel&&voice.recording)void request('cancel-voice').catch(error=>notify(error.message));voicePanel=false;});
+  $('detail-dialog').addEventListener('close',()=>{
+    if($('detail-dialog').open)return;
+    ++detailRevision;
+    cancelDetailVoice()?.catch(error=>notify(error.message));
+    voicePanel=false;
+  });
   $('detail-dialog').addEventListener('click',event=>{if(event.target!==$('detail-dialog'))return;const r=event.target.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)event.target.close();});
   applyAppearance();
 })();

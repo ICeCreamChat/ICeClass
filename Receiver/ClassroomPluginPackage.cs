@@ -196,7 +196,10 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         using var manifestFile = File.OpenRead(manifestPath);
         var manifest = ParseManifest(ReadManifestBytes(manifestFile));
         using var state = ReadState() ?? throw new InvalidDataException("插件安装登记不完整。");
-        return new(manifest, state.RootElement.GetProperty("enabled").GetBoolean());
+        if (state.RootElement.ValueKind != JsonValueKind.Object || !state.RootElement.TryGetProperty("enabled", out var enabled) ||
+            enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new InvalidDataException("插件安装登记无效。");
+        return new(manifest, enabled.GetBoolean());
     }
 
     internal async Task<ClassroomPluginLaunchFiles> VerifyLaunchAsync(bool requireEnabled, CancellationToken token, string? installedBrowserFolder = null)
@@ -376,7 +379,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             if (Directory.Exists(InstalledDirectory)) Directory.Move(InstalledDirectory, Path.Combine(transaction, "previous"));
             Directory.Move(staged.InstalledDirectory, InstalledDirectory);
             if (state is null) File.Move(staged.StatePath, StatePath);
-            _approvedFiles = null;
+            _approvedFiles = staged._approvedFiles;
             return true;
         }
         catch
@@ -393,6 +396,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         AssertTree(transaction);
         if (rollback && File.Exists(Path.Combine(transaction, "prepared")))
         {
+            _approvedFiles = null;
             var incoming = Path.Combine(transaction, "incoming", PluginId);
             var incomingState = Path.Combine(transaction, "incoming", Path.GetFileName(StatePath));
             var previous = Path.Combine(transaction, "previous");

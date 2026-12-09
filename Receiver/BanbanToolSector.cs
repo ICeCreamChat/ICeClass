@@ -19,23 +19,30 @@ internal sealed class BanbanToolSector : Button
     internal enum Band { Tools, Shortcuts, Collection, Header, Footer, ReaderFooter, Setup }
     private const double Corner = 4, HalfGap = 1.25;
     private const double OuterRadius = BanbanClassroomWheel.Diameter / 2 - RimInset - SectorMargin;
+    private static readonly Pen OutlineGlow = new(FocusGlow, 5);
+    private static readonly Pen SolidOutlineGlow = new(PrimaryFocusGlow, 5);
     private readonly double _inner, _legendRadius, _iconSize;
     private readonly Band _band;
     private readonly bool _primary;
     private readonly Border _symbol = new() { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _caption = BanbanClassroomStyle.Text("", 15, true);
+    private readonly TextBlock _symbolLabel = BanbanClassroomStyle.Text("", 17, true);
     private readonly Border _legend;
     private Geometry? _sector;
     private double _angle = double.NaN, _sweep;
     private string? _glyph;
     private string? _cardState;
     private UniformGrid? _cardDots;
+    private readonly List<Border> _dotSlots = [];
     private int[]? _dotNumbers;
     private int? _pressedDot;
+    private int _cardBindingVersion, _pressedCardBindingVersion;
+    private int? _singleCard;
     internal int? ClickedCard { get; private set; }
     private int? _tally;
     private bool _quiet, _selected;
     private string? _mark;
+    private Pen? _outline;
     internal string ActionId { get; }
 
     internal BanbanToolSector(string id, Band band = Band.Tools)
@@ -116,11 +123,7 @@ internal sealed class BanbanToolSector : Button
         var ink = _primary && !quiet ? PrimaryInk : ActionBlue;
         _caption.Foreground = ink;
         if (tally is int number)
-        {
-            var value = BanbanClassroomStyle.Text(number.ToString(), 17, true);
-            value.Foreground = ink; value.LineHeight = _iconSize; value.TextAlignment = TextAlignment.Center;
-            _symbol.Child = value;
-        }
+            SetSymbolLabel(number.ToString(), 17, _iconSize, ink);
         else
             _symbol.Child = BanbanClassroomStyle.Glyph(glyph, _iconSize, ink);
         InvalidateVisual();
@@ -128,8 +131,8 @@ internal sealed class BanbanToolSector : Button
 
     private void SetSelection(bool selected)
     {
-        AutomationProperties.SetItemStatus(this, selected ? "已选" : "");
         if (_selected == selected) return;
+        AutomationProperties.SetItemStatus(this, selected ? "已选" : "");
         _selected = selected;
         Classes.Set("selected", selected);
         InvalidateVisual();
@@ -154,13 +157,19 @@ internal sealed class BanbanToolSector : Button
         _glyph = null;
         var ink = _primary ? PrimaryInk : ActionBlue;
         _caption.Foreground = ink;
-        var value = BanbanClassroomStyle.Text(mark, mark.Length > 2 ? 13 : 18, true);
-        value.LineHeight = 20;
-        value.Foreground = ink;
-        value.TextAlignment = TextAlignment.Center;
-        _symbol.Child = value;
+        SetSymbolLabel(mark, mark.Length > 2 ? 13 : 18, 20, ink);
         _symbol.IsVisible = true;
         InvalidateVisual();
+    }
+
+    private void SetSymbolLabel(string text, double size, double lineHeight, IBrush ink)
+    {
+        _symbolLabel.Text = text;
+        _symbolLabel.FontSize = size;
+        _symbolLabel.LineHeight = lineHeight;
+        _symbolLabel.Foreground = ink;
+        _symbolLabel.TextAlignment = TextAlignment.Center;
+        _symbol.Child = _symbolLabel;
     }
 
     internal void SetOption(string name, string caption, string range, bool selected = false)
@@ -201,9 +210,13 @@ internal sealed class BanbanToolSector : Button
             Width = size, Height = size, Fill = ink, Clip = new RectangleGeometry(new Rect(0,0,size / 2,size)) } } };
     }
 
+    internal void InvalidateCardBinding() => _cardBindingVersion++;
+
     internal void SetCard(int number, string state)
     {
-        if (_cardState == state && _caption.Text == number.ToString()) return;
+        if (_singleCard == number && _cardState == state) return;
+        if (_singleCard != number) _cardBindingVersion++;
+        _singleCard = number;
         _cardState = state;
         var received = state == "received";
         var ink = received ? PrimaryInk : ActionBlue;
@@ -213,50 +226,71 @@ internal sealed class BanbanToolSector : Button
         _symbol.Child = received ? BanbanClassroomStyle.Glyph("check", 14, ink) : CardMark(state, 9, ink);
         var label = $"{number} 号卡，{status}";
         AutomationProperties.SetName(this, label);
+        AutomationProperties.SetItemStatus(this, "");
         ToolTip.SetTip(this, label);
         InvalidateVisual();
     }
 
     internal void SetCardGroup(int start, CardQuizCardMark[] cards)
     {
-        if (_cardDots is null)
+        var last = cards[^1].Number;
+        var caption = last == start ? start.ToString() : $"{start}-{last}";
+        var bindingChanged = !ReferenceEquals(_symbol.Child, _cardDots) || _caption.Text != caption;
+        var changed = bindingChanged;
+        _singleCard = null;
+        _cardState = null;
+        _cardDots ??= new UniformGrid();
+        _dotNumbers ??= new int[10];
+        if (changed)
         {
-            var lastSlot = cards[^1].Number - start + 1;
+            var lastSlot = last - start + 1;
             // A short final range uses one centered row. Preserve holes before the last printed number.
             var columns = Math.Min(5, lastSlot);
             var rows = lastSlot <= 5 ? 1 : 2;
-            _cardDots = new UniformGrid { Rows = rows, Columns = columns, Width = columns * 8.6, Height = rows * 9 };
-            _dotNumbers = new int[10];
+            _cardDots.Rows = rows;
+            _cardDots.Columns = columns;
+            _cardDots.Width = columns * 8.6;
+            _cardDots.Height = rows * 9;
+            while (_cardDots.Children.Count > rows * columns)
+                _cardDots.Children.RemoveAt(_cardDots.Children.Count - 1);
             for (var i = 0; i < rows * columns; i++)
-                _cardDots.Children.Add(new Border { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
+            {
+                if (i == _dotSlots.Count)
+                    _dotSlots.Add(new Border { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
+                if (i == _cardDots.Children.Count) _cardDots.Children.Add(_dotSlots[i]);
+            }
             _symbol.Child = _cardDots;
             _caption.FontSize = 13; _caption.LineHeight = 17;
             _caption.Foreground = ActionBlue;
-            _caption.Text = cards[^1].Number == start ? start.ToString() : $"{start}-{cards[^1].Number}";
+            _caption.Text = caption;
         }
-        var changed = false;
-        foreach (var card in cards)
+        for (int index = 0, cardIndex = 0; index < _dotSlots.Count; index++)
         {
-            var index = card.Number - start;
-            _dotNumbers![index] = card.Number;
-            var slot = (Border)_cardDots.Children[index];
-            if (Equals(slot.Tag,card.State)) continue;
-            slot.Tag = card.State;
-            slot.Child = CardMark(card.State, 6.5, card.State is "received" or "partial" ? ActionBlue : SecondaryInk);
+            var card = cardIndex < cards.Length && cards[cardIndex].Number == start + index ? cards[cardIndex++] : null;
+            var number = card?.Number ?? 0;
+            bindingChanged |= _dotNumbers[index] != number;
+            _dotNumbers[index] = number;
+            var slot = _dotSlots[index];
+            if (Equals(slot.Tag, card?.State)) continue;
+            slot.Tag = card?.State;
+            slot.Child = card is null ? null :
+                CardMark(card.State, 6.5, card.State is "received" or "partial" ? ActionBlue : SecondaryInk);
             changed = true;
         }
-        if (!changed) return;
+        if (bindingChanged) _cardBindingVersion++;
+        if (!changed && !bindingChanged) return;
         var label = _caption.Text + " 号卡";
         var summary = string.Join("，", cards.GroupBy(c => c.State).Select(group => CardStatus(group.Key) + " " + group.Count()));
         AutomationProperties.SetName(this, label);
         AutomationProperties.SetItemStatus(this, summary);
         ToolTip.SetTip(this, label + " · " + summary);
+        InvalidateVisual();
     }
 
     // The whole sector opens its range. A precise tap on the map locates that printed number.
     private int? DotAt(PointerEventArgs e)
     {
-        if (_cardDots is null) return null;
+        if (_cardDots is null || !ReferenceEquals(_symbol.Child, _cardDots)) return null;
         var p = e.GetPosition(_cardDots); var size = _cardDots.Bounds.Size;
         if (p.X < 0 || p.Y < 0 || p.X >= size.Width || p.Y >= size.Height) return null;
         var column = (int)(_cardDots.Columns * p.X / size.Width);
@@ -268,13 +302,14 @@ internal sealed class BanbanToolSector : Button
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         _pressedDot = DotAt(e);
+        _pressedCardBindingVersion = _cardBindingVersion;
         base.OnPointerPressed(e);
     }
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         var released = DotAt(e);
-        ClickedCard = released == _pressedDot ? released : 0;
+        ClickedCard = released == _pressedDot && _pressedCardBindingVersion == _cardBindingVersion ? released : 0;
         try { base.OnPointerReleased(e); }
         finally { ClickedCard = _pressedDot = null; }
     }
@@ -382,8 +417,10 @@ internal sealed class BanbanToolSector : Button
         var pattern = HighContrast && !focus ? !IsEnabled ? DashStyle.Dot : hover ? DashStyle.Dash : null : null;
         var edgeWidth = focus && HighContrast ? 3 : _selected && !focus ? 2 : 1.5;
         context.DrawGeometry(fill, null, _sector);
-        if (focus && !HighContrast) context.DrawGeometry(null, new Pen(solid ? PrimaryFocusGlow : FocusGlow, 5), _sector);
-        context.DrawGeometry(null, new Pen(edge, edgeWidth, pattern), _sector);
+        if (focus && !HighContrast) context.DrawGeometry(null, solid ? SolidOutlineGlow : OutlineGlow, _sector);
+        if (_outline is null || !ReferenceEquals(_outline.Brush, edge) || _outline.Thickness != edgeWidth || _outline.DashStyle != pattern)
+            _outline = new Pen(edge, edgeWidth, pattern);
+        context.DrawGeometry(null, _outline, _sector);
         if (_selected && _glyph is not null && SelectionMarker() is { } marker)
             context.DrawEllipse(solid ? PrimaryInk : ActionBlue, null, marker, 2, 2);
     }

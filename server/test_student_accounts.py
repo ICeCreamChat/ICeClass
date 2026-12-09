@@ -13,8 +13,10 @@ from homework import defaults
 from teacher_capabilities import actions, reads, undeclared_routes
 from test_card_quiz import CardQuizHttpCase, PNG, STAMP, question
 from test_card_quiz_multiple import MultipleFixture
-from student_accounts import StudentAccounts
+from card_quiz_models import fingerprint
 from management import Management
+from student_accounts import StudentAccounts
+from student_lesson_analysis import lesson_evidence
 
 
 class StudentAccountsTests(CardQuizHttpCase):
@@ -163,6 +165,8 @@ class StudentAccountsTests(CardQuizHttpCase):
             self.assertIn(key, actions(self.app))
         self.assertEqual(actions(self.app)['student.accounts.create'].workflow, 'private-result')
         self.assertEqual(actions(self.app)['student.accounts.reset'].workflow, 'private-result')
+        for key in ('student.accounts.create', 'student.number_cards.issue'):
+            self.assertIn('classNo', actions(self.app)[key].fields.split())
 
     async def number_cards(self, first=1, last=2, *, reset=False, state=None, headers=None, status=200):
         versions = self.versions(state or await self.state())
@@ -932,12 +936,15 @@ class StudentAccountsTests(CardQuizHttpCase):
             await delay.wait()
             evidence = json.loads(messages[-1]['content'])
             self.assertEqual(cfg['model'], 'deepseek-fixture')
+            self.assertTrue(cfg['jsonObject'])
             self.assertEqual(len(evidence['questions']), 1)
             for secret in [cards[0]['username'], cards[0]['accountId'], self.students[0]['name'], self.device['deviceId'],
                            cards[0]['password'], 'fixture-private-school-key', '未判分题目']:
                 self.assertNotIn(secret, messages[-1]['content'])
             if evidence['questions'][0]['given'] == 'A':
                 self.assertEqual(evidence['totals'], {'wrong':1,'ungraded':1})
+            else:
+                self.assertLess(cfg['answerTokens'], 2000)
             return json.dumps({'strengths':'第1题', 'review':'核对题意', 'nextStep':'写出依据',
                                'explanations':{'1':'所选项与条件不符。','9':'多余的题号'}})
         with patch('banban.Banban.complete', side_effect=complete) as model:
@@ -966,6 +973,7 @@ class StudentAccountsTests(CardQuizHttpCase):
         await self.enable_report_model()
         auth = await self.signin((await self.generate())['credentials'][0])
         await self.sync()
+        self.db.run('UPDATE banban_quota_policy SET device_limit=2 WHERE id=1')
         path = '/report/session-1/analysis'
         delay = asyncio.Event()
         valid = json.dumps({'strengths':'读懂了题意', 'review':'核对条件', 'nextStep':'重做一道变式', 'explanations':{}})
@@ -980,6 +988,7 @@ class StudentAccountsTests(CardQuizHttpCase):
                 _, failure = await self.student('POST', path, {'revision':1}, headers=auth, status=502)
                 self.assertEqual(failure['code'], 'analysis_response')
             self.assertEqual(model.await_count, 1)
+            self.assertEqual(self.db.one('SELECT used FROM banban_quota_usage')['used'], 0)
             model.side_effect = None
             model.return_value = valid
             _, answer = await self.student('POST', path, {'revision':1,'retry':True}, headers=auth)
@@ -993,6 +1002,111 @@ class StudentAccountsTests(CardQuizHttpCase):
             self.assertEqual(revised['revision'], 2)
             self.assertEqual(json.loads(model.await_args.args[1][-1]['content'])['totals'], {'wrong':1})
             self.assertEqual(model.await_count, 3)
+
+    async def test_analysis_coalesces_peers_and_survives_request_end_logout_and_restart(self):
+        await self.enable_report_model()
+        one, two, *_ = (await self.generate())['credentials']
+        original, peer = await self.signin(one), await self.signin(two)
+        ops = [{'action': 'add_question', 'payload': question()}, {'action': 'start_round'},
+               *({'action': 'answer', 'payload': {'cardNumber': n, 'option': 'A'}} for n in (1, 2)),
+               {'action': 'end_session'}]
+        await self.sync(self.batch(self.journal(ops)))
+        self.db.run('UPDATE banban_quota_policy SET device_limit=1 WHERE id=1')
+        path = '/report/session-1/analysis'
+        release = asyncio.Event()
+        valid = '{"strengths":"第 1 题","review":"复习","nextStep":"做一道变式","explanations":{}}'
+
+        async def complete(cfg, messages):
+            await release.wait()
+            return valid
+
+        with patch('banban.Banban.complete', side_effect=complete) as model:
+            with patch('student_lesson_analysis.POLL_WAIT_SECONDS', .01):
+                await self.student('POST', path, {}, headers=original, status=202)
+                await self.student('POST', path, {}, headers=peer, status=202)
+            self.assertEqual(model.await_count, 1)
+            await self.student('POST', '/logout', {}, headers=original)
+            await self.student('POST', '/logout', {}, headers=peer)
+            await self.student('POST', path, {}, headers=original, status=401)
+            release.set()
+            reopened = await self.signin(one)
+            _, answer = await self.student('POST', path, {}, headers=reopened)
+            self.assertEqual((answer['status'], answer['accountId']), ('ready', one['accountId']))
+            await self.restart_accounts_service()
+            _, answer2 = await self.student('POST', path, {}, headers=await self.signin(two))
+            self.assertEqual(answer2, {**answer, 'accountId': two['accountId']})
+            self.assertEqual(model.await_count, 1)
+        self.assertEqual(self.db.one('SELECT used FROM banban_quota_usage')['used'], 1)
+
+    async def test_analysis_refunds_timeout_and_shutdown_to_the_original_period(self):
+        await self.enable_report_model()
+        credential = (await self.generate())['credentials'][0]
+        auth = await self.signin(credential)
+        await self.sync()
+        path = '/report/session-1/analysis'
+        with patch('banban.Banban.complete', side_effect=TimeoutError):
+            _, error = await self.student('POST', path, {}, headers=auth, status=504)
+        self.assertEqual(error['code'], 'analysis_connection')
+        self.assertEqual(self.db.one('SELECT used FROM banban_quota_usage')['used'], 0)
+        entered = asyncio.Event()
+
+        async def complete(cfg, messages):
+            entered.set()
+            await asyncio.Future()
+
+        original_period = ('2026-11', STAMP)
+        with patch('banban.Banban.complete', side_effect=complete), \
+                patch('banban_quota.BanbanQuota.period', return_value=original_period) as period, \
+                patch('student_lesson_analysis.POLL_WAIT_SECONDS', .01):
+            await self.student('POST', path, {'retry':True}, headers=auth, status=202)
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertEqual(self.db.one("SELECT used FROM banban_quota_usage WHERE month='2026-11'")['used'], 1)
+            period.return_value = ('2026-12', STAMP + 1)
+            await self.restart_accounts_service()
+            self.assertEqual(self.db.one("SELECT used FROM banban_quota_usage WHERE month='2026-11'")['used'], 0)
+            self.assertIsNone(self.db.one('SELECT quota_month FROM student_lesson_analysis_cache'))
+
+    async def test_analysis_uses_matching_legacy_result_without_new_charge(self):
+        auth_card = (await self.generate())['credentials'][0]
+        auth = await self.signin(auth_card)
+        await self.sync()
+        row = self.db.one("SELECT * FROM card_quiz_sessions WHERE id='session-1'")
+        snapshot = json.loads(row['value'])
+        snapshot = StudentAccounts.filter_students(snapshot, {'s1'})
+        digest = fingerprint([row['revision'], lesson_evidence(row, snapshot)])
+        result = {'analysis': {'strengths': '旧版结果', 'review': '复习', 'nextStep': '练习'}, 'explanations': {}}
+        self.db.run('INSERT INTO student_lesson_analyses VALUES(?,?,?,?,?)',
+                    (auth_card['accountId'], row['id'], digest, STAMP, json.dumps(result)))
+        await self.restart_accounts_service()
+        with patch('banban.Banban.complete') as model:
+            _, data = await self.student('POST', '/report/session-1/analysis', {}, headers=auth)
+            self.assertEqual(data['analysis'], result['analysis'])
+            model.assert_not_awaited()
+        self.assertIsNone(self.db.one('SELECT used FROM banban_quota_usage'))
+
+    async def test_analysis_class_deletion_refunds_an_inflight_reservation_once(self):
+        await self.enable_report_model()
+        auth = await self.signin((await self.number_cards())['credentials'][0])
+        ops = [{'action': 'add_question', 'payload': question()}, {'action': 'start_round'},
+               {'action': 'answer', 'payload': {'cardNumber': 1, 'option': 'A'}}, {'action': 'end_session'}]
+        await self.sync(self.batch(self.journal(ops, card_mode='scanned')))
+        finished = asyncio.Event()
+
+        async def complete(cfg, messages):
+            await finished.wait()
+            return '{"strengths":"第 1 题","review":"复习","nextStep":"练习","explanations":{}}'
+
+        with patch('banban.Banban.complete', side_effect=complete), patch('student_lesson_analysis.POLL_WAIT_SECONDS', .01):
+            await self.student('POST', '/report/session-1/analysis', {}, headers=auth, status=202)
+            self.assertEqual(self.db.one('SELECT used FROM banban_quota_usage')['used'], 1)
+            name = self.db.one('SELECT name FROM classes WHERE id=?', (self.cid,))['name']
+            response = await self.client.request('DELETE', '/api/classes/' + self.cid, json={'confirmName': name}, headers=self.admin)
+            self.assertEqual(response.status, 200, await response.text())
+            self.assertEqual(self.db.one('SELECT used FROM banban_quota_usage')['used'], 0)
+            finished.set()
+            await self.restart_accounts_service()
+            self.assertEqual(self.db.one('SELECT used FROM banban_quota_usage')['used'], 0)
+            self.assertIsNone(self.db.one('SELECT * FROM student_lesson_analysis_cache'))
 
     async def test_new_scanned_lesson_hides_inflight_analysis_for_reused_cards(self):
         await self.enable_report_model()
@@ -1018,6 +1132,8 @@ class StudentAccountsTests(CardQuizHttpCase):
             await self.student('POST', path, {}, headers=one, status=404)
             await self.student('POST', '/report/new-card/analysis', {}, headers=one, status=404)
         self.assertIsNone(self.db.one('SELECT result FROM student_lesson_analyses WHERE result IS NOT NULL'))
+        self.assertIsNone(self.db.one('SELECT result FROM student_lesson_analysis_cache'))
+        self.assertEqual(self.db.one('SELECT used FROM banban_quota_usage')['used'], 0)
 
     async def test_analysis_respects_school_connection_and_originating_device_limit(self):
         auth = await self.signin((await self.generate())['credentials'][0])
@@ -1050,11 +1166,25 @@ class StudentAccountsTests(CardQuizHttpCase):
         response = await self.client.get('/api/student/images/' + image['id'], headers=auth)
         self.assertEqual(response.status, 200)
         self.assertEqual(await response.read(), PNG)
+        self.assertEqual(response.headers['Cache-Control'], 'private, no-cache')
+        tag = response.headers['ETag']
+        queries = []
+        self.db.db.set_trace_callback(queries.append)
+        try:
+            response = await self.client.get('/api/student/images/' + image['id'],
+                                             headers={**auth, 'If-None-Match': 'W/' + tag})
+            self.assertEqual(response.status, 304)
+            self.assertEqual(response.headers['ETag'], tag)
+            self.assertEqual(response.headers['Cache-Control'], 'private, no-cache')
+            self.assertEqual(await response.read(), b'')
+        finally:
+            self.db.db.set_trace_callback(None)
+        self.assertFalse(any('SELECT mime,data' in sql for sql in queries))
         other = await self.other_class()
         await self.profile(other, [{'id': 's1', 'name': '其他班同学'}])
         await self.api('PUT', f'/classes/{other}/cards', {'revision': 0, 'initialize': True})
         outsider = await self.signin((await self.generate(cid=other, code='208'))['credentials'][0])
-        response = await self.client.get('/api/student/images/' + image['id'], headers=outsider)
+        response = await self.client.get('/api/student/images/' + image['id'], headers={**outsider, 'If-None-Match': tag})
         self.assertEqual(response.status, 403)
         await response.read()
 

@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Xml.Linq;
 
@@ -11,6 +12,7 @@ namespace ICeClass.Receiver;
 internal static class ClassroomStyle
 {
     internal static readonly FontFamily Font = new("Microsoft YaHei UI, Microsoft YaHei, Segoe UI");
+    private static readonly ConcurrentDictionary<string, Geometry[]> IconGeometry = new();
     internal static TextBlock Title(string text) => Text(text, 24, true);
     internal static TextBlock SectionTitle(string text) => Text(text, 20, true);
     internal static TextBlock Caption(string text) => Text(text, 15, muted: true);
@@ -68,8 +70,18 @@ internal static class ClassroomStyle
 
     internal static Viewbox ResourceIcon(string resource, double size, IBrush stroke)
     {
-        using var stream = typeof(ClassroomStyle).Assembly.GetManifestResourceStream(resource)!;
         var canvas = new Canvas { Width = 24, Height = 24 };
+        foreach (var geometry in IconGeometry.GetOrAdd(resource, LoadIconGeometry))
+            canvas.Children.Add(new Avalonia.Controls.Shapes.Path {
+                Data = geometry, Stroke = stroke, StrokeThickness = 1.8,
+                StrokeLineCap = PenLineCap.Round, StrokeJoin = PenLineJoin.Round });
+        return new Viewbox { Width = size, Height = size, Child = canvas, IsHitTestVisible = false };
+    }
+
+    private static Geometry[] LoadIconGeometry(string resource)
+    {
+        using var stream = typeof(ClassroomStyle).Assembly.GetManifestResourceStream(resource)!;
+        List<Geometry> geometries = [];
         foreach (var shape in XDocument.Load(stream).Root!.Elements())
         {
             Geometry? geometry = shape.Name.LocalName switch {
@@ -82,10 +94,8 @@ internal static class ClassroomStyle
                 _ => null,
             };
             double Number(string key) => shape.Attribute(key) is { } attribute ? double.Parse(attribute.Value, CultureInfo.InvariantCulture) : 0;
-            if (geometry is not null) canvas.Children.Add(new Avalonia.Controls.Shapes.Path {
-                Data = geometry, Stroke = stroke, StrokeThickness = 1.8,
-                StrokeLineCap = PenLineCap.Round, StrokeJoin = PenLineJoin.Round });
+            if (geometry is not null) geometries.Add(geometry);
         }
-        return new Viewbox { Width = size, Height = size, Child = canvas, IsHitTestVisible = false };
+        return geometries.ToArray();
     }
 }

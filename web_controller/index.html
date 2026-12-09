@@ -17,7 +17,7 @@
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="workbench" data-href="/reading-ranking.css?v=5">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="ideas" data-href="/ideas-admin.css?v=3">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="homework" data-href="/homework-admin.css?v=3">
-  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="card-quiz" data-href="/card-quiz-admin.css?v=5">
+  <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="card-quiz" data-href="/card-quiz-admin.css?v=7">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="workbench" data-href="/self-study-admin.css?v=7">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban-quota.css?v=1">
   <link nonce="__CSP_NONCE__" rel="stylesheet" data-style-group="banban" data-href="/banban.css?v=13">
@@ -1092,7 +1092,7 @@
         ideas: () => Promise.all([styles("ideas"), script("/ideas-admin.js?v=4")]),
         homework: () => Promise.all([styles("homework"), script("/homework-admin.js?v=6")]),
         "card-quiz": () => Promise.all([styles("card-quiz"), script("/card-quiz/model.js?v=2.5.24"),
-          script("/card-quiz/question-import.js?v=2")]).then(() => script("/card-quiz-admin.js?v=16")),
+          script("/card-quiz/question-import.js?v=3")]).then(() => script("/card-quiz-admin.js?v=20")),
         island: () => styles("island")
       };
 
@@ -1208,6 +1208,7 @@
           const query = new URLSearchParams(location.search).get("school")?.trim().toLowerCase();
           setSchoolOptions(select, [new Option("请选择学校", ""), ...options]);
           select.value = schools.some(school => school.code === query) ? query : options.length === 1 && !query ? options[0].value : "";
+          updatePaperLoginField();
           select.disabled = submit.disabled = false;
           if (event) select.focus();
         } catch {
@@ -1272,18 +1273,35 @@
         if (password.type === "text") $("loginPasswordToggle").click();
       }
 
+      function updatePaperLoginField() {
+        const student = loginRole === "student";
+        const paperCard = student && $("loginSchool").value === "maslg";
+        const username = $("loginUsername");
+        $("loginUsernameLabel").textContent = student ? (paperCard ? "纸卡登录号" : "学生编号") : "用户名";
+        username.maxLength = student ? (paperCard ? 14 : 9) : 64;
+        if (paperCard) {
+          username.placeholder = "请输入纸卡左上角数字登录号";
+          username.removeAttribute("pattern");
+          username.removeAttribute("title");
+        } else {
+          username.removeAttribute("placeholder");
+          if (student) {
+            username.pattern = "[0-9]{7,9}";
+            username.title = "请输入 7-9 位数字编号。";
+          }
+        }
+      }
+
       function setLoginRole(role) {
         const student = role === "student";
         loginRole = role;
         $(student ? "loginRoleStudent" : "loginRoleTeacher").checked = true;
-        $("loginUsernameLabel").textContent = student ? "学生编号" : "用户名";
         $("loginSubmit").textContent = student ? "进入我的课堂" : "进入工作台";
         $("loginError").textContent = "";
         $("loginNotice").hidden = true;
         const username = $("loginUsername"), password = $("loginPassword");
         username.value = "";
         clearLoginPassword();
-        username.maxLength = student ? 9 : 64;
         password.maxLength = student ? 6 : 128;
         for (const [input, digits, hint] of [[username, "7,9", "请输入 7-9 位数字编号。"], [password, "6", "请输入六位数字密码。"]]) {
           if (student) {
@@ -1292,6 +1310,7 @@
             input.title = hint;
           } else for (const name of ["inputmode", "pattern", "title"]) input.removeAttribute(name);
         }
+        updatePaperLoginField();
       }
 
       async function enterApp(user) {
@@ -2265,6 +2284,10 @@
         $("retryWorkbench").addEventListener("click", () => location.reload());
         $("retryBanban").addEventListener("click", loadBanban);
         $("retryLoginSchools").addEventListener("click", loadLoginSchools);
+        $("loginSchool").addEventListener("change", () => {
+          updatePaperLoginField();
+          $("loginUsername").removeAttribute("aria-invalid");
+        });
         $("loginRoles").addEventListener("change", event => {
           setLoginRole(event.target.value);
           const url = new URL(location.href);
@@ -2273,6 +2296,7 @@
           history.replaceState(history.state, "", url);
         });
         $("loginForm").addEventListener("input", event => {
+          if (event.target === $("loginUsername")) event.target.removeAttribute("aria-invalid");
           if (event.target === $("loginUsername") || event.target === $("loginPassword")) $("loginPassword").removeAttribute("aria-invalid");
         });
         $("loginForm").addEventListener("submit", async event => {
@@ -2280,7 +2304,16 @@
           const submit = $("loginSubmit"), form = event.currentTarget, roles = $("loginRoles"), school = $("loginSchool");
           if (submit.disabled) return;
           const student = loginRole === "student", errorNode = $("loginError"), label = submit.textContent;
-          const body = JSON.stringify({ username: $("loginUsername").value, password: $("loginPassword").value, schoolCode: school.value });
+          const usernameInput = $("loginUsername");
+          const paperCard = student && school.value === "maslg";
+          const username = paperCard ? usernameInput.value.replace(/[\s-]+/g, "") : usernameInput.value;
+          if (paperCard && !/^[0-9]{7,10}$/.test(username)) {
+            errorNode.textContent = "请输入纸卡左上角 7-10 位数字登录号。";
+            usernameInput.setAttribute("aria-invalid", "true");
+            usernameInput.focus();
+            return;
+          }
+          const body = JSON.stringify({ username, password: $("loginPassword").value, schoolCode: school.value });
           errorNode.textContent = "";
           $("loginNotice").hidden = true;
           if (student) clearLoginPassword();

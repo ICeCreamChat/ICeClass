@@ -23,10 +23,10 @@ internal static class Program
             if (options.PipeName is { } pipe)
             {
                 client = IceClassPipeClient.Connect(pipe).GetAwaiter().GetResult();
-                client.Send("state", new { message = "正在打开展台…" }).GetAwaiter().GetResult();
+                client.Send("state", StatusPayload("正在打开展台…")).GetAwaiter().GetResult();
             }
             lease = DataDirectoryLease.Acquire(data);
-            server = Task.Run(() => BoothServer.Start(options.DataDirectory));
+            server = Task.Run(() => BoothServer.Start(options.DataDirectory, managed));
             if (client?.Disconnected.IsCancellationRequested == true) return;
             using var workbench = new WorkbenchForm(options.DataDirectory, server, client, options.FloatingBounds,
                 hostCamera: client is not null, prepareFloat: options.Prepare, browserFolder: options.BrowserFolder);
@@ -45,7 +45,7 @@ internal static class Program
             if (lease is not null && data is not null)
                 try { File.WriteAllText(Path.Combine(data, "last-error.txt"), error.ToString()); } catch (IOException) { }
             if (client is not null)
-                try { client.Send("state", new { message = "展台启动失败：" + error.Message }).GetAwaiter().GetResult(); } catch (Exception) { }
+                try { client.Send("state", StatusPayload("展台启动失败：" + error.Message)).GetAwaiter().GetResult(); } catch (Exception) { }
             if (!managed) MessageBox.Show(error.Message, "视频展台", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
@@ -54,6 +54,17 @@ internal static class Program
             client?.Dispose();
             lease?.Dispose();
         }
+    }
+
+    internal static object StatusPayload(string message)
+    {
+        const int maximum = 200;
+        if (message.Length > maximum)
+        {
+            var length = char.IsSurrogatePair(message, maximum - 1) ? maximum - 1 : maximum;
+            message = message[..length];
+        }
+        return new { message };
     }
 
     private static async Task ReleaseServerAsync(Task<BoothServer> startup)

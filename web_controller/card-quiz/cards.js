@@ -1,6 +1,12 @@
-(function(root,factory){if(typeof module==='object'&&module.exports)module.exports=factory(require('./vendor/aruco.js'));else root.CardQuizCards=factory(root.ICeCardAR);})(globalThis,function(AR){
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./card-code-list.js'));
+  else {
+    // Pages that already run the scanner can still use its dictionary.
+    const codes = root.CardQuizCodeList ?? root.ICeCardAR?.DICTIONARIES?.QCMCAM_4X4_157h3?.codeList;
+    if (codes) root.CardQuizCards = factory(codes);
+  }
+})(globalThis, function (codes) {
   'use strict';
-  const codes=AR.DICTIONARIES.QCMCAM_4X4_157h3.codeList;
   function matrix(number){
     if(!Number.isInteger(number)||number<1||number>codes.length)throw new Error('纸卡编号应为 1-157。');
     const bits=codes[number-1].toString(2).padStart(16,'0');

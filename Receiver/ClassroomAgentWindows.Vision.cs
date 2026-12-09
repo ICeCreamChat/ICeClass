@@ -124,7 +124,16 @@ internal sealed partial class ClassroomAgentWindows
         finally { pinned.Free(); }
     }
 
-    private static byte[] ReadWindowPixels(Target target, int width, int height, CancellationToken token, Action? beforeRead = null)
+    private static byte[] ReadWindowPixels(Target target, int width, int height, CancellationToken token) =>
+        WithWindowPixels(target, width, height, token, bits =>
+        {
+            var pixels = new byte[checked(width * height * 4)];
+            Marshal.Copy(bits, pixels, 0, pixels.Length);
+            return pixels;
+        });
+
+    // The callback borrows the DIB pixels only until this method returns.
+    private static T WithWindowPixels<T>(Target target, int width, int height, CancellationToken token, Func<nint, T> read, Action? beforeRead = null)
     {
         nint dc = 0, bitmap = 0, previous = 0;
         try
@@ -135,18 +144,19 @@ internal sealed partial class ClassroomAgentWindows
             bitmap = CreateDIBSection(dc, ref info, 0, out var bits, 0, 0);
             if (bitmap == 0 || bits == 0) throw new InvalidOperationException("无法创建窗口截图缓冲区。");
             previous = SelectObject(dc, bitmap);
+            if (previous == 0 || previous == -1) throw new InvalidOperationException("无法选中窗口截图缓冲区。");
             beforeRead?.Invoke();
             token.ThrowIfCancellationRequested();
-            if (!PrintWindow(target.Handle, dc, 2)) throw new InvalidOperationException("应用未提供窗口截图，请重新查看窗口。");
+            if (!PrintWindow(target.Handle, dc, 2) || !GdiFlush())
+                throw new InvalidOperationException("应用未提供窗口截图，请重新查看窗口。");
             token.ThrowIfCancellationRequested();
-            var pixels = new byte[checked(width * height * 4)]; Marshal.Copy(bits, pixels, 0, pixels.Length);
-            return pixels;
+            return read(bits);
         }
         finally
         {
-            if (previous != 0 && dc != 0) SelectObject(dc, previous);
-            if (bitmap != 0) DeleteObject(bitmap);
+            if (previous != 0 && previous != -1) SelectObject(dc, previous);
             if (dc != 0) DeleteDC(dc);
+            if (bitmap != 0) DeleteObject(bitmap);
         }
     }
 
@@ -335,6 +345,7 @@ internal sealed partial class ClassroomAgentWindows
     [DllImport("gdi32.dll")] private static extern nint CreateCompatibleDC(nint dc);
     [DllImport("gdi32.dll")] private static extern nint CreateDIBSection(nint dc, ref BITMAPINFO info, uint usage, out nint bits, nint section, uint offset);
     [DllImport("gdi32.dll")] private static extern nint SelectObject(nint dc, nint value);
+    [DllImport("gdi32.dll")] private static extern bool GdiFlush();
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint value);
     [DllImport("gdi32.dll")] private static extern bool DeleteDC(nint dc);
 }

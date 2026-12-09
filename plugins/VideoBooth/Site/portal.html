@@ -1,23 +1,54 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#e7f4fc"><title>视频展台 · 手机摄像头</title><link rel="stylesheet" href="/assets/styles.css"><link rel="stylesheet" href="/assets/control-focus.css"><script type="module" src="/assets/portal.js"></script></head>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#e4f2fc">
+  <title>视频展台 · 手机摄像头</title>
+  <link rel="stylesheet" href="assets/styles.css">
+  <link rel="stylesheet" href="assets/control-focus.css">
+  <script type="module" src="assets/portal.js"></script>
+</head>
 <body class="phone">
-<main class="phone-shell">
-  <header class="phone-heading"><h1>视频展台</h1><span id="phoneConnection" class="state-badge phone-connection" data-state="connecting" aria-live="polite">正在连接</span></header>
-  <div class="phone-stage">
-    <video id="phoneVideo" autoplay muted playsinline aria-label="手机摄像头取景"></video>
-    <div id="phoneEmpty" class="empty-state">
-      <span class="phone-emblem" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg></span>
-      <h2 id="phoneEmptyTitle">手机摄像头</h2><p id="phoneEmptyMessage"></p>
+<a class="phone-skip" href="#phoneMain">跳到展示控制</a>
+<main class="relay-shell phone-shell" id="phoneMain" tabindex="-1">
+  <header class="masthead">
+    <div class="brand"><img src="assets/banban-portrait.webp" width="44" height="44" alt=""><h1>视频展台</h1></div>
+    <span id="phoneConnection" class="connection" data-state="connecting" role="status">连接中…</span>
+  </header>
+  <div id="phoneNotice" class="phone-notice" role="status"></div>
+  <button id="retryPhone" class="secondary wide phone-retry" type="button" hidden>重试连接</button>
+  <p id="browserHelp" class="small-note phone-browser-help" hidden></p>
+  <section id="phoneSheet" class="sheet phone-sheet" aria-label="手机展示" hidden>
+    <div class="phone-stage viewfinder">
+      <video id="phoneVideo" autoplay muted playsinline aria-label="手机摄像头取景"></video>
+      <div class="sight-marks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <div id="phoneEmpty" class="empty-state">
+        <svg class="phone-camera-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg>
+        <h2 id="phoneEmptyTitle">摄像头未开启</h2><p id="phoneEmptyMessage"></p>
+      </div>
+      <span id="phoneOnBoard" class="phone-on-board" hidden>白板展示中 · 仅画面静音</span>
     </div>
-  </div>
-  <div class="phone-controls">
-    <button id="connectComputer" class="primary wide" type="button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></svg><span>连接电脑</span></button>
-    <div id="facingControls" class="facing-tabs" role="group" aria-label="手机摄像头" hidden><button id="backCamera" class="selected" aria-pressed="true" type="button">后置摄像头</button><button id="frontCamera" aria-pressed="false" type="button">前置摄像头</button></div>
-    <div class="orientation-controls" role="group" aria-label="画面方向"><button id="lockOrientation" aria-pressed="false" type="button" disabled>锁定方向</button><button id="rotateVideo" type="button" disabled>旋转 90°</button></div>
-    <button id="startPhone" class="primary wide" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 4 12 8-12 8z"/></svg>开始展示</button>
-    <button id="stopPhone" class="secondary wide" type="button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>停止展示</button>
-    <p id="phoneStatus" class="phone-status" role="status" aria-live="polite">正在连接电脑…</p><p id="browserHelp" class="small-note" hidden></p>
-    <p class="phone-privacy" title="只传画面，不采集声音"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 4V5L7 9H3Zm13 1 5 5m0-5-5 5"/></svg>仅画面 · 静音</p>
-  </div>
+    <div class="phone-controls">
+      <div id="phoneHardware" class="phone-hardware" role="group" aria-label="摄像头设置" hidden>
+        <button id="phoneTorch" class="secondary" aria-pressed="false" type="button" hidden>补光灯</button>
+        <label id="phoneZoomLabel" for="phoneZoom" hidden><span>变焦</span><input id="phoneZoom" name="zoom" type="range" min="1" max="1" step="any" value="1"><output id="phoneZoomValue" for="phoneZoom" aria-hidden="true">1.0×</output></label>
+      </div>
+      <p id="phoneHardwareStatus" class="phone-status error" role="status"></p>
+      <div id="facingControls" class="facing-tabs" role="group" aria-label="手机摄像头" hidden>
+        <button id="backCamera" aria-pressed="true" type="button">后置摄像头</button>
+        <button id="frontCamera" aria-pressed="false" type="button">前置摄像头</button>
+      </div>
+      <div class="orientation-controls" role="group" aria-label="画面方向">
+        <button id="lockOrientation" aria-pressed="false" type="button" disabled>锁定方向</button>
+        <button id="rotateVideo" type="button" disabled>旋转 90°</button>
+      </div>
+      <button id="connectComputer" class="primary wide" type="button" disabled hidden>连接电脑</button>
+      <button id="startPhone" class="primary wide" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 4 12 8-12 8z"/></svg><span id="startPhoneCaption">开始展示</span></button>
+      <button id="stopPhone" class="secondary wide" type="button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>停止展示</button>
+      <p id="phoneStatus" class="phone-status" role="status"></p>
+    </div>
+  </section>
 </main>
-</body></html>
+</body>
+</html>

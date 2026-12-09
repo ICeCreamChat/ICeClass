@@ -57,32 +57,43 @@
     if(!command?.id||command.sessionId!==input.id)fail('课堂标识不匹配，请重新载入。');
     if(input.endedAt!==null)fail('课堂已经结束，不能继续收答。');
     if(command.generation!==input.generation||command.sourceId!==input.sourceId)fail('采集许可已经变化，请核对当前题目。');
-    const s=clone(input),p=command.payload||{},q=activeQuestion(s),r=activeRound(s);
+    const s={...input},p=command.payload||{};
+    let q=activeQuestion(input),r=q?.rounds.find(item=>item.id===input.currentRoundId);
     const current=()=>{if(!q||command.questionId!==q.id)fail('题目已经变化，请重新核对。');};
     const round=()=>{current();if(!r||command.roundId!==r.id)fail('收答轮次已经变化，请重新核对。');};
     const between=()=>{if(!closed(r))fail('请先结束当前轮次。');};
+    const editQuestion=()=>{
+      const index=s.questions.indexOf(q);
+      s.questions=s.questions.slice();q={...q};s.questions[index]=q;
+    };
+    const editRound=()=>{
+      editQuestion();
+      const index=q.rounds.indexOf(r);
+      q.rounds=q.rounds.slice();r={...r};q.rounds[index]=r;
+    };
     switch(command.action){
       case 'add_question':{
         between();if(s.questions.length>=100)fail('一堂课最多 100 道题，请结束后另开课堂。');
         const value=question(p),bankId=p.bankId||p.id||null;
         const created={...value,id:uid(),revision:1,bankId,bankVersion:bankId?(p.bankVersion||p.revision||1):null,subjectId:s.subjectId,revealed:false,rounds:[]};
-        s.questions.push(created);s.currentQuestionId=created.id;s.currentRoundId=null;s.generation++;break;
+        s.questions=[...s.questions,created];s.currentQuestionId=created.id;s.currentRoundId=null;s.generation++;break;
       }
       case 'start_round':{
         current();between();s.generation++;
         const created={id:uid(),startedAt:now,endedAt:null,purpose:q.revealed||p.practice===true?'practice':'formal',source:s.source,sourceId:s.sourceId,generation:s.generation,status:'collecting',noCardPolicy:'abstain',answers:{},exempt:[]};
         if(s.attendanceMode==='scanned')created.participantCount=s.roster.length;
         if(q.type==='multiple')created.activeOption='A';
-        q.rounds.push(created);s.currentRoundId=created.id;break;
+        editQuestion();q.rounds=[...q.rounds,created];s.currentRoundId=created.id;break;
       }
       case 'answer':{
         round();if(r.status!=='collecting'||r.generation!==s.generation)fail('当前没有正在收答的轮次。');
+        editRound();r.answers={...r.answers};
         let student=s.roster.find(x=>x.cardNumber===p.cardNumber);
         if(!student && s.attendanceMode==='scanned'){
           const n=p.cardNumber;
           if(!Number.isInteger(n)||n<1||n>157)fail('纸卡编号应为 1-157。');
           student={id:`card:${s.id}:${n}`,name:`${n} 号卡`,cardNumber:n};
-          s.roster.push(student);
+          s.roster=[...s.roster,student];
           r.participantCount=s.roster.length;
         }
         if(!student)fail(`卡 ${p.cardNumber} 未绑定本班学生。`);
@@ -100,18 +111,18 @@
       case 'set_multi_option':
         round();if(q.type!=='multiple'||r.status!=='collecting')fail('请先开始多选题收答。');
         if(typeof p.option!=='string'||p.option.length!==1||!letters.slice(0,q.options.length).includes(p.option))fail('收答项不在有效选项中。');
-        r.activeOption=p.option;s.generation++;r.generation=s.generation;break;
+        editRound();r.activeOption=p.option;s.generation++;r.generation=s.generation;break;
       case 'end_round':
-        round();if(r.status==='closed')fail('本轮已经结束。');r.status='closed';r.endedAt=now;s.generation++;break;
+        round();if(r.status==='closed')fail('本轮已经结束。');editRound();r.status='closed';r.endedAt=now;s.generation++;break;
       case 'resume_round':
-        round();if(r.status!=='paused')fail('当前轮次不处于暂停状态。');s.generation++;r.generation=s.generation;r.status='collecting';break;
+        round();if(r.status!=='paused')fail('当前轮次不处于暂停状态。');editRound();s.generation++;r.generation=s.generation;r.status='collecting';break;
       case 'recover':
-        s.generation++;if(r&&r.status!=='closed'){r.status='paused';r.generation=s.generation;}break;
+        s.generation++;if(r&&r.status!=='closed'){editRound();r.status='paused';r.generation=s.generation;}break;
       case 'set_source':
         if(r?.status==='collecting')fail('请先暂停本轮收答，再切换设备。');
         if(!['board','phone'].includes(p.source)||typeof p.sourceId!=='string'||!p.sourceId)fail('采集来源不正确。');
         s.source=p.source;s.sourceId=p.sourceId;s.generation++;
-        if(r?.status==='paused')Object.assign(r,{source:s.source,sourceId:s.sourceId,generation:s.generation});
+        if(r?.status==='paused'){editRound();Object.assign(r,{source:s.source,sourceId:s.sourceId,generation:s.generation});}
         break;
       case 'edit_question':{
         current();between();if(p.revision===undefined?p.expectedSeq!==s.seq:p.revision!==q.revision)fail('题目信息已变化，请重新载入。');
@@ -120,17 +131,17 @@
         const shapeChanged=value.type!==q.type||value.options.length!==q.options.length;
         if(q.rounds.some(x=>Object.keys(x.answers).length)&&shapeChanged)fail('已有作答，改变题型或选项范围需要新建题目。');
         if(q.rounds.length&&(q.type==='multiple'||value.type==='multiple')&&shapeChanged)fail('已有收答轮次，改变多选题型或选项范围需要新建题目。');
-        Object.assign(q,value);q.revision++;break;
+        editQuestion();Object.assign(q,value);q.revision++;break;
       }
       case 'reveal':
-        current();between();if(!p.external&&q.answer===null)fail('请先设置标准答案，或标记已经在课件中讲解。');q.revealed=true;break;
+        current();between();if(!p.external&&q.answer===null)fail('请先设置标准答案，或标记已经在课件中讲解。');editQuestion();q.revealed=true;break;
       case 'set_exempt':{
         round();if(r.status==='closed')fail('本轮已经结束，不能更改免答。');
         if(!s.roster.some(x=>x.id===p.studentId)||typeof p.exempt!=='boolean')fail('免答学生无效。');
-        r.exempt=r.exempt.filter(id=>id!==p.studentId);if(p.exempt)r.exempt.push(p.studentId);break;
+        editRound();r.exempt=r.exempt.filter(id=>id!==p.studentId);if(p.exempt)r.exempt.push(p.studentId);break;
       }
       case 'end_session':
-        if(r&&r.status!=='closed'){r.status='closed';r.endedAt=now;}s.endedAt=now;s.generation++;break;
+        if(r&&r.status!=='closed'){editRound();r.status='closed';r.endedAt=now;}s.endedAt=now;s.generation++;break;
       default:fail('不支持的课堂操作。');
     }
     s.seq++;return s;
@@ -153,17 +164,27 @@
     if (type === 'multiple') bars.sort((a,b) => b.count - a.count || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
     return bars;
   }
-  function roundSummary(s,r){
-    const q=s.questions.find(q=>q.rounds.some(item=>item.id===r?.id))||activeQuestion(s);
+  function roundSummary(s,r,exempt=new Set(r?.exempt)){
+    const q=!r||r.id===s.currentRoundId?activeQuestion(s):s.questions.find(q=>q.rounds.some(item=>item.id===r.id))||activeQuestion(s);
     const cohort=roundRoster(s,r);
-    const expected=cohort.filter(x=>!r?.exempt.includes(x.id)),entries=expected.map(x=>r?.answers[x.id]).filter(Boolean),answers=entries.filter(a=>completeAnswer(q,a,r));
-    const missing = expected.length - entries.length;
-    const abstained = r?.noCardPolicy === 'abstain' && r.status === 'closed' ? missing : 0;
     const multi = q?.type === 'multiple';
-    const distribution = multi ? combinationDistribution(answers) : Object.fromEntries(letters.slice(0,q?.options.length||4).split('').map(l=>[l,0]));
-    if (!multi) for (const a of answers) if (Object.hasOwn(distribution,a.option)) distribution[a.option]++;
-    return{expected:expected.length,received:answers.length,unanswered:missing-abstained,...(s.attendanceMode==='scanned'?{participantCount:cohort.length}:{}),...(r?.noCardPolicy === 'abstain' ? {abstained} : {}),correct:q?.answer?answers.filter(a=>a.option===q.answer).length:null,distribution,
-      ...(q?.type==='multiple'?{incomplete:entries.length-answers.length,optionReceived:entries.filter(a=>Object.hasOwn(a.choices,r?.activeOption)).length}:{})};
+    const distribution = multi ? {} : Object.fromEntries(letters.slice(0,q?.options.length||4).split('').map(l=>[l,0]));
+    let expected=0,received=0,missing=0,incomplete=0,optionReceived=0,correct=0;
+    for(const {id} of cohort){
+      if(exempt.has(id))continue;
+      expected++;
+      const answer=r?.answers[id];
+      if(!answer){missing++;continue;}
+      if(multi&&answer.choices&&Object.hasOwn(answer.choices,r.activeOption))optionReceived++;
+      if(!completeAnswer(q,answer,r)){incomplete++;continue;}
+      received++;
+      if(answer.option===q?.answer)correct++;
+      if(multi)distribution[answer.option]=(distribution[answer.option]||0)+1;
+      else if(Object.hasOwn(distribution,answer.option))distribution[answer.option]++;
+    }
+    const abstained = r?.noCardPolicy === 'abstain' && r.status === 'closed' ? missing : 0;
+    return{expected,received,unanswered:missing-abstained,...(s.attendanceMode==='scanned'?{participantCount:cohort.length}:{}),...(r?.noCardPolicy === 'abstain' ? {abstained} : {}),correct:q?.answer?correct:null,distribution,
+      ...(multi?{incomplete,optionReceived}:{})};
   }
   function publicState(s,className=''){
     const q=activeQuestion(s),r=activeRound(s),counts=roundSummary(s,r);

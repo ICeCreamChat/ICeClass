@@ -28,7 +28,8 @@ public static class NetworkSelection
         bool Contains(params string[] values) => values.Any(value => adapter.Contains(value, StringComparison.OrdinalIgnoreCase));
         var kind = address.StartsWith("169.254.") ? "link-local"
             : Contains("Wi-Fi Direct", "WiFi Direct", "Hosted Network") ? "hotspot"
-            : type is NetworkInterfaceType.Tunnel or NetworkInterfaceType.Ppp || Contains("Tunnel", "Mihomo", "Wintun", "WireGuard", "Tailscale", "ZeroTier", "OpenVPN", "TAP-Windows", "VPN") ? "tunnel"
+            : type is NetworkInterfaceType.Tunnel or NetworkInterfaceType.Ppp || Contains("Tunnel", "Mihomo", "Wintun", "WireGuard", "Tailscale", "ZeroTier", "OpenVPN", "TAP-Windows", "VPN", "cfw-tap", "Clash", "Meta Tunnel", "Meta TAP")
+                || name.Equals("Meta", StringComparison.OrdinalIgnoreCase) || description.Equals("Meta", StringComparison.OrdinalIgnoreCase) ? "tunnel"
             : Contains("VMnet", "WSL", "Docker", "Host-Only", "Default Switch") ? "virtual"
             : Contains("vEthernet", "Hyper-V", "VMware", "VirtualBox", "Virtual Ethernet") ? hasGateway ? "bridge" : "virtual"
             : type == NetworkInterfaceType.Wireless80211 ? "wifi"
@@ -58,7 +59,8 @@ public static class NetworkSelection
             foreach (var address in properties.UnicastAddresses.Where(address => address.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address.Address)))
                 choices.Add(Describe(address.Address.ToString(), adapter.Name, adapter.Description, adapter.NetworkInterfaceType, hasGateway));
         }
-        return choices.OrderBy(Priority).ThenByDescending(choice => choice.HasGateway).DistinctBy(choice => choice.Address).ToArray();
+        return choices.Where(choice => choice.Kind != "tunnel")
+            .OrderBy(Priority).ThenByDescending(choice => choice.HasGateway).DistinctBy(choice => choice.Address).ToArray();
     }
 
     public static string RestoreAddress(NetworkChoice[] networks, string? savedAddress, bool? explicitlySelected)

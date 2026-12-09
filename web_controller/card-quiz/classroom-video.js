@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const prefix = 'data:image/jpeg;base64,';
-  const slotCount = 3, bufferTimeout = 1000;
+  const slotCount = 3, bufferTimeout = 1000, frameInterval = 42;
   class ClassroomVideo {
     constructor(bridge) {
       this.bridge = bridge;
@@ -21,7 +21,7 @@
       if (this.run && this.run.key === key && this.run.track === track) return;
       this.stop();
       if (!key || !track || track.readyState === 'ended') return;
-      const run = this.run = {key, track, lastTime:-Infinity, sequence:0};
+      const run = this.run = {key, track, lastTime:-Infinity, nextTime:-Infinity, sequence:0};
       run.canvas = document.createElement('canvas');
       run.ctx = run.canvas.getContext('2d',{alpha:false,willReadFrequently:true});
       if (typeof this.bridge?.releaseBuffer === 'function') this.openBuffers(run);
@@ -48,7 +48,7 @@
       } finally { run.reader.releaseLock(); }
     }
     play(run) {
-      run.lastTime = -Infinity; // Playback time has a different origin than VideoFrame timestamps.
+      run.lastTime = run.nextTime = -Infinity; // Playback has a different time origin than VideoFrame.
       const video = run.video = document.createElement('video');
       video.muted = video.playsInline = true;
       video.srcObject = new MediaStream([run.track]);
@@ -94,7 +94,10 @@
       this.run.markedAt = performance.now();
     }
     draw(run,source,width,height,time) {
-      if (!width || !height || time-run.lastTime < 28) return;
+      if (!width || !height || !Number.isFinite(time) || time === run.lastTime) return;
+      if (time < run.lastTime) run.nextTime = time;
+      run.lastTime = time;
+      if (time < run.nextTime) return;
       const now=performance.now(), slot=run.slots?.find(value => value && !value.frame);
       if (run.slots && !slot) {
         if (run.slots.some(value => value?.frame && now-value.sentAt >= bufferTimeout)) {
@@ -104,13 +107,17 @@
         } else if (!run.slots.some(Boolean) && now-run.openedAt >= bufferTimeout) this.closeBuffers(run);
         return;
       }
-      run.lastTime = time;
+      // Preserve the cadence across a skipped frame on a 25/30 fps source.
+      const next = run.nextTime + frameInterval;
+      run.nextTime = next > time ? next : time + frameInterval;
       const canvas = run.canvas, ctx = run.ctx;
       const w = slot ? 640 : 288, h = w*9/16;
       if (canvas.width !== w || canvas.height !== h) { canvas.width=w; canvas.height=h; }
       const scale = Math.min(w/width,h/height), dw = width*scale, dh = height*scale;
       const left = (w-dw)/2, top = (h-dh)/2;
-      ctx.fillStyle='#24394a'; ctx.fillRect(0,0,w,h);
+      if (width * h !== height * w) {
+        ctx.fillStyle='#24394a'; ctx.fillRect(0,0,w,h);
+      }
       ctx.drawImage(source,left,top,dw,dh);
       if (run.corners?.length && now-run.markedAt < 400) {
         ctx.beginPath(); ctx.strokeStyle='#bce9ff'; ctx.lineWidth=w/180;

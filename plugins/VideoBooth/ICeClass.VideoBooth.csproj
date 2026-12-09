@@ -28,7 +28,7 @@
     <EmbeddedResource Include="Assets/app.ico" />
     <Content Include="licenses/**/*;NOTICE.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Site/**/*" LogicalName="ICeClass.VideoBooth.Site.%(Filename)%(Extension)" />
-    <EmbeddedResource Include="../../web_controller/homework/classroom/illustrations/video-booth.webp" LogicalName="ICeClass.VideoBooth.Site.workbench-art.webp" />
+    <EmbeddedResource Include="../../web_controller/assets/banban/portrait.webp" LogicalName="ICeClass.VideoBooth.Site.banban-portrait.webp" />
     <InternalsVisibleTo Include="ICeClass.VideoBooth.NativeChecks" />
   </ItemGroup>
   <Target Name="UseOnlyWinFormsWebView" BeforeTargets="ResolveAssemblyReferences">

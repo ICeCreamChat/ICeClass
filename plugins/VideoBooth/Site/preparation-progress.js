@@ -15,6 +15,12 @@ export function preparationProgress(startedAt = Date.now()) {
   render();
   const set = (message, step) => {
     waitingUntil = 0; status.textContent = message;
+    status.classList.remove('error');
+    const connection = document.getElementById('setupConnection');
+    if (connection) {
+      connection.textContent = step >= 2 ? '电脑已连接' : '连接中…';
+      connection.dataset.state = step >= 2 ? 'connected' : 'connecting';
+    }
     document.querySelectorAll('[data-preparation-step]').forEach(item => {
       const current = Number(item.dataset.preparationStep);
       item.classList.toggle('complete', current < step);
@@ -35,6 +41,11 @@ export function preparationProgress(startedAt = Date.now()) {
       if (waitingUntil === until) { waitingUntil = 0; status.textContent = '正在恢复连接…'; }
     },
     stop() { stopped = true; cancellation.abort(); clearInterval(timer); },
-    fail(message) { set(message); if (retry) retry.hidden = false; }
+    fail(message) {
+      clearInterval(timer); set(message); status.classList.add('error');
+      const connection = document.getElementById('setupConnection');
+      if (connection) { connection.textContent = '连接异常'; connection.dataset.state = 'error'; }
+      if (retry) retry.hidden = false;
+    }
   };
 }

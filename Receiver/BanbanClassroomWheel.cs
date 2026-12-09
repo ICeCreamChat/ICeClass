@@ -32,6 +32,7 @@ internal sealed class BanbanClassroomWheel : Canvas
     internal const double Diameter = 240;
     private const int VisibleBars = 4;
     private const double ChartWidth = 172, BarCountWidth = 31;
+    private bool _animationsEnabled = DesktopStyle.AnimationsEnabled();
     private static ColumnDefinitions ChartColumns() => new("49,92,31");
     private readonly Grid _disc = new() { Width = Diameter, Height = Diameter };
     private readonly Grid _face = new() { Margin = new Thickness(20), RowDefinitions = new RowDefinitions("44,*,44") };
@@ -306,7 +307,7 @@ internal sealed class BanbanClassroomWheel : Canvas
         base.OnAttachedToVisualTree(e);
         if (!OperatingSystem.IsWindows()) return;
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
-        RefreshSystemColors();
+        RefreshSystemPreferences();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -316,7 +317,16 @@ internal sealed class BanbanClassroomWheel : Canvas
     }
 
     private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e) =>
-        Dispatcher.UIThread.Post(RefreshSystemColors, DispatcherPriority.Background);
+        Dispatcher.UIThread.Post(RefreshSystemPreferences, DispatcherPriority.Background);
+
+    private void RefreshSystemPreferences()
+    {
+        RefreshSystemColors();
+        var enabled = DesktopStyle.AnimationsEnabled();
+        if (_animationsEnabled == enabled) return;
+        _animationsEnabled = enabled;
+        Paint();
+    }
 
     private static TextBlock Label(string text, double size, bool bold = false)
     {
@@ -434,6 +444,9 @@ internal sealed class BanbanClassroomWheel : Canvas
 
     internal void Update(CardQuizWheelState state)
     {
+        var previousState = _state;
+        var previousView = _view;
+        var wasLoadError = _loadError.Length != 0;
         var phaseChanged = _state?.Lesson.Phase != state.Lesson.Phase;
         var returnToLesson = phaseChanged || (_state?.Panel == "options" && state.Panel.Length == 0 &&
             _state.Lesson.Option != state.Lesson.Option);
@@ -483,12 +496,34 @@ internal sealed class BanbanClassroomWheel : Canvas
             else if (detail && !BrowserDetailVisible && IsVisible) _detail.FocusPage();
             if (!detail) _focusPending = true;
         }
-        Paint();
+        if (wasLoadError || _view != previousView || !SamePaintState(previousState, state)) Paint();
         if (readyError && _ready.IsEffectivelyVisible) { OpenMessage(); return; }
         if (wasPrimary && (previousPrimary != ActivePrimary || !ActivePrimary.IsEnabled)) { _returnTo = null; _focusPending = true; }
         // The overlay can keep logical focus while PPT owns the foreground. Replace a dismissed
         // control's focus in the same wheel, even on systems that leave the overlay inactive.
         RestorePendingFocus(wasDetail && !detail && hadDetailFocus);
+    }
+
+    private bool SamePaintState(CardQuizWheelState? before, CardQuizWheelState after)
+    {
+        if (before is null || before.Status != after.Status || before.Feedback != after.Feedback ||
+            before.Error != after.Error || before.Retry != after.Retry ||
+            (before.Setup is null) != (after.Setup is null) || before.Setup?.Notice != after.Setup?.Notice ||
+            !before.Actions.AsSpan().SequenceEqual(after.Actions))
+            return false;
+        var a = before.Lesson;
+        var b = after.Lesson;
+        if ((a with { Missing = b.Missing, Bars = b.Bars, Records = b.Records }) != b ||
+            a.Missing.Length != b.Missing.Length || a.Records.Length != b.Records.Length ||
+            !a.Bars.AsSpan().SequenceEqual(b.Bars))
+            return false;
+        if (_view != "record") return true;
+        var oldRecord = a.Records.ElementAtOrDefault(_recordIndex);
+        var newRecord = b.Records.ElementAtOrDefault(_recordIndex);
+        if (oldRecord is null || newRecord is null) return oldRecord == newRecord;
+        return (oldRecord with { Bars = newRecord.Bars }) == newRecord &&
+            (oldRecord.Bars is null) == (newRecord.Bars is null) &&
+            oldRecord.Bars.AsSpan().SequenceEqual(newRecord.Bars);
     }
     private void Paint()
     {
@@ -683,13 +718,13 @@ internal sealed class BanbanClassroomWheel : Canvas
         if (_footer.IsVisible) PaintFooter(state!, view);
     }
 
-    private static BanbanRingFraction? CollectionProgress(CardQuizLesson lesson)
+    private BanbanRingFraction? CollectionProgress(CardQuizLesson lesson)
     {
         if (lesson.ParticipantCount is int participants)
         {
             if (participants > 0 && lesson.Expected == 0) return null;
             if (lesson.Kind == "multiple") return BanbanRingFraction.Option(lesson.Option, lesson.OptionCount);
-            if (!lesson.HasPriorParticipants) return BanbanRingFraction.Receipt(participants, DesktopStyle.AnimationsEnabled());
+            if (!lesson.HasPriorParticipants) return BanbanRingFraction.Receipt(participants, _animationsEnabled);
         }
         return BanbanRingFraction.Participation(lesson.Received, lesson.Expected);
     }

@@ -40,12 +40,7 @@ internal sealed class BanbanVoiceWindow : Window
         _voicePreferencePath = petPreferencePath is null ? null :
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(petPreferencePath))!, "banban-voice.json");
         _voice = new BanbanVoiceService(enabled ?? BanbanVoicePreferences.Load(_voicePreferencePath));
-        _pet = new BanbanPetWindow(BringForward, StartConversation, () => _voice.CancelTask(), SetVoiceEnabled, petPreferencePath, _binding,
-            workshop is null ? null : async (owner, placement, gestureToken) =>
-            {
-                using var opening = CancellationTokenSource.CreateLinkedTokenSource(gestureToken, _lifetime.Token);
-                await workshop.HandleAsync("open", owner, _binding, opening.Token, placement);
-            }, workshop)
+        _pet = new BanbanPetWindow(BringForward, StartConversation, () => _voice.CancelTask(), SetVoiceEnabled, petPreferencePath, _binding, workshop)
             { SpeechOpening = () => _voice.SpeechMouthOpening };
         SystemEvents.SessionSwitch += SessionSwitch;
         SystemEvents.PowerModeChanged += PowerChanged;
@@ -92,7 +87,18 @@ internal sealed class BanbanVoiceWindow : Window
             if (_canClose || e.CloseReason is WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown) return;
             e.Cancel = true; Hide();
         };
-        Closed += (_, _) => { _connectionTimeout.Stop(); _pet.Shutdown(); SystemEvents.SessionSwitch -= SessionSwitch; SystemEvents.PowerModeChanged -= PowerChanged; _lifetime.Cancel(); _voice.Dispose(); _browser.DisposeBrowser(); _lifetime.Dispose(); };
+        Closed += (_, _) =>
+        {
+            _canClose = true;
+            _connectionTimeout.Stop();
+            SystemEvents.SessionSwitch -= SessionSwitch;
+            SystemEvents.PowerModeChanged -= PowerChanged;
+            AppLog.TryCleanup("Close Banban companion", _pet.Shutdown);
+            AppLog.TryCleanup("Cancel Banban voice lifetime", _lifetime.Cancel);
+            AppLog.TryCleanup("Dispose Banban voice service", _voice.Dispose);
+            AppLog.TryCleanup("Dispose Banban voice browser", _browser.DisposeBrowser);
+            _lifetime.Dispose();
+        };
     }
 
     // Native HWNDs draw above Avalonia siblings. Keep the host itself hidden
@@ -159,7 +165,9 @@ internal sealed class BanbanVoiceWindow : Window
             else Show();
             stage = "WebView2 initialization";
             var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_origin.AbsoluteUri + "|" + _binding.DeviceId + "|" + _binding.ClassId)))[..20];
-            var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "BanbanVoice", identity);
+            var root = ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory :
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass");
+            var profile = Path.Combine(root, "BanbanVoice", identity);
             Directory.CreateDirectory(profile);
             await browser.InitializeAsync(profile, initialize.Token).WaitAsync(initialize.Token);
             if (!Current()) return;
@@ -366,5 +374,12 @@ internal sealed class BanbanVoiceWindow : Window
     internal CardQuizHost? ClassroomHost => _pet.ClassroomHost;
     internal CardQuizWheelSelection? ClassroomSetupSelection => _pet.ClassroomSetupSelection;
     internal void BringForward() { Show(); WindowState = WindowState.Normal; Activate(); _browser.FocusPage(); }
-    internal void Shutdown() { if (_canClose) return; _canClose = true; _pet.Shutdown(); _stopComputer(); _voice.Dispose(); Close(); }
+    internal void Shutdown()
+    {
+        if (_canClose) return;
+        _canClose = true;
+        AppLog.TryCleanup("Close Banban companion", _pet.Shutdown);
+        AppLog.TryCleanup("Stop Banban computer operation", _stopComputer);
+        Close();
+    }
 }

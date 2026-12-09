@@ -281,8 +281,7 @@ class CardQuizRecognition:
                 if identity in self.recent:
                     return self.recent[identity][0]
                 fail('本次识别已受理，临时结果已失效。请重新选择截图发起新识别，或手动录题。', 410, 'recognition_expired')
-            if (owner in self.banban.busy or len(self.running) >= MAX_ACTIVE
-                    or len(self.recent) + len(self.running) >= MAX_RECENT):
+            if owner in self.banban.busy or len(self.running) >= MAX_ACTIVE:
                 fail('班班正在处理其他请求，请稍后重试。', 429, 'recognition_busy')
             cfg = self.banban.config(user)
             if not cfg.get('enabled') or not cfg.get('apiKey') or not cfg.get('model'):
@@ -313,6 +312,9 @@ class CardQuizRecognition:
         finally:
             self.banban.busy.discard(identity[0])
             self.running.pop(identity, None)
+        if len(self.recent) >= MAX_RECENT:
+            _, timer = self.recent.pop(next(iter(self.recent)))
+            timer.cancel()
         timer = asyncio.get_running_loop().call_later(REPLAY_SECONDS, self.recent.pop, identity, None)
         self.recent[identity] = outcome, timer
         return outcome
@@ -326,7 +328,8 @@ class CardQuizRecognition:
             self.client = ClientSession(timeout=ClientTimeout(total=55, connect=10, sock_read=35),
                                         connector=upstream_connector(), cookie_jar=DummyCookieJar())
         headers = {'Authorization': 'Bearer ' + cfg['apiKey'], 'Content-Type': 'application/json'}
-        with io.BytesIO(json.dumps(payload, ensure_ascii=False).encode('utf-8')) as body:
+        encoded = await asyncio.to_thread(lambda: json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+        with io.BytesIO(encoded) as body:
             async with self.client.post(url, headers=headers, data=body, allow_redirects=False) as response:
                 return await self.read_completion(response)
 

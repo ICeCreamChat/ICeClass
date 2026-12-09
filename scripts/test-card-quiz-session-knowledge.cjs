@@ -30,17 +30,31 @@ test('教师可用键盘按需展开 60 人的本节知识点明细', async t =>
       option: ['B', 'A'][i] || null}))};
   const q = {id: 'q1', text: '两集合的交集', type: 'single', tags: [tag, '集合'], answer: 'A',
     options: ['甲', '乙'], rounds: [round]};
-  const session = {id: 'lesson', subjectId: 'math', startedAt, endedAt: startedAt + 1000, roster, questions: [q]};
+  const questions = Array.from({length:30}, (_, i) => ({...q,id:'q'+(i+1)}));
+  const session = {id: 'lesson', subjectId: 'math', startedAt, endedAt: startedAt + 1000, roster, questions};
   const knowledge = q.tags.map(tag => ({tag, questionCount: 1, ...totals, students, wrongQuestionNumbers: [1]}));
   const {page, context, requests, errors} = await open(browser, {handle: ({url}) => {
     if (url.pathname === reportPath) return {json: {sessions: [{...session, questionCount: 1}], students: [], knowledge: []}};
     if (url.pathname === '/api/card-quiz/sessions/lesson') return {json: {session, revision: 1,
-      report: {totals, questions: [q], students, knowledge}}};
+      report: {totals, questions, students, knowledge}}};
   }});
   t.after(() => context.close());
   await navigate(page, 'card-quiz');
   await page.getByRole('button', {name: '课堂报告'}).click();
   await page.getByRole('button', {name: '查看与修订'}).click();
+  const rounds = page.locator('details[data-cq-round]');
+  await rounds.first().waitFor();
+  assert.equal(await rounds.count(), 30);
+  assert.equal(await rounds.locator('tbody tr').count(), 0);
+  const firstRound = rounds.first().locator('summary');
+  await firstRound.press('Enter');
+  const roundRows = page.getByRole('region', {name:'本题作答明细'});
+  await roundRows.waitFor();
+  assert.equal(await roundRows.locator('tbody tr').count(), 60);
+  await firstRound.press('Space'); await roundRows.waitFor({state:'hidden'});
+  await firstRound.press('Enter'); await roundRows.waitFor();
+  assert.equal(await rounds.locator('[aria-label="本题作答明细"]').count(), 1);
+  await firstRound.press('Space');
   const topics = page.locator('details[data-cq-topic]');
   const summary = topics.first().locator('summary');
   assert.match(await summary.innerText(), /交集 <A & B> · 仅 1 题 · 正确 1 \/ 已判定 2 · 错误 1/);

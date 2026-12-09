@@ -29,6 +29,7 @@ internal static class BanbanClassroomStyle
     internal static readonly SolidColorBrush CameraMat = Tone("#24394A"), CameraInk = Tone("#F0F7FD", useText: true);
     internal static readonly IBrush FocusGlow = DesktopStyle.Brush("#38005ED6");
     internal static readonly IBrush PrimaryFocusGlow = DesktopStyle.Brush("#66FFFFFF");
+    internal static readonly BoxShadows ButtonFocusGlow = BoxShadows.Parse("0 0 0 2 #1C005ED6");
     // The unclippable child HWND keeps at least 3 DIP inside the inner rim.
     internal static readonly Rect PageBody = new(44, 38, 152, 136);
 
@@ -141,7 +142,7 @@ internal static class BanbanClassroomStyle
             {
                 adorner.BorderThickness = new Thickness(HighContrast ? 2 : 1);
                 adorner.BorderBrush = primary ? PrimaryInk : FocusEdge(button);
-                adorner.BoxShadow = HighContrast ? default : BoxShadows.Parse("0 0 0 2 #1C005ED6");
+                adorner.BoxShadow = HighContrast ? default : ButtonFocusGlow;
             }
             adorner.AttachedToVisualTree += (_, _) => { PaletteChanged += PaintFocus; PaintFocus(); };
             adorner.DetachedFromVisualTree += (_, _) => PaletteChanged -= PaintFocus;

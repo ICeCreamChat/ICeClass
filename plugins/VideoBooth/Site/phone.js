@@ -1,196 +1,452 @@
-import { readJson, cameraError, stopTracks, requireCamera, Signal, MediaPeer, reportPhoneStep, inWeChat, browserOpenHint } from './shared.js';
-import { maintainPhoneCertificate } from './preparation-client.js';
+import { readJson, cameraError, stopTracks, requireCamera, capturePhoneCamera, Signal, MediaPeer, RelayBandwidthRecovery, reportPhoneStep, inWeChat, browserOpenHint, videoStats } from './shared.js';
 import { VideoOrientation, renderOrientationControls } from './orientation.js';
+import { cameraHardware, invalidPair, phoneNotice, screenWakeLock, wakeLockHint } from './phone-camera.js';
 
 const $ = id => document.getElementById(id);
 const video = $('phoneVideo');
 const query = new URLSearchParams(location.search);
 const phoneApi = 'api/phone?room=' + encodeURIComponent(query.get('room') || '') + '&join=' + encodeURIComponent(query.get('join') || '');
-let config, signal, media, stream = null, facing = 'environment';
-let wanted = false, viewer = false, ready = false, busy = false, negotiating = false, offerAgain = false;
-let epoch = 0, wakeLock = null, fatal = false, offerRetry = null;
+const hardware = cameraHardware(), wake = screenWakeLock();
+let config, signal, media, stream = null, pendingStream = null, facing = 'environment';
+let wanted = false, viewer = false, everConnected = false, ready = false, busy = false, negotiating = null, offerAgain = false;
+let epoch = 0, fatal = false, live = false, frameAck = false, mediaFailed = false, loading = false, disposed = false;
+let autoStart = false, autoAttempt = null;
+let cameraInterrupted = false, foregroundResume = null;
+let lowSourceSamples = 0, cameraRecoveries = 0, lastCameraRecoveryAt = -Infinity;
+let canRecoverBandwidth = false, recoveringBandwidth = false, bandwidthRecovery = new RelayBandwidthRecovery();
+let certificateTimer, certificateRequest, certificateUnavailable = false;
 const orientation = new VideoOrientation(video, (state, changed) => {
   renderOrientationControls(state, !!stream && !busy && !fatal);
   if (changed) reportOrientation();
 }, true);
 function reportOrientation() { signal?.send('orientation', { state: orientation.state }); }
 
-function status(message, error) { $('phoneStatus').textContent = message; $('phoneStatus').classList.toggle('error', !!error); }
+function status(message, error) { $('phoneStatus').textContent = message || (live ? wakeLockHint() : ''); $('phoneStatus').classList.toggle('error', !!error); }
 function connection(message, state = 'connecting') {
   const badge = $('phoneConnection');
   badge.dataset.state = state;
   badge.textContent = message;
 }
 function render() {
+  const manualStart = cameraInterrupted || !!autoAttempt?.showButton;
+  $('phoneSheet').hidden = !config || fatal;
   $('phoneEmpty').hidden = !!stream;
+  $('phoneOnBoard').hidden = !stream || !live;
+  hardware(stream?.getVideoTracks()[0], busy || fatal);
   video.parentElement.classList.toggle('has-video', !!stream);
   orientation.mirror = facing === 'user'; orientation.refresh();
-  $('startPhone').disabled = !config || fatal || busy || !!stream;
-  $('startPhone').hidden = wanted || fatal || busy || !!stream;
+  $('startPhone').disabled = !config || fatal || busy && !manualStart || !!stream;
+  $('startPhone').hidden = fatal || !!stream || (wanted || busy) && !manualStart;
   $('facingControls').hidden = !stream;
-  $('phoneEmptyTitle').textContent = fatal ? '暂时无法连接' : !wanted ? '摄像头未开启' : ready ? '正在打开摄像头' : '等待电脑连接';
+  $('phoneEmptyTitle').textContent = fatal ? '暂时无法连接' : !wanted || manualStart ? '摄像头未开启' : ready ? '正在打开摄像头' : '等待电脑连接';
   $('phoneEmptyMessage').textContent = !fatal && wanted && !ready ? '保持此页打开' : '';
-  $('startPhoneCaption').textContent = busy ? '正在打开摄像头…' : stream ? '正在展示' : wanted && !ready ? '等待电脑连接…' : '开始展示';
   $('stopPhone').disabled = !wanted && !stream;
+  const retry = $('retryVideo');
+  retry.hidden = !mediaFailed || !stream;
+  retry.disabled = busy;
+  if (retry.hidden && stream && document.activeElement === retry) $('stopPhone').focus();
   for (const name of ['backCamera', 'frontCamera']) {
     const selected = (name === 'backCamera') === (facing === 'environment');
     $(name).classList.toggle('selected', selected); $(name).setAttribute('aria-pressed', String(selected));
-    $(name).disabled = busy || fatal;
+    $(name).disabled = busy || fatal || recoveringBandwidth;
   }
 }
-async function keepAwake() {
-  if (!stream || document.hidden || !navigator.wakeLock || wakeLock) return;
-  try { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); }
-  catch (_) { /* Older browsers and low-power mode can reject a screen wake lock. */ }
-}
-function release() {
+function release(retryPending = false) {
   ++epoch;
-  clearTimeout(offerRetry);
+  if (autoAttempt) {
+    clearTimeout(autoAttempt.timer);
+    if (retryPending) { autoAttempt = null; busy = false; }
+    else if (busy && !stream) autoAttempt.showButton = true;
+    else autoAttempt = null;
+  }
+  live = false; mediaFailed = false; negotiating = null; offerAgain = false; lowSourceSamples = 0;
+  recoveringBandwidth = false; bandwidthRecovery.interrupt();
   if (media) media.close();
+  stopTracks(pendingStream); pendingStream = null;
   stopTracks(stream); stream = null; video.srcObject = null;
-  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  wake(false);
   render();
 }
-function report(message) { if (signal) signal.send('state', { streaming: !!stream, message }); }
-function allowed() { return wanted && viewer && ready && !document.hidden && !fatal; }
-async function offer() {
-  if (!allowed() || !stream) return;
+function report(message, stage) { if (signal) signal.send('state', { stage, streaming: !!stream, message }); }
+function allowed() {
+  return wanted && viewer && ready && signal?.connected && !foregroundResume && !cameraInterrupted && !document.hidden && !fatal;
+}
+function promptForCamera() {
+  status('点击下方按钮开启摄像头');
+  signal?.send('state', { message: '请在手机上点「开启摄像头」。' });
+}
+function resumeWhenReady() {
+  if (!viewer || !ready || !signal?.connected || foregroundResume || cameraInterrupted || document.hidden || fatal || stream || busy) return;
+  if (autoStart) {
+    autoStart = false;
+    wanted = true;
+    return resume(undefined, { automatic: true });
+  }
+  if (wanted) return resume();
+}
+async function offer(retry = '') {
+  if (!allowed() || !stream || recoveringBandwidth) return;
   if (negotiating) { offerAgain = true; return; }
-  negotiating = true;
-  try { await media.offer(stream); clearTimeout(offerRetry); }
-  catch (error) { if (allowed()) {
-    status('画面连接失败，正在重试。' + error.message, true);
-    clearTimeout(offerRetry); offerRetry = setTimeout(() => offer(), 1500);
-  } }
-  finally { negotiating = false; if (offerAgain) { offerAgain = false; offer(); } }
-}
-async function capture(mode) {
-  requireCamera();
-  return navigator.mediaDevices.getUserMedia({ audio: false, video: {
-    facingMode: { ideal: mode }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 }
-  } });
-}
-async function resume(rollbackFacing) {
-  if (!allowed() || busy) { render(); return; }
-  if (stream) { await offer(); return; }
-  const current = ++epoch;
-  reportPhoneStep('camera-requested');
-  busy = true; status('正在打开摄像头，请允许浏览器访问…'); render();
-  try {
-    let next;
-    try { next = await capture(facing); }
-    catch (error) {
-      if (!rollbackFacing || current !== epoch || !allowed()) throw error;
-      facing = rollbackFacing;
-      next = await capture(facing);
-      status('切换未成功，已恢复原摄像头。');
+  const operation = negotiating = {};
+  live = false; mediaFailed = false; lowSourceSamples = 0;
+  bandwidthRecovery.interrupt();
+  connection(retry ? '正在重连画面…' : '正在连接电脑画面…');
+  status(retry ? '正在重新连接，请保持此页打开。' : '正在把手机画面传到电脑…');
+  report('正在连接手机画面…', 'connecting');
+  render();
+  try { await media.offer(stream, { force: !!retry, automatic: retry === 'automatic', waitForFrame: frameAck,
+    watchBandwidth: canRecoverBandwidth }); }
+  finally {
+    if (negotiating === operation) {
+      negotiating = null;
+      if (offerAgain) { offerAgain = false; void offer(); }
     }
-    if (current !== epoch || !allowed()) { stopTracks(next); return; }
-    stream = next; video.srcObject = stream;
-    reportPhoneStep('camera-ready');
-    try { await video.play(); }
-    catch (error) { stopTracks(next); stream = null; video.srcObject = null; throw error; }
-    if (current !== epoch || !allowed()) { stopTracks(next); return; }
-    const settings = stream.getVideoTracks()[0].getSettings();
-    if (settings.facingMode) facing = settings.facingMode;
-    stream.getVideoTracks()[0].onended = () => {
-      if (stream !== next) return;
-      release(); status('摄像头已中断。回到此页面后点击“开始展示”恢复。', true);
-      wanted = false; render(); report('手机摄像头已中断，请在手机上重新开始。');
-    };
-    render(); await keepAwake();
-    report('正在连接手机画面…'); await offer();
-  } catch (error) {
-    if (current === epoch) { wanted = false; release(); reportPhoneStep('camera-error', error); status(cameraError(error), true); report(cameraError(error)); }
-  } finally {
-    busy = false; render();
-    // A pause/reconnect may arrive while the permission prompt is still open.
-    if (current !== epoch && allowed() && !stream) resume();
   }
 }
+function mediaUnavailable() {
+  if (!allowed() || !stream) return;
+  live = false; mediaFailed = true;
+  connection('画面连接超时', 'error');
+  status(inWeChat() ? '请点「重试画面」，或点微信右上角「…」选择用浏览器打开。'
+    : '请检查手机和电脑网络，再点「重试画面」。', true);
+  reportPhoneStep('transport-error');
+  report('收不到手机画面。', 'transport-error');
+  render();
+}
+function cameraEnded(active) {
+  if (stream !== active) return;
+  // The OS can end the track before dispatching the visibility event.
+  cameraInterrupted = !document.hidden;
+  release();
+  if (!cameraInterrupted) return;
+  status('摄像头已中断，点「开启摄像头」可重试。', true);
+  reportPhoneStep('stopped'); report('手机摄像头已中断，请在手机上重新开始。', 'stopped');
+}
+async function resume(nextFacing, { automatic = false, recover = false } = {}) {
+  if (!allowed() || busy || recoveringBandwidth) { render(); return; }
+  if (stream && !nextFacing) { await offer(); return; }
+  const previous = stream, previousTrack = previous?.getVideoTracks()[0], previousEnded = previousTrack?.onended;
+  const hardwareConstraints = recover ? previousTrack?.getConstraints?.().advanced?.filter(value => 'zoom' in value || 'torch' in value) : null;
+  const current = ++epoch;
+  const isCurrent = () => current === epoch && allowed();
+  let next, restored = false;
+  busy = current;
+  lowSourceSamples = 0;
+  bandwidthRecovery.interrupt();
+  const attempt = automatic ? { showButton: false, timer: null } : null;
+  if (attempt) {
+    autoAttempt = attempt;
+    // A browser can leave the permission request pending. A late grant can
+    // still start the camera unless the teacher has stopped or tapped to retry.
+    attempt.timer = setTimeout(() => {
+      if (!isCurrent() || stream) return;
+      attempt.showButton = true;
+      promptForCamera(); render();
+    }, 2500);
+  }
+  if (previous) {
+    previousTrack.onended = null;
+    if (!recover) {
+      reportPhoneStep('switching'); report('正在切换手机摄像头…', 'switching');
+      status('正在切换手机摄像头…');
+    }
+  } else {
+    reportPhoneStep('camera-requested'); status('正在打开摄像头，请允许浏览器访问…');
+  }
+  render();
+  try {
+    try { next = await capturePhoneCamera(nextFacing || facing, previousTrack, isCurrent); }
+    catch (error) {
+      if (!previous || !isCurrent()) throw error;
+      if (previousTrack.readyState === 'live') {
+        if (!recover) {
+          status('切换未成功，仍在使用原摄像头。');
+          if (live) { reportPhoneStep('live'); report('手机正在展示。', 'live'); }
+        }
+        return;
+      }
+      if (recover) throw error;
+      next = await capturePhoneCamera(facing, null, isCurrent);
+      restored = true;
+    }
+    if (!isCurrent()) return;
+    const track = next.getVideoTracks()[0];
+    pendingStream = next;
+    if (hardwareConstraints?.length) {
+      try {
+        const constraints = track.getConstraints();
+        await track.applyConstraints({ ...constraints, advanced: [...(constraints.advanced || []), ...hardwareConstraints] });
+      } catch (_) { /* Keep the replacement track when optional camera controls cannot be restored. */ }
+      if (!isCurrent()) return;
+    }
+    const reused = previous && await media.replaceVideoTrack(track);
+    if (!isCurrent()) return;
+    if (recover && !reused && previousTrack?.readyState === 'live') return;
+    pendingStream = null;
+    stream = next; video.srcObject = stream;
+    if (previousTrack?.readyState === 'live') stopTracks(previous);
+    reportPhoneStep('camera-ready');
+    facing = track.getSettings().facingMode || (restored ? facing : nextFacing || facing);
+    track.onended = () => cameraEnded(next);
+    await video.play();
+    if (!isCurrent()) return;
+    render(); wake(true);
+    if (reused) {
+      if (live && !recover) {
+        status(restored ? '切换未成功，已恢复原摄像头。' : '');
+        reportPhoneStep('live'); report('手机正在展示。', 'live');
+      } else if (mediaFailed) mediaUnavailable();
+      else if (!live) status('正在把手机画面传到电脑…');
+    } else await offer();
+  } catch (error) {
+    if (isCurrent()) {
+      if (recover && stream) { cameraEnded(stream); return; }
+      wanted = false; release();
+      if (automatic) promptForCamera();
+      else {
+        const message = cameraError(error);
+        reportPhoneStep('camera-error', error); status(message, true); report(message, 'camera-error');
+      }
+    }
+  } finally {
+    if (pendingStream === next) pendingStream = null;
+    if (next !== stream && next?.getVideoTracks()[0]?.readyState === 'live') stopTracks(next);
+    if (stream === previous && previousTrack?.readyState === 'live') {
+      previousTrack.onended = previousEnded;
+      if (isCurrent()) wake(true);
+    }
+    if (attempt) clearTimeout(attempt.timer);
+    if (busy === current) {
+      autoAttempt = null;
+      busy = false; render();
+      // A pause/reconnect may arrive while the permission prompt is still open.
+      if (current !== epoch && allowed() && !stream) resumeWhenReady();
+    }
+  }
+}
+function checkCameraRate(stats) {
+  if (!live || !allowed() || busy || negotiating || recoveringBandwidth || !stream || !Number.isFinite(stats?.sourceFps) || stats.sourceFps >= 20 ||
+      stats.qualityLimitationReason === 'bandwidth') {
+    lowSourceSamples = 0;
+    return;
+  }
+  lowSourceSamples = Math.min(3, lowSourceSamples + 1);
+  const now = performance.now();
+  if (lowSourceSamples < 3 || cameraRecoveries >= 2 || now - lastCameraRecoveryAt < 60000) return;
+  ++cameraRecoveries; lastCameraRecoveryAt = now;
+  void resume(facing, { recover: true });
+}
+function checkBandwidth(stats) {
+  if (!canRecoverBandwidth || !live || !allowed() || busy || negotiating || recoveringBandwidth ||
+      media.peer?.connectionState !== 'connected' || stream?.getVideoTracks()[0]?.readyState !== 'live') {
+    bandwidthRecovery.interrupt(); return;
+  }
+  if (!bandwidthRecovery.sample(stats, performance.now())) return;
+  recoveringBandwidth = true; lowSourceSamples = 0;
+  render();
+  void media.offer(stream, { recovery: true, watchBandwidth: true, waitForFrame: true });
+}
 function pause(resumeLater, message) {
-  if (!resumeLater) wanted = false;
+  if (!resumeLater) { autoStart = false; wanted = false; cameraInterrupted = false; bandwidthRecovery = new RelayBandwidthRecovery(); }
   ready = false; release(); status(message); render();
 }
-async function connect() {
-  reportPhoneStep('phone-opened');
-  $('browserHelp').hidden = !inWeChat();
-  $('browserHelp').textContent = '微信没有出画面时：' + browserOpenHint();
+async function readPairing() {
+  const timeout = 5000;
+  if (typeof AbortSignal.timeout === 'function') {
+    return readJson(phoneApi, { cache: 'no-store', signal: AbortSignal.timeout(timeout) });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    config = await readJson(phoneApi);
+    return await readJson(phoneApi, { cache: 'no-store', signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function connect() {
+  if (loading || disposed) return;
+  if (!query.get('room') || !query.get('join')) { fatal = true; connection('未连接', 'waiting'); invalidPair(); return; }
+  loading = true;
+  connection('连接中…'); phoneNotice('正在连接电脑…');
+  try {
+    const next = await readPairing();
+    if (disposed) return;
     requireCamera();
     if (!window.RTCPeerConnection) throw Object.assign(new Error('当前浏览器不支持实时视频连接。' + browserOpenHint()), { name: 'WebRtcUnavailableError' });
+    config = next; fatal = false; autoStart = !!config.online;
+    phoneNotice(''); reportPhoneStep('phone-opened');
     signal = new Signal(config, 'sender', {
-      open() { connection('等待电脑就绪'); reportOrientation(); },
+      open() { connection('等待电脑连接', 'waiting'); reportOrientation(); },
       async message(message) {
         if (message.type === 'peer') {
           viewer = !!message.present;
-          if (!viewer) { connection('等待电脑连接'); pause(true, '电脑已断开，恢复连接后会继续展示。'); }
-          else { connection('电脑已连接', 'live'); if (!wanted) status('开始展示时，请允许访问摄像头。'); }
+          if (!viewer) {
+            connection('等待电脑连接', 'waiting');
+            pause(true, everConnected ? '电脑已断开，恢复连接后会继续展示。' : '等待电脑端连接，请保持此页打开。');
+          } else {
+            everConnected = true;
+            if (!stream) connection('电脑已连接', 'connected');
+            if (!wanted && !autoStart) promptForCamera();
+          }
         } else if (message.type === 'ready') {
-          viewer = true; ready = true; connection('电脑已连接', 'live');
+          viewer = true; everConnected = true; ready = true;
+          frameAck = message.payload?.frameAck === true;
+          canRecoverBandwidth = frameAck && message.payload?.softRecovery === true;
+          if (!stream) connection('电脑已连接', 'connected');
           reportOrientation();
-          if (wanted) await resume(); else { status('开始展示时，请允许访问摄像头。'); report('手机已连接，在手机上点击“开始展示”。'); }
+          await resumeWhenReady();
           render();
         } else if (message.type === 'pause') {
           const resumeLater = !!(message.payload && message.payload.resume);
-          pause(resumeLater, resumeLater ? '电脑正在使用其他摄像头。切回手机后可继续展示。' : '电脑已停止展示，点击“开始展示”可重新连接。');
+          pause(resumeLater, resumeLater ? '电脑正在使用其他摄像头。切回手机后可继续展示。' : '电脑已停止展示，点「开启摄像头」可重新连接。');
+          connection('电脑已连接', 'connected');
         } else if (message.type === 'orientation') {
           if (message.payload?.action === 'lock') orientation.toggle();
           else if (message.payload?.action === 'rotate') orientation.rotate();
+        } else if (message.type === 'state' && message.payload?.stage === 'frame-received') {
+          media.frameReceived(message.payload.id);
+        } else if (message.type === 'state' && message.payload?.stage === 'recovery-frame') {
+          media.recoveryFrameReady(message.payload.id);
+        } else if (message.type === 'state' && message.payload?.stage === 'recovery-rejected') {
+          media.rejectRecovery(message.payload.id);
         } else if (message.type === 'answer') await media.acceptAnswer(message.payload);
         else if (message.type === 'candidate') await media.candidate(message.payload);
         else if (message.type === 'media-stats' && message.payload?.request === true) {
           try {
-            const stats = await media.diagnostics();
-            signal.send('media-stats', { at: Date.now(), video: stats?.video.filter(s => ['outbound-rtp', 'remote-inbound-rtp', 'media-source', 'codec'].includes(s.type)) });
+            if (typeof message.payload.id === 'string') {
+              const peer = media.playbackPeer;
+              const stats = await videoStats(peer, true);
+              if (peer && peer === media.playbackPeer) signal.send('media-stats', { id: message.payload.id,
+                stats: stats && { ...stats, recoveries: bandwidthRecovery.recoveries } });
+            } else {
+              const stats = await media.diagnostics();
+              signal.send('media-stats', { at: Date.now(), video: stats?.video.filter(s => ['outbound-rtp', 'remote-inbound-rtp', 'media-source', 'codec'].includes(s.type)) });
+            }
           } catch (_) { /* Optional measurement must not interrupt a stopped camera. */ }
         }
       },
       lost() { viewer = false; connection('正在重新连接'); pause(true, config.online ? '连接中断，正在自动重连。请保持手机和电脑可以上网。' : '连接中断，正在自动重连。请检查 Wi-Fi 或热点。'); },
-      validate() { return readJson(phoneApi); },
+      validate: readPairing,
       error(error) {
-        if (/配对已经失效/.test(error.message)) { fatal = true; wanted = false; release(); connection('配对已失效', 'error'); }
-        status(error.message, true);
+        if (error.status === 401 || /配对已经失效/.test(error.message)) { endPair('配对已失效'); return; }
+        if (stream) mediaUnavailable();
+        else status(error.message, true);
       },
-      replaced() { fatal = true; wanted = false; viewer = false; release(); connection('已被其他手机接管', 'error'); status('另一台手机已连接此展台。如需重新使用本机，请重新扫描电脑二维码。', true); }
+      replaced() { endPair('已被其他手机接管'); }
     });
     media = new MediaPeer(config, signal, {
       state(state) {
-        if (state === 'connected') { reportPhoneStep('live'); connection('正在展示', 'live'); status('展示时保持此页在前台。'); }
-        else if (state === 'failed' || state === 'disconnected') { reportPhoneStep('transport-error'); connection('正在恢复画面'); status('视频传输中断，正在恢复…'); }
+        if (recoveringBandwidth || !live || !['failed', 'disconnected'].includes(state)) return;
+        bandwidthRecovery.interrupt();
+        live = false; lowSourceSamples = 0;
+        connection('正在恢复画面…');
+        status('正在恢复视频，请保持此页打开。');
+        render();
       },
-      retry() { offer(); }
+      live() {
+        const resumedBandwidth = recoveringBandwidth;
+        recoveringBandwidth = false;
+        if (resumedBandwidth) bandwidthRecovery.recoveredAt = performance.now();
+        live = true; mediaFailed = false;
+        connection('正在展示', 'live'); status('');
+        if (!resumedBandwidth) { reportPhoneStep('live'); report('手机正在展示。', 'live'); }
+        render();
+      },
+      recoveryRejected(connected) {
+        recoveringBandwidth = false; bandwidthRecovery.fused = true;
+        if (connected) render();
+        else mediaUnavailable();
+      },
+      retry() { void offer('automatic'); },
+      unavailable: mediaUnavailable,
+      videoStats: checkCameraRate,
+      bandwidthStats: checkBandwidth
     });
     render();
-  } catch (error) { reportPhoneStep(/UnavailableError|InsecureContextError/.test(error.name) ? 'unsupported' : 'connect-error', error); fatal = true; connection('暂时无法连接', 'error'); status(error.message, true); render(); }
+    if (!config.online) scheduleCertificateMaintenance();
+  } catch (error) {
+    if (disposed) return;
+    if ([401, 403, 404].includes(error.status)) { endPair('配对已失效'); return; }
+    const unsupported = /UnavailableError|InsecureContextError/.test(error.name);
+    if (unsupported) reportPhoneStep('unsupported', error);
+    fatal = true; connection('连接异常', 'error'); render();
+    if (unsupported) phoneNotice(inWeChat() ? browserOpenHint() : error.message, 'error');
+    else phoneNotice(error.status === 503 ? '连接暂时不可用。请重试，或在电脑端点「刷新二维码」后扫新码。'
+      : '未能连接展台。请检查手机网络后重试。', 'error', connect);
+  } finally { loading = false; }
+}
+function endPair(message) {
+  fatal = true; autoStart = false; wanted = false; viewer = false; ready = false;
+  stopCertificateMaintenance(); release();
+  connection(message, 'error'); invalidPair();
 }
 $('startPhone').onclick = async () => {
+  if (!config || fatal || busy && !autoAttempt?.showButton || stream) return;
+  if (autoAttempt) release(true);
+  autoStart = false;
+  cameraInterrupted = false; cameraRecoveries = 0; lastCameraRecoveryAt = -Infinity;
+  bandwidthRecovery = new RelayBandwidthRecovery();
   wanted = true; render();
-  if (!viewer) { status('等待电脑连接。请保持手机与电脑处于可互通的网络。'); return; }
+  if (!viewer) { status(config.online ? '等待电脑连接。请在电脑端保持视频展台打开。' : '等待电脑连接。请让手机与电脑连接同一 Wi-Fi。'); return; }
   // Explicitly starting after a desktop stop reselects the phone source.
   if (!ready) signal.send('state', { streaming: false, requestStart: true, message: '手机请求开始展示。' });
   else await resume();
 };
-$('stopPhone').onclick = () => { wanted = false; release(); reportPhoneStep('stopped'); status('画面已停止，摄像头已释放。'); report('手机已停止展示，点击手机上的“开始展示”可重新连接。'); };
+$('stopPhone').onclick = () => { autoStart = false; wanted = false; cameraInterrupted = false; release(); if (viewer) connection('电脑已连接', 'connected'); reportPhoneStep('stopped'); status('画面已停止，摄像头已释放。'); report('手机已停止展示，点手机上的「开启摄像头」可重新连接。', 'stopped'); };
+$('retryVideo').onclick = () => { if (mediaFailed && !busy) void offer('manual'); };
 async function switchFacing(next) {
-  if (next === facing || busy) return;
-  const previous = facing; facing = next;
-  if (stream) { release(); report('正在切换手机摄像头…'); await resume(previous); } else render();
+  if (next === facing || busy || recoveringBandwidth) return;
+  if (stream) await resume(next);
 }
 $('backCamera').onclick = () => switchFacing('environment');
 $('frontCamera').onclick = () => switchFacing('user');
 $('lockOrientation').onclick = () => orientation.toggle();
 $('rotateVideo').onclick = () => orientation.rotate();
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && stream) { release(); reportPhoneStep('background'); status('回到此页面后继续展示。'); report('手机页面已切到后台，回到手机页面后会恢复。'); }
-  else if (!document.hidden && wanted && ready) resume();
+  if (document.hidden) {
+    foregroundResume = null;
+    stopCertificateMaintenance();
+    if (stream || busy || wanted) { release(); reportPhoneStep('background'); status('回到此页面后继续展示。'); report('手机页面已切到后台，回到手机页面后会恢复。', 'background'); }
+  } else {
+    if (config && !config.online) scheduleCertificateMaintenance();
+    if (!signal || fatal || !(wanted || autoStart) || foregroundResume) return;
+    cameraInterrupted = false;
+    if (wanted) wake(true);
+    const resuming = foregroundResume = {};
+    const settle = new Promise(resolve => setTimeout(resolve, 300));
+    void Promise.all([settle, signal.probe()]).then(() => {
+      if (foregroundResume !== resuming) return;
+      foregroundResume = null;
+      // A timed-out probe clears ready while connecting; the new socket's ready
+      // will start capture if it has not already arrived during this wait.
+      void resumeWhenReady();
+    });
+  }
 });
-const certificateTimer = setInterval(async () => {
-  if (fatal || document.hidden || config?.online) return;
-  const next = await maintainPhoneCertificate(query);
-  if (next && new URL(next).origin !== location.origin) { release(); location.replace(next); }
-}, 60000);
-window.addEventListener('pagehide', () => { clearInterval(certificateTimer); orientation.dispose(); wanted = false; release(); report('手机页面已关闭。'); if (signal) signal.stop(); });
-window.phoneBooth = { diagnostics() { return { wanted, viewer, ready, busy, fatal, live: !!stream, facing, width: video.videoWidth, height: video.videoHeight, orientation: { ...orientation.state }, display: orientation.dimensions() }; } };
+function stopCertificateMaintenance() {
+  clearTimeout(certificateTimer); certificateTimer = null;
+  certificateRequest?.abort(); certificateRequest = null;
+}
+function scheduleCertificateMaintenance() {
+  if (!config || config.online || fatal || document.hidden || certificateUnavailable || certificateTimer || certificateRequest) return;
+  certificateTimer = setTimeout(async () => {
+    certificateTimer = null;
+    const request = certificateRequest = new AbortController();
+    try {
+      const { maintainPhoneCertificate } = await import('./preparation-client.js');
+      if (request.signal.aborted) return;
+      const next = await maintainPhoneCertificate(query, request.signal);
+      if (request.signal.aborted) return;
+      certificateUnavailable = !!next.unavailable;
+      if (next.phoneUrl && next.phoneUrl.origin !== location.origin) {
+        certificateUnavailable = true; release(); location.replace(next.phoneUrl.href);
+      }
+    } finally {
+      if (certificateRequest === request) certificateRequest = null;
+      scheduleCertificateMaintenance();
+    }
+  }, 60000);
+}
+window.addEventListener('pagehide', () => { disposed = true; certificateUnavailable = true; stopCertificateMaintenance(); orientation.dispose(); wanted = false; release(); report('手机页面已关闭。', 'stopped'); if (signal) signal.stop(); });
+window.phoneBooth = { diagnostics() { return { wanted, viewer, ready, busy: !!busy, fatal, live: !!stream, facing, width: video.videoWidth, height: video.videoHeight, orientation: { ...orientation.state }, display: orientation.dimensions(), recoveries: bandwidthRecovery.recoveries, bandwidthRecoveryFused: bandwidthRecovery.fused }; } };
 connect();

@@ -17,29 +17,43 @@ _COMMANDS = {'times': '*', 'cdot': '*', 'div': '/', 'le': '<=', 'leq': '<=', 'ge
              'ne': '!=', 'neq': '!=', 'alpha': 'α', 'beta': 'β', 'gamma': 'γ', 'theta': 'θ', 'pi': 'π', 'Delta': 'Δ'}
 _RELATIONS = {'=': '等于', '<': '小于', '>': '大于', '<=': '小于等于', '>=': '大于等于', '!=': '不等于'}
 _DIGITS = dict(zip('0123456789', '零一二三四五六七八九'))
-_TOKEN = re.compile(r'\s*(\\[A-Za-z]+|[A-Za-z]+|\d+(?:\.\d+)?|<=|>=|!=|[αβγθπΔ+*/^_=<>(){}\[\]-])')
+_NUMBER = re.compile(r'\d+(?:\.\d+)?')
+_TOKEN = re.compile(r'\\[A-Za-z]+|[A-Za-z]+|\d+(?:\.\d+)?|<=|>=|!=|[αβγθπΔ+*/^_=<>(){}\[\]-]')
+_SCRIPTS = [(re.compile('[' + ''.join(alphabet) + ']+'), alphabet, marker)
+            for alphabet, marker in ((_SUB, '_'), (_SUPER, '^'))]
+_TEX_SPACING = re.compile(r'\\(?:left|right)\b|\\[,;! ]')
+_TEX_COMMAND = re.compile(r'\\([A-Za-z]+)')
 _DELIMITED = re.compile(r'\$\$(?P<display>[\s\S]*?)(?:\$\$|\Z)|\$(?P<inline>[^$]*)(?:\$|\Z)|'
                         r'\\\((?P<paren>[\s\S]*?)(?:\\\)|\Z)|\\\[(?P<bracket>[\s\S]*?)(?:\\\]|\Z)')
-_ATOM = r'(?:\\[A-Za-z]+|[A-Za-z](?![A-Za-z])|\d+(?:\.\d+)?|[αβγθπΔ])'
-_CANDIDATE = re.compile(r'(?<![A-Za-z0-9/\\._])(?:' + _ATOM + r'|[\s+*/^_=<>!(){}\[\]−–×·÷≤≥≠√₀-₉₊₋ₙᵢₖₘₓ⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ-])+')
+_ATOM = re.compile(r'(?:\\[A-Za-z]+|[A-Za-z](?![A-Za-z])|\d+(?:\.\d+)?|[αβγθπΔ])')
+_CANDIDATE = re.compile(r'(?<![A-Za-z0-9/\\._])(?:' + _ATOM.pattern + r'|[\s+*/^_=<>!(){}\[\]−–×·÷≤≥≠√₀-₉₊₋ₙᵢₖₘₓ⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ-])+')
+_CUE = re.compile(r'[=<>+*^_≤≥≠√₀-₉ₙᵢₖₘₓ⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ]|\\(?:frac|dfrac|tfrac|sqrt|leq?|geq?|neq?)')
+_LETTER = re.compile(r'[A-Za-zαβγθπΔ]')
+_PRODUCT = re.compile(r'[/×·÷−-]')
+_ISOLATED_LETTER = re.compile(r'(?<![A-Za-z0-9./\\_:])([A-Za-z])(?![A-Za-z0-9./\\_:])')
+_NTH_TERM = re.compile(r'([前第])\s*[nN]\s*(?=项)')
+_AFTER_OPERATOR = re.compile(r'(等于|乘以|除以)\s*([A-Za-z])(?![A-Za-z])\s*')
+_BEFORE_OPERATOR = re.compile(r'(?<![A-Za-z])([A-Za-z])\s*(?=乘以|除以|的平方|的立方)')
 
 
 class _Reader:
     def __init__(self, text):
-        for alphabet, marker in ((_SUB, '_'), (_SUPER, '^')):
-            text = re.sub('[' + ''.join(alphabet) + ']+',
-                          lambda m: marker + '{' + ''.join(alphabet[c] for c in m[0]) + '}', text)
+        for pattern, alphabet, marker in _SCRIPTS:
+            text = pattern.sub(lambda m: marker + '{' + ''.join(alphabet[c] for c in m[0]) + '}', text)
         text = text.translate(_SYMBOLS)
-        text = re.sub(r'\\(?:left|right)\b|\\[,;! ]', ' ', text)
-        text = re.sub(r'\\([A-Za-z]+)', lambda m: _COMMANDS.get(m[1], m[0]), text)
+        text = _TEX_SPACING.sub(' ', text)
+        text = _TEX_COMMAND.sub(lambda m: _COMMANDS.get(m[1], m[0]), text)
         self.tokens, position = [], 0
         if len(text) > 600:
             raise ValueError('formula too long')
-        while position < len(text.rstrip()):
+        while position < len(text):
+            if text[position].isspace():
+                position += 1
+                continue
             match = _TOKEN.match(text, position)
             if not match:
                 raise ValueError('unsupported notation')
-            self.tokens.append(match[1])
+            self.tokens.append(match[0])
             position = match.end()
         if len(self.tokens) > 160:
             raise ValueError('formula too long')
@@ -72,7 +86,7 @@ class _Reader:
                 if self.peek() not in {'(', '{'}:
                     raise ValueError('root needs an explicit radicand')
                 return ('root', self.atom())
-            if re.fullmatch(r'\d+(?:\.\d+)?', token):
+            if _NUMBER.fullmatch(token):
                 return ('number', token)
             if len(token) == 1 and (token.lower() in _LETTERS or token in _GREEK):
                 value = ('letter', token)
@@ -175,10 +189,11 @@ def _read(value):
 def _plain_spans(text, offset=0):
     for match in _CANDIDATE.finditer(text):
         formula = match[0].strip()
+        if not formula:
+            continue
         # Do not reinterpret dates, file paths, English words or numeric ranges.
-        cue = re.search(r'[=<>+*^_≤≥≠√₀-₉ₙᵢₖₘₓ⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ]|\\(?:frac|dfrac|tfrac|sqrt|leq?|geq?|neq?)', formula)
-        cue = cue or (re.search(r'[A-Za-zαβγθπΔ]', formula) and re.search(r'[/×·÷−-]', formula))
-        if formula and cue and re.search(_ATOM, formula):
+        cue = _CUE.search(formula) or (_LETTER.search(formula) and _PRODUCT.search(formula))
+        if cue and _ATOM.search(formula):
             leading = len(match[0]) - len(match[0].lstrip())
             yield offset + match.start() + leading, offset + match.end() - (len(match[0]) - len(match[0].rstrip())), formula, True
 
@@ -212,10 +227,7 @@ def spoken_math(text):
     parts.append(text[position:])
     text = ''.join(parts)
     if spans:
-        text = re.sub(r'(?<![A-Za-z0-9./\\_:])([A-Za-z])(?![A-Za-z0-9./\\_:])',
-                      lambda m: _LETTERS[m[1].lower()], text)
-    text = re.sub(r'([前第])\s*[nN]\s*(?=项)', r'\1恩', text)
-    text = re.sub(r'(等于|乘以|除以)\s*([A-Za-z])(?![A-Za-z])\s*',
-                  lambda m: m[1] + _LETTERS[m[2].lower()], text)
-    return re.sub(r'(?<![A-Za-z])([A-Za-z])\s*(?=乘以|除以|的平方|的立方)',
-                  lambda m: _LETTERS[m[1].lower()], text)
+        text = _ISOLATED_LETTER.sub(lambda m: _LETTERS[m[1].lower()], text)
+    text = _NTH_TERM.sub(r'\1恩', text)
+    text = _AFTER_OPERATOR.sub(lambda m: m[1] + _LETTERS[m[2].lower()], text)
+    return _BEFORE_OPERATOR.sub(lambda m: _LETTERS[m[1].lower()], text)

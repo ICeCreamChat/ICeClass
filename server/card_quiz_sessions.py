@@ -4,10 +4,11 @@ from __future__ import annotations
 import csv
 import io
 import json
+from contextlib import closing
 
 from aiohttp import web
 
-from card_quiz_events import replay
+from card_quiz_events import public_state, replay
 from card_quiz_models import (DEVICE_REASON, MAX_SYNC_BODY, answer_complete, array, bank_link, dumps, fail, fingerprint,
                               identifier, integer, obj, revision, validate_events, validate_question,
                               validate_session, validate_transition)
@@ -43,10 +44,11 @@ def observations(session, *, selected=False):
         for r in q['rounds']:
             if r['status'] != 'closed' or selected and r['purpose'] == 'formal' and r is not official:
                 continue
+            exempt = set(r['exempt'])
             for student in session['roster'][:r.get('participantCount')]:
                 sid = student['id']
                 a = r['answers'].get(sid)
-                if sid in r['exempt']:
+                if sid in exempt:
                     status = 'exempt'
                 elif a is None and r.get('noCardPolicy') == 'abstain':
                     status = 'abstained'
@@ -114,8 +116,10 @@ def session_report(session):
     students = {s['id']: {'studentId': s['id'], 'studentName': s['name'], **counts(multiple)} for s in session['roster']}
     questions = []
     lookup = {}
+    official = {}
     for q in session['questions']:
         rounds = []
+        official[q['id']] = official_round(q)
         for r in q['rounds']:
             summary = {'id': r['id'], 'purpose': r['purpose'], 'status': r['status'],
                        'startedAt': r['startedAt'], 'endedAt': r['endedAt'], 'students': [],
@@ -139,7 +143,7 @@ def session_report(session):
             for option in answer['option']:
                 row['distribution'][option] += 1
         add_count(row, status)
-        if r['purpose'] == 'practice' or r is official_round(q):
+        if r['purpose'] == 'practice' or r is official[q['id']]:
             for counter in (totals, students[student['id']]):
                 add_count(counter, 'practice' if r['purpose'] == 'practice' else status)
     students_by_round = {rid: summary['students'] for rid, summary in lookup.items()}
@@ -162,7 +166,13 @@ class SessionHandlers:
             fail('课堂已经结束。', 409)
         return row
 
-    def authorized_bank(self, bid, version, cid, user=None):
+    def published_bank_keys(self, cid):
+        # Withdrawn publications still authorize the copy in a classroom already cached offline.
+        return {(row['id'], row['revision']) for row in self.db.all('''SELECT DISTINCT
+            json_extract(q.value,'$.bankId') AS id,json_extract(q.value,'$.bankVersion') AS revision
+            FROM card_quiz_publications p JOIN json_each(p.value,'$.questions') q WHERE p.class_id=?''', (cid,))}
+
+    def authorized_bank(self, bid, version, cid, user=None, *, published=None):
         if bid is None:
             return
         row = self.db.one('''SELECT v.value,q.owner_id FROM card_quiz_question_versions v
@@ -171,10 +181,8 @@ class SessionHandlers:
             fail('关联的题库版本不存在。')
         if user and row['owner_id'] == user['id']:
             return json.loads(row['value'])
-        # Withdrawn publications still authorize the copy in a classroom already cached offline.
-        for published in self.db.all('SELECT value FROM card_quiz_publications WHERE class_id=?', (cid,)):
-            if any(q['bankId'] == bid and q['bankVersion'] == version for q in json.loads(published['value'])['questions']):
-                return json.loads(row['value'])
+        if (bid, version) in (self.published_bank_keys(cid) if published is None else published):
+            return json.loads(row['value'])
         fail('题库版本未授权给这个班级。', 403)
 
     def validate_snapshot_refs(self, session, old=None):
@@ -187,17 +195,51 @@ class SessionHandlers:
             known = {s['id'] for s in roster} | set(cards['bindings'])
             if not {s['id'] for s in session['roster']}.issubset(known):
                 fail('课堂名单含未授权的学生编号。')
-        previous_images = {q['imageId'] for q in old['questions']} if old else set()
+        previous = {q['id']: q for q in old['questions']} if old else {}
+        previous_images = {q['imageId'] for q in previous.values()}
+        published, banks = None, {}
+        bank_fields = ('bankId', 'bankVersion', 'type', 'options', 'subjectId')
+        new_images = set()
         for q in session['questions']:
-            if q['bankId'] is not None:
-                bank = self.authorized_bank(q['bankId'], q['bankVersion'], cid)
+            prior = previous.get(q['id'])
+            if q['bankId'] is not None and (prior is None or any(q[k] != prior[k] for k in bank_fields)):
+                key = q['bankId'], q['bankVersion']
+                if key not in banks:
+                    if published is None:
+                        published = self.published_bank_keys(cid)
+                    banks[key] = self.authorized_bank(*key, cid, published=published)
+                bank = banks[key]
                 if any(q[k] != bank[k] for k in ('type', 'options', 'subjectId')):
                     fail('课堂题型、选项与关联的题库版本不一致。')
             image = q['imageId']
             if image is not None and image not in previous_images:
-                refs = self.db.all('SELECT class_id FROM card_quiz_image_refs WHERE image_id=?', (image,))
-                if not any(r['class_id'] == cid for r in refs):
-                    fail('图片未授权给这个班级。', 403)
+                new_images.add(image)
+        if new_images:
+            placeholders = ','.join('?' for _ in new_images)
+            allowed = {r['image_id'] for r in self.db.all(f'''SELECT DISTINCT image_id FROM card_quiz_image_refs
+                WHERE class_id=? AND image_id IN ({placeholders})''', (cid, *new_images))}
+            if allowed != new_images:
+                fail('图片未授权给这个班级。', 403)
+        return new_images
+
+    def verify_sync_events(self, sid, events, stored_seq):
+        overlap = min(len(events), max(0, stored_seq - events[0]['seq'] + 1)) if events else 0
+        if overlap:
+            with closing(self.db.run('''SELECT seq,value FROM card_quiz_events
+                WHERE session_id=? AND seq BETWEEN ? AND ? ORDER BY seq''',
+                                     (sid, events[0]['seq'], events[overlap - 1]['seq']))) as existing:
+                for event in events[:overlap]:
+                    previous = existing.fetchone()
+                    if previous is None or previous['seq'] != event['seq'] or previous['value'] != dumps(event):
+                        fail('重传事件内容不一致。', 409)
+        fresh = events[overlap:]
+        for offset in range(0, len(fresh), 500):
+            ids = [event['id'] for event in fresh[offset:offset + 500]]
+            placeholders = ','.join('?' for _ in ids)
+            if self.db.one(f'SELECT 1 FROM card_quiz_events WHERE session_id=? AND id IN ({placeholders}) LIMIT 1',
+                           (sid, *ids)):
+                fail('相同请求编号不能用于其他事件。', 409)
+        return fresh
 
     @teacher_manual(DEVICE_REASON)
     async def sync(self, request):
@@ -214,8 +256,10 @@ class SessionHandlers:
         publication = body.get('publicationId')
         if publication is not None:
             publication = identifier(publication)
+        invalidated = set()
         with self.db.transaction():
-            row = self.db.one('SELECT * FROM card_quiz_sessions WHERE id=?', (session['id'],))
+            row = self.db.one('''SELECT id,class_id,device_id,seq,revision,publication_id,raw_value
+                FROM card_quiz_sessions WHERE id=?''', (session['id'],))
             if row and (row['class_id'] != device['class_id'] or row['device_id'] != device['id']):
                 fail('这个课堂属于其他设备或班级。', 403)
             if publication is not None:
@@ -232,13 +276,7 @@ class SessionHandlers:
             stored_seq = row['seq'] if row else 0
             if body['fromSeq'] > stored_seq + 1:
                 fail('同步事件缺序，请从已确认序号的下一项重传。')
-            for e in events:
-                existing = self.db.one('SELECT value FROM card_quiz_events WHERE session_id=? AND seq=?', (session['id'], e['seq']))
-                if e['seq'] <= stored_seq and (not existing or existing['value'] != dumps(e)):
-                    fail('重传事件内容不一致。', 409)
-                duplicate = self.db.one('SELECT seq FROM card_quiz_events WHERE session_id=? AND id=?', (session['id'], e['id']))
-                if duplicate and duplicate['seq'] != e['seq']:
-                    fail('相同请求编号不能用于其他事件。', 409)
+            fresh = self.verify_sync_events(session['id'], events, stored_seq)
             if known_batch:
                 if publication and row['publication_id'] is None:
                     self.db.run('UPDATE card_quiz_sessions SET publication_id=? WHERE id=?', (publication, session['id']))
@@ -248,34 +286,38 @@ class SessionHandlers:
                 fail('旧批次内容未经确认，不能回退课堂。', 409)
             old = json.loads(row['raw_value']) if row else None
             validate_transition(old, session, events)
-            fresh = [e for e in events if e['seq'] > stored_seq]
-            if row:
-                last = self.db.one('SELECT value FROM card_quiz_events WHERE session_id=? AND seq=?', (session['id'], stored_seq))
-                if last and fresh and fresh[0]['at'] < json.loads(last['value'])['at']:
+            if row and fresh:
+                last = self.db.one("""SELECT json_extract(value,'$.at') AS at FROM card_quiz_events
+                    WHERE session_id=? AND seq=?""", (session['id'], stored_seq))
+                if last and fresh[0]['at'] < last['at']:
                     fail('跨批次事件时间顺序无效。')
             replay(session, fresh, old=old, check_phone=lambda pid: self.historical_pair(pid, session))
-            self.validate_snapshot_refs(session, old)
+            new_images = self.validate_snapshot_refs(session, old)
             encoded = dumps(session)
+            summary = dumps(public_state(session, ''))
             self.db.run('''INSERT INTO card_quiz_sessions
-                (id,class_id,device_id,subject_id,started_at,ended_at,seq,revision,raw_value,value,updated_at,publication_id)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                (id,class_id,device_id,subject_id,started_at,ended_at,seq,revision,raw_value,value,updated_at,publication_id,
+                 attendance_mode,question_count,student_count,public_state)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 ended_at=excluded.ended_at,seq=excluded.seq,revision=excluded.revision,
                 raw_value=excluded.raw_value,value=excluded.value,updated_at=excluded.updated_at,
-                publication_id=COALESCE(card_quiz_sessions.publication_id,excluded.publication_id)''',
+                publication_id=COALESCE(card_quiz_sessions.publication_id,excluded.publication_id),
+                question_count=excluded.question_count,student_count=excluded.student_count,public_state=excluded.public_state''',
                         (session['id'], device['class_id'], device['id'], session['subjectId'], session['startedAt'],
                          session['endedAt'], session['seq'], row['revision'] + 1 if row else 1, encoded, encoded,
-                         self.service.now_ms(), publication))
-            for e in events:
-                if e['seq'] > stored_seq:
-                    self.db.run('INSERT INTO card_quiz_events(session_id,seq,id,value) VALUES(?,?,?,?)',
-                                (session['id'], e['seq'], e['id'], dumps(e)))
+                         self.service.now_ms(), publication, session.get('attendanceMode', 'roster'),
+                         len(session['questions']), len(session['roster']), summary))
+            self.db.db.executemany('INSERT INTO card_quiz_events(session_id,seq,id,value) VALUES(?,?,?,?)',
+                                   ((session['id'], e['seq'], e['id'], dumps(e)) for e in fresh))
             self.db.run('INSERT INTO card_quiz_batches(session_id,seq,fingerprint) VALUES(?,?,?)',
                         (session['id'], session['seq'], incoming_fingerprint))
-            self.image_refs('session', session['id'], device['class_id'], session['questions'])
-            saved = self.session_row(session['id'])
-            effective, _ = self.effective_state(saved)
-            self.pending_commands(effective, self.service.now_ms())
-            receipt_ids = self.restore_receipts(saved, receipts)
+            self.db.db.executemany("""INSERT OR IGNORE INTO card_quiz_image_refs(image_id,kind,ref_id,class_id)
+                VALUES(?,'session',?,?)""", ((image, session['id'], device['class_id']) for image in new_images))
+            saved = {'id': session['id'], 'class_id': device['class_id'], 'device_id': device['id'], 'public_state': summary}
+            effective, _ = self.effective_state(saved, session=session)
+            self.pending_commands(effective, self.service.now_ms(), invalidated=invalidated)
+            receipt_ids = self.restore_receipts(saved, receipts, session=session)
+        self.drop_relay_pairs(invalidated)
         return self.reply({'syncedSeq': session['seq'], 'receiptIds': receipt_ids})
 
     def session_filter(self, request):
@@ -298,7 +340,7 @@ class SessionHandlers:
             position = (query_integer(started, '课堂开始时间', 0, 9_007_199_254_740_991), identifier(sid))
         rows = self.db.all(f'''SELECT id,class_id AS classId,device_id AS deviceId,subject_id AS subjectId,
             started_at AS startedAt,ended_at AS endedAt,seq,revision,teacher_id AS teacherId,seq AS syncedSeq,
-            json_array_length(value,'$.questions') AS questionCount,json_array_length(value,'$.roster') AS studentCount
+            question_count AS questionCount,student_count AS studentCount
             FROM card_quiz_sessions WHERE {where}{boundary} ORDER BY started_at DESC,id DESC LIMIT ?''',
                            (*args, *position, limit + 1))
         next_cursor = None
@@ -378,15 +420,17 @@ class SessionHandlers:
         students, latest, knowledge, question_ids = {}, {}, {}, {}
         named_students = set()
         for row in rows:
-            session = json.loads(row['value'])
+            value = row['value']
+            session = json.loads(value) if isinstance(value, str) else value
             multiple = any(q['type'] == 'multiple' for q in session['questions'])
             for s in session['roster']:
+                key = row['class_id'], s['id']
                 if include_number_cards or session.get('attendanceMode') != 'scanned':
-                    named_students.add((row['class_id'], s['id']))
-                students[(row['class_id'], s['id'])] = students.get((row['class_id'], s['id']), {
-                    'classId': row['class_id'], 'studentId': s['id'], 'studentName': s['name'], **counts(multiple)})
+                    named_students.add(key)
+                if key not in students:
+                    students[key] = {'classId': row['class_id'], 'studentId': s['id'], 'studentName': s['name'], **counts(multiple)}
                 if multiple:
-                    students[(row['class_id'], s['id'])].setdefault('incomplete', 0)
+                    students[key].setdefault('incomplete', 0)
             for q, r, s, a, status in observations(session, selected=True):
                 student = students[(row['class_id'], s['id'])]
                 if r['purpose'] == 'practice':
@@ -418,7 +462,17 @@ class SessionHandlers:
     async def report(self, request):
         where, args = self.session_filter(request)
         page = self.session_page(request.query, where, args)
-        return self.reply({**page, **self.report_data(self.report_rows(where, args))})
+        key = (where, args)
+        revisions = tuple((r['id'], r['revision']) for r in self.db.run(
+            f'SELECT id,revision FROM card_quiz_sessions WHERE {where} ORDER BY started_at,id', args))
+        cached = self._report_cache.get(key)
+        if cached is None or cached[0] != revisions:
+            cached = (revisions, self.report_data(self.report_rows(where, args)))
+            self._report_cache[key] = cached
+        self._report_cache.move_to_end(key)
+        if len(self._report_cache) > 8:
+            self._report_cache.popitem(last=False)
+        return self.reply({**page, **cached[1]})
 
     @teacher_action('card-quiz.export', '导出纸卡答题 CSV', confirm=False, workflow='download', fields='classId subjectId')
     async def export(self, request):

@@ -25,25 +25,33 @@ def initial_session(snapshot):
 
 
 def public_state(session, class_name):
-    q = next((q for q in session['questions'] if q['id'] == session['currentQuestionId']), None)
+    number, q = next(((i, q) for i, q in enumerate(session['questions'], 1)
+                      if q['id'] == session['currentQuestionId']), (0, None))
     r = next((r for r in q['rounds'] if r['id'] == session['currentRoundId']), None) if q else None
-    answers = {sid: a for sid, a in r['answers'].items() if sid not in r['exempt']} if r else {}
+    exempt = set(r['exempt']) if r else set()
+    received = option_received = 0
+    if r:
+        for sid, answer in r['answers'].items():
+            if sid in exempt:
+                continue
+            received += answer_complete(q, answer, r)
+            if q['type'] == 'multiple':
+                option_received += r['activeOption'] in answer['choices']
     result = {'sessionId': session['id'], 'className': class_name, 'subjectId': session['subjectId'],
             'questionId': q['id'] if q else None,
-            'questionNumber': session['questions'].index(q) + 1 if q else 0,
+            'questionNumber': number,
             'questionType': q['type'] if q else None, 'optionCount': len(q['options']) if q else 4,
             'roundId': r['id'] if r else None, 'roundStatus': r['status'] if r else None,
             'source': session['source'], 'sourceId': session['sourceId'], 'generation': session['generation'],
-            'seq': session['seq'], 'received': sum(answer_complete(q, a, r) for a in answers.values()),
-            'expected': len(session['roster']) - len(r['exempt']) if r else len(session['roster']),
+            'seq': session['seq'], 'received': received,
+            'expected': len(session['roster']) - len(exempt),
             'ended': session['endedAt'] is not None}
     if r and 'noCardPolicy' in r:
         result['noCardPolicy'] = r['noCardPolicy']
     if session.get('attendanceMode') == 'scanned':
         result['participantCount'] = len(session['roster'])
     if q and q['type'] == 'multiple':
-        result.update(activeOption=r['activeOption'] if r else None,
-                      optionReceived=sum(r['activeOption'] in a['choices'] for a in answers.values()) if r else 0)
+        result.update(activeOption=r['activeOption'] if r else None, optionReceived=option_received)
     return result
 
 
@@ -63,16 +71,31 @@ def question_value(payload):
 
 
 def replay(snapshot, events, *, old=None, wanted=(), class_name='', check_phone=None):
-    state = copy.deepcopy(old) if old is not None else initial_session(snapshot)
+    q = r = None
+    if old is None:
+        state = initial_session(snapshot)
+    else:
+        # Only the current question/round can change. Closed history can be shared with the validated base.
+        state = {**old, 'questions': old['questions'].copy(), 'roster': old['roster'].copy()}
+        for index, question in enumerate(old['questions']):
+            if question['id'] == old['currentQuestionId']:
+                q = {**question, 'rounds': question['rounds'].copy()}
+                state['questions'][index] = q
+                for ri, round_ in enumerate(q['rounds']):
+                    if round_['id'] == old['currentRoundId']:
+                        r = {**round_, 'answers': round_['answers'].copy()}
+                        q['rounds'][ri] = r
+                        break
+                break
     results, wanted = {}, set(wanted)
     targets = {q['id']: q for q in snapshot['questions']}
+    roster_by_number = {s['cardNumber']: s for s in state['roster'] if s['cardNumber'] is not None}
+    student_ids = {s['id'] for s in state['roster']}
     for event in events:
         if event['seq'] != state['seq'] + 1 or state['endedAt'] is not None:
             fail('同步事件不能跳序或在课堂结束后执行。')
         if event['generation'] != state['generation'] or event['sourceId'] != state['sourceId']:
             fail('事件采集来源或代次与当时许可不一致。')
-        q = next((q for q in state['questions'] if q['id'] == state['currentQuestionId']), None)
-        r = next((r for r in q['rounds'] if r['id'] == state['currentRoundId']), None) if q else None
         action, p, stamp = event['action'], event['payload'], event['at']
         if action in ('start_round', 'answer', 'end_round', 'resume_round', 'edit_question', 'reveal', 'set_exempt', 'set_multi_option'):
             if q is None or event['questionId'] != q['id']:
@@ -91,36 +114,39 @@ def replay(snapshot, events, *, old=None, wanted=(), class_name='', check_phone=
             bid = p.get('bankId') or p.get('id') or None
             bid, version = bank_link({'bankId': bid, 'bankVersion':
                                       (p.get('bankVersion') or p.get('revision') or 1) if bid else None})
-            created = {**value, 'id': snapshot['questions'][index]['id'], 'revision': 1,
-                       'bankId': bid, 'bankVersion': version, 'revealed': False, 'rounds': []}
-            state['questions'].append(created)
-            state.update(currentQuestionId=created['id'], currentRoundId=None,
+            q = {**value, 'id': snapshot['questions'][index]['id'], 'revision': 1,
+                 'bankId': bid, 'bankVersion': version, 'revealed': False, 'rounds': []}
+            r = None
+            state['questions'].append(q)
+            state.update(currentQuestionId=q['id'], currentRoundId=None,
                          generation=state['generation'] + 1)
         elif action == 'start_round':
             index = len(q['rounds'])
             if index >= len(targets[q['id']]['rounds']) or index >= MAX_ROUNDS:
                 fail('开始轮次事件与课堂轮次数量不一致。')
             state['generation'] += 1
-            created = {'id': targets[q['id']]['rounds'][index]['id'], 'startedAt': stamp, 'endedAt': None,
-                       'purpose': 'practice' if q['revealed'] or p.get('practice') is True else 'formal',
-                       'source': state['source'], 'sourceId': state['sourceId'], 'generation': state['generation'],
-                       'status': 'collecting', 'answers': {}, 'exempt': []}
+            r = {'id': targets[q['id']]['rounds'][index]['id'], 'startedAt': stamp, 'endedAt': None,
+                 'purpose': 'practice' if q['revealed'] or p.get('practice') is True else 'formal',
+                 'source': state['source'], 'sourceId': state['sourceId'], 'generation': state['generation'],
+                 'status': 'collecting', 'answers': {}, 'exempt': []}
             if 'noCardPolicy' in event:
-                created['noCardPolicy'] = event['noCardPolicy']
+                r['noCardPolicy'] = event['noCardPolicy']
             if state.get('attendanceMode') == 'scanned':
-                created['participantCount'] = len(state['roster'])
+                r['participantCount'] = len(state['roster'])
             if q['type'] == 'multiple':
-                created['activeOption'] = 'A'
-            q['rounds'].append(created)
-            state['currentRoundId'] = created['id']
+                r['activeOption'] = 'A'
+            q['rounds'].append(r)
+            state['currentRoundId'] = r['id']
         elif action == 'answer':
             if r['status'] != 'collecting' or r['generation'] != state['generation']:
                 fail('确认作答时轮次没有有效采集许可。')
             number = integer(p.get('cardNumber'), '纸卡编号', 1, 157)
-            student = next((s for s in state['roster'] if s['cardNumber'] == number), None)
+            student = roster_by_number.get(number)
             if student is None and state.get('attendanceMode') == 'scanned':
                 student = {'id': f"card:{state['id']}:{number}", 'name': f'{number} 号卡', 'cardNumber': number}
                 state['roster'].append(student)
+                roster_by_number[number] = student
+                student_ids.add(student['id'])
                 r['participantCount'] = len(state['roster'])
             option = p.get('option')
             multi = q['type'] == 'multiple'
@@ -189,7 +215,7 @@ def replay(snapshot, events, *, old=None, wanted=(), class_name='', check_phone=
             if r['status'] == 'closed':
                 fail('已封存轮次不能更改免答。', 409)
             sid = identifier(p.get('studentId'))
-            if sid not in {s['id'] for s in state['roster']} or type(p.get('exempt')) is not bool:
+            if sid not in student_ids or type(p.get('exempt')) is not bool:
                 fail('免答事件学生或状态无效。')
             r['exempt'] = [s for s in r['exempt'] if s != sid]
             if p['exempt']:

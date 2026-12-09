@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Text.Json;
 
@@ -10,11 +11,24 @@ public static class IceClassProtocol
 
     public static byte[] Encode(string type, object payload, string requestId)
     {
-        var body = JsonSerializer.SerializeToUtf8Bytes(new { protocolVersion = 1, requestId, type, payload });
-        _ = Decode(body);
-        var frame = new byte[body.Length + 4];
-        BinaryPrimitives.WriteInt32LittleEndian(frame, body.Length);
-        body.CopyTo(frame, 4);
+        if (!Guid.TryParseExact(requestId, "N", out _) || type is not { Length: > 0 and <= 64 })
+            throw new InvalidDataException("展台消息格式无效。");
+        var bytes = new ArrayBufferWriter<byte>(256);
+        bytes.Advance(sizeof(int));
+        using var writer = new Utf8JsonWriter(bytes, new JsonWriterOptions { MaxDepth = 16 });
+        writer.WriteStartObject();
+        writer.WriteNumber("protocolVersion", 1);
+        writer.WriteString("requestId", requestId);
+        writer.WriteString("type", type);
+        writer.WritePropertyName("payload");
+        var payloadOffset = sizeof(int) + (int)(writer.BytesCommitted + writer.BytesPending);
+        JsonSerializer.Serialize(writer, payload);
+        writer.WriteEndObject();
+        writer.Flush();
+        if (bytes.WrittenCount - sizeof(int) > MaximumMessageBytes) throw new InvalidDataException("展台消息超过允许大小。");
+        if (bytes.WrittenSpan[payloadOffset] != (byte)'{') throw new InvalidDataException("展台消息格式无效。");
+        var frame = bytes.WrittenSpan.ToArray();
+        BinaryPrimitives.WriteInt32LittleEndian(frame, frame.Length - sizeof(int));
         return frame;
     }
 

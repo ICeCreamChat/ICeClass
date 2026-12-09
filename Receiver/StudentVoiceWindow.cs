@@ -27,7 +27,7 @@ public sealed class StudentVoiceWindow : Window
     private readonly Action<string>? _openIdeas;
     private readonly Action<long>? _acknowledge;
     private readonly Func<string, object?>? _selfStudy;
-    private readonly Func<string, Window, ReceiverConfig, CancellationToken, Task<object>>? _workshop;
+    private readonly ClassroomWorkshopService? _workshop;
     private readonly ReceiverConfig _config;
     private readonly Grid _surface = new();
     private readonly Border _notice;
@@ -92,10 +92,10 @@ public sealed class StudentVoiceWindow : Window
     internal bool IsBusy => _recording || _sending || _homeworkBusy;
     internal bool HasHomeworkActivity => _homeworkBusy;
 
-    public StudentVoiceWindow(ReceiverConfig config, Func<byte[], Task> send, Func<Task>? openReading = null,
+    internal StudentVoiceWindow(ReceiverConfig config, Func<byte[], Task> send, Func<Task>? openReading = null,
         Action? openSettings = null, Action? openAbout = null, Action? showIsland = null, Action? showBanban = null,
         Action<string>? openIdeas = null, Action<long>? acknowledge = null, Func<string, object?>? selfStudy = null,
-        Func<string, Window, ReceiverConfig, CancellationToken, Task<object>>? workshop = null, Func<bool>? openCardQuiz = null)
+        ClassroomWorkshopService? workshop = null, Func<bool>? openCardQuiz = null)
     {
         ClassroomStyle.Apply(this);
         _config = config; _scope = BindingScope(config); _send = send; _openReading = openReading;
@@ -275,8 +275,8 @@ public sealed class StudentVoiceWindow : Window
                     break;
                 case "workshop":
                     var workshopOperation = message.TryGetProperty("operation", out var wop) ? wop.GetString() ?? "status" : "status";
-                    value = _workshop is null ? throw new InvalidOperationException("请从最新版教室端打开创意工坊。")
-                        : await _workshop(workshopOperation, this, _config, _pageLifetime.Token);
+                    value = workshopOperation == "open" ? await PlaceWorkshopBoothAsync(_pageLifetime.Token)
+                        : await Workshop.HandleAsync(workshopOperation, this, _config, _pageLifetime.Token);
                     break;
                 case "reading": if (_openReading is not null) await _openReading(); break;
                 case "voice": if (!_sending) {if (_recording) FinishRecording();else StartRecording();} break;
@@ -324,6 +324,33 @@ public sealed class StudentVoiceWindow : Window
     }
     public void SetConnectionState(ReceiverConnectionState state) {_connection = state;PublishHome();}
     internal void SetWorkshopState(object state) => Post(new {type="workshop-state",state});
+    private ClassroomWorkshopService Workshop => _workshop ?? throw new InvalidOperationException("请从最新版教室端打开创意工坊。");
+
+    private async Task<object> PlaceWorkshopBoothAsync(CancellationToken token)
+    {
+        var workshop = Workshop;
+        var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary ?? throw new InvalidOperationException("当前屏幕不可用。");
+        var previousState = WindowState;
+        var hiddenForPlacement = false;
+        var placed = false;
+        try
+        {
+            placed = await workshop.PlaceVideoBoothAsync(this, screen, _config, token, beforeShow: () =>
+            {
+                MinimizeToTray();
+                hiddenForPlacement = true;
+            }) is not null;
+            return new { state = workshop.Snapshot(), placed };
+        }
+        finally
+        {
+            if (hiddenForPlacement && !placed && !_closed && !token.IsCancellationRequested && !IsVisible)
+            {
+                Show(); WindowState = previousState; Activate(); _browser.FocusPage();
+            }
+        }
+    }
+
     internal void OpenWorkshop()
     {
         Topmost = true;

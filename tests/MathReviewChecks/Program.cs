@@ -17,12 +17,12 @@ NativePrivacyChecks.Run(Check);
 await using (var fixture = new Fixture())
 {
     ClassroomAgentWorker.Windows = [new("A", "原题A"), new("B", "原题B")];
-    ClassroomMathDialogs.Choices.Enqueue("A"); ClassroomMathDialogs.Choices.Enqueue("B");
+    ClassroomMathDialogs.Choices.Enqueue("A");
     await fixture.StartAsync(); await fixture.Review.ContinueAsync();
     ClassroomAgentWorker.Windows = [new("B", "原题B")];
     await fixture.StartAsync();
-    Check(ClassroomMathDialogs.ChoiceCount == 2, "a lost selected window requires a new explicit choice even with one remaining window");
-    Check(ClassroomAgentWorker.Captured.SequenceEqual(new[] { "A", "B" }), "the confirmed replacement is captured");
+    Check(ClassroomMathDialogs.ChoiceCount == 1, "a single remaining authorized slideshow is selected automatically");
+    Check(ClassroomAgentWorker.Captured.SequenceEqual(new[] { "A", "B" }), "the sole authorized replacement is captured");
 }
 
 await using (var fixture = new Fixture())
@@ -115,7 +115,8 @@ await using (var fixture = new Fixture())
     var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     fixture.Workshop.FrameCapturedAt = now - 5000;
     await fixture.StartAsync();
-    Check(ClassroomAgentWorker.Captured.Count == 0 && fixture.AnalysisBody is null, "an unmarked old frame still fails live freshness checks");
+    Check(fixture.AnalysisBody is null && fixture.Workshop.States.Last().GetProperty("message").GetString()!.Contains("不够新鲜"),
+        "an unmarked old frame still fails live freshness checks");
     await fixture.Review.ContinueAsync();
     now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     await fixture.StartHeldAsync(now - 5000, now, now);
@@ -147,7 +148,17 @@ await using (var fixture = new Fixture())
 {
     ClassroomAgentWorker.Windows = [];
     await fixture.StartAsync();
-    Check(fixture.Paths.IsEmpty, "missing authorized slideshow stops before preparing a paid review");
+    Check(ClassroomAgentWorker.Observed == 1 && ClassroomAgentWorker.Captured.Count == 0 && fixture.UploadedSingle &&
+        !fixture.Workshop.States.Last().GetProperty("hasQuestion").GetBoolean(), "an authorized classroom without a slideshow falls back to the booth frame");
+}
+
+await using (var fixture = new Fixture { SupportsSingleImage = false })
+{
+    fixture.UpdatePolicy(policy => policy.Enabled = false);
+    await fixture.StartAsync();
+    Check(ClassroomAgentWorker.Observed == 0 && fixture.AnalysisBody is null && fixture.PreparedKeys.Count == 1 &&
+        fixture.Workshop.States.Last().GetProperty("message").GetString()!.Contains("更新学校服务"),
+        "an older school server receives no single-image upload and the teacher sees upgrade guidance");
 }
 
 await using (var fixture = new Fixture { HoldAnalysis = true })
@@ -160,6 +171,96 @@ await using (var fixture = new Fixture { HoldAnalysis = true })
     Check(!fixture.Workshop.States.Any(state => state.GetProperty("state").GetString() == "complete"), "a late analysis cannot overwrite a resumed display");
     fixture.HoldAnalysis = false; await fixture.StartAsync();
     Check(fixture.Workshop.States.Last().GetProperty("state").GetString() == "complete" && fixture.PreparedKeys.Distinct().Count() == 2, "a new generation completes independently after cancellation");
+}
+
+await using (var fixture = new Fixture())
+{
+    var questionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var answerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    ClassroomAgentWorker.WaitForCapture = async token => { questionStarted.TrySetResult(); await release.Task.WaitAsync(token); };
+    fixture.Workshop.WaitForFreeze = async token => { answerStarted.TrySetResult(); await release.Task.WaitAsync(token); };
+    var pending = fixture.StartAsync();
+    try
+    {
+        await Task.WhenAll(questionStarted.Task, answerStarted.Task).WaitAsync(TimeSpan.FromSeconds(5));
+        Check(!pending.IsCompleted && fixture.AnalysisBody is null, "both live captures are in flight before either is released");
+    }
+    finally { release.TrySetResult(); await pending; }
+    Check(fixture.Workshop.States.Last().GetProperty("state").GetString() == "complete" && ClassroomAgentWorker.Described == 1,
+        "the parallel pair completes with only the final window confirmation");
+}
+
+await using (var fixture = new Fixture())
+{
+    var answerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var answerCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    ClassroomAgentWorker.WaitForCapture = async token =>
+    {
+        await answerStarted.Task.WaitAsync(token);
+        throw new InvalidOperationException("放映窗口已变化。");
+    };
+    fixture.Workshop.WaitForFreeze = async token =>
+    {
+        answerStarted.TrySetResult();
+        try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+        finally { answerCancelled.TrySetResult(); }
+    };
+    await fixture.StartAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    Check(answerCancelled.Task.IsCompleted && fixture.AnalysisBody is null &&
+        fixture.Workshop.States.Last().GetProperty("message").GetString() == "放映窗口已变化。",
+        "a failed window capture cancels the outstanding freeze and retains the original error");
+}
+
+await using (var fixture = new Fixture())
+{
+    await fixture.StartAsync();
+    var opened = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    ClassroomMathDialogs.Showing = async (image, token) =>
+    {
+        Check(image.Width == 1 && image.Height == 1, "the completed review opens its original question image");
+        opened.TrySetResult(token);
+        try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+        finally { closed.TrySetResult(); }
+    };
+    fixture.Workshop.Fire("question_requested", new { generation = 1 });
+    var dialogToken = await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Check(dialogToken != ClassroomAgentWorker.DescribedToken, "the question viewer has its own lifetime after analysis");
+    await fixture.Review.ContinueAsync();
+    await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Check(dialogToken.IsCancellationRequested && ClassroomAgentWorker.Resets == 0,
+        "resuming closes the local question and leaves an idle worker reusable");
+}
+
+foreach (var staleStatus in new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden })
+{
+    await using var fixture = new Fixture { StaleProofStatus = staleStatus };
+    await fixture.StartAsync();
+    await fixture.Review.ContinueAsync();
+    await fixture.StartAsync();
+    Check(fixture.Paths.Count(path => path == "/api/session") == 1, $"same binding reuses the session proof before {(int)staleStatus}");
+    await fixture.Review.ContinueAsync();
+    fixture.IssuedProof = "rotated-synthetic-csrf";
+    await fixture.StartAsync();
+    Check(fixture.Paths.Count(path => path == "/api/session") == 2 && fixture.PreparedKeys.Count == 3 &&
+        fixture.Workshop.States.Last().GetProperty("state").GetString() == "complete",
+        $"HTTP {(int)staleStatus} refreshes a stale cached proof at preparation");
+    await fixture.Review.ContinueAsync();
+    fixture.Binding.DeviceToken = "replacement-synthetic-token";
+    await fixture.StartAsync();
+    Check(fixture.Paths.Count(path => path == "/api/session") == 3 && fixture.PreparedKeys.Count == 4,
+        "a renewed device binding fetches its own session proof");
+}
+
+foreach (var (status, message) in new[] { (HttpStatusCode.BadGateway, "连接异常"),
+    (HttpStatusCode.ServiceUnavailable, "暂不可用"), (HttpStatusCode.GatewayTimeout, "响应超时") })
+{
+    await using var fixture = new Fixture { AnalysisError = status };
+    await fixture.StartAsync();
+    Check(fixture.Paths.Count(path => path.EndsWith("/analyse")) == 1 &&
+        fixture.Workshop.States.Last().GetProperty("message").GetString()!.Contains(message),
+        $"non-JSON HTTP {(int)status} shows its own error without resending images");
 }
 
 await using (var fixture = new Fixture())
@@ -201,13 +302,19 @@ internal sealed class Fixture : IAsyncDisposable
     }
     private long _generation;
     internal Task StartAsync() => Review.StartAsync(++_generation);
+    internal Task CompareAsync() => Review.CompareAsync(_generation);
+    internal bool UploadedSingle => AnalysisBody is { } body && body.TryGetProperty("mode", out var mode) && mode.GetString() == "single" &&
+        body.TryGetProperty("answer", out _) && !body.TryGetProperty("question", out _);
     internal Task StartHeldAsync(long capturedAt, long selectedAt, long? returnedAt = null)
     {
         Workshop.FrameCapturedAt = returnedAt ?? capturedAt;
         return Review.StartAsync(++_generation, JsonSerializer.SerializeToElement(new { heldAnswer = new { capturedAt, selectedAt } }));
     }
     internal bool WrongResultId, RequireSelection, HoldAnalysis, RequestedHeldSupport;
-    internal bool AcceptsHeldAnswer = true;
+    internal bool AcceptsHeldAnswer = true, SupportsSingleImage = true;
+    internal string IssuedProof = "synthetic-csrf";
+    internal HttpStatusCode StaleProofStatus = HttpStatusCode.Unauthorized;
+    internal HttpStatusCode? AnalysisError;
     internal JsonElement? SelectionBody, AnalysisBody;
     private string _id = "";
     internal Fixture()
@@ -228,28 +335,38 @@ internal sealed class Fixture : IAsyncDisposable
         var testApplication = Path.Combine(SettingsRoot, "wpp.exe");
         File.Copy(typeof(Fixture).Assembly.Location, testApplication);
         new ClassroomAgentPolicy { Enabled = true, AllowWindowCapture = true, Applications = [testApplication] }.SaveLocal(SettingsRoot, Binding);
-        Review = new(Workshop, () => Binding, () => Policy);
+        Review = new(Workshop, () => Binding, SettingsRoot);
     }
     private async Task HandleAsync(HttpListenerContext context)
     {
         try
         {
             var path = context.Request.Url!.AbsolutePath; Paths.Enqueue(path);
-            if (context.Request.Headers["Authorization"] != "Bearer synthetic-token" || context.Request.Headers["X-ICeClass-Device"] != "synthetic-device" || context.Request.Headers["X-ICeClass-Class"] != "synthetic-class") throw new Exception("missing device identity");
+            if (context.Request.Headers["Authorization"] is not ("Bearer synthetic-token" or "Bearer replacement-synthetic-token") ||
+                context.Request.Headers["X-ICeClass-Device"] != "synthetic-device" ||
+                context.Request.Headers["X-ICeClass-Class"] is not ("synthetic-class" or "another-class")) throw new Exception("missing device identity");
             using var input = new StreamReader(context.Request.InputStream); var text = await input.ReadToEndAsync();
             using var document = JsonDocument.Parse(text.Length == 0 ? "{}" : text); var body = document.RootElement;
             object response;
-            if (path == "/api/session") response = new { user = new { csrfToken = "synthetic-csrf" } };
+            if (path == "/api/session") response = new { user = new { csrfToken = IssuedProof } };
             else
             {
-                if (context.Request.Headers["X-CSRF-Token"] != "synthetic-csrf") throw new Exception("missing csrf");
+                var proof = context.Request.Headers["X-CSRF-Token"];
+                if (string.IsNullOrEmpty(proof)) throw new Exception("missing csrf");
+                if (proof != IssuedProof || path.EndsWith("/analyse") && AnalysisError.HasValue)
+                {
+                    context.Response.StatusCode = (int)(proof != IssuedProof ? StaleProofStatus : AnalysisError!.Value);
+                    context.Response.ContentType = "text/html";
+                    await context.Response.OutputStream.WriteAsync("<h1>Fixture response</h1>"u8.ToArray());
+                    context.Response.Close();
+                    return;
+                }
                 if (path == "/api/banban/math-reviews")
                 {
                     PreparedKeys.Enqueue(body.GetProperty("requestKey").GetString()!); _id = Guid.NewGuid().ToString("N");
                     RequestedHeldSupport = context.Request.QueryString["heldAnswer"] == "1";
-                    var prepared = new { reviewId = _id, expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds(), quota = new { used = 0 } };
-                    response = RequestedHeldSupport && AcceptsHeldAnswer
-                        ? new { prepared.reviewId, prepared.expiresAt, prepared.quota, acceptsHeldAnswer = true } : prepared;
+                    response = new { reviewId = _id, expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds(), quota = new { used = 0 },
+                        acceptsHeldAnswer = RequestedHeldSupport && AcceptsHeldAnswer, supportsSingleImage = SupportsSingleImage };
                 }
                 else if (path.EndsWith("/cancel")) { Cancellations.Enqueue(body.GetProperty("requestKey").GetString()!); response = new { cancelled = true }; }
                 else
@@ -280,6 +397,7 @@ namespace ICeClass.Receiver
     internal class ReceiverConfig
     {
         public string Endpoint = "", DeviceId = "", ClassId = "", DeviceToken = "", ClassName = "", DeviceName = "";
+        internal static bool UsesAcceptanceProfile => false;
         internal static bool TryLoad(out ReceiverConfig config) => throw new NotSupportedException("Use isolated test bindings.");
     }
     internal sealed class IslandLocalSettings { public List<string> AllowedApplications { get; } = []; }
@@ -304,14 +422,17 @@ namespace ICeClass.Receiver
     {
         internal static readonly Queue<string?> Choices = new(); internal static int ChoiceCount; internal static ClassroomQuestionSelection? Selection;
         internal static Action? Choosing, Selecting;
-        internal static void ResetFixture() { Choices.Clear(); ChoiceCount = 0; Selection = null; Choosing = Selecting = null; }
+        internal static Func<bool>? Confirming;
+        internal static Func<ClassroomMathImage, CancellationToken, Task>? Showing;
+        internal static void ResetFixture() { Choices.Clear(); ChoiceCount = 0; Selection = null; Choosing = Selecting = null; Showing = null; Confirming = null; }
+        internal static Task<bool> ConfirmPptComparisonAsync(CancellationToken token) => Task.FromResult(Confirming?.Invoke() ?? false);
         internal static Task<string?> ChooseWindowAsync(IReadOnlyList<ClassroomQuestionWindow> windows, CancellationToken token)
         {
             ChoiceCount++;
             Choosing?.Invoke();
             return Task.FromResult(Choices.TryDequeue(out var choice) ? choice : windows.First().Id);
         }
-        internal static Task ShowQuestionAsync(ClassroomMathImage image, CancellationToken token) => Task.CompletedTask;
+        internal static Task ShowQuestionAsync(ClassroomMathImage image, CancellationToken token) => Showing?.Invoke(image, token) ?? Task.CompletedTask;
         internal static Task<ClassroomQuestionSelection?> SelectQuestionAsync(ClassroomMathImage image, CancellationToken token)
         {
             Selecting?.Invoke();
@@ -325,20 +446,22 @@ namespace ICeClass.Receiver
         internal event Action? ReviewInvalidated;
         internal readonly List<(string Type, JsonElement Payload)> Commands = [];
         internal Action<string, JsonElement>? OnCommand;
+        internal Func<CancellationToken, Task>? WaitForFreeze;
         internal long? FrameCapturedAt, FrameGeneration;
         internal IEnumerable<JsonElement> States => Commands.Where(command => command.Type == "review_state").Select(command => command.Payload);
         internal bool IsRunning => true;
         internal void Fire(string type, object payload) => ActionRequested?.Invoke(type, JsonSerializer.SerializeToElement(payload));
-        internal Task<ClassroomPluginMessage> CommandAsync(string type, object payload, CancellationToken token)
+        internal async Task<ClassroomPluginMessage> CommandAsync(string type, object payload, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             var data = JsonSerializer.SerializeToElement(payload);
             Commands.Add((type, data));
             OnCommand?.Invoke(type, data);
+            if (type == "freeze_frame" && WaitForFreeze is { } wait) await wait(token);
             var frame = JsonSerializer.SerializeToNode(ClassroomAgentWorker.Image())!.AsObject();
             if (data.TryGetProperty("generation", out var generation)) frame["generation"] = FrameGeneration ?? generation.GetInt64();
             if (FrameCapturedAt is { } capturedAt) frame["capturedAt"] = capturedAt;
-            return Task.FromResult(new ClassroomPluginMessage(JsonSerializer.SerializeToElement(frame)));
+            return new ClassroomPluginMessage(JsonSerializer.SerializeToElement(frame));
         }
         internal void Suspend() => ReviewInvalidated?.Invoke();
     }
@@ -346,14 +469,17 @@ namespace ICeClass.Receiver
     {
         internal static ClassroomQuestionWindow[] Windows = [];
         internal static readonly List<string> Captured = [];
-        internal static int QuestionOffset, Observed, Described;
+        internal static int QuestionOffset, Observed, Described, Resets;
+        internal static CancellationToken DescribedToken;
         internal static Action<int>? OnDescribe;
+        internal static Func<CancellationToken, Task>? WaitForCapture;
         internal static void ResetFixture()
         {
-            Windows = [new("A", "原题A")]; Captured.Clear(); QuestionOffset = Observed = Described = 0; OnDescribe = null;
+            Windows = [new("A", "原题A")]; Captured.Clear(); QuestionOffset = Observed = Described = Resets = 0; OnDescribe = null;
+            WaitForCapture = null;
         }
         internal static object Image(int offset = 0) => new { dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQ0AAAAASUVORK5CYII=", width = 1, height = 1, capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + offset };
-        internal Task<JsonObject> MathWindowsAsync(IReadOnlyList<AgentApplication> apps, CancellationToken token)
+        internal Task<JsonObject> MathWindowsAsync(IReadOnlyList<AgentApplication> apps, string consentBinding, Guid consentRevision, CancellationToken token)
         {
             Observed++;
             return Task.FromResult(JsonSerializer.SerializeToNode(new
@@ -361,17 +487,21 @@ namespace ICeClass.Receiver
                 windows = (apps.Count == 0 ? [] : Windows).Select(window => new { id = window.Id, title = window.Title })
             })!.AsObject());
         }
-        internal Task<JsonObject> MathCaptureAsync(string id, IReadOnlyList<AgentApplication> apps, CancellationToken token)
+        internal async Task<JsonObject> MathCaptureAsync(string id, IReadOnlyList<AgentApplication> apps, CancellationToken token, Action? onAuthorized = null)
         {
             CheckTarget(id, apps, token);
+            onAuthorized?.Invoke();
+            if (WaitForCapture is { } wait) await wait(token);
+            CheckTarget(id, apps, token);
             Captured.Add(id);
-            return Task.FromResult(JsonSerializer.SerializeToNode(Image(QuestionOffset))!.AsObject());
+            return JsonSerializer.SerializeToNode(Image(QuestionOffset))!.AsObject();
         }
         internal Task<JsonObject> OperateAsync(string action, JsonElement args, IReadOnlyList<AgentApplication> apps, CancellationToken token)
         {
             if (action != "describe_capture_target") throw new NotSupportedException(action);
             var window = CheckTarget(args.GetProperty("targetId").GetString(), apps, token);
             Described++;
+            DescribedToken = token;
             OnDescribe?.Invoke(Described);
             return Task.FromResult(new JsonObject { ["label"] = window.Title });
         }
@@ -381,6 +511,6 @@ namespace ICeClass.Receiver
             if (apps.Count != 0 && Windows.SingleOrDefault(window => window.Id == id) is { } target) return target;
             throw new InvalidOperationException("The selected window is no longer available or authorized.");
         }
-        internal void Reset() { }
+        internal void Reset() { Resets++; }
     }
 }

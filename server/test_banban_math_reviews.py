@@ -3,14 +3,37 @@ import asyncio
 import base64
 import io
 import json
+import sqlite3
 import threading
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import Mock, patch
 
 from aiohttp import TCPConnector, web
 from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
+from banban_math_reviews import AUTH_CHECK_INTERVAL, MAX_IMAGE, MISSING_QUESTION, MathReviews, Review
 from test_app import ServerTestCase
+
+
+class MathReviewCleanupTest(IsolatedAsyncioTestCase):
+    async def test_sqlite_error_with_expired_review_uses_retry_delay(self):
+        logger = Mock()
+        reviews = MathReviews(SimpleNamespace(s=service, db=None, app={service.LOGGER_KEY: logger}))
+        expired = Review('expired', (), 'fixture', (), service.now_ms() - 1)
+        reviews.records[expired.id] = expired
+
+        async def capture_wait(waiter, *, timeout):
+            waiter.close()
+            self.assertEqual(timeout, AUTH_CHECK_INTERVAL)
+            self.assertFalse(reviews.lock.locked())
+            raise asyncio.CancelledError
+
+        with (patch.object(reviews, 'finish', side_effect=sqlite3.OperationalError('database is locked')),
+              patch.object(asyncio, 'wait_for', new=capture_wait), self.assertRaises(asyncio.CancelledError)):
+            await reviews.cleanup_loop()
+        logger.exception.assert_called_once_with('Math review cleanup failed')
 
 
 class MathReviewTest(ServerTestCase):
@@ -50,7 +73,8 @@ class MathReviewTest(ServerTestCase):
     async def test_preparation_is_idempotent_and_does_not_charge(self):
         first = await self.prepare()
         second = await self.prepare()
-        self.assertEqual(set(first), {'reviewId', 'expiresAt', 'quota'})
+        self.assertEqual(set(first), {'reviewId', 'expiresAt', 'quota', 'supportsSingleImage'})
+        self.assertIs(first['supportsSingleImage'], True)
         self.assertEqual(first, second)
         self.assertEqual(first['quota']['used'], 0)
         response, _ = await self.post(body={'requestKey': 'another-key'})
@@ -73,11 +97,116 @@ class MathReviewTest(ServerTestCase):
         return {'state': 'complete', 'verdict': 'correct', 'strength': '等价变形正确。',
                 'nextStep': '', 'knowledgePoints': ['等价变形'], 'observations': ['两边同时减去了相同的数。']}
 
+    async def test_single_image_uses_one_png_and_missing_question_never_opens_crop(self):
+        captured = []
+
+        async def upstream(request):
+            captured.append(await request.json())
+            result = {'state': 'needs_question_selection', 'reason': '画面没有题目'}
+            return web.json_response({'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(result)}}]})
+
+        app = web.Application()
+        app.router.add_post('/chat/completions', upstream)
+        async with TestServer(app) as model:
+            prepared = await self.prepare()
+            body = {'mode': 'single', 'answer': self.images()['answer']}
+            path = '/' + prepared['reviewId']
+            with patch('banban_math_reviews.completion_url', return_value=str(model.make_url('/chat/completions'))), \
+                    patch('banban_math_reviews.upstream_connector', side_effect=TCPConnector):
+                response, data = await self.post(path + '/analyse', body)
+            self.assertEqual(response.status, 200, data)
+            self.assertEqual(data['result'], {'state': 'complete', 'verdict': 'uncertain', 'strength': '',
+                'nextStep': MISSING_QUESTION, 'knowledgePoints': [], 'observations': []})
+            self.assertEqual(data['quota']['used'], 1)
+            self.assertIn('中学课堂作业与试卷', captured[0]['messages'][0]['content'])
+            images = [item['image_url']['url'] for item in captured[0]['messages'][1]['content'] if item['type'] == 'image_url']
+            self.assertEqual(images, [body['answer']['dataUrl']])
+            self.assertEqual((await self.post(path + '/selection', {'x': 0, 'y': 0, 'width': 1, 'height': 1}))[0].status, 410)
+            record = self.reviews().records[prepared['reviewId']]
+            self.assertIsNone(record.answer)
+            self.assertIsNone(record.question)
+
+    async def test_single_rejects_invalid_png_and_times_before_charge_and_accepts_held_frame(self):
+        prepared = await self.prepare()
+        path = '/' + prepared['reviewId'] + '/analyse'
+        answer = self.images()['answer']
+        now = service.now_ms()
+        held = {**answer, 'capturedAt': now - 60000}
+        for bad in (
+            {'answer': {**answer, 'dataUrl': 'data:image/png;base64,' + base64.b64encode(b'x' * (MAX_IMAGE + 1)).decode()}},
+            {'answer': {**answer, 'dataUrl': 'data:image/png;base64,ZmFrZQ=='}},
+            {'answer': {**answer, 'dataUrl': answer['dataUrl'][:-20]}},
+            {'answer': {**answer, 'width': 1921}},
+            {'answer': {**answer, 'width': 17}},
+            {'answer': {**answer, 'capturedAt': now + 60000}},
+            {'answer': held},
+            {'answer': held, 'heldAnswerSelectedAt': held['capturedAt'] - 1},
+            {'answer': held, 'heldAnswerSelectedAt': held['capturedAt'] + 1},
+            {'answer': held, 'heldAnswerSelectedAt': None},
+            {'question': answer},
+            {'mode': 'unrecognized'},
+        ):
+            with self.subTest(fields=list(bad)):
+                response, result = await self.post(path, {'mode': 'single', 'answer': answer, **bad})
+                self.assertEqual(response.status, 400, result)
+        self.assertEqual((await self.prepare())['quota']['used'], 0)
+        with patch.object(self.reviews(), 'infer', return_value=self.complete()) as model:
+            response, result = await self.post(path, {'mode': 'single', 'answer': held, 'heldAnswerSelectedAt': service.now_ms()})
+        self.assertEqual(response.status, 200, result)
+        self.assertIsNone(model.call_args.args[1])
+        self.assertEqual(model.call_args.args[2].captured_at, held['capturedAt'])
+        self.assertEqual(result['quota']['used'], 1)
+
+    async def test_cancel_single_during_inference_refunds_once_and_releases_input(self):
+        key = 'single-cancel'
+        prepared = await self.prepare(key)
+        entered = asyncio.Event()
+
+        async def infer(*args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(self.reviews(), 'infer', side_effect=infer):
+            pending = asyncio.create_task(self.post('/' + prepared['reviewId'] + '/analyse',
+                {'mode': 'single', 'answer': self.images()['answer']}))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            self.assertEqual((await self.prepare(key))['quota']['used'], 1)
+            for _ in range(2):
+                self.assertEqual((await self.post('/cancel', {'requestKey': key}))[0].status, 200)
+            self.assertEqual((await pending)[0].status, 410)
+        self.assertIsNone(self.reviews().records[prepared['reviewId']].answer)
+        self.assertEqual((await self.prepare('next-review'))['quota']['used'], 0)
+
+    async def test_cancel_single_after_inference_but_before_delivery_refunds(self):
+        key = 'single-delivery'
+        prepared = await self.prepare(key)
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_wait = self.reviews().wait
+
+        async def delayed_wait(request, owner, record, task):
+            await task
+            entered.set()
+            await release.wait()
+            return await original_wait(request, owner, record, task)
+
+        with patch.object(self.reviews(), 'infer', return_value=self.complete()), \
+                patch.object(self.reviews(), 'wait', side_effect=delayed_wait):
+            pending = asyncio.create_task(self.post('/' + prepared['reviewId'] + '/analyse',
+                {'mode': 'single', 'answer': self.images()['answer']}))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                self.assertEqual((await self.post('/cancel', {'requestKey': key}))[0].status, 200)
+            finally:
+                release.set()
+                response, _ = await pending
+        self.assertEqual(response.status, 410)
+        self.assertEqual((await self.prepare('next-after-cancel'))['quota']['used'], 0)
+
     async def test_parallel_same_images_share_one_charge_and_model_then_terminal_replay_is_gone(self):
         prepared = await self.prepare()
         entered, release = asyncio.Event(), asyncio.Event()
         calls = []
-        async def infer(cfg, question, answer, selected):
+        async def infer(cfg, question, answer, selected, record):
             calls.append((question, answer, selected))
             entered.set()
             await release.wait()
@@ -109,7 +238,7 @@ class MathReviewTest(ServerTestCase):
     async def test_selection_crops_original_once_and_does_not_charge(self):
         prepared = await self.prepare()
         seen = []
-        async def infer(cfg, question, answer, selected):
+        async def infer(cfg, question, answer, selected, record):
             seen.append((question.width, question.height, answer.width, selected))
             return ({'state': 'needs_question_selection', 'reason': '题图包含多道题。'}
                     if not selected else self.complete())
@@ -191,7 +320,7 @@ class MathReviewTest(ServerTestCase):
         body['heldAnswerSelectedAt'] = selected_at
 
         seen = []
-        async def infer(cfg, question, answer, selected):
+        async def infer(cfg, question, answer, selected, record):
             seen.append((answer.captured_at, answer.data_url(), selected))
             return self.complete() if selected else {'state': 'needs_question_selection', 'reason': '同页多题'}
 
@@ -332,18 +461,22 @@ class MathReviewTest(ServerTestCase):
         prepared = await self.prepare()
         entered, release = asyncio.Event(), asyncio.Event()
         original_wait = self.reviews().wait
-        async def delayed_wait(request, user, owner, record, task):
+        async def delayed_wait(request, owner, record, task):
             await task
             entered.set()
             await release.wait()
-            return await original_wait(request, user, owner, record, task)
+            return await original_wait(request, owner, record, task)
         with patch.object(self.reviews(), 'infer', return_value=self.complete()), \
                 patch.object(self.reviews(), 'wait', side_effect=delayed_wait):
             first = asyncio.create_task(self.post('/' + prepared['reviewId'] + '/analyse', self.images()))
-            await entered.wait()
-            await self.post('/cancel', {'requestKey': 'synthetic-key'})
-            release.set()
-            response, _ = await first
+            try:
+                await self.wait_until(lambda: entered.is_set() or first.done())
+                self.assertTrue(entered.is_set(), await first if first.done() else '')
+                cancelled, _ = await self.post('/cancel', {'requestKey': 'synthetic-key'})
+                self.assertEqual(cancelled.status, 200)
+            finally:
+                release.set()
+                response, _ = await first
         self.assertEqual(response.status, 410)
 
     async def test_invalid_model_output_fails_closed_and_never_persists_images_or_text(self):
@@ -389,9 +522,8 @@ class MathReviewTest(ServerTestCase):
             response, _ = await self.post('/' + prepared['reviewId'] + '/analyse', self.images())
             self.assertEqual(response.status, 200)
         self.app[service.STORE_KEY].run('UPDATE users SET updated_at=updated_at+1 WHERE id=?', (self.teacher_id,))
-        await asyncio.sleep(.35)
         record = self.reviews().records[prepared['reviewId']]
-        self.assertEqual(record.state, 'cancelled')
+        await self.wait_until(lambda: record.state == 'cancelled')
         self.assertIsNone(record.question)
         response, _ = await self.post('/' + prepared['reviewId'] + '/selection', {'x': 0, 'y': 0, 'width': 1, 'height': 1})
         self.assertEqual(response.status, 401)
@@ -449,7 +581,7 @@ class MathReviewTest(ServerTestCase):
         prepared = await self.prepare()
         entered, release = asyncio.Event(), asyncio.Event()
         calls = []
-        async def infer(cfg, question, answer, selected):
+        async def infer(cfg, question, answer, selected, record):
             calls.append(selected)
             if not selected:
                 return {'state': 'needs_question_selection', 'reason': '多道题。'}
@@ -527,7 +659,7 @@ class MathReviewTest(ServerTestCase):
         entered, finished = asyncio.Event(), asyncio.Event()
         release = threading.Event()
         requests, calls = [], []
-        real_decode, real_body = banban_math_reviews.decode_pair, self.reviews().body
+        real_decode, real_body = banban_math_reviews.decode_images, self.reviews().body
         async def capture_body(request):
             requests.append(request)
             return await real_body(request)
@@ -542,7 +674,7 @@ class MathReviewTest(ServerTestCase):
         async def infer(*args):
             calls.append('model_called')
             await asyncio.Event().wait()
-        with patch('banban_math_reviews.decode_pair', side_effect=delayed_decode), \
+        with patch('banban_math_reviews.decode_images', side_effect=delayed_decode), \
                 patch.object(self.reviews(), 'body', side_effect=capture_body), \
                 patch.object(self.reviews(), 'infer', side_effect=infer):
             pending = asyncio.create_task(self.post('/' + prepared['reviewId'] + '/analyse', self.images()))
@@ -588,9 +720,9 @@ class MathReviewTest(ServerTestCase):
             uploaded = asyncio.Event()
             requests = []
             real_body = self.reviews().body
-            async def capture_body(request):
+            async def capture_body(request, *args):
                 requests.append(request)
-                return await real_body(request)
+                return await real_body(request, *args)
             async def upload():
                 yield b'{'
                 uploaded.set()

@@ -8,10 +8,13 @@
   const statuses = {correct:'正确',wrong:'错误',incomplete:'未完成',unanswered:'未答',abstained:'弃权',exempt:'免答',ungraded:'未判定',practice:'练习'};
   const types = {single:'单选',boolean:'判断',multiple:'多选'};
   const pageSize = 20;
-  const exerciseIndex = new Map(), exerciseChoices = new Map(), positions = new Map();
+  const exerciseChoices = new Map(), positions = new Map();
+  let exerciseIndex = new Map();
+  let lessons = new Map(), recordViews = {records:[], wrong:[]};
   let student, report, session, analysis, steps = [], stepIndex = 0;
   let view = 'lesson', page = 0, busy = false, hasCard = false, lifecycle = 0;
-  let sessionCheck, reportRead = 0, reading = false, pageActive = true;
+  let sessionCheck, reportRead = 0, reading = false, pageActive = true, printJob;
+  let lastFocusCheck = -Infinity;
   const rate = value => value == null ? '暂无判定样本' : (value * 100).toFixed(1) + '%';
   function date(value) {
     const d = new Date(value);
@@ -25,19 +28,20 @@
     node.classList.toggle('error', error);
     node.setAttribute('role', error ? 'alert' : 'status');
   }
-  function records() { return (report?.records || []).filter(r => view !== 'wrong' || r.status === 'wrong' && r.counted); }
+  function records() { return recordViews[view === 'wrong' ? 'wrong' : 'records']; }
   function controls(value = busy) {
     busy = value;
     $('student-main').setAttribute('aria-busy', String(busy || reading || Boolean(sessionCheck)));
     $('student-report').setAttribute('aria-busy', String(reading));
     document.querySelectorAll('form button, form input, #student-logout').forEach(node => node.disabled = busy);
-    $('student-print').disabled = busy || Boolean(sessionCheck) || !hasCard || !student;
+    $('student-print').disabled = busy || Boolean(sessionCheck || printJob) || !hasCard || !student;
+    $('cards').toggleAttribute('data-verifying', Boolean(sessionCheck));
     const previous = $('student-previous'), next = $('student-next');
     if (previous) previous.disabled = value || page === 0;
     if (next) next.disabled = value || (page + 1) * pageSize >= records().length;
   }
   function clearCard() {
-    hasCard = false;
+    hasCard = false; printJob = undefined;
     $('cards').replaceChildren();
     $('student-card-actions').hidden = true;
     $('student-print').disabled = true;
@@ -48,7 +52,7 @@
   function clearWorkspace() {
     lifecycle++; reportRead++; reading = busy = false;
     student = report = session = undefined; page = stepIndex = 0; view = 'lesson'; steps = [];
-    stopAnalysis(); positions.clear(); exerciseIndex.clear(); exerciseChoices.clear();
+    resetReportIndex(); lastFocusCheck = -Infinity;
     clearCard(); clearPasswords();
     $('student-workspace').hidden = $('student-menu-link').hidden = true;
     $('student-identity').textContent = '';
@@ -70,8 +74,11 @@
     location.replace('/?' + params);
   }
   function signedIn(value) {
-    const identityChanged = !student || student.id !== value.id || student.csrfToken !== value.csrfToken;
+    const identityChanged = !student || ['id','csrfToken','schoolCode','classId','numberCard'].some(key => student[key] !== value[key]) ||
+      (value.numberCard && student.cardNumber !== value.cardNumber);
+    const cardChanged = identityChanged || ['username','className','schoolName','schoolNo','cardNumber'].some(key => student[key] !== value[key]);
     if (identityChanged) clearWorkspace();
+    else if (cardChanged) clearCard();
     student = value;
     $('student-password-title').closest('section').hidden = Boolean(value.numberCard);
     document.querySelector('[data-student-view=wrong]').hidden = Boolean(value.numberCard);
@@ -79,8 +86,8 @@
     document.querySelector('label[for="student-subject"]').hidden = Boolean(value.numberCard);
     $('student-workspace').hidden = $('student-menu-link').hidden = false;
     $('student-identity').replaceChildren(...[
-      [value.className, ' student-identity-class'],
-      ['编号 ' + value.username, ''],
+      [[value.schoolName, value.className].filter(Boolean).join(' · '), ' student-identity-class'],
+      [(value.schoolNo ? '纸卡登录号 ' : '编号 ') + value.username, ''],
       [value.cardNumber == null ? '尚未分配卡号' : '卡号 ' + value.cardNumber, '']
     ].map(([text, modifier]) => {
       const segment = document.createElement('span');
@@ -89,7 +96,7 @@
       return segment;
     }));
     feedback('student-feedback');
-    return identityChanged;
+    return cardChanged;
   }
   async function request(path, method = 'GET', body, controller, timeout = method === 'GET' ? 15000 : 0) {
     const headers = {'Accept':'application/json'};
@@ -149,15 +156,17 @@
   function exerciseKey(record, item) {
     return JSON.stringify([record.sessionId, record.questionId, record.roundId, item?.id ?? null]);
   }
-  function indexExercises(records) {
-    exerciseIndex.clear();
+  function indexExercises(records, revised) {
+    const next = new Map();
     for (const record of records) {
       if (!record.isOfficial || record.status !== 'wrong') continue;
-      for (const item of record.exercises || []) exerciseIndex.set(exerciseKey(record, item), item);
+      for (const item of record.exercises || []) next.set(exerciseKey(record, item), {item, record});
     }
     for (const key of exerciseChoices.keys()) {
-      if (!exerciseIndex.has(key)) exerciseChoices.delete(key);
+      const entry = next.get(key);
+      if (!entry || revised.has(entry.record.sessionId) || !sameData(entry.item, exerciseIndex.get(key)?.item)) exerciseChoices.delete(key);
     }
+    exerciseIndex = next;
   }
   function exerciseFeedback(item, choice) {
     if (!choice) return '';
@@ -210,9 +219,9 @@
     return typeof extra === 'string' ? extra : '';
   }
   function selectLesson(id) {
-    session = report.sessions.find(s => s.id === id) || report.sessions[report.sessions.length - 1];
-    const official = session ? report.records.filter(r => r.sessionId === session.id && r.isOfficial && r.purpose !== 'practice') : [];
-    const wrong = official.filter(r => r.status === 'wrong').sort((a,b) => (a.questionNumber || 0) - (b.questionNumber || 0));
+    const selected = lessons.get(id) || lessons.get(report.sessions.at(-1)?.id);
+    session = selected?.lesson;
+    const official = selected?.official || [], wrong = selected?.wrong || [];
     const counts = new Map();
     for (const {status} of official) counts.set(status, (counts.get(status) || 0) + 1);
     const correct = counts.get('correct') || 0;
@@ -221,6 +230,7 @@
     steps = wrong.flatMap((record, index) => (record.exercises?.length ? record.exercises : [null]).map((item, exerciseIndex) =>
       ({record, item, mistake: index + 1, mistakeCount: wrong.length, exerciseIndex, key: exerciseKey(record, item)})));
     stepIndex = Math.max(0, steps.findIndex(step => step.key === positions.get(session?.id)));
+    $('student-knowledge-session').value = session?.id || '';
     $('student-lesson-counts').innerHTML = `<span>共 <b>${official.length}</b> 题</span><span>答对 <b>${correct}</b> 题</span><span>答错 <b class="student-wrong-count">${wrong.length}</b> 题</span>` +
       (otherCounts.length ? `<p class="student-other-counts">${otherCounts.join(' · ')}</p>` : '');
     selectAnalysis(correct + wrong.length);
@@ -255,7 +265,7 @@
     const status = statuses[record.status] || '状态待确认';
     const title = record.text || (record.imageId ? '图片题' : '临时题，老师尚未补录题干');
     const answer = record.answer ? record.type === 'boolean' ? record.answer === 'A' ? 'A 正确' : 'B 错误' : record.answer : '未设置标准答案';
-    return `<details class="student-record"><summary><span class="student-record-title">${record.questionNumber ? '第 ' + esc(record.questionNumber) + ' 题 · ' : ''}${esc(types[record.type] || '题目')} · ${formatted(title.length > 100 ? title.slice(0,100) + '…' : title, record.subjectId)}</span><span class="student-record-state"><span class="student-status" data-status="${esc(record.status)}">${status}</span><span>${esc(roundText(record))}</span></span></summary><div class="student-record-content">
+    return `<details class="student-record"><summary><span class="student-record-title">${record.questionNumber ? '第 ' + esc(record.questionNumber) + ' 题 · ' : ''}${esc(types[record.type] || '题目')} · ${formatted(title, record.subjectId)}</span><span class="student-record-state"><span class="student-status" data-status="${esc(record.status)}">${status}</span><span>${esc(roundText(record))}</span></span></summary><div class="student-record-content">
       <p class="student-round-note">${esc(date(record.startedAt))} · ${esc(roundText(record))}</p>
       <p class="student-question">${formatted(record.text || (record.imageId ? '请结合配图作答。' : '临时题，老师尚未补录题干。'), record.subjectId)}</p>
       ${imageHTML(record)}${optionsHTML(record)}
@@ -268,7 +278,7 @@
   }
   function lessonKnowledge(session) {
     if (!session.knowledge?.length) return '<p class="student-note">本节暂无带知识点标签的已封存正式题。</p>';
-    const practiceRecords = report.records.filter(r => r.sessionId === session.id && r.exercises?.length);
+    const practiceRecords = lessons.get(session.id).practice;
     return '<ul>' + session.knowledge.map(topic => {
       const questions = topic.questionCount === 1 ? '仅 1 题' : topic.questionCount + ' 题';
       const missed = topic.wrongQuestionNumbers;
@@ -305,16 +315,15 @@
     const button = event.target.closest('[data-exercise-choice]');
     if (!button) return;
     const field = button.closest('[data-exercise]'), key = field.dataset.exercise;
-    const item = exerciseIndex.get(key);
-    if (!item) return;
+    const entry = exerciseIndex.get(key);
+    if (!entry) return;
     const choice = button.dataset.exerciseChoice;
     exerciseChoices.set(key, choice);
     for (const option of field.querySelectorAll('[data-exercise-choice]')) {
       option.setAttribute('aria-pressed', String(option === button));
     }
-    field.querySelector('[role=status]').innerHTML = formatted(exerciseFeedback(item, choice), recordSubject(key));
+    field.querySelector('[role=status]').innerHTML = formatted(exerciseFeedback(entry.item, choice), entry.record.subjectId || lessons.get(entry.record.sessionId)?.lesson.subjectId);
   });
-  function recordSubject(key) { return report.sessions.find(s => s.id === JSON.parse(key)[0])?.subjectId; }
   function renderReport() {
     document.querySelectorAll('[data-student-view]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.studentView === view)));
     const lessonView = view === 'lesson';
@@ -330,7 +339,7 @@
     const totals = report.totals;
     $('student-totals').innerHTML = `<dl class="student-totals">${[['samples','判定样本'],['correct','正确'],['wrong','错误'],['accuracy','正确率'],['incomplete','未完成'],['unanswered','未答'],['abstained','弃权'],['exempt','免答'],['ungraded','未判定'],['practice','练习']].map(([key,label]) => `<div><dt>${label}</dt><dd>${key === 'accuracy' ? rate(totals.samples ? totals.accuracy : null) : totals[key] || 0}</dd></div>`).join('')}</dl>`;
     if (view === 'knowledge') { $('student-report').innerHTML = renderKnowledge(); controls(); return; }
-    const all = [...records()].sort((a,b) => b.startedAt - a.startedAt), pages = Math.max(1, Math.ceil(all.length / pageSize));
+    const all = records(), pages = Math.max(1, Math.ceil(all.length / pageSize));
     page = Math.min(page, pages - 1);
     const groups = new Map();
     for (const record of all.slice(page * pageSize, (page + 1) * pageSize)) {
@@ -339,7 +348,7 @@
     }
     $('student-report').innerHTML = (student?.numberCard ? '' : view === 'wrong' ? '<p class="student-note">这里展示计入跨课汇总的正式错题。作答记录保留全部轮次。</p>' : '<p class="student-note">保留所有轮次，分别显示判定状态和统计归属。仅包含本人已结束的课堂。</p>') +
       (all.length ? [...groups].map(([sessionId, rows]) => {
-        const session = report.sessions.find(s => s.id === sessionId) || rows[0];
+        const session = lessons.get(sessionId)?.lesson || rows[0];
         return `<section class="student-session"><h2>${esc(lessonTitle(session))}</h2><p class="student-note">${esc(session.className)} · ${date(session.startedAt)}</p>${rows.map(recordHTML).join('')}</section>`;
       }).join('') : `<p class="student-empty">${view === 'wrong' ? '当前没有计入汇总的错题。' : '暂无已结束课堂的作答记录。'}</p>`) +
       (all.length > pageSize ? `<div class="student-pagination"><span>第 ${page+1}/${pages} 页 · 共 ${all.length} 条记录</span><div class="student-actions"><button type="button" id="student-previous">上一页</button><button type="button" id="student-next">下一页</button></div></div>` : '');
@@ -430,35 +439,80 @@
     analysis.status = 'loading';
     $('student-ai-title').focus({preventScroll:true}); paintAnalysis(); void pollAnalysis(analysis, true);
   };
+  function resetReportIndex() {
+    lessons.clear(); recordViews = {records:[], wrong:[]};
+    positions.clear(); exerciseIndex.clear(); exerciseChoices.clear(); stopAnalysis();
+  }
   function forgetReport() {
     report = session = undefined; steps = []; stepIndex = page = 0;
-    positions.clear(); exerciseIndex.clear(); exerciseChoices.clear(); stopAnalysis();
+    resetReportIndex();
     $('student-knowledge-session').replaceChildren(); $('student-totals').replaceChildren();
     $('student-lesson-counts').replaceChildren(); renderReport();
   }
-  function acceptReport(result) {
-    // A revision covers the teacher's answers and exercises. Older servers provide only the records themselves.
-    if (report) {
-      const nextSessions = new Map(result.sessions.map(s => [s.id, s]));
-      const used = new Set([session?.id, ...positions.keys(), ...Array.from(exerciseChoices.keys(), key => JSON.parse(key)[0])]);
-      for (const old of report.sessions) {
-        if (!used.has(old.id)) continue;
-        const next = nextSessions.get(old.id);
-        const changed = !next || old.revision !== next.revision || (next.revision == null &&
-          JSON.stringify(report.records.filter(r => r.sessionId === old.id)) !== JSON.stringify(result.records.filter(r => r.sessionId === old.id)));
-        if (!changed) continue;
-        positions.delete(old.id);
-        for (const key of exerciseChoices.keys()) if (JSON.parse(key)[0] === old.id) exerciseChoices.delete(key);
-        if (analysis?.sessionId === old.id) stopAnalysis();
+  function sameData(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object' || Array.isArray(left) !== Array.isArray(right)) return false;
+    if (Array.isArray(left)) return left.length === right.length && left.every((value, i) => sameData(value, right[i]));
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length && keys.every(key => Object.hasOwn(right, key) && sameData(left[key], right[key]));
+  }
+  function sameReport(result) {
+    if (!report || !sameData(report.sessions, result.sessions) || !sameData(report.totals, result.totals) ||
+        !sameData(report.knowledge, result.knowledge) || report.records.length !== result.records.length) return false;
+    return result.records.every((next, i) => {
+      const old = report.records[i];
+      if (next.sessionId !== old.sessionId || lessons.get(next.sessionId)?.lesson.revision == null) return sameData(old, next);
+      // The session revision covers the sealed question. Deduplication and related exercises can change independently.
+      return old.questionId === next.questionId && old.roundId === next.roundId && old.status === next.status &&
+        old.option === next.option && old.counted === next.counted && old.explanation === next.explanation &&
+        sameData(old.exercises, next.exercises);
+    });
+  }
+  function sameLegacySnapshot(before, after) {
+    if (before.length !== after.length) return false;
+    const snapshot = ({counted, className, exercises, ...record}) => record;
+    return before.every((record, i) => sameData(snapshot(record), snapshot(after[i])));
+  }
+  function acceptReport(result, refreshAnalysis) {
+    if (sameReport(result)) {
+      if (refreshAnalysis && analysis?.status === 'changed') {
+        const {hasSamples} = analysis;
+        stopAnalysis(); selectAnalysis(hasSamples);
+        $('student-ai').hidden = view !== 'lesson';
+      }
+      return;
+    }
+    const nextLessons = new Map(result.sessions.map(lesson => [lesson.id, {lesson, all:[], official:[], wrong:[], practice:[]}]));
+    for (const record of result.records) {
+      const entry = nextLessons.get(record.sessionId);
+      if (!entry) continue;
+      entry.all.push(record);
+      if (record.exercises?.length) entry.practice.push(record);
+      if (!record.isOfficial || record.purpose === 'practice') continue;
+      entry.official.push(record);
+      if (record.status === 'wrong') entry.wrong.push(record);
+    }
+    for (const entry of nextLessons.values()) entry.wrong.sort((a,b) => (a.questionNumber || 0) - (b.questionNumber || 0));
+    const revised = new Set();
+    for (const [id, old] of lessons) {
+      const next = nextLessons.get(id);
+      if (!next || old.lesson.revision !== next.lesson.revision ||
+          (next.lesson.revision == null && !sameLegacySnapshot(old.all, next.all))) {
+        revised.add(id);
+        positions.delete(id);
       }
     }
-    if (analysis?.status === 'changed') stopAnalysis();
-    report = result; indexExercises(result.records);
+    if (revised.has(analysis?.sessionId) || analysis?.status === 'changed') stopAnalysis();
+    lessons = nextLessons;
+    const all = [...result.records].sort((a,b) => b.startedAt - a.startedAt);
+    recordViews = {records:all, wrong:all.filter(record => record.status === 'wrong' && record.counted)};
+    const restoreFocus = $('student-report').contains(document.activeElement);
+    report = result; indexExercises(result.records, revised);
     const selector = $('student-knowledge-session');
     selector.replaceChildren(...result.sessions.slice().reverse().map(s =>
       new Option(lessonTitle(s) + ' · ' + date(s.startedAt) + ' · ' + s.className, s.id)));
     selectLesson(session?.id);
-    if (session) selector.value = session.id;
+    if (restoreFocus && document.activeElement === document.body) $('student-analysis-title').focus({preventScroll:true});
   }
   async function loadReport(reconcile = true, background = false) {
     if (!student || !pageActive) return;
@@ -479,9 +533,7 @@
         return;
       }
       // The student may have moved to another exercise while either kind of reload was in flight.
-      if (!report || (!background && analysis?.status === 'changed') || JSON.stringify(report) !== JSON.stringify(result)) {
-        acceptReport(result);
-      }
+      acceptReport(result, !background);
       if (document.activeElement === feedbackNode) $('student-analysis-title').focus({preventScroll:true});
       feedbackNode.classList.add('student-quiet');
       feedback('student-report-feedback', `已读取 ${result.sessions.length} 节已结束课堂、${result.records.length} 条本人作答记录。`);
@@ -501,7 +553,6 @@
     reloadRequested ||= refresh;
     const check = request('/session');
     sessionCheck = check; controls(); $('student-session-retry').hidden = true;
-    $('cards').hidden = true;
     if (!student) feedback('student-feedback', '正在核对学生登录状态…');
     let changed;
     try {
@@ -514,11 +565,17 @@
       clearWorkspace(); feedback('student-feedback', error.message, true); $('student-session-retry').hidden = false;
       return;
     } finally {
-      if (sessionCheck === check) { sessionCheck = null; $('cards').hidden = false; controls(); }
+      if (sessionCheck === check) { sessionCheck = null; controls(); }
     }
     const explicit = reloadRequested;
     reloadRequested = false;
     if (explicit || changed || (!reading && (!report || student.numberCard))) await loadReport(reconcile, !explicit && !changed);
+  }
+  function matchesCard(card) {
+    return student && card.accountId === student.id && card.username === student.username &&
+      card.classId === student.classId && card.className === student.className && card.cardNumber === student.cardNumber &&
+      card.schoolName === student.schoolName && card.schoolNo === student.schoolNo &&
+      Boolean(card.numberCard) === Boolean(student.numberCard) && (!card.schoolCode || card.schoolCode === student.schoolCode);
   }
   let printAssets;
   async function loadPrintCard() {
@@ -538,10 +595,10 @@
     const {script, styles} = await printAssets;
     await Promise.all([
       styles('print'),
-      script('vendor/cv.js').then(() => script('vendor/aruco.js')).then(() => script('cards.js?v=2')),
+      script('card-code-list.js?v=1').then(() => script('cards.js?v=3')),
       script('vendor/qrcodegen.js').then(() => script('qr-code.js'))
     ]);
-    await script('print-card.js?v=10');
+    await script('print-card.js?v=12');
   }
   $('student-card-form').onsubmit = async event => {
     event.preventDefault();
@@ -555,7 +612,13 @@
       await loadPrintCard();
       await waitForIdentity();
       if (current !== lifecycle) return;
-      if (result.card.accountId !== student.id) { clearWorkspace(); await restoreSession(); return; }
+      if (!matchesCard(result.card)) {
+        await restoreSession();
+        if (current === lifecycle) feedback('student-card-error', student.schoolNo
+          ? '纸卡登录号或卡号已变化，请重新核验后准备打印。'
+          : '学生编号或卡号已变化，请重新核验后准备打印。', true);
+        return;
+      }
       $('cards').innerHTML = window.CardQuizPrintCard.render(result.card);
       hasCard = true; $('student-card-actions').hidden = false;
     } catch (error) { await waitForIdentity(); if (current === lifecycle) failure(error, 'student-card-error', 'card-password'); }
@@ -591,7 +654,22 @@
   $('student-subject').onchange = () => { forgetReport(); void loadReport(); };
   $('student-report-reload').onclick = () => { void restoreSession(); };
   $('student-session-retry').onclick = () => { void restoreSession(); };
-  $('student-print').onclick = () => { if (!busy && student && hasCard) window.print(); };
+  $('student-print').onclick = async () => {
+    if (busy || !student || !hasCard || sessionCheck || printJob) return;
+    const current = printJob = window.CardQuizPrintCard.waitForResources($('cards'));
+    void restoreSession(false);
+    try {
+      await current;
+      await waitForIdentity();
+      if (printJob !== current) return;
+      feedback('student-card-error'); window.print();
+    } catch (error) {
+      await waitForIdentity();
+      if (printJob === current) failure(error, 'student-card-error');
+    } finally {
+      if (printJob === current) { printJob = undefined; controls(); }
+    }
+  };
   $('student-card-clear').onclick = () => { clearCard(); $('card-password').focus(); };
   document.addEventListener('input', event => {
     if (event.target.matches('input')) { event.target.removeAttribute('aria-invalid'); event.target.setCustomValidity(''); }
@@ -624,7 +702,11 @@
     if (!document.hidden && analysis?.status === 'loading' && !analysis.timer) void pollAnalysis(analysis);
   });
   window.addEventListener('pagehide', () => { pageActive = false; sessionCheck = null; clearWorkspace(); });
-  window.addEventListener('focus', event => { if (event.target === window && student) void restoreSession(false); });
+  window.addEventListener('focus', event => {
+    if (event.target !== window || !student || sessionCheck || performance.now() - lastFocusCheck < 5000) return;
+    lastFocusCheck = performance.now();
+    void restoreSession(false);
+  });
   window.addEventListener('pageshow', event => { if (event.persisted) { pageActive = true; void restoreSession(); } });
   void restoreSession();
 })();
