@@ -27,6 +27,24 @@ internal static class WindowGestureChecks
         var resized = new WorkbenchForm.PicturePlacement(rounded, Portrait, 96);
         Program.Expect(resized.Fit(area, new Size(360, 200), Portrait, 96) == rounded,
             "a manually resized odd-pixel portrait returns to its exact rectangle");
+
+        var smallArea = new Rectangle(0, 0, 1024, 768);
+        var smallSelection = new Rectangle(24, 24, 944, 688);
+        var landscape = LandscapeWithin(smallSelection);
+        var smallReference = new WorkbenchForm.PicturePlacement(landscape, Landscape, 96);
+        var minimum = new Size(360, 200);
+        Program.Expect(landscape == new Rectangle(24, 102, 944, 531) &&
+            smallReference.Fit(smallArea, minimum, Portrait, 96) == new Rectangle(280, 0, 432, 768) &&
+            smallReference.Fit(smallArea, minimum, Landscape, 96) == landscape,
+            "1024×768 monitor: fit the first 16:9 picture within the selection, rotate, and restore it exactly");
+    }
+
+    private static Rectangle LandscapeWithin(Rectangle selection)
+    {
+        var width = Math.Min(selection.Width, (int)Math.Round(selection.Height * Landscape));
+        var height = Math.Min(selection.Height, (int)Math.Round(selection.Width / Landscape));
+        return new Rectangle(selection.X + (selection.Width - width) / 2,
+            selection.Y + (selection.Height - height) / 2, width, height);
     }
 
     internal static async Task Run(Form owner)
@@ -105,11 +123,11 @@ internal static class WindowGestureChecks
             await Gesture("move", "end");
             await ExpectBounds(selection, "invalid move deltas leave the window in place");
 
-            var original = window.Bounds;
+            var original = LandscapeWithin(selection);
+            await Aspect(Landscape, original, "first 16:9 picture within the selection");
             var reference = new WorkbenchForm.PicturePlacement(original, Landscape, dpi);
             var minimum = At(0, 0, 360, 200).Size;
             var vertical = reference.Fit(area, minimum, Portrait, dpi);
-            await Aspect(Landscape, original, "first 16:9 picture within the selection");
             for (var turn = 0; turn < 10; turn++)
             {
                 await Aspect(Portrait, vertical, $"portrait {turn + 1}");

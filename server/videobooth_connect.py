@@ -264,7 +264,7 @@ class VideoBoothConnect:
                 await previous.close(code=4001, message=b'Connection replaced')
             await room.notify()
             async for packet in socket:
-                if room.peers.get(role) is not socket:
+                if room.peers.get(role) is not socket or packet.type == WSMsgType.ERROR:
                     break
                 if packet.type == WSMsgType.BINARY:
                     await socket.close(code=1003, message=b'Text signalling only')
@@ -288,7 +288,13 @@ class VideoBoothConnect:
             if room.peers.get(role) is socket:
                 del room.peers[role]
                 room.last_activity = self.clock()
-                await room.notify()
+                # The closing transport can cancel this handler while the surviving peer is notified.
+                notification = asyncio.create_task(room.notify())
+                try:
+                    await asyncio.shield(notification)
+                except asyncio.CancelledError:
+                    await notification
+                    raise
         return socket
 
 

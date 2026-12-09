@@ -129,8 +129,12 @@ class VideoBoothChecks(IsolatedAsyncioTestCase):
         await new_phone.send_str(full)
         self.assertEqual((await board.receive(timeout=2)).data, full)
         await new_phone.send_str(full + ' ')
-        self.assertEqual((await new_phone.receive(timeout=2)).data, 1009)
+        closing = await new_phone.receive(timeout=2)
+        self.assertEqual((closing.type, closing.data), (WSMsgType.CLOSE, 1009))
         self.assertEqual(await board.receive_json(timeout=2), {'type': 'peer', 'present': False})
+        recovered_phone = await self.websocket('sender')
+        for socket in (board, recovered_phone):
+            self.assertEqual(await socket.receive_json(timeout=2), {'type': 'peer', 'present': True})
         await self.api('/api/rooms/' + self.room, 204, method='DELETE', headers={'Authorization': 'Bearer ' + self.viewer})
         self.assertEqual((await board.receive(timeout=2)).type, WSMsgType.CLOSE)
 
