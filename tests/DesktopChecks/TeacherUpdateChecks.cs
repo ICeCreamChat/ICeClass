@@ -131,17 +131,7 @@ internal static class TeacherUpdateChecks
                 { Assert(error.Message.Contains("课表状态不可用"), "An incomplete school response cannot grant a download lease"); }
             }
 
-            var busy = 0;
-            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var download = DesktopUpdates.RunGuardedAsync(async token => {
-                started.SetResult(); await Task.Delay(Timeout.Infinite, token); return 0;
-            }, () => Volatile.Read(ref busy) != 0,
-                _ => Task.FromResult(new DesktopUpdateActivity(true, false, TimeSpan.FromSeconds(15))), default);
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            Volatile.Write(ref busy, 1);
-            try { await download.WaitAsync(TimeSpan.FromMilliseconds(500)); throw new Exception("Busy work did not cancel the download"); }
-            catch (OperationCanceledException) { Assert(clock.Elapsed < TimeSpan.FromMilliseconds(500), "Local work cancels downloads within 500ms"); }
+            await CheckLocalCancellation(blockSchoolPoll: false);
 
             var ran = false;
             try { await DesktopUpdates.RunGuardedAsync(_ => { ran = true; return Task.FromResult(0); }, () => false,
@@ -165,34 +155,7 @@ internal static class TeacherUpdateChecks
                 throw new Exception("An active lesson allowed a download"); }
             catch (OperationCanceledException error)
             { Assert(error.Message.Contains("正在上课"), "Class time has a distinct pause reason"); }
-            Volatile.Write(ref busy, 0);
-            var polling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var releasePoll = new TaskCompletionSource<DesktopUpdateActivity>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var reads = 0;
-            using (var guardLifetime = new CancellationTokenSource(TimeSpan.FromSeconds(16)))
-            {
-                var guarded = DesktopUpdates.RunGuardedAsync(async token => { await Task.Delay(Timeout.Infinite, token); return 0; },
-                    () => Volatile.Read(ref busy) != 0, _ => {
-                        if (Interlocked.Increment(ref reads) == 1)
-                            return Task.FromResult(new DesktopUpdateActivity(true, false, TimeSpan.FromSeconds(15)));
-                        polling.TrySetResult();
-                        return releasePoll.Task; // A cookie/WebView request can outlive cancellation.
-                    }, guardLifetime.Token);
-                try
-                {
-                    await polling.Task.WaitAsync(TimeSpan.FromSeconds(12));
-                    clock.Restart(); Volatile.Write(ref busy, 1);
-                    try { await guarded.WaitAsync(TimeSpan.FromMilliseconds(500)); throw new Exception("An activity request blocked local cancellation"); }
-                    catch (OperationCanceledException)
-                    { Assert(clock.Elapsed < TimeSpan.FromMilliseconds(500), "Local work cancels within 500ms even while activity polling is blocked"); }
-                }
-                finally
-                {
-                    guardLifetime.Cancel();
-                    releasePoll.TrySetResult(new(false, true, TimeSpan.Zero));
-                    try { await guarded; } catch (OperationCanceledException) { }
-                }
-            }
+            await CheckLocalCancellation(blockSchoolPoll: true);
             try { await DesktopUpdates.RunGuardedAsync(async token => { await Task.Delay(2000, token); return 0; }, () => false,
                 _ => Task.FromResult(new DesktopUpdateActivity(true, false, TimeSpan.FromMilliseconds(40))), default);
                 throw new Exception("An expired lesson lease kept downloading"); }
@@ -200,6 +163,82 @@ internal static class TeacherUpdateChecks
         }
         finally { SynchronizationContext.SetSynchronizationContext(null); if (Directory.Exists(directory)) Directory.Delete(directory, true); }
         return checks;
+
+        async Task CheckLocalCancellation(bool blockSchoolPoll)
+        {
+            var busy = 0;
+            var timers = new ManualTimers();
+            var settleTimeout = TimeSpan.FromSeconds(5);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var polling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePoll = new TaskCompletionSource<DesktopUpdateActivity>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reads = 0;
+            using var guardLifetime = new CancellationTokenSource();
+            var guarded = DesktopUpdates.RunGuardedAsync(async token =>
+            {
+                started.SetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                return 0;
+            }, () => Volatile.Read(ref busy) != 0, _ =>
+            {
+                if (Interlocked.Increment(ref reads) == 1)
+                    return Task.FromResult(new DesktopUpdateActivity(true, false, TimeSpan.FromSeconds(15)));
+                polling.TrySetResult();
+                return releasePoll.Task; // A cookie/WebView request can outlive cancellation.
+            }, guardLifetime.Token, timers);
+            try
+            {
+                await started.Task.WaitAsync(settleTimeout);
+                if (blockSchoolPoll)
+                {
+                    timers.Tick(TimeSpan.FromSeconds(10));
+                    await polling.Task.WaitAsync(settleTimeout);
+                }
+                Volatile.Write(ref busy, 1);
+                timers.Tick(TimeSpan.FromMilliseconds(250));
+                try
+                {
+                    await guarded.WaitAsync(settleTimeout);
+                    throw new Exception("Busy work did not cancel the download");
+                }
+                catch (DesktopUpdatePausedException error)
+                {
+                    Assert(error.Message.Contains("正在使用工作台功能") && !releasePoll.Task.IsCompleted,
+                        blockSchoolPoll ? "The first 250ms local poll cancels while the school request is still pending"
+                            : "The first 250ms local poll cancels an active download");
+                }
+            }
+            finally
+            {
+                guardLifetime.Cancel();
+                releasePoll.TrySetResult(new(false, true, TimeSpan.Zero));
+                try { await guarded.WaitAsync(settleTimeout); } catch (OperationCanceledException) { }
+            }
+        }
+    }
+
+    private sealed class ManualTimers : TimeProvider
+    {
+        private readonly Dictionary<TimeSpan, Timer> _timers = new();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (dueTime != period) throw new ArgumentException("Expected a periodic timer with equal initial delay and period");
+            var timer = new Timer(callback, state);
+            _timers.Add(period, timer);
+            return timer;
+        }
+
+        public void Tick(TimeSpan period) => _timers[period].Tick();
+
+        private sealed class Timer(TimerCallback callback, object? state) : ITimer
+        {
+            private TimerCallback? _callback = callback;
+            public void Tick() => Volatile.Read(ref _callback)?.Invoke(state);
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+            public void Dispose() => Interlocked.Exchange(ref _callback, null);
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
     }
 
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) {

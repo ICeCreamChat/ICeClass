@@ -86,9 +86,11 @@ public static class DesktopUpdates
     }
 
     internal static async Task<T> RunGuardedAsync<T>(Func<CancellationToken, Task<T>> prepare, Func<bool> busy,
-        Func<CancellationToken, Task<DesktopUpdateActivity>> readActivity, CancellationToken token)
+        Func<CancellationToken, Task<DesktopUpdateActivity>> readActivity, CancellationToken token,
+        TimeProvider? timeProvider = null)
     {
         const string unavailable = "课表状态不可用，桌面更新已暂停；请保持教师账号登录并确认授权班级已配置课表。";
+        var clock = timeProvider ?? TimeProvider.System;
         using var download = CancellationTokenSource.CreateLinkedTokenSource(token);
         var activity = await ReadSchool(download.Token);
         if (PauseReason() is { } initial) throw new DesktopUpdatePausedException(initial);
@@ -124,7 +126,7 @@ public static class DesktopUpdates
         {
             try
             {
-                using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+                using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250), clock);
                 do { if (PauseReason() is { } reason) { Pause(reason); return; } }
                 while (await timer.WaitForNextTickAsync(monitor.Token));
             }
@@ -134,7 +136,7 @@ public static class DesktopUpdates
         {
             try
             {
-                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10), clock);
                 while (await timer.WaitForNextTickAsync(monitor.Token))
                 {
                     Volatile.Write(ref activity, await ReadSchool(monitor.Token));
