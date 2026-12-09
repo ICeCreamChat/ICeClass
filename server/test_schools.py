@@ -353,7 +353,7 @@ class SchoolPlatformTest(ServerTestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(batch['credentials'][0]['username'], '0226103100')
         with patch('student_accounts.today', return_value='2027-12-08'):
-            response, batch = await issue(first, 157, 157, classNo='19')
+            response, batch = await issue(first, 157, 157)
             self.assertEqual(response.status, 200)
             last_card = batch['credentials'][0]
             self.assertEqual(last_card['username'], '0226102157')
@@ -369,6 +369,42 @@ class SchoolPlatformTest(ServerTestCase):
             'schoolCode': 'maslg', 'username': '02错误', 'password': '000000',
         })
         self.assertEqual((response.status, (await response.json())['error']), (401, '纸卡登录号或密码错误'))
+
+    async def test_maslg_number_cards_reject_explicit_changes_to_a_locked_class_number(self):
+        await self.bootstrap_and_login()
+        await self.create_school()
+        await self.switch('maslg')
+        cid = (await self.create_class('职普融通2班'))['id']
+        db = self.app[service.PLATFORM_KEY].runners['maslg'].app[service.STORE_KEY]
+        db.run('INSERT INTO student_paper_class_numbers VALUES(2026,7,?)', (cid,))
+        path = f'/api/card-quiz/classes/{cid}/students'
+
+        async def issue(number, **options):
+            _, state = await self.json_request('GET', path)
+            body = {key: state[key] for key in ('revision', 'rosterRevision', 'cardRevision')}
+            return await self.json_request('POST', path + '/number-cards', {
+                **body, 'firstNumber': number, 'lastNumber': number, **options,
+            }, csrf=True)
+
+        with patch('student_accounts.today', return_value='2026-12-08'):
+            denied, error = await issue(1, classNo='02')
+            self.assertEqual(denied.status, 409)
+            self.assertIn('2026 年入学已分配班号 07', error['error'])
+            self.assertIsNone(db.one('SELECT id FROM student_accounts WHERE class_id=?', (cid,)))
+            accepted, batch = await issue(1)
+            self.assertEqual(accepted.status, 200)
+            self.assertEqual([card['username'] for card in batch['credentials']], ['022610701'])
+
+        with patch('student_accounts.today', return_value='2027-12-08'):
+            denied, error = await issue(2, classNo='02')
+            self.assertEqual(denied.status, 409)
+            self.assertIn('2026 年入学已分配班号 07', error['error'])
+            accepted, batch = await issue(2, classNo='07')
+            self.assertEqual(accepted.status, 200)
+            self.assertEqual([card['username'] for card in batch['credentials']], ['022610702'])
+
+        self.assertEqual(db.all('SELECT entry_year,class_no FROM student_paper_class_numbers WHERE class_id=?',
+                                (cid,)), [{'entry_year': 2026, 'class_no': 7}])
 
     async def test_maslg_personal_card_plan_locks_the_selected_year_reservation(self):
         await self.bootstrap_and_login()

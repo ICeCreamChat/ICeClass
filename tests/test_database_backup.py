@@ -53,6 +53,9 @@ class DatabaseBackupTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
         return result
 
+    def test_backup_helper_has_an_lf_shebang(self):
+        self.assertEqual(HELPER.read_bytes().split(b'\n', 1)[0], b'#!/usr/bin/env python3')
+
     def test_legacy_upgrade_may_add_presets_but_must_preserve_old_classes(self):
         self.helper('snapshot')
         self.sql(self.database, 'ALTER TABLE classes ADD COLUMN grade TEXT')

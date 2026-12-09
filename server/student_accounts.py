@@ -278,6 +278,12 @@ class StudentAccounts(StudentReports):
     def number_card_prefix(self, cid, class_name, preferred):
         issued = self.issued_number_card_prefix(cid)
         if issued:
+            if self.new_paper_cards and preferred is not None and len(issued) == 7:
+                # Additional cards use the year encoded in the original prefix.
+                year = 2000 + int(issued[2:4])
+                assigned, _ = self.class_numbers(cid, year)
+                if assigned is not None:
+                    self.reserve_class_no(cid, year, preferred, reject_reassignment=True)
             return issued
         class_code = self.class_code(class_name)
         first_issued_at = self.db.one('''SELECT MIN(created_at) AS issued_at FROM student_accounts
@@ -286,7 +292,9 @@ class StudentAccounts(StudentReports):
             issue_day = date.fromisoformat(today())
             if self.new_paper_cards:
                 year = self.entry_year(class_code, issue_day)
-                number = self.reserve_class_no(cid, year, preferred or self.suggested_class_no(class_name))
+                number = self.reserve_class_no(
+                    cid, year, preferred or self.suggested_class_no(class_name),
+                    reject_reassignment=preferred is not None)
                 return f"{self.school_fields()['schoolNo']:02d}{year % 100:02d}1{number:02d}"
         else:
             # The first edition allocated prefixes by class and availability, without an encoded year.

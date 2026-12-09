@@ -200,7 +200,7 @@ for kind in classroom classroom-offline teacher teacher-offline; do
     if [[ -f "$DOWNLOADS/ICeClass-$kind.zip" ]]; then cp -a "$DOWNLOADS/ICeClass-$kind.zip" "$BACKUP/downloads/"; fi
 done
 BACKUP_HELPER="$STAGE/database_backup.py"
-install -m 0600 "$STAGE/ICeClass-server/server/database_backup.py" "$BACKUP_HELPER"
+tr -d '\r' < "$STAGE/ICeClass-server/server/database_backup.py" > "$BACKUP_HELPER"
 install -d -m 0755 /etc/systemd/system/iceclass.service.d
 printf '[Service]\nUMask=0077\n' > "$STAGE/privacy.conf"
 install -m 0644 "$STAGE/privacy.conf" /etc/systemd/system/iceclass.service.d/iceclass-privacy.conf
@@ -293,15 +293,16 @@ recovery_failed() {
 trap 'recovery_failed $?' ERR
 trap 'recovery_failed 130' INT
 trap 'recovery_failed 143' TERM
-install -m 0755 "$APP/server/database_backup.py" "$BACKUP_HELPER_INSTALLED.new"
+install -m 0755 "$BACKUP_HELPER" "$BACKUP_HELPER_INSTALLED.new"
+"$BACKUP_HELPER_INSTALLED.new" --help >/dev/null
 mv -fT -- "$BACKUP_HELPER_INSTALLED.new" "$BACKUP_HELPER_INSTALLED"
 # The higher-priority override preserves existing units, including the legacy
 # rolling helper. Its old archive is separate from the new daily history.
 install -d -m 0755 /etc/systemd/system/iceclass-backup.service.d
-printf '[Service]\nUMask=0077\nExecStart=\nExecStart=%s daily %s %s\n' "$BACKUP_HELPER_INSTALLED" "$DATABASE" "$DAILY_ARCHIVE" > "$STAGE/daily.conf"
+printf '[Service]\nUMask=0077\nExecStart=\nExecStart=/usr/bin/python3 %s daily %s %s\n' "$BACKUP_HELPER_INSTALLED" "$DATABASE" "$DAILY_ARCHIVE" > "$STAGE/daily.conf"
 install -m 0644 "$STAGE/daily.conf" /etc/systemd/system/iceclass-backup.service.d/zz-iceclass-daily.conf
 systemctl daemon-reload
-python3 "$BACKUP_HELPER" daily "$DATABASE" "$DAILY_ARCHIVE"
+"$BACKUP_HELPER_INSTALLED" daily "$DATABASE" "$DAILY_ARCHIVE"
 python3 - "$BACKUP_HELPER" "$BACKUP" "$PREVIOUS" "$LATEST_BACKUP" <<'PY'
 from pathlib import Path
 import os

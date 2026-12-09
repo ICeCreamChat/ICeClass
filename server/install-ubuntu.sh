@@ -267,7 +267,16 @@ certbot --nginx --non-interactive --agree-tos --register-unsafely-without-email 
 systemctl enable --now certbot.timer
 
 echo "[8/8] 配置每日数据库备份..."
-install -o root -g root -m 0755 "$APP_DIR/server/database_backup.py" /usr/local/sbin/iceclass-backup
+BACKUP_HELPER=/usr/local/sbin/iceclass-backup
+(
+    staged=$(mktemp "$BACKUP_HELPER.XXXXXX")
+    trap 'rm -f -- "$staged"' EXIT
+    tr -d '\r' < "$APP_DIR/server/database_backup.py" > "$staged"
+    chown root:root "$staged"
+    chmod 0755 "$staged"
+    "$staged" --help >/dev/null
+    mv -fT -- "$staged" "$BACKUP_HELPER"
+)
 
 cat > /etc/systemd/system/iceclass-backup.service <<'EOF'
 [Unit]
@@ -276,7 +285,7 @@ Description=Back up ICeClass · 班伴 database
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=/usr/local/sbin/iceclass-backup daily /var/lib/iceclass/iceclass.db /var/backups/iceclass/latest/daily
+ExecStart=/usr/bin/python3 /usr/local/sbin/iceclass-backup daily /var/lib/iceclass/iceclass.db /var/backups/iceclass/latest/daily
 EOF
 
 cat > /etc/systemd/system/iceclass-backup.timer <<'EOF'

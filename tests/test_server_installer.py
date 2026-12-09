@@ -349,6 +349,29 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
                 if expected:
                     self.assertIn("did not report version 2.5.2", result.stderr)
 
+    def test_installs_a_crlf_backup_helper_as_lf_and_runs_it_via_python_in_systemd(self):
+        original = b"#!/usr/bin/env bash\r\nexit 0\r\n"
+        self.write("server/database_backup.py", original)
+        source = INSTALLER.read_text(encoding="utf-8")
+        start = source.index("BACKUP_HELPER=/usr/local/sbin/iceclass-backup")
+        end = source.index("cat > /etc/systemd/system/iceclass-backup.timer", start)
+        install = source[start:end].replace("BACKUP_HELPER=/usr/local/sbin/iceclass-backup",
+                                            'BACKUP_HELPER="$PWD/sbin/iceclass-backup"')
+        install = install.replace("cat > /etc/systemd/system/iceclass-backup.service",
+                                  'cat > "$PWD/etc/systemd/system/iceclass-backup.service"')
+        harness = '''set -Eeuo pipefail
+APP_DIR="$1"
+mkdir -p sbin etc/systemd/system
+chown() { [[ "$1" == root:root ]]; }
+'''
+        result = self.bash(harness + install, self.package.as_posix())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "sbin/iceclass-backup").read_bytes(), original.replace(b"\r", b""))
+        self.assertEqual((self.package / "server/database_backup.py").read_bytes(), original)
+        service = (self.root / "etc/systemd/system/iceclass-backup.service").read_text(encoding="utf-8")
+        self.assertIn("ExecStart=/usr/bin/python3 /usr/local/sbin/iceclass-backup daily "
+                      "/var/lib/iceclass/iceclass.db /var/backups/iceclass/latest/daily\n", service)
+
     def stage_update_package(self):
         source = UPDATER.read_text(encoding="utf-8")
         validation = source[source.index("root = stage / 'ICeClass-server'"):source.index("for name in root.glob")]
@@ -356,7 +379,8 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
         for relative in re.findall(r"'((?:server|web_controller)/[^']+)'", validation):
             if not (self.package / relative).exists():
                 self.write(relative, b"# synthetic contents\n")
-        self.write("server/database_backup.py", (ROOT / "server/database_backup.py").read_bytes())
+        helper = (ROOT / "server/database_backup.py").read_bytes()
+        self.write("server/database_backup.py", helper.replace(b"\n", b"\r\n"))
         self.write("server/release-marker", b"new app")
         for relative in ("reading-calendar.js", "reading/integration.js", "reading/resources.js"):
             self.write("web_controller/" + relative, b"window.fixture = true;\n")
@@ -407,12 +431,24 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
         for name, replacement in replacements.items():
             source = source.replace(name, replacement)
 
-        harness = r'''FIXTURE_PYTHON=$3
+        harness = r'''export FIXTURE_PYTHON=$3
 export FIXTURE_MODE=$4
 export FIXTURE_LOG="$PWD/commands.log"
 WINDOWS_FIXTURE=$5
 FIXTURE_ROOT=$PWD
 DROP_IN="$PWD/etc/systemd/system/iceclass.service.d/zz-iceclass-upgrade-network.conf"
+mkdir -p "$PWD/fixture-bin"
+# The installed helper resolves python3 through its shebang, outside shell functions.
+cat > "$PWD/fixture-bin/python3" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == */iceclass-backup ]]; then
+    printf 'backup %s\n' "$2" >> "$FIXTURE_LOG"
+    if [[ "$FIXTURE_MODE" == daily-failure && "$2" == daily ]]; then exit 10; fi
+fi
+exec "$FIXTURE_PYTHON" "$@"
+STUB
+chmod 0755 "$PWD/fixture-bin/python3"
+export PATH="$PWD/fixture-bin:$PATH"
 printf 'public\n' > "$PWD/configured-network"
 printf 'public\n' > "$PWD/service-network"
 if [[ "$WINDOWS_FIXTURE" == 1 ]]; then
@@ -451,7 +487,6 @@ STUB
     else
         if [[ "$1" == */database_backup.py ]]; then
             printf 'backup %s\n' "$2" >> "$FIXTURE_LOG"
-            if [[ "$FIXTURE_MODE" == daily-failure && "$2" == daily ]]; then return 10; fi
         fi
         "$FIXTURE_PYTHON" "$@"
     fi
@@ -778,6 +813,11 @@ curl() {
         self.assertTrue((latest / "iceclass-20261201-032000/legacy-marker").is_file())
         snapshot, = (latest / "daily").glob("iceclass-*")
         self.assertTrue((snapshot / "iceclass.db").is_file())
+        packaged_helper = (installed / "server/database_backup.py").read_bytes()
+        self.assertTrue(packaged_helper.startswith(b"#!/usr/bin/env python3\r\n"))
+        self.assertEqual((self.root / "sbin/iceclass-backup").read_bytes(), packaged_helper.replace(b"\r", b""))
+        daily_unit = self.root / "etc/systemd/system/iceclass-backup.service.d/zz-iceclass-daily.conf"
+        self.assertIn("\nExecStart=\nExecStart=/usr/bin/python3 ", daily_unit.read_text(encoding="utf-8"))
         self.assertEqual((self.root / "sbin/iceclass-backup-rolling").read_bytes(), b"# legacy helper\n")
 
 

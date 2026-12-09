@@ -92,6 +92,12 @@ try {
         Copy-Item -LiteralPath (Join-Path $projectRoot "server\$name") -Destination (Join-Path $serverRoot 'server')
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'update-ubuntu.sh') -Destination (Join-Path $serverRoot 'scripts\update-ubuntu.sh')
+    foreach ($relative in @('server\database_backup.py', 'scripts\update-ubuntu.sh')) {
+        $file = Join-Path $serverRoot $relative
+        $source = [IO.File]::ReadAllText($file)
+        $lf = $source.Replace("`r`n", "`n").Replace("`r", "`n")
+        [IO.File]::WriteAllText($file, $lf, [Text.UTF8Encoding]::new($false))
+    }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'create-client-archives.py') -Destination (Join-Path $serverRoot 'scripts')
     Copy-Item -LiteralPath (Join-Path $projectRoot 'web_controller') -Destination $serverRoot -Recurse
     $boothSite = Join-Path $serverRoot 'plugins\VideoBooth\Site'
