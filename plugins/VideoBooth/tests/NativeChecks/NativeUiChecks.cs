@@ -339,6 +339,9 @@ internal static class NativeUiChecks
               draw();const stream=canvas.captureStream(24);const timer=setInterval(draw,40);
               const track=stream.getVideoTracks()[0];const stop=track.stop.bind(track);track.stop=()=>{clearInterval(timer);stop();};
               Object.defineProperty(track, 'label', { value: '合成 USB 摄像头' });
+              navigator.mediaDevices.enumerateDevices=async()=>[
+                {kind:'videoinput',deviceId:'synthetic-usb',label:track.label}
+              ];
               window.__synthetic=stream;navigator.mediaDevices.getUserMedia=async()=>stream;
               document.getElementById('startCamera').click();
             })()
