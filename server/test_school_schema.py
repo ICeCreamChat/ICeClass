@@ -19,7 +19,7 @@ from schools import SCHEMA as PLATFORM_SCHEMA
 
 
 MODULE_TABLES = {
-    'reading_settings', 'reading_rule_history', 'school_enrollment', 'island_visibility',
+    'reading_settings', 'reading_rule_history', 'school_enrollment', 'island_visibility', 'quiet_schedule',
     'banban_meta', 'banban_connections', 'banban_quota_policy', 'banban_history_policy',
     'banban_operations', 'self_study_events', 'client_diagnostics', 'ideas', 'homework_records',
     'card_quiz_images', 'card_quiz_recognition_requests', 'student_accounts',
@@ -37,7 +37,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(env.stop)
 
     def check_schema(self, db, *, platform):
-        self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 4)
+        self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 5)
         self.assertEqual(db.db.execute('PRAGMA foreign_keys').fetchone()[0], 1)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.db.execute('PRAGMA integrity_check(1)').fetchone()[0], 'ok')
@@ -77,6 +77,23 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(path)) as db:
             return db.execute('PRAGMA user_version').fetchone()[0], list(db.iterdump())
 
+    async def test_v4_school_settings_are_preserved_and_get_independent_revisions(self):
+        for code in (service.DEFAULT_SCHOOL, 'school2'):
+            path = self.root / f'{code}.db'
+            with patch.object(service, 'CORE_SCHEMA_VERSION', 4), closing(service.Store(path, code)) as db:
+                previous = json.loads(db.one('SELECT value FROM reading_settings WHERE id=1')['value'])
+                previous['threshold'] = 35
+                db.run('UPDATE reading_settings SET value=? WHERE id=1', (json.dumps(previous),))
+                db.run("INSERT INTO quiet_periods VALUES('p1','上课','1',480,520,0,1,1)")
+            for _ in range(2):
+                with closing(service.Store(path, code)) as db:
+                    self.check_schema(db, platform=code == service.DEFAULT_SCHOOL)
+                    self.assertEqual(service.quiet_schedule_revision(db), 0)
+                    self.assertEqual(service.quiet_period_rows(db)[0]['id'], 'p1')
+                    reading = db.one('SELECT value,revision FROM reading_settings WHERE id=1')
+                    self.assertEqual(reading['revision'], 0)
+                    self.assertEqual(json.loads(reading['value']), previous)
+
     async def test_v3_upgrade_backfills_history_columns_and_image_references(self):
         path = self.root / 'v3.db'
         with patch.object(service, 'CORE_SCHEMA_VERSION', 3), closing(service.Store(path)) as db:
@@ -97,7 +114,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         copy_database(path, backup / path.name)
         for _ in range(2):
             with closing(service.Store(path)) as db:
-                self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 4)
+                self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 5)
                 self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
                 self.assertEqual(db.all('''SELECT id,attendance_mode,question_count,student_count,public_state,value
                     FROM card_quiz_sessions ORDER BY id'''), [
@@ -255,7 +272,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(service, 'CORE_SCHEMA_VERSION', 2):
             for filename in (path, child):
-                with self.assertRaisesRegex(RuntimeError, '数据库的结构版本为 4'), closing(service.Store(filename)):
+                with self.assertRaisesRegex(RuntimeError, '数据库的结构版本为 5'), closing(service.Store(filename)):
                     pass
 
     def drifted_shouts(self, path, value):

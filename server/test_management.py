@@ -1,11 +1,13 @@
 import asyncio
 import threading
 import uuid
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiohttp import WSServerHandshakeError, WSMsgType
 
 import app as service
+from management import check_school_code
 from reading import local_day
 from test_app import ServerTestCase
 
@@ -226,6 +228,39 @@ class ManagementTest(ServerTestCase):
         self.assertEqual((await self.client.post('/api/device/enroll', json={'code': 'board22', 'classId': device['classId']})).status, 429)
         db = self.app[service.STORE_KEY]
         self.assertEqual(db.one('SELECT COUNT(*) n FROM devices')['n'], 1)
+
+    async def test_enrollment_source_uses_proxy_header_only_on_loopback(self):
+        headers = {'X-Real-IP': '192.0.2.15'}
+        source = SimpleNamespace(app=self.app, remote='192.0.2.10', headers=headers)
+        self.assertEqual(check_school_code(source, service, 'invalid').status, 403)
+        db = self.app[service.STORE_KEY]
+        def failures(address):
+            key = service.sha256('enrollment\n' + address)
+            return db.one('SELECT failures FROM login_failures WHERE key=?', (key,))
+
+        self.assertEqual(failures('192.0.2.10'), {'failures': 1})
+        self.assertIsNone(failures('192.0.2.15'))
+        source.remote = '::ffff:127.0.0.1'
+        self.assertEqual(check_school_code(source, service, 'invalid').status, 403)
+        self.assertEqual(failures('192.0.2.15'), {'failures': 1})
+
+    async def test_single_class_and_school_enrollment_share_failure_limit(self):
+        device = await self.enroll_test_device()
+        _, fresh = await self.json_request(
+            'POST', f'/api/classes/{device["classId"]}/enrollment-code', {}, csrf=True)
+        for _ in range(3):
+            response = await self.client.post('/api/device/enroll', json={'code': 'INVALID1'})
+            self.assertEqual(response.status, 404)
+        for _ in range(2):
+            response = await self.client.post('/api/device/enrollment/classes', json={'code': 'invalid'})
+            self.assertEqual(response.status, 403)
+        response = await self.client.post('/api/device/enroll', json={'code': fresh['code']})
+        self.assertEqual(response.status, 429)
+        with patch.object(service, 'now_ms', return_value=service.now_ms() + 300_001):
+            response = await self.client.post('/api/device/enroll', json={'code': fresh['code']})
+            self.assertEqual(response.status, 200)
+            response = await self.client.post('/api/device/enroll', json={'code': fresh['code']})
+            self.assertEqual(response.status, 404)
 
     async def test_staff_denied_admin_deletes_superadmin_protected_unbound_controls_rejected(self):
         device = await self.enroll_test_device()

@@ -23,6 +23,27 @@ MICROSOFT_PUBLISHER = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redm
 PROGRAMS = ('receiver/ICeClass.exe', 'desktop/ICeClass.Desktop.exe')
 
 
+def newest_sdk_signtool(bin_directory):
+    candidates = {}
+    for path in bin_directory.glob('*/x64/signtool.exe'):
+        version = path.parent.parent.name.split('.')
+        if path.is_file() and len(version) == 4 and all(part.isascii() and part.isdecimal() for part in version):
+            candidates[tuple(map(int, version))] = path
+    return candidates[max(candidates)] if candidates else None
+
+
+class SdkSelectionTests(unittest.TestCase):
+    def test_uses_highest_numeric_version_with_an_x64_signtool(self):
+        with tempfile.TemporaryDirectory(prefix='iceclass-sdk-selection-') as directory:
+            root = Path(directory)
+            self.assertIsNone(newest_sdk_signtool(root))
+            for entry in ('10.0.9.0/x64', '10.0.10.0/x64', '10.0.11.0/x86', 'preview/x64'):
+                path = root / entry / 'signtool.exe'
+                path.parent.mkdir(parents=True)
+                path.touch()
+            self.assertEqual(newest_sdk_signtool(root), root / '10.0.10.0/x64/signtool.exe')
+
+
 @unittest.skipUnless(os.name == 'nt', 'Authenticode verification uses Windows and the Windows SDK')
 class AuthenticodeReleaseTests(unittest.TestCase):
     def setUp(self):
@@ -37,7 +58,12 @@ class AuthenticodeReleaseTests(unittest.TestCase):
                             if key != 'PSMODULEPATH' and not key.startswith(('ICECLASS_AUTHENTICODE_', 'ICECLASS_UPDATE_'))}
         self.windows = Path(os.environ['SystemRoot'])
         self.powershell = self.windows / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-        self.signtool = Path(os.environ['ProgramFiles(x86)']) / 'Windows Kits/10/bin/10.0.26100.0/x64/signtool.exe'
+        self.sdk_bin = Path(os.environ['ProgramFiles(x86)']) / 'Windows Kits/10/bin'
+
+    def sdk_signed_executable(self):
+        executable = newest_sdk_signtool(self.sdk_bin)
+        self.assertIsNotNone(executable, f'Install the x64 SignTool from a Windows SDK under {self.sdk_bin}.')
+        return executable
 
     def powershell_script(self, name, *args):
         return subprocess.run([str(self.powershell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
@@ -71,10 +97,10 @@ class AuthenticodeReleaseTests(unittest.TestCase):
         self.assertFalse((self.root / 'dist/release').exists())
 
     def test_verifies_sdk_signature_and_rejects_wrong_publisher(self):
-        # Use a publicly signed executable from the installed, locked SDK.
-        self.assertTrue(self.signtool.is_file())
-        payload = self.root / hashlib.sha256(self.signtool.read_bytes()).hexdigest()
-        shutil.copyfile(self.signtool, payload)
+        # Use a publicly signed executable from the newest installed x64 SDK.
+        signtool = self.sdk_signed_executable()
+        payload = self.root / hashlib.sha256(signtool.read_bytes()).hexdigest()
+        shutil.copyfile(signtool, payload)
         copied = self.root / 'Microsoft signed fixture.exe'
         os.link(payload, copied)
         with patch.dict(os.environ, ICECLASS_AUTHENTICODE_PUBLISHER=MICROSOFT_PUBLISHER):
@@ -85,11 +111,11 @@ class AuthenticodeReleaseTests(unittest.TestCase):
         self.assertIn(b'approved publisher did not match', result.stderr)
 
     def test_rejects_unsigned_exe_even_after_two_valid_signatures(self):
-        self.assertTrue(self.signtool.is_file())
+        signtool = self.sdk_signed_executable()
         unsigned = self.compile_exe()
         self.environment['ICECLASS_AUTHENTICODE_PUBLISHER'] = MICROSOFT_PUBLISHER
         result = self.powershell_script('release-authenticode.ps1', '-Operation', 'Verify',
-                                        str(self.signtool), str(self.signtool), str(unsigned))
+                                        str(signtool), str(signtool), str(unsigned))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'Windows could not verify the signature and timestamp', result.stderr)
         self.assertIn(b'fixture.exe', result.stderr)

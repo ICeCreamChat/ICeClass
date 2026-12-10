@@ -28,7 +28,7 @@ internal static class AboutContent
     internal static Control Build(string edition, string version, Action close, Action? checkUpdates = null,
         Func<CancellationToken, Task<string>>? collectDiagnostics = null,
         Func<string, CancellationToken, Task<string>>? submitDiagnostics = null,
-        string? acknowledgementsEndpoint = null)
+        string? acknowledgementsEndpoint = null, string? acknowledgementsCacheDirectory = null)
     {
         var root = new Grid { Background = Brushes.White, RowDefinitions = new RowDefinitions("Auto,*,Auto") };
         var brand = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), Margin = new Thickness(28, 16) };
@@ -67,7 +67,7 @@ internal static class AboutContent
         var thanks = BuildAcknowledgements(out var mascot, out var sections);
         if (!string.IsNullOrWhiteSpace(acknowledgementsEndpoint))
         {
-            var client = new AboutAcknowledgementsClient(acknowledgementsEndpoint);
+            var client = new AboutAcknowledgementsClient(acknowledgementsEndpoint, acknowledgementsCacheDirectory);
             PopulateAcknowledgements(sections, client.ReadCached());
             CancellationTokenSource? refresh = null;
             root.AttachedToVisualTree += async (_, _) =>

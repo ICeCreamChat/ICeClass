@@ -14,16 +14,28 @@ function gradeOf(name) {
   return match ? '高' + ({ 1: '一', 2: '二', 3: '三' }[match[1]] || match[1]) : '其他';
 }
 
-function managesGrade(user, grade) {
-  return permission(user, 'manageClasses') && (permission(user, 'schoolAdmin') ||
-    user.role === 'director' && GRADES.includes(grade) || user.role === 'grade_leader' && user.grade === grade);
+function normalizeGrade(value) {
+  const grade = value == null ? '' : String(value).trim().replace(/\s+/g, ' ');
+  if (grade && (typeof value !== 'string' || length(grade) > 20 || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(value))) {
+    throw new Error('年级最多可填 20 个字符，不能包含控制字符。');
+  }
+  return grade;
 }
 
-function classPayload(name, user) {
+function managesGrade(user, grade) {
+  return permission(user, 'manageClasses') && (permission(user, 'schoolAdmin') || Boolean(grade &&
+    (user.role === 'director' || user.role === 'grade_leader' && user.grade === grade)));
+}
+
+function classPayload(name, user, {grade, existing} = {}) {
   const normalized = String(name || '').trim().replace(/\s+/g, ' ');
   if (length(normalized) < 2 || length(normalized) > 40) throw new Error('班级名称应为 2 至 40 个字符。');
-  if (!managesGrade(user, gradeOf(normalized))) throw new Error('只能管理本人负责年级的班级。');
-  return { name: normalized };
+  const explicitGrade = normalizeGrade(grade === undefined ? existing?.grade : grade);
+  const inferredGrade = gradeOf(normalized);
+  if (!managesGrade(user, explicitGrade || (inferredGrade === '其他' ? '' : inferredGrade))) {
+    throw new Error('只能管理本人负责年级的班级。');
+  }
+  return {name: normalized, ...(explicitGrade !== (existing?.grade || '') ? {grade: explicitGrade} : {})};
 }
 
 function classesFrom(response) {
@@ -31,7 +43,17 @@ function classesFrom(response) {
     !item || typeof item.id !== 'string' || typeof item.name !== 'string' || ![0, 1, true, false].includes(item.enabled))) {
     throw new Error('班级列表格式异常，请刷新后重试。');
   }
-  return response.classes.map(item => ({ ...item, isEnabled: enabled(item.enabled), gradeLabel: gradeOf(item.name) }));
+  return response.classes.map(item => {
+    const legacyGrade = gradeOf(item.name);
+    const managedGrade = item.managedGrade === undefined ? item.grade || (legacyGrade === '其他' ? null : legacyGrade) : item.managedGrade;
+    return {...item, isEnabled: enabled(item.enabled), managedGrade, gradeLabel: managedGrade || '其他'};
+  });
+}
+
+function assignableGrades(classes, user) {
+  const actual = [...new Set([...classes.map(item => item.managedGrade), user.grade].filter(Boolean))];
+  const choices = actual.length || (user.school && user.school.code !== 'mas22') ? actual : GRADES;
+  return choices.filter(grade => managesGrade(user, grade));
 }
 
 function rolesFrom(value) {
@@ -49,7 +71,7 @@ function usersFrom(response, actor) {
     ...item,
     isEnabled: enabled(item.enabled), roleLabel: ROLE_LABELS[item.role] || item.role,
     editable: permission(actor, 'manageUsers') && item.canManage === true && item.id !== actor.id && roles.includes(item.role),
-    scopeLabel: item.role === 'principal' ? '全校' : item.role === 'director' ? '高一、高二、高三' :
+    scopeLabel: item.role === 'principal' ? '全校' : item.role === 'director' ? '有年级的班级' :
       item.role === 'grade_leader' ? (item.grade || '未分配年级') :
         (item.classes || []).map(row => row.name).join('、') || '未分配班级'
   }));
@@ -98,9 +120,10 @@ function userPayload(draft, { existing = null, roles, classes, actor }) {
   }
   const roleChanged = !existing || draft.role !== existing.role;
   if (draft.role === 'grade_leader') {
-    if (!GRADES.includes(draft.grade)) throw new Error('请为年级部选择负责年级。');
-    if (!managesGrade(actor, draft.grade)) throw new Error('不能授权其他年级。');
-    if (roleChanged || draft.grade !== existing.grade) payload.grade = draft.grade;
+    const grade = normalizeGrade(draft.grade);
+    if (!grade) throw new Error('请为年级部选择或输入负责年级。');
+    if (!managesGrade(actor, grade)) throw new Error('不能授权其他年级。');
+    if (roleChanged || grade !== existing.grade) payload.grade = grade;
   } else if (['teacher', 'subject_teacher'].includes(draft.role)) {
     const ids = new Set(classes.map(item => item.id));
     const heads = draft.role === 'teacher' ? draft.headClassIds : [];
@@ -207,7 +230,7 @@ function current(page, generation) { return page._visible === true && page._gene
 function invalidate(page) { page._generation = (page._generation || 0) + 1; return page._generation; }
 
 module.exports = {
-  ROLE_LABELS, GRADES, enabled, permission, gradeOf, managesGrade, classPayload, classesFrom,
+  ROLE_LABELS, enabled, permission, gradeOf, managesGrade, classPayload, classesFrom, assignableGrades,
   rolesFrom, usersFrom, userDraft, userPayload, userSummary, userBaseline, passwordError, assignmentChoices,
   volumePayload, devicesFrom, controlResult, updateClass, current, invalidate
 };

@@ -22,8 +22,7 @@ internal static class SelfStudyCamera
         var result = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
-            var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "ICeClass", "SelfStudyCamera");
+            var profile = Path.Combine(ReceiverPaths.DataRoot, "SelfStudyCamera");
             controller = await ClassroomWebViewRuntime.CreateControllerAsync(parent, profile, token);
             token.ThrowIfCancellationRequested();
             controller.Bounds = new System.Drawing.Rectangle(0, 0, 1, 1);

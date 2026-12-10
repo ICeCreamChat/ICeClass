@@ -53,7 +53,7 @@ Page({
       const classes = manage.classesFrom(classResponse);
       this._users = manage.usersFrom(accounts, actor);
       const roles = manage.rolesFrom(accounts.assignableRoles);
-      const grades = manage.GRADES.filter(grade => manage.managesGrade(actor, grade));
+      const grades = manage.assignableGrades(classes, actor);
       this.setData({ classes, roles, roleNames: roles.map(role => manage.ROLE_LABELS[role]), grades,
         totalUsers: this._users.length, uncertain: false, sessionExpired: false });
       this.filterUsers();
@@ -113,6 +113,11 @@ Page({
     const grade = this.data.grades[Number(event.detail.value)];
     if (!grade) return;
     this.setData({ draft: { ...this.data.draft, grade } }); this.updateChoices();
+  },
+  inputGrade(event) {
+    if (this.data.busy || !this.data.draft) return;
+    this.setData({draft: {...this.data.draft, grade: event.detail.value}});
+    this.updateChoices();
   },
   chooseEnabled(event) {
     if (this.data.busy || !this.data.draft || !this.data.editId || !['0', '1'].includes(String(event.detail.value))) return;

@@ -33,8 +33,9 @@ from aiohttp import ETag, WSMsgType, web
 from aiohttp.web_response import ContentCoding
 from reading import SHANGHAI, install_reading
 from permissions import (GRADES, STAFF_ROLES, SCHOOL_ROLES, MANAGER_ROLES, scope_sql,
-                         class_ids, can_manage_user, managed_roles, capabilities, class_grade, can_manage_grade)
-from management import install_management, check_school_code, record_computer_info, device_summary
+                         class_ids, can_manage_user, managed_roles, capabilities, class_grade, can_manage_grade,
+                         director_scope_sql, managed_class_grade, migrate_user_grades, normalize_grade as normalize_class_grade)
+from management import install_management, check_enrollment_limit, check_school_code, record_computer_info, device_summary
 from banban import install_banban
 from banban_math_reviews import install_math_reviews
 from banban_history import HISTORY_KEY as BANBAN_HISTORY_KEY
@@ -63,7 +64,7 @@ WEB_ROOT = ROOT / "web_controller"
 RECEIVER_RELEASE_ROOT = ROOT / "receiver_release"
 RECEIVER_EXECUTABLE_NAME = "ICeClass.exe"
 SCHEMA_PATH = ROOT / "cloud" / "migrations" / "0001_initial.sql"
-CORE_SCHEMA_VERSION = 4
+CORE_SCHEMA_VERSION = 5
 DATABASE_PATH = Path(os.environ.get("ICECLASS_DATABASE_PATH", ROOT / "data" / "iceclass.db"))
 BOOTSTRAP_TOKEN = os.environ.get("ICECLASS_BOOTSTRAP_TOKEN", "").strip()
 SESSION_DAYS = max(1, min(30, int(os.environ.get("ICECLASS_SESSION_DAYS", "14"))))
@@ -87,7 +88,6 @@ SECURITY_HEADERS = {
 }
 PASSWORD_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d).{10,128}$", re.DOTALL)
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{3,64}$")
-GRADE_RE = re.compile(r"^高[一二三]$")
 CLASS_NAME_RE = re.compile(r"^高([一二三])(?:（|\()(\d+)(?:）|\))班$")
 
 
@@ -158,16 +158,6 @@ def normalize_class_name(value: Any) -> str | None:
     return name if 1 <= len(name) <= 40 else None
 
 
-def normalize_class_grade(value: Any) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        grade = " ".join(value.split())
-        if len(grade) <= 20:
-            return grade or None
-    raise ValueError("年级最多可填 20 个字符。")
-
-
 def class_sort_key(name: Any) -> tuple[int, int, str]:
     match = CLASS_NAME_RE.match(str(name or ""))
     if not match:
@@ -176,9 +166,9 @@ def class_sort_key(name: Any) -> tuple[int, int, str]:
 
 
 def class_row_sort_key(row):
-    grade = class_grade(row['name'], row['grade'])
-    grade_order = GRADES.index(grade) if grade in GRADES else len(GRADES) + (grade == '其他')
-    return grade_order, grade, class_sort_key(row['name'])
+    grade = managed_class_grade(row['name'], row['grade'])
+    grade_order = GRADES.index(grade) if grade in GRADES else len(GRADES) + (grade is None)
+    return grade_order, grade or '', class_sort_key(row['name'])
 
 
 def normalize_code(value: Any) -> str:
@@ -214,6 +204,7 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.create_function('class_grade', 2, class_grade, deterministic=True)
+        self.db.create_function('managed_class_grade', 2, managed_class_grade, deterministic=True)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
@@ -226,7 +217,8 @@ class Store:
 
     def _migrate_core_schema(self) -> None:
         migrations = {1: self._upgrade_legacy_schema, 2: self._upgrade_module_schema,
-                      3: self._upgrade_review_indexes, 4: self._upgrade_card_quiz_schema}
+                      3: self._upgrade_review_indexes, 4: self._upgrade_card_quiz_schema,
+                      5: self._upgrade_school_settings}
         # SQLite must suspend foreign keys before opening a transaction that can rebuild a parent table.
         self.db.execute('PRAGMA foreign_keys=OFF')
         try:
@@ -334,6 +326,14 @@ class Store:
 
         migrate_schema_v4(self)
         self.run_schema_script(SHARED_SCHEMA)
+
+    def _upgrade_school_settings(self) -> None:
+        self.run('''CREATE TABLE IF NOT EXISTS quiet_schedule (
+            id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0))''')
+        self.run('INSERT OR IGNORE INTO quiet_schedule(id) VALUES(1)')
+        if 'revision' not in {row['name'] for row in self.all('PRAGMA table_info(reading_settings)')}:
+            self.run('ALTER TABLE reading_settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0)')
+        migrate_user_grades(self.db)
 
     def _table_definition(self, table: str) -> str:
         return self.db.execute("""SELECT sql FROM main.sqlite_master
@@ -791,9 +791,14 @@ def active_quiet_period(db: Store, timestamp: int | None = None) -> dict[str, An
     return None
 
 
+def quiet_schedule_revision(db: Store) -> int:
+    return db.one('SELECT revision FROM quiet_schedule WHERE id=1')['revision']
+
+
 def quiet_schedule_payload(db: Store) -> dict[str, Any]:
     timestamp = now_ms()
     return {
+        "revision": quiet_schedule_revision(db),
         "timezone": "Asia/Shanghai", "serverTime": timestamp,
         "periods": quiet_period_rows(db), "activePeriod": active_quiet_period(db, timestamp),
     }
@@ -807,7 +812,7 @@ async def get_quiet_hours(request: web.Request) -> web.Response:
     return json_response(quiet_schedule_payload(store(request)))
 
 
-@teacher_action('quiet.update', '修改禁言时间', fields='periods', roles=tuple(sorted(SCHOOL_ROLES)),
+@teacher_action('quiet.update', '修改禁言时间', fields='periods revision', roles=tuple(sorted(SCHOOL_ROLES)),
                 impact='将替换学校禁言时间表。')
 async def update_quiet_hours(request: web.Request) -> web.Response:
     user = require_admin(request)
@@ -817,6 +822,9 @@ async def update_quiet_hours(request: web.Request) -> web.Response:
     requested = body.get("periods")
     if not isinstance(requested, list) or len(requested) > 100:
         return json_response({"error": "时间表格式不正确，最多可以添加 100 个时段。"}, 400)
+    revision = body.get('revision')
+    if type(revision) is not int or not 0 <= revision < 2**63:
+        return json_response({'error': '请重新载入禁言时间表，核对后再保存。'}, 400)
     normalized: list[tuple[str, str, str, int, int, int, int, int]] = []
     timestamp = now_ms()
     for index, item in enumerate(requested):
@@ -839,14 +847,18 @@ async def update_quiet_hours(request: web.Request) -> web.Response:
         normalized.append((period_id, name, ",".join(map(str, weekdays)), start, end, index, timestamp, timestamp))
     db = store(request)
     with db.transaction():
+        changed = db.run('UPDATE quiet_schedule SET revision=revision+1 WHERE id=1 AND revision=?', (revision,))
+        if not changed.rowcount:
+            return json_response({'error': '禁言时间表已被修改，请重新载入后核对。', 'code': 'revision_conflict'}, 409)
         db.run("DELETE FROM quiet_periods")
         for values in normalized:
             db.run(
                 "INSERT INTO quiet_periods(id, name, weekdays, start_minute, end_minute, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 values,
             )
-        audit(db, user["id"], "quiet_hours.update", "quiet_hours", None, json.dumps({"count": len(normalized)}))
-    return json_response(quiet_schedule_payload(db))
+        audit(db, user["id"], "quiet_hours.update", "quiet_hours", None,
+              json.dumps({"count": len(normalized), "revision": revision + 1}))
+        return json_response(quiet_schedule_payload(db))
 
 
 def can_access_class(db: Store, user: dict[str, Any], class_id: str, include_disabled: bool = False,
@@ -1139,11 +1151,12 @@ async def list_classes(request: web.Request) -> web.Response:
                WHERE tc.class_id=c.id AND u.deleted_at IS NULL AND u.role='teacher') teacher_count,
                (SELECT MAX(last_seen_at) FROM devices d WHERE d.class_id=c.id AND d.enabled=1) last_seen_at
                FROM classes c WHERE {clause} ORDER BY c.name""", args)
-    rows.sort(key=class_row_sort_key)
     for row in rows:
+        row['managedGrade'] = managed_class_grade(row['name'], row['grade'])
         managed = can_access_class(db, user, row['id'], include_disabled=True, include_teaching=False)
         row['canEditIsland'] = managed
         row['canReceiveVoice'] = managed
+    rows.sort(key=class_row_sort_key)
     return json_response({"classes": rows})
 
 
@@ -1163,7 +1176,7 @@ async def create_class(request: web.Request) -> web.Response:
         grade = normalize_class_grade(body.get("grade"))
     except ValueError as error:
         return json_response({"error": str(error)}, 400)
-    if not can_manage_grade(db, user, class_grade(name, grade)):
+    if not can_manage_grade(db, user, managed_class_grade(name, grade)):
         return json_response({'error': '只能在负责的年级创建班级。'}, 403)
     try:
         with db.transaction():
@@ -1181,12 +1194,15 @@ async def batch_create_classes(request: web.Request) -> web.Response:
     if isinstance(user, web.Response):
         return user
     body = await read_json(request) or {}
-    grade = str(body.get("grade", "")).strip()
+    try:
+        grade = normalize_class_grade(body.get("grade"))
+    except ValueError as error:
+        return json_response({"error": str(error)}, 400)
     try:
         start, end = int(body.get("start")), int(body.get("end"))
     except (TypeError, ValueError):
         start, end = 0, 0
-    if not GRADE_RE.match(grade) or start < 1 or end > 60 or start > end:
+    if not grade or start < 1 or end > 60 or start > end:
         return json_response({"error": "请选择年级，并填写有效的起止班号。"}, 400)
     db = store(request)
     if not can_manage_grade(db, user, grade):
@@ -1200,8 +1216,8 @@ async def batch_create_classes(request: web.Request) -> web.Response:
             if class_name_key(name) in existing:
                 continue
             db.run(
-                "INSERT INTO classes(id, name, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)",
-                (str(uuid.uuid4()), name, timestamp, timestamp),
+                "INSERT INTO classes(id, name, grade, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+                (str(uuid.uuid4()), name, grade, timestamp, timestamp),
             )
             created.append(name)
         audit(db, user["id"], "class.batch_create", "class", None, json.dumps(created, ensure_ascii=False))
@@ -1229,7 +1245,7 @@ async def update_class(request: web.Request) -> web.Response:
         grade = normalize_class_grade(body["grade"]) if "grade" in body else existing["grade"]
     except ValueError as error:
         return json_response({"error": str(error)}, 400)
-    if not can_manage_grade(db, user, class_grade(name, grade)):
+    if not can_manage_grade(db, user, managed_class_grade(name, grade)):
         return json_response({'error': '不能将班级移动到其他管理范围。'}, 403)
     if 'enabled' in body and type(body['enabled']) is not bool and body['enabled'] not in (0, 1):
         return json_response({'error': '请选择有效的班级状态。'}, 400)
@@ -1298,10 +1314,11 @@ async def enroll_device(request: web.Request) -> web.Response:
     if request.app[PLATFORM_KEY].fixed_code(code):
         return json_response({"error": "请输入学校提供的限时白板绑定码。"}, 403)
     school_class_id = body.get("classId")
-    if school_class_id is not None:
-        denied = check_school_code(request, sys.modules[__name__], code)
-        if denied is not None:
-            return denied
+    service = sys.modules[__name__]
+    denied = (check_school_code(request, service, code) if school_class_id is not None
+              else check_enrollment_limit(request, service))
+    if denied is not None:
+        return denied
     db = store(request)
     timestamp = now_ms()
     code_hash = sha256(code)
@@ -1329,6 +1346,8 @@ async def enroll_device(request: web.Request) -> web.Response:
                       WHERE e.code_hash=? AND e.expires_at>? AND c.enabled=1""", (code_hash, timestamp)))
         if not row:
             db.run("ROLLBACK")
+            if school_class_id is None:
+                check_enrollment_limit(request, service, failed=True)
             return json_response({"error": "绑定码无效或已过期。"}, 404)
         deleted = (db.run("DELETE FROM enrollment_codes WHERE code_hash=? AND expires_at>?", (code_hash, timestamp))
                    if school_class_id is None else None)
@@ -1369,7 +1388,8 @@ async def list_teachers(request: web.Request) -> web.Response:
         if not editable and teacher['id'] != user['id']:
             continue
         clause, args = scope_sql(teacher)
-        teacher['classes'] = db.all(f'SELECT c.id,c.name,c.enabled,c.grade FROM classes c WHERE {clause} ORDER BY c.name', args)
+        teacher['classes'] = db.all(f'''SELECT c.id,c.name,c.enabled,c.grade,managed_class_grade(c.name,c.grade) AS managedGrade
+            FROM classes c WHERE {clause} ORDER BY c.name''', args)
         teacher['classes'].sort(key=lambda c: class_sort_key(c['name']))
         for key, table in (('headClasses', 'teacher_classes'), ('teachingClasses', 'teaching_classes')):
             teacher[key] = db.all(f'''SELECT c.id,c.name,c.enabled FROM classes c
@@ -1388,7 +1408,8 @@ def staff_assignment(db, actor, role, body, existing=None):
         grade = body.get('grade')
         if grade is None and existing and existing['role'] == role:
             grade = (db.one('SELECT grade FROM user_grades WHERE user_id=?', (existing['id'],)) or {}).get('grade')
-        if grade not in GRADES:
+        grade = normalize_class_grade(grade)
+        if not grade:
             raise ValueError('请为年级部选择负责年级。')
         if not can_manage_grade(db, actor, grade):
             raise PermissionError('不能授权其他年级。')
@@ -2141,13 +2162,13 @@ def cleanup_records(db: Store, timestamp: int) -> None:
         if HISTORY_DAYS >= 30:
             db.run("DELETE FROM shouts WHERE created_at<?", (timestamp - HISTORY_DAYS * 86_400_000,))
         db.run(
-            """UPDATE classroom_voice_messages AS m SET audio_path=NULL
+            f"""UPDATE classroom_voice_messages AS m SET audio_path=NULL
                WHERE m.audio_path IS NOT NULL AND (
                    m.expires_at<=? OR NOT EXISTS (
                        SELECT 1 FROM users u
                        WHERE u.enabled=1 AND u.deleted_at IS NULL AND (u.role IN ('principal','superadmin')
-                         OR (u.role='director' AND EXISTS (SELECT 1 FROM classes c WHERE c.id=m.class_id AND class_grade(c.name,c.grade) IN ('高一','高二','高三')))
-                         OR (u.role='grade_leader' AND EXISTS (SELECT 1 FROM classes c JOIN user_grades ug ON ug.grade=class_grade(c.name,c.grade) WHERE c.id=m.class_id AND ug.user_id=u.id))
+                         OR (u.role='director' AND {director_scope_sql('m.class_id')})
+                         OR (u.role='grade_leader' AND EXISTS (SELECT 1 FROM classes c JOIN user_grades ug ON ug.grade=managed_class_grade(c.name,c.grade) WHERE c.id=m.class_id AND ug.user_id=u.id))
                          OR (u.role='teacher' AND EXISTS (
                            SELECT 1 FROM teacher_classes tc WHERE tc.user_id=u.id AND tc.class_id=m.class_id)))
                          AND NOT EXISTS (
@@ -2294,7 +2315,7 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     app.router.add_get(VOICE_SOCKET_PATH, web_voice.listen, allow_head=False)
     install_reading(app, app[STORE_KEY], app[ROOMS_KEY], user=require_user, admin=require_admin,
                     authenticate=authenticate_device, access=can_access_class, reply=json_response,
-                    clock=lambda: now_ms(), digest=sha256, class_sort=class_sort_key)
+                    clock=lambda: now_ms(), digest=sha256, audit=audit, class_sort=class_sort_key)
     install_management(app, sys.modules[__name__])
     install_island(app, sys.modules[__name__])
     banban = install_banban(app, sys.modules[__name__])

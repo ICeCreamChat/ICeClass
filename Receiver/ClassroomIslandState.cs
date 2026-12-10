@@ -121,7 +121,7 @@ internal sealed class ClassroomIslandPreferencesStore(string path)
 {
     internal static string PathFor(ReceiverConfig config) => Path.Combine(ReceiverConfig.IsPreview(config)
         ? AppContext.BaseDirectory
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver"),
+        : ReceiverPaths.ReceiverDirectory,
         "island-settings.json");
 
     public ClassroomIslandPreferences Load()

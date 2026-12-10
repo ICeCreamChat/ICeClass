@@ -128,7 +128,9 @@ internal sealed class ReadingCompanionWindow : Window
         linked.CancelAfter(TimeSpan.FromSeconds(30));
         _pageReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var elapsed = Stopwatch.StartNew();
-        var assets = ReadingLocalAssets.EnsureAsync(linked.Token);
+        var assets = ReceiverConfig.UsesAcceptanceProfile
+            ? ReadingLocalAssets.EnsureAsync(Path.Combine(AppContext.BaseDirectory, "ReadingAssets"), linked.Token)
+            : ReadingLocalAssets.EnsureAsync(linked.Token);
         try
         {
             if (_browserFailed)
@@ -233,7 +235,8 @@ internal sealed class ReadingCompanionWindow : Window
     private string ProfileDirectory()
     {
         static string Safe(string text) => string.Concat(text.Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.' ? c : '_'));
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Reading", Safe(_config.Endpoint), Safe(_config.DeviceId));
+        var root = ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory : ReceiverPaths.DataRoot;
+        return Path.Combine(root, "Reading", Safe(_config.Endpoint), Safe(_config.DeviceId));
     }
     private async Task HandleLocalRequestAsync(string json)
     {

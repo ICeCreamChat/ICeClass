@@ -2,6 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   let initialized = false, config = null, report = null, settingsDirty = false, boundClasses = new Set(), reportGeneration = 0;
+  let settingsRevision, editorRevision;
   let saving = false;
   const draftLabel = '早读规则', ui = window.ICeClassUI;
   let reportRequest = null, reportQuery = '', rankingSignature = '', dailySignature = '', reportOverview = '';
@@ -51,15 +52,21 @@
     const remove = node('button', '删除时段', 'btn'); remove.type = 'button'; remove.onclick = () => { row.remove(); settingsDirty = true; };
     row.append(days, start, node('span', '至'), end, remove); $('readingPeriods').append(row);
   }
-  async function loadSettings(refreshEditor = false) {
+  async function loadSettings(refreshEditor = false, discardDraft = false) {
     if (!['superadmin', 'principal'].includes(window.ICeClass.state.user.role)) return;
-    const data = await api('/api/reading/settings'); config = data.config;
+    const data = await api('/api/reading/settings');
+    config = data.config;
+    settingsRevision = data.revision;
+    if (discardDraft) settingsDirty = false;
     renderSettings(refreshEditor);
   }
   function renderSettings(refreshEditor) {
     $('readingRuleStatus').textContent = config.enabled ? `已启用统计 · 声量门槛 ${config.threshold} · ${config.periods.length} 个时段 · 北京时间 · 晨读提醒${config.reminderEnabled !== false ? '已开启' : '已关闭'}` : '尚未启用统计。管理员保存统计时段后，各班活动自动计入。';
     $('readingRuleStatus').dataset.enabled = String(config.enabled);
     if (!refreshEditor || settingsDirty) return;
+    editorRevision = settingsRevision;
+    $('reloadReadingSettings').hidden = true;
+    $('readingSettingsError').textContent = '';
     $('readingEnabled').checked = config.enabled; $('readingThreshold').value = config.threshold; $('readingPeriods').replaceChildren(); config.periods.forEach(addPeriod);
     $('readingReminderEnabled').checked = config.reminderEnabled !== false;
   }
@@ -75,18 +82,28 @@
       return false;
     }
     const num = id => Number($(id).value);
-    const value = { enabled: $('readingEnabled').checked, reminderEnabled: $('readingReminderEnabled').checked, threshold: num('readingThreshold'), periods: [...$('readingPeriods').children].map(row => {
+    const value = { revision: editorRevision, enabled: $('readingEnabled').checked, reminderEnabled: $('readingReminderEnabled').checked, threshold: num('readingThreshold'), periods: [...$('readingPeriods').children].map(row => {
       const times = row.querySelectorAll('input[type=time]'); return { weekdays: [...row.querySelectorAll('input[type=checkbox]:checked')].map(n => Number(n.value)), start: minute(times[0].value), end: minute(times[1].value) || 1440 };
     }) };
     const controls = [...form.elements].map(control => [control, control.disabled]);
     saving = true; controls.forEach(([control]) => { control.disabled = true; });
     try {
       const data = await api('/api/reading/settings', { method: 'PUT', body: JSON.stringify(value) });
-      config = data.config; settingsDirty = false; renderSettings(true);
+      config = data.config; settingsRevision = data.revision; settingsDirty = false; renderSettings(true);
       window.ICeClass.toast('早读规则已保存，教室端将在 15 秒内同步。'); return true;
     } catch (e) {
+      if (e.data?.code === 'revision_conflict') $('reloadReadingSettings').hidden = false;
       feedback.textContent = e.message || '保存失败，请重试。'; return false;
     } finally { saving = false; controls.forEach(([control, disabled]) => { control.disabled = disabled; }); }
+  }
+  async function reloadSettings() {
+    if (saving || !await ui.ask({title:'重新载入早读规则？', message:'重新载入会放弃未保存的修改。', acceptLabel:'重新载入'})) return;
+    const reload = $('reloadReadingSettings'), submit = $('readingSettingsForm').querySelector('[type="submit"]');
+    saving = reload.disabled = submit.disabled = true;
+    try { await loadSettings(true, true); }
+    catch (e) { $('readingSettingsError').textContent = e.message; }
+    finally { saving = reload.disabled = submit.disabled = false; }
+    if (reload.hidden) submit.focus();
   }
   async function loadReport() {
     const key = query().toString();
@@ -281,6 +298,7 @@
     syncClasses();
     $('readingSettingsForm').addEventListener('input', () => { settingsDirty = true; });
     $('readingSettingsForm').addEventListener('submit', saveSettings);
+    $('reloadReadingSettings').addEventListener('click', reloadSettings);
     $('readingAddPeriod').onclick = () => { addPeriod(); settingsDirty = true; };
     $('readingRefresh').onclick = () => loadReport().catch(error);
     $('readingClass').onchange = () => loadReport().catch(error);
@@ -310,7 +328,7 @@
     $('mainNav').addEventListener('click', e => {
       const view = e.target.closest('[data-view]')?.dataset.view;
       if (view === 'reading' || view === 'controls') syncClasses();
-      if (view === 'reading') { void loadReport().catch(error); void loadSettings().catch(error); }
+      if (view === 'reading') { void loadReport().catch(error); void loadSettings(true).catch(error); }
       if (view === 'controls') void loadControls().catch(error);
     });
     void loadSettings(true).catch(error);

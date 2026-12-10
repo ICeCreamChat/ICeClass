@@ -59,13 +59,15 @@ function requireLogin() {
     }
     return false;
   }
-  if (page && page._iceclassOwner && page._iceclassOwner !== user.id) {
+  const school = user.school?.code || '';
+  if (page && page._iceclassOwner && (page._iceclassOwner !== user.id || (page._iceclassSchool && page._iceclassSchool !== school))) {
     page.setData({ sessionExpired: true });
     wx.reLaunch({ url: '/pages/workbench/index', fail: () => toast('未能返回工作台，请退出此页后重试。') });
     return false;
   }
   if (page) {
     page._iceclassOwner = user.id;
+    page._iceclassSchool = school;
     applyAppearance(page);
     if (page.data && page.data.sessionExpired) page.setData({ sessionExpired: false, error: '' });
   }
@@ -77,7 +79,8 @@ async function loadClasses(page, isCurrent = () => true) {
   const owner = api.getUser();
   const data = await api.request('/api/classes');
   const current = api.getUser();
-  if (!isCurrent() || generation !== page._generation || !owner || !current || owner.id !== current.id) return [];
+  if (!isCurrent() || generation !== page._generation || !owner || !current ||
+    owner.id !== current.id || owner.school?.code !== current.school?.code) return [];
   if (!Array.isArray(data.classes)) throw new Error('班级列表格式异常，请稍后重试。');
   const classes = data.classes.filter(item => item.enabled !== 0 && item.enabled !== false);
   const saved = api.getClassId() || page.data.classId;
@@ -85,6 +88,7 @@ async function loadClasses(page, isCurrent = () => true) {
   const selected = classes[index];
   if (selected) api.selectClass(selected.id);
   else api.selectClass('');
+  page._iceclassSchool = current.school?.code || '';
   page.setData({ classes, classNames: classes.map(item => item.name), classIndex: index, classId: selected ? selected.id : '' });
   return classes;
 }

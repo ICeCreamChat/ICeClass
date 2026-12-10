@@ -13,19 +13,29 @@ SOURCE_FAILURE_LIMIT = 120
 DUMMY_PASSWORD_HASH = 'pbkdf2-sha256$100000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 
 
-def login_source(request):
-    def parse(value):
-        try:
-            address = ip_address(value)
-            return getattr(address, 'ipv4_mapped', None) or address
-        except ValueError:
-            return None
+def peer_address(value):
+    try:
+        address = ip_address(value)
+        return getattr(address, 'ipv4_mapped', None) or address
+    except ValueError:
+        return None
 
-    peer = parse(request.remote)
+
+def login_source(request):
+    peer = peer_address(request.remote)
     if peer and peer.is_loopback:
         # The bundled loopback reverse proxy overwrites this header.
-        peer = parse(request.headers.get('X-Real-IP')) or peer
+        peer = peer_address(request.headers.get('X-Real-IP')) or peer
     return str(peer) if peer else 'unknown'
+
+
+def request_scheme(request):
+    peer = peer_address(request.remote)
+    if peer and peer.is_loopback:
+        forwarded = request.headers.get('X-Forwarded-Proto', '').partition(',')[0].strip().lower()
+        if forwarded == 'https':
+            return 'https'
+    return request.scheme
 
 
 class PasswordWorkersBusy(Exception):

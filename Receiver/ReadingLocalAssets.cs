@@ -15,7 +15,7 @@ internal static class ReadingLocalAssets
     // File/directory creation and cache publication are synchronous disk work.
     // Run the whole preparation away from the caller's UI synchronization context.
     public static Task<string> EnsureAsync(CancellationToken token) => EnsureAsync(
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "ReadingAssets"), token);
+        Path.Combine(ReceiverPaths.DataRoot, "ReadingAssets"), token);
 
     internal static Task<string> EnsureAsync(string cacheParent, CancellationToken token) =>
         Task.Run(() => PrepareAsync(Path.GetFullPath(cacheParent), token), token);

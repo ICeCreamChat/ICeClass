@@ -13,6 +13,7 @@
   <ItemGroup>
     <Compile Include="ReadingAssetStartupChecks.cs" />
     <Compile Include="../../Receiver/ReadingLocalAssets.cs" Link="ReadingLocalAssets.cs" />
+    <Compile Include="../../Receiver/ReceiverPaths.cs" Link="ReceiverPaths.cs" />
     <EmbeddedResource Include="../../web_controller/reading/**/*" LogicalName="ICeClass.Local/reading/%(RecursiveDir)%(Filename)%(Extension)" />
     <EmbeddedResource Include="../../web_controller/assets/*" LogicalName="ICeClass.Local/assets/%(Filename)%(Extension)" />
     <EmbeddedResource Include="../../web_controller/favicon.ico" LogicalName="ICeClass.Local/favicon.ico" />

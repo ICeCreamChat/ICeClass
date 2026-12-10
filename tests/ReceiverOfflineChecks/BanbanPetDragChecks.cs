@@ -41,7 +41,11 @@ internal static class BanbanPetDragChecks
                 pet.ShowPet(true); await Task.Delay(60);
                 var mascot = Field<BanbanPetMascot>(pet, "_mascot"); mascot.Animate = false;
                 Field<Slider>(pet, "_sizeSlider").Value = size;
-                var talk = Field<Button>(pet, "_talk"); talk.Focus();
+                var talk = Field<Button>(pet, "_talk");
+                // This fixture drives the routed handlers directly. Exclude
+                // native hit testing so the desktop mouse cannot join its drag.
+                talk.IsHitTestVisible = false;
+                talk.Focus();
                 talk.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = side });
                 pet.UpdateLayout();
                 var screen = pet.Screens.Primary!;
@@ -72,7 +76,7 @@ internal static class BanbanPetDragChecks
                     $"{side}/{size}% dragging out of the edge reveals the entire character inside its native canvas ({bounds}, {pet.ClientSize})");
                 var character = pet.PointToScreen(Center());
                 Check(Math.Abs(character.X - characterStart.X - dx) <= 1 && Math.Abs(character.Y - characterStart.Y - dy) <= 1,
-                    $"{side}/{size}% expanding the canvas preserves the grabbed character position");
+                    $"{side}/{size}% expanding the canvas preserves the grabbed character position (start {characterStart}, current {character}, delta {dx},{dy}, scale {pet.RenderScaling})");
                 foreach (var dpi in new[] { 96, 144, 192 })
                 {
                     using var bitmap = new RenderTargetBitmap(new PixelSize((int)Math.Ceiling(pet.Width * dpi / 96),

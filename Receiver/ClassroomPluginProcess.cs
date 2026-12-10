@@ -21,9 +21,7 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
         var browser = files.BrowserFolder;
         if (files.UsesHostWebView2 && browser is null)
             throw new InvalidOperationException("教室端尚未准备好展台 WebView2 运行组件。");
-        var dataIdentity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            Path.TrimEndingDirectorySeparator(dataDirectory).ToUpperInvariant())));
-        using var container = new AppContainer("ICeClass.VideoBooth." + dataIdentity[..32]);
+        using var container = new AppContainer(ContainerName(dataDirectory));
         var sid = new SecurityIdentifier(container.Sid);
         ClassroomPluginPackage.PrepareBoothData(dataDirectory, sid);
         files.AllowAppContainer(sid);
@@ -91,6 +89,21 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
     }
 
     internal void EndJob() => job.Dispose();
+
+    private static string ContainerName(string dataDirectory)
+    {
+        var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            Path.TrimEndingDirectorySeparator(dataDirectory).ToUpperInvariant())));
+        return "ICeClass.VideoBooth." + identity[..32];
+    }
+
+    internal static void RemovePortableProfile()
+    {
+        if (!ReceiverConfig.UsesPortableMode) throw new InvalidOperationException("仅允许清理便携展台的 AppContainer。");
+        var result = DeleteAppContainerProfile(ContainerName(ReceiverPaths.BoothData));
+        if (result < 0)
+            throw new InvalidOperationException("无法清理便携展台的 Windows AppContainer。", Marshal.GetExceptionForHR(result));
+    }
 
     public void Dispose()
     {
@@ -323,6 +336,9 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
 
     [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
+
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    private static extern int DeleteAppContainerProfile(string name);
 
     [DllImport("kernelbase.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

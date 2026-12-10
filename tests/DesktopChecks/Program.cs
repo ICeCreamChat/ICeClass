@@ -88,6 +88,7 @@ Assert(options.RestartArguments().Contains("\"C:\\Users\\A B\\预览\""), "Resta
 Assert(options.RestartArguments().Contains("http://127.0.0.1:8838"), "Update keeps review server");
 Assert(!options.RestartArguments(preserveEndpoint: false).Contains("--server"), "Settings restart uses saved server");
 Assert(LaunchOptions.Parse([]).RestartArguments() == "", "Production restart uses saved user settings");
+checks += await PortableDesktopChecks.RunAsync();
 checks += await DownloadChecks.Run();
 checks += await TeacherUpdateChecks.Run();
 checks += await ClassroomVoiceChecks.Run();

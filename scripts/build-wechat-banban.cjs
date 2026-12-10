@@ -8,7 +8,7 @@ const overlay = path.join(root, 'miniprogram', 'banban-candidate');
 const personal = require(path.join(teacher, 'project.config.json'));
 const personalEdition = require(path.join(teacher, 'lib', 'edition.js'));
 
-function buildWechatBanban(appid, schoolOrigin) {
+function buildWechatBanban(appid, schoolOrigin, parent = path.join(root, 'output')) {
   if (!/^wx[0-9a-f]{16}$/.test(appid || '') || appid === personal.appid) {
     throw new Error('请提供独立测试小程序的 AppID。');
   }
@@ -18,7 +18,6 @@ function buildWechatBanban(appid, schoolOrigin) {
       origin.hostname === new URL(personalEdition.origin).hostname) {
     throw new Error('请提供隔离学校服务的 HTTPS 域名。');
   }
-  const parent = path.join(root, 'output');
   fs.mkdirSync(parent, { recursive: true });
   const output = fs.mkdtempSync(path.join(parent, 'wechat-banban-'));
   for (const entry of ['assets', 'lib', 'pages', 'templates', 'app.js', 'app.json', 'app.wxss']) {

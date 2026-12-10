@@ -9,6 +9,22 @@ internal static class InstanceActivation
     private static string PipeName => "ICeClass.Receiver.Activate." + Environment.UserName + Scope;
     private static readonly CancellationTokenSource Lifetime = new();
 
+    internal static string PortableScope(string root) =>
+        ".portable." + ClassroomAgentPolicy.Identity(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)));
+
+    internal static bool RequestPortableExit()
+    {
+        if (!ReceiverConfig.UsesPortableMode) return false;
+        try
+        {
+            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+            client.Connect(2500);
+            client.WriteByte(5);
+            return true;
+        }
+        catch (Exception error) when (error is TimeoutException or IOException) { return false; }
+    }
+
     // Called on Main's STA thread, which must also release the mutex after the UI exits.
     internal static bool AcquireOrNotify(Mutex instance, bool islandDemo, bool shoutPreview, bool paperClassroom)
     {
@@ -39,7 +55,8 @@ internal static class InstanceActivation
         return false;
     }
 
-    public static void Listen(Action showWindow, Action? playIslandDemo = null, Action? previewShout = null, Action? openPaperClassroom = null)
+    public static void Listen(Action showWindow, Action? playIslandDemo = null, Action? previewShout = null,
+        Action? openPaperClassroom = null, Action? requestExit = null)
     {
         _ = Task.Run(async () =>
         {
@@ -59,6 +76,7 @@ internal static class InstanceActivation
                         else if (data[0] == 2) playIslandDemo?.Invoke();
                         else if (data[0] == 3) previewShout?.Invoke();
                         else if (data[0] == 4) openPaperClassroom?.Invoke();
+                        else if (data[0] == 5 && ReceiverConfig.UsesPortableMode) requestExit?.Invoke();
                     }
                 }
                 catch (OperationCanceledException) { }

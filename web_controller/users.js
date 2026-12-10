@@ -16,11 +16,22 @@
     return item;
   }
   const highSchoolGrades = ['高一', '高二', '高三'];
-  const grade = room => window.ICeClass.classGrade(room?.name, room?.grade);
-  const sortGrade = name => highSchoolGrades.includes(name) ? highSchoolGrades.indexOf(name) : name === '其他' ? 4 : 3;
+  const ungraded = '\u0001';
+  let gradesByClass;
+  function classGrade(room) {
+    if (room.managedGrade !== undefined) return room.managedGrade;
+    const legacy = window.ICeClass.classGrade(room.name);
+    return room.grade || (legacy === '其他' ? null : legacy);
+  }
+  function grade(room) {
+    if (!room) return null;
+    if (gradesByClass.has(room.id)) return gradesByClass.get(room.id);
+    return classGrade(room);
+  }
+  const sortGrade = name => highSchoolGrades.includes(name) ? highSchoolGrades.indexOf(name) : name ? 3 : 4;
   function scope(user) {
     if (user.role === 'principal') return ['全校管理', ''];
-    if (user.role === 'director') return ['高一 · 高二 · 高三', ''];
+    if (user.role === 'director') return ['有年级的班级', ''];
     if (user.role === 'grade_leader') return [user.grade ? user.grade + '全部班级' : '待分配年级', ''];
     const heads = (user.headClasses || []).map(c => c.name).join('、');
     const teaching = (user.teachingClasses || []).map(c => c.name).join('、');
@@ -30,9 +41,9 @@
   function matchesGrade(user, selected) {
     if (!selected) return true;
     if (user.role === 'principal') return true;
-    if (user.role === 'director') return ['高一', '高二', '高三'].includes(selected);
+    if (user.role === 'director') return selected !== ungraded;
     if (user.role === 'grade_leader') return user.grade === selected;
-    return (user.classes || []).some(c => grade(c) === selected);
+    return (user.classes || []).some(c => (grade(c) || ungraded) === selected);
   }
   function isUnassigned(user) {
     return user.role === 'teacher' && !user.headClasses?.length
@@ -173,9 +184,12 @@
   }
   window.ICeClassUsers = {render(value) {
     context = value;
+    gradesByClass = new Map(value.classes.map(room => [room.id, classGrade(room)]));
     const filter = $('userGradeFilter'), selected = filter.value;
-    const extra = [...new Set(value.classes.map(grade))].filter(name => !highSchoolGrades.includes(name) && name !== '其他');
-    filter.replaceChildren(new Option('全部年级', ''), ...[...highSchoolGrades, ...extra, '其他'].map(name => new Option(name)));
+    const grades = [...new Set([...gradesByClass.values(), ...value.teachers.map(user => user.grade)].filter(Boolean))];
+    const options = [new Option('全部年级', ''), ...grades.map(name => new Option(name))];
+    if ([...gradesByClass.values()].includes(null)) options.push(new Option('无年级', ungraded));
+    filter.replaceChildren(...options);
     filter.value = [...filter.options].some(option => option.value === selected) ? selected : '';
     draw();
   }};

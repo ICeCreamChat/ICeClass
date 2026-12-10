@@ -1,5 +1,6 @@
-using System.Text.Json;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace ICeClass.Desktop;
 
@@ -59,13 +60,26 @@ public sealed class DesktopSettings
 
 internal sealed record LaunchOptions(string DataDirectory, string? Endpoint, bool Review)
 {
+    internal const string PortableRootVariable = "ICECLASS_PORTABLE_ROOT";
+    internal bool Portable { get; private init; }
     internal static string DefaultDataDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Desktop");
+
+    internal string InstanceName
+    {
+        get
+        {
+            var name = "ICeClass.Desktop." + Environment.UserName;
+            if (!Portable) return name + (Review ? ".Review" : "");
+            var scope = SHA256.HashData(Encoding.UTF8.GetBytes(DataDirectory.ToUpperInvariant()));
+            return name + ".Portable." + Convert.ToHexString(scope);
+        }
+    }
 
     internal string RestartArguments(bool preserveEndpoint = true)
     {
         var arguments = new List<string>();
-        if (Review) { arguments.Add("--data-dir"); arguments.Add(DataDirectory); }
+        if (Review || Portable) { arguments.Add("--data-dir"); arguments.Add(DataDirectory); }
         if (preserveEndpoint && Endpoint is not null) { arguments.Add("--server"); arguments.Add(Endpoint); }
         return string.Join(" ", arguments.Select(QuoteArgument));
     }
@@ -90,6 +104,23 @@ internal sealed record LaunchOptions(string DataDirectory, string? Endpoint, boo
             if (args[index] == "--server" && index + 1 < args.Length) endpoint = DesktopSettings.NormalizeEndpoint(args[++index]);
             else if (args[index] == "--data-dir" && index + 1 < args.Length) directory = Path.GetFullPath(args[++index]);
         }
+        if (directory is not null && IsPortableDirectory(directory))
+            return new(Path.TrimEndingDirectorySeparator(directory), endpoint, false) { Portable = true };
         return new(directory ?? DefaultDataDirectory, endpoint, directory is not null);
+    }
+
+    private static bool IsPortableDirectory(string directory)
+    {
+        var root = Environment.GetEnvironmentVariable(PortableRootVariable);
+        if (string.IsNullOrEmpty(root) || !Path.IsPathFullyQualified(root)) return false;
+        try
+        {
+            return string.Equals(Path.TrimEndingDirectorySeparator(directory),
+                Path.GetFullPath(Path.Combine(root, "Desktop")), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or NotSupportedException)
+        {
+            return false;
+        }
     }
 }

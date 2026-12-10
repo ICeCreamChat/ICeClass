@@ -65,7 +65,7 @@ internal sealed partial class BanbanPetWindow : Window
         _classroomBinding = classroomBinding;
         _workshop = workshop;
         _openChat = openChat; _startTalk = startTalk; _cancelTask = cancelTask; _setEnabled = setEnabled;
-        _preferencePath = preferencePath ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver", "banban-pet.json");
+        _preferencePath = preferencePath ?? Path.Combine(ReceiverPaths.ReceiverDirectory, "banban-pet.json");
         _preference = LoadPreference();
         Title = "班班 · 桌宠"; Icon = new WindowIcon(AppIconFactory.CreateStream());
         Width = RestWidth; Height = CompanionHeight; CanResize = false;

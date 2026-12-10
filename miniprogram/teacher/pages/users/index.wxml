@@ -21,7 +21,8 @@
     </view>
     <view wx:if="{{draft.role === 'grade_leader'}}" class="field">
       <text class="label">负责年级</text>
-      <picker class="picker" mode="selector" range="{{grades}}" value="{{gradeIndex}}" bindchange="chooseGrade" aria-label="负责年级" disabled="{{busy || !grades.length}}"><view class="picker-value">{{gradeIndex >= 0 ? grades[gradeIndex] : '请选择负责年级'}}</view></picker>
+      <input class="input" value="{{draft.grade}}" bindinput="inputGrade" aria-label="负责年级" placeholder="例如 初一、2026 级" maxlength="20" disabled="{{busy}}" />
+      <picker wx:if="{{grades.length}}" class="picker" mode="selector" range="{{grades}}" value="{{gradeIndex}}" bindchange="chooseGrade" aria-label="从本校年级选择" disabled="{{busy}}"><view class="picker-value">从本校年级选择</view></picker>
     </view>
     <view wx:if="{{draft.role === 'teacher'}}" class="field">
       <text class="label">带班班级</text>

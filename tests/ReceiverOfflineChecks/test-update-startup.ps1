@@ -58,6 +58,7 @@ internal static class StartupEnvironment
     internal static Version Version => SystemEnvironment.Version;
     internal static string[] GetCommandLineArgs() => SystemEnvironment.GetCommandLineArgs();
     internal static string? GetEnvironmentVariable(string key) => SystemEnvironment.GetEnvironmentVariable(key);
+    internal static void SetEnvironmentVariable(string key, string? value) => SystemEnvironment.SetEnvironmentVariable(key, value);
     internal static string ExpandEnvironmentVariables(string value) => SystemEnvironment.ExpandEnvironmentVariables(value);
 }
 
@@ -80,6 +81,8 @@ function Start-Receiver([string[]]$Launch, [switch]$WithoutRuntime) {
     $start.CreateNoWindow = $true
     $start.WorkingDirectory = $install
     $start.Environment['ICECLASS_RECEIVER_TEST_ROOT'] = $root
+    $null = $start.Environment.Remove('ICECLASS_PORTABLE_ROOT')
+    $null = $start.Environment.Remove('ICECLASS_ACCEPTANCE_PROFILE')
     if ($WithoutRuntime) { $start.Environment['WEBVIEW2_BROWSER_EXECUTABLE_FOLDER'] = Join-Path $root 'missing-webview2' }
     $start.ArgumentList.Add((Join-Path $install 'ICeClass.dll'))
     foreach ($argument in $Launch) { $start.ArgumentList.Add($argument) }
@@ -148,6 +151,31 @@ try {
         (Test-Path -LiteralPath $incremental) -and ([IO.File]::ReadAllText($incremental) -ceq 'started')
     }
     Write-Host 'PASS background startup writes the legacy incremental marker'
+} finally { Stop-Receiver $client }
+
+$portable = Join-Path $root ('local/Temp/ICeClass-USB-' + [guid]::NewGuid().ToString('N'))
+$portableConfig = Join-Path $portable 'Receiver/config.json'
+New-Item -ItemType Directory -Path (Split-Path -Parent $portableConfig) | Out-Null
+$portableBinding = $originalBinding | ConvertFrom-Json
+$portableBinding.DeviceId = 'portable-fixture'
+$portableBinding | ConvertTo-Json | Set-Content -LiteralPath $portableConfig -Encoding utf8
+$portableKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+    [Text.Encoding]::UTF8.GetBytes("${endpoint}`nportable-fixture`nfixture"))).Substring(0, 24)
+$client = Start-Receiver @('--portable', $portable, '--background')
+try {
+    Wait-For $client 'Portable classroom creates its own data store' {
+        Test-Path -LiteralPath (Join-Path $portable "CardQuiz/$portableKey/sessions") -PathType Container
+    }
+    if (Test-Path -LiteralPath (Join-Path $root "local/ICeClass/CardQuiz/$portableKey")) {
+        throw 'Portable classroom wrote to the normal user data root.'
+    }
+    if ((Get-Content -LiteralPath $config -Raw) -cne $originalBinding) { throw 'Portable classroom changed the original binding.' }
+    $exitRequest = Start-Receiver @('--portable', $portable, '--portable-exit')
+    try {
+        if (!$exitRequest.WaitForExit(5000) -or $exitRequest.ExitCode -ne 0) { throw 'Portable exit request failed.' }
+    } finally { Stop-Receiver $exitRequest }
+    if (!$client.WaitForExit(10000) -or $client.ExitCode -ne 0) { throw 'Portable classroom did not exit cleanly.' }
+    Write-Host 'PASS portable startup redirects classroom data and exits through its isolated activation pipe'
 } finally { Stop-Receiver $client }
 
 $binding.DeviceId = 'alternate'

@@ -29,7 +29,9 @@ function configFrom(config) {
 
 function profileFrom(response) {
   if (!object(response) || !Number.isFinite(response.serverTime) || typeof response.inPeriod !== 'boolean') throw Error('早读规则返回格式异常，请重新载入。');
-  return { config: configFrom(response.config), serverTime: response.serverTime, inPeriod: response.inPeriod };
+  const revision = response.revision;
+  if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) throw Error('早读规则版本格式异常，请重新载入。');
+  return { config: configFrom(response.config), serverTime: response.serverTime, inPeriod: response.inPeriod, revision };
 }
 function draftFrom(config) {
   const value = configFrom(config);

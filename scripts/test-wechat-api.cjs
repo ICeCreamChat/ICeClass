@@ -1,6 +1,9 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { createRequire } = require('node:module');
+const vm = require('node:vm');
 const { createClient } = require('../miniprogram/teacher/lib/api.js');
 
 function fixture() {
@@ -14,8 +17,8 @@ function fixture() {
   };
   return { api: createClient(runtime), calls, storage, runtime };
 }
-function user(id = 'teacher-1') {
-  return { id, username: id, displayName: '测试教师', role: 'teacher', csrfToken: 'csrf-1', permissions: {} };
+function user(id = 'teacher-1', code = 'mas22', csrfToken = 'csrf-1') {
+  return { id, username: id, displayName: '测试教师', role: 'teacher', csrfToken, permissions: {}, school: { code } };
 }
 async function signedIn(f, id) {
   const promise = f.api.login('teacher', 'never-store-this');
@@ -216,4 +219,188 @@ test('login and logout continuations cannot overwrite a newer login attempt', as
   await signedIn(f, 'newer');
   await logoutRejected;
   assert.equal(f.api.getUser().id, 'newer');
+});
+
+test('official login enables school selection and dotted cookies survive storage and all transports', async () => {
+  const f = fixture();
+  const pending = f.api.login('teacher', 'pass', () => true, 'maslg');
+  f.calls.at(-1).success({ statusCode: 200, cookies: ['iceclass_session=maslg.session-token; Max-Age=3600'], data: { user: user('teacher-1', 'maslg') } });
+  await pending;
+  assert.equal(require('../miniprogram/teacher/lib/edition').selectSchool, true);
+  const api = createClient(f.runtime);
+  const restored = api.restoreSession();
+  assert.equal(f.calls.at(-1).header.Cookie, 'iceclass_session=maslg.session-token');
+  assert.equal(f.calls.at(-1).header['X-ICeClass-School'], undefined);
+  f.calls.at(-1).success({ statusCode: 200, data: { authenticated: true, user: user('teacher-1', 'maslg') } });
+  await restored;
+  f.runtime.uploadFile = f.runtime.downloadFile = options => f.calls.push(options);
+  for (const [send, result] of [
+    [() => api.request('/api/classes'), { data: {} }],
+    [() => api.upload('/api/shouts', 'local.wav', {}), { data: '{}' }],
+    [() => api.download('/api/history/export'), { tempFilePath: 'local.xlsx' }]
+  ]) {
+    const response = send(), call = f.calls.at(-1);
+    assert.equal(call.header['X-ICeClass-School'], 'maslg');
+    assert.equal(call.header.Cookie, 'iceclass_session=maslg.session-token');
+    call.success({ statusCode: 200, ...result });
+    await response;
+  }
+});
+
+test('dotted cookie validation rejects malformed delimiters, whitespace and injected values at login and restore', async () => {
+  for (const value of ['.token', 'maslg.', 'maslg.extra.token', 'MASLG.token', 'a'.repeat(25) + '.token', 'maslg.to ken',
+    'maslg.token\r\n', 'maslg.token\t', 'maslg.token%0A']) {
+    const f = fixture();
+    const pending = f.api.login('teacher', 'pass');
+    f.calls[0].success({ statusCode: 200, header: { 'Set-Cookie': 'iceclass_session=' + value + '; Max-Age=3600' }, data: { user: user() } });
+    await assert.rejects(pending, /会话/, JSON.stringify(value));
+    f.storage.set('iceclass.wechat.session.v1', { cookie: 'iceclass_session=' + value, user: user(), expiresAt: Date.now() + 30000, agreementsVersion: 1 });
+    assert.equal(createClient(f.runtime).getUser(), null, JSON.stringify(value));
+  }
+  const f = fixture();
+  f.storage.set('iceclass.wechat.session.v1', { cookie: 'iceclass_session=token; other=token', user: user(), expiresAt: Date.now() + 30000, agreementsVersion: 1 });
+  assert.equal(createClient(f.runtime).getUser(), null);
+});
+
+const changed = { statusCode: 409, data: { code: 'school_changed' } };
+function finishRefresh(call, code = 'maslg') {
+  assert.ok(call.url.endsWith('/api/session'));
+  assert.equal(call.header['X-ICeClass-School'], undefined);
+  assert.equal(call.header.Cookie, 'iceclass_session=session-token');
+  call.success({ statusCode: 200, data: { authenticated: true, user: user('teacher-1', code, 'csrf-2') } });
+}
+
+test('school conflict fences simultaneous successes and coalesces refresh without replaying writes', async () => {
+  const f = fixture(); await signedIn(f);
+  f.api.selectClass('old-class');
+  const read = f.api.request('/api/classes'), readCall = f.calls.at(-1);
+  const write = f.api.request('/api/classes', { method: 'POST', data: { name: '旧学校草稿' } }), writeCall = f.calls.at(-1);
+  const another = f.api.request('/api/history'), anotherCall = f.calls.at(-1);
+  const checks = [assert.rejects(read, { code: 'session_changed' }), assert.rejects(write, { code: 'school_changed', status: 409 }),
+    assert.rejects(another, { code: 'session_changed' })];
+  readCall.success({ statusCode: 200, data: { classes: [{ id: 'old-class' }] } });
+  writeCall.success(changed);
+  anotherCall.success(changed);
+  await Promise.all(checks);
+  assert.equal(f.api.getClassId(), '');
+  f.api.selectClass('stale-selection');
+  assert.equal(f.api.getClassId(), '');
+  const restoring = f.api.restoreSession();
+  await assert.rejects(f.api.request('/api/classes', { method: 'POST', data: { name: '旧学校草稿' } }), { code: 'school_changed' });
+  assert.equal(f.calls.filter(call => call.url.endsWith('/api/session')).length, 1);
+  finishRefresh(f.calls.at(-1));
+  assert.equal((await restoring).school.code, 'maslg');
+  assert.equal(f.calls.filter(call => call.method === 'POST' && call.url.endsWith('/api/classes')).length, 1);
+  const next = f.api.request('/api/classes', { method: 'POST' });
+  assert.equal(f.calls.at(-1).header['X-ICeClass-School'], 'maslg');
+  assert.equal(f.calls.at(-1).header['X-CSRF-Token'], 'csrf-2');
+  f.calls.at(-1).success({ statusCode: 201, data: {} });
+  await next;
+});
+
+test('opaque download conflict verifies the session while ordinary conflicts retain their status', async () => {
+  const f = fixture(); await signedIn(f);
+  f.runtime.downloadFile = options => f.calls.push(options);
+  const download = f.api.download('/api/history/export');
+  const rejected = assert.rejects(download, { status: 409, code: 'school_changed' });
+  f.calls.at(-1).success({ statusCode: 409, tempFilePath: 'discard-this' });
+  if (f.calls.at(-1).url.endsWith('/api/session')) finishRefresh(f.calls.at(-1));
+  await rejected;
+  assert.ok(f.calls.at(-1).url.endsWith('/api/session'));
+  const ordinary = f.api.download('/api/history/export');
+  const ordinaryRejected = assert.rejects(ordinary, { status: 409, code: '' });
+  f.calls.at(-1).success({ statusCode: 409 });
+  finishRefresh(f.calls.at(-1));
+  await ordinaryRejected;
+});
+
+test('an offline school refresh fences uploads until reconnect and logout uses the rotated proof', async () => {
+  const f = fixture(); await signedIn(f);
+  f.runtime.uploadFile = options => f.calls.push(options);
+  const upload = f.api.upload('/api/shouts', 'local.wav', {});
+  const rejected = assert.rejects(upload, { code: 'school_changed' });
+  f.calls.at(-1).success({ ...changed, data: JSON.stringify(changed.data) });
+  const first = f.api.restoreSession();
+  assert.ok(f.calls.at(-1).url.endsWith('/api/session'), 'The upload conflict must start a session read.');
+  f.calls.at(-1).fail();
+  await assert.rejects(first, /网络/);
+  await rejected;
+  const count = f.calls.filter(call => call.url.endsWith('/api/shouts')).length;
+  const blocked = assert.rejects(f.api.upload('/api/shouts', 'local.wav', {}), { code: 'school_changed' });
+  assert.equal(f.calls.filter(call => call.url.endsWith('/api/shouts')).length, count);
+  await blocked;
+  const restoring = f.api.restoreSession(), refreshCall = f.calls.at(-1);
+  const logout = f.api.logout();
+  finishRefresh(refreshCall);
+  await restoring;
+  const logoutCall = f.calls.at(-1);
+  assert.ok(logoutCall.url.endsWith('/api/auth/logout'));
+  assert.equal(logoutCall.header['X-CSRF-Token'], 'csrf-2');
+  assert.equal(logoutCall.header['X-ICeClass-School'], 'maslg');
+  logoutCall.success({ statusCode: 200, data: {} });
+  await logout;
+  assert.equal(f.api.getUser(), null);
+});
+
+test('a late school refresh cannot replace a newer login or restore the abandoned selection', async () => {
+  const f = fixture(); await signedIn(f);
+  f.api.selectClass('old-class');
+  const stale = f.api.request('/api/classes');
+  const stopped = assert.rejects(stale, { code: 'school_changed' });
+  f.calls.at(-1).success(changed);
+  const restoring = f.api.restoreSession(), refreshCall = f.calls.at(-1);
+  const abandoned = assert.rejects(restoring, { code: 'session_changed' });
+  await signedIn(f, 'new-account');
+  f.api.selectClass('new-class');
+  finishRefresh(refreshCall);
+  await Promise.all([stopped, abandoned]);
+  assert.equal(f.api.getUser().id, 'new-account');
+  assert.equal(f.api.getClassId(), 'new-class');
+});
+
+test('old pages stay fenced until the workbench relaunches and the user sees the school-change notice', async () => {
+  const f = fixture();
+  const messages = [];
+  let opening, unlockCount = 0;
+  Object.assign(f.runtime, {
+    reLaunch(options) { opening = options; },
+    disableAlertBeforeUnload() { unlockCount++; },
+    showModal(options) { messages.push(options); }
+  });
+  const source = require.resolve('../miniprogram/teacher/lib/api');
+  const loaded = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(source, 'utf8'), { require: createRequire(source), module: loaded, wx: f.runtime }, { filename: source });
+  f.api = loaded.exports;
+  await signedIn(f);
+  const stale = f.api.request('/api/classes');
+  const stopped = assert.rejects(stale, { code: 'school_changed' });
+  f.calls.at(-1).success(changed);
+  const restoring = f.api.restoreSession();
+  finishRefresh(f.calls.at(-1));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opening?.url, '/pages/workbench/index');
+  assert.equal(unlockCount, 1);
+  const blocked = assert.rejects(f.api.request('/api/classes', { method: 'POST', data: { name: '原学校未发送内容' } }), { code: 'school_changed' });
+  assert.equal(f.calls.at(-1).method, 'GET');
+  await blocked;
+  opening.success();
+  assert.equal((await restoring).school.code, 'maslg');
+  await stopped;
+  assert.match(messages[0].content, /未保存的草稿已清除.*maslg/);
+});
+
+test('legacy cache without school does not dispatch unscoped class operations', async () => {
+  const f = fixture();
+  const { school, ...legacy } = user();
+  f.storage.set('iceclass.wechat.session.v1', { cookie: 'iceclass_session=session-token', user: legacy, classId: 'legacy-class',
+    expiresAt: Date.now() + 30000, agreementsVersion: 1 });
+  const api = createClient(f.runtime);
+  const rejected = assert.rejects(api.request('/api/classes', { method: 'POST' }), { code: 'school_changed' });
+  assert.deepEqual(f.calls.map(call => call.method), ['GET']);
+  await rejected;
+  assert.equal(api.getClassId(), '');
+  const restoring = api.restoreSession();
+  finishRefresh(f.calls.at(-1), 'mas22');
+  assert.equal((await restoring).school.code, 'mas22');
+  assert.deepEqual(f.calls.map(call => call.method), ['GET']);
 });

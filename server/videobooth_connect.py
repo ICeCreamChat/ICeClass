@@ -4,7 +4,6 @@ import base64
 from contextlib import suppress
 from dataclasses import dataclass, field
 import hmac
-from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,7 @@ from urllib.parse import urlencode
 
 from aiohttp import WSMsgType, web
 
-from login_security import login_source
+from login_security import login_source, request_scheme
 
 
 PREFIX = '/videobooth-connect'
@@ -72,12 +71,7 @@ def failure(status):
 def signal_origin(request):
     if not AUTHORITY.fullmatch(request.host):
         return None
-    try:
-        proxy = ip_address(request.remote).is_loopback
-    except ValueError:
-        proxy = False
-    secure = request.secure or (proxy and request.headers.get('X-Forwarded-Proto') == 'https')
-    return ('wss://' if secure else 'ws://') + request.host
+    return ('wss://' if request_scheme(request) == 'https' else 'ws://') + request.host
 
 
 async def send(socket, message):

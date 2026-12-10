@@ -1,7 +1,9 @@
 """Exercise responsibilities through HTTP, including direct cross-scope requests."""
 import sqlite3
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import app as service
 from test_app import ServerTestCase as _Base
@@ -44,7 +46,7 @@ class SchoolRolesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_four_responsibilities_and_dynamic_classes(self):
         for username, expected in [('principal', set(self.classes.values())),
-                                   ('director', {cid for name, cid in self.classes.items() if name.startswith('高')}),
+                                   ('director', set(self.classes.values()) - {self.classes['毕业留存班']}),
                                    ('grade1', {self.classes['高一（1）班']}), ('teacher1', {self.classes['高一（1）班']})]:
             await self.login(username)
             for path, field in [('/api/classes', 'classes'), ('/api/reading/report', 'rows')]:
@@ -64,7 +66,9 @@ class SchoolRolesTest(unittest.IsolatedAsyncioTestCase):
         for path in ('/api/teachers', '/api/devices', '/api/reading/settings', '/api/enrollment/school-code', '/api/banban/connection'):
             response, data = await self.json_request('GET', path)
             self.assertEqual(response.status, 200, (path, data))
-        response, data = await self.json_request('PUT', '/api/quiet-hours', {'periods': []}, csrf=True)
+        response, current = await self.json_request('GET', '/api/quiet-hours')
+        self.assertEqual(response.status, 200, current)
+        response, data = await self.json_request('PUT', '/api/quiet-hours', {'periods': [], 'revision': current['revision']}, csrf=True)
         self.assertEqual(response.status, 200, data)
         response, data = await self.json_request('POST', '/api/teachers', {
             'username': 'new.head', 'displayName': '新部长', 'role': 'grade_leader', 'grade': '高三', 'password': 'SchoolTest2026'}, csrf=True)
@@ -140,7 +144,7 @@ class SchoolRolesTest(unittest.IsolatedAsyncioTestCase):
     async def test_scoped_lists_contain_only_real_authorized_records(self):
         self.seed_scope_records()
         expected = {'principal': set(self.classes.values()),
-                    'director': {cid for name, cid in self.classes.items() if name.startswith('高')},
+                    'director': set(self.classes.values()) - {self.classes['毕业留存班']},
                     'grade1': {self.classes['高一（1）班']}, 'teacher1': {self.classes['高一（1）班']}}
         for username, ids in expected.items():
             await self.login(username)
@@ -229,3 +233,38 @@ class SchoolRolesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(upgraded.db.execute('PRAGMA foreign_key_check').fetchall(), [])
         finally:
             upgraded.close()
+
+    async def test_v4_grade_scope_rebuild_retains_legacy_rows_and_cascade(self):
+        path = Path(self.temp.name) / 'legacy-grades.db'
+        with patch.object(service, 'CORE_SCHEMA_VERSION', 4), closing(service.Store(path)) as db:
+            db.run("""INSERT INTO users(id,username,display_name,role,password_hash,created_at,updated_at)
+                      VALUES('leader','leader','年级部','grade_leader','fixture',1,1)""")
+            db.run("INSERT INTO user_grades VALUES('leader','高一')")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.run("UPDATE user_grades SET grade='初一' WHERE user_id='leader'")
+        for grade in ('高一', '2026 级'):
+            with closing(service.Store(path)) as db:
+                self.assertEqual(db.one('SELECT grade FROM user_grades')['grade'], grade)
+                self.assertEqual(db.db.execute('PRAGMA foreign_keys').fetchone()[0], 1)
+                self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
+                db.run("UPDATE user_grades SET grade='2026 级' WHERE user_id='leader'")
+                for invalid in ('', '　', '年' * 21, '初\x00一'):
+                    with self.subTest(invalid=invalid), self.assertRaises(sqlite3.IntegrityError):
+                        db.run("UPDATE user_grades SET grade=? WHERE user_id='leader'", (invalid,))
+        with closing(service.Store(path)) as db:
+            db.run("DELETE FROM users WHERE id='leader'")
+            self.assertIsNone(db.one('SELECT * FROM user_grades'))
+
+    async def test_custom_grade_voice_remains_available_for_director_until_read(self):
+        response, data = await self.json_request('POST', '/api/classes', {'name': '汽修一班', 'grade': '2026 级'}, csrf=True)
+        self.assertEqual(response.status, 201, data)
+        self.classes['汽修一班'] = data['id']
+        db = self.seed_scope_records()
+        db.run("UPDATE users SET enabled=0 WHERE role IN ('superadmin','principal')")
+        service.cleanup_records(db, service.now_ms())
+        self.assertIsNotNone(db.one('SELECT audio_path FROM classroom_voice_messages WHERE class_id=?', (data['id'],))['audio_path'])
+        self.assertIsNone(db.one('SELECT audio_path FROM classroom_voice_messages WHERE class_id=?', (self.classes['毕业留存班'],))['audio_path'])
+        await self.login('director')
+        response, result = await self.json_request('GET', '/api/classroom-voice?classId=' + data['id'])
+        self.assertEqual(response.status, 200, result)
+        self.assertEqual(len(result['messages']), 1)

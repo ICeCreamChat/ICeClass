@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import app as service
 import test_banban as fixtures
-from banban_history import BanbanHistory
+from banban_history import BanbanHistory, migrate_schema_v2
 from database_backup import copy_database, verify_upgrade
 from reading import SHANGHAI
 from test_app import ServerTestCase
@@ -264,13 +264,52 @@ class HistoryTest(ServerTestCase):
         self.assertEqual({row['id'] for row in listed}, ids)
         self.assertIsNone(second['nextCursor'])
 
-    async def test_legacy_migration_keeps_existing_content_and_is_repeatable(self):
-        await self.seed()
-        user = self.admin()
+    def legacy_history_table(self):
         for table in ['banban_active_conversations', 'banban_conversation_messages', 'banban_conversations', 'banban_history_policy']:
             self.db.run('DROP TABLE ' + table)
         self.db.run('''CREATE TABLE banban_conversations(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
             access TEXT NOT NULL,messages TEXT NOT NULL,scope TEXT NOT NULL,updated_at INTEGER NOT NULL)''')
+
+    async def test_legacy_migration_rejects_external_foreign_keys_views_and_triggers(self):
+        await self.seed()
+        self.legacy_history_table()
+        self.db.run('PRAGMA foreign_keys=OFF')
+        try:
+            for kind, sql in (
+                ('TABLE', 'CREATE TABLE fixture_reference(user_id REFERENCES banban_conversations(user_id))'),
+                ('VIEW', 'CREATE VIEW fixture_reference AS SELECT user_id FROM banban_conversations'),
+                ('TRIGGER', 'CREATE TRIGGER fixture_reference AFTER INSERT ON users BEGIN '
+                            'SELECT messages FROM banban_conversations; END'),
+            ):
+                with self.subTest(kind=kind):
+                    self.db.run(sql)
+                    before = self.db.all("SELECT name,sql FROM sqlite_master WHERE name IN ('banban_conversations','fixture_reference')")
+                    with self.assertRaisesRegex(RuntimeError, '存在外部引用'), self.db.transaction():
+                        migrate_schema_v2(self.db, 0)
+                    self.assertEqual(self.db.all("SELECT name,sql FROM sqlite_master WHERE name IN ('banban_conversations','fixture_reference')"),
+                                     before)
+                    self.assertIsNone(self.db.one("SELECT 1 FROM sqlite_master WHERE name='banban_conversations_legacy'"))
+                    self.db.run(f'DROP {kind} fixture_reference')
+        finally:
+            self.db.run('PRAGMA foreign_keys=ON')
+
+    async def test_legacy_alter_mode_is_rejected_before_rename(self):
+        await self.seed()
+        self.legacy_history_table()
+        self.db.run('PRAGMA legacy_alter_table=ON')
+        try:
+            before = self.db.all("SELECT name FROM sqlite_master WHERE name GLOB 'banban_*'")
+            # Call directly to establish that the guard fires before any DDL.
+            with self.assertRaisesRegex(RuntimeError, 'legacy_alter_table=0'):
+                migrate_schema_v2(self.db, 0)
+            self.assertEqual(self.db.all("SELECT name FROM sqlite_master WHERE name GLOB 'banban_*'"), before)
+        finally:
+            self.db.run('PRAGMA legacy_alter_table=OFF')
+
+    async def test_legacy_migration_keeps_existing_content_and_is_repeatable(self):
+        await self.seed()
+        user = self.admin()
+        self.legacy_history_table()
         messages = [{'role':'user' if n % 2 == 0 else 'assistant','content':f'原对话 {n}'} for n in range(26)]
         self.db.run('INSERT INTO banban_conversations VALUES(?,?,?,?,?)',
                     (user['id'], json.dumps(self.agent.access(user)), json.dumps(messages), json.dumps(self.scope()), 0))

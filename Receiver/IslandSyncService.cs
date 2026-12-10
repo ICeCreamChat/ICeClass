@@ -91,7 +91,7 @@ internal sealed class IslandLocalStore(string root)
         var scope = ReceiverConfig.NormalizeEndpoint(binding.Endpoint).ToLowerInvariant() + "\n" + binding.DeviceId + "\n" + binding.ClassId;
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(scope)))[..24];
         return Path.Combine(ReceiverConfig.IsPreview(binding) ? Path.Combine(AppContext.BaseDirectory, "IslandData") :
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "IslandData"), digest);
+            Path.Combine(ReceiverPaths.DataRoot, "IslandData"), digest);
     }
     public T? Read<T>(string file)
     {

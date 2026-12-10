@@ -44,7 +44,8 @@ public sealed class App : Application
         {
             var menu = new NativeMenu();
             Add("打开 ICeClass 班伴 · 教师端", ShowWindow); Add("桌面设置", () => { ShowWindow(); _ = ShowSettingsAsync(); });
-            _updateAction = Add("检查桌面更新", () => { ShowWindow(); _ = _window.CheckUpdatesAsync(); });
+            if (!Program.Options.Portable)
+                _updateAction = Add("检查桌面更新", () => { ShowWindow(); _ = _window.CheckUpdatesAsync(); });
             menu.Items.Add(new NativeMenuItemSeparator()); Add("退出 ICeClass 班伴 · 教师端", Exit);
             _tray = new TrayIcon { Icon = new WindowIcon(AppIconFactory.CreateStream()), ToolTipText = "ICeClass 班伴 · 教师端", Menu = menu, IsVisible = true };
             _tray.Clicked += (_, _) => ShowWindow();
@@ -63,6 +64,7 @@ public sealed class App : Application
 
     internal void ShowWindow()
     {
+        if (_exiting) return;
         _window.CancelBackgroundUpdate();
         _window.Show();
         if (_window.WindowState == WindowState.Minimized) _window.WindowState = WindowState.Normal;
@@ -79,7 +81,7 @@ public sealed class App : Application
 
     internal bool RequestVoiceDownload()
     {
-        if (_exiting) return false;
+        if (_exiting || Program.Options.Portable) return false;
         ShowWindow();
         if (!_window.DownloadVoiceResources()) return false;
         _ = ShowSettingsAsync(revealVoiceResources: true);
@@ -98,7 +100,9 @@ public sealed class App : Application
                 await pipe.WaitForConnectionAsync(_lifetime.Token);
                 using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token); request.CancelAfter(TimeSpan.FromSeconds(4));
                 var data = new byte[1];
-                if (await pipe.ReadAsync(data, request.Token) == 1 && data[0] == 1) Dispatcher.UIThread.Post(ShowWindow);
+                if (await pipe.ReadAsync(data, request.Token) != 1) continue;
+                if (data[0] == Program.ShowInstance) Dispatcher.UIThread.Post(ShowWindow);
+                else if (data[0] == Program.ExitPortableInstance && Program.Options.Portable) Dispatcher.UIThread.Post(Exit);
             }
             catch (OperationCanceledException) { }
             catch (IOException) { if (!_lifetime.IsCancellationRequested) await Task.Delay(500); }

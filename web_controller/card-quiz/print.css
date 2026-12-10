@@ -42,12 +42,13 @@
 .card-credentials strong { display: block; font-size: 16.4pt; line-height: 10.5mm; }
 .card-fold { display: flex; align-items: center; gap: 3.5mm; font-size: 8.5pt; margin-top: .7mm; }
 .card-fold img { width: 14mm; height: 10.6mm; object-fit: contain; }
-.card-sheet .card-portal { display: flex; align-items: center; gap: 2.7mm; margin-right: -.5mm; color: #000; text-decoration: none; }
-.card-portal-copy { display: grid; text-align: right; font-size: 8pt; line-height: 6.7mm; }
+.card-sheet .card-portal { display: flex; align-items: center; max-width: 52%; gap: 2.7mm; margin-right: -.5mm; color: #000; text-decoration: none; }
+.card-portal-copy { display: grid; min-width: 0; text-align: right; font-size: 8pt; line-height: 6.7mm; }
 .card-portal-copy strong { font-size: 10.6pt; }
 .card-portal-copy :is(.card-url, .card-school-code) { font-size: 8.4pt; }
+.card-url { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; line-height: 1.3; }
 .card-portal-school { line-height: 6mm; }
-.card-portal img { display: block; width: 31.5mm; height: 31.5mm; }
+.card-portal img { display: block; flex: none; width: 31.5mm; height: 31.5mm; }
 .card-caption { display: flex; align-items: center; gap: 3.8mm; padding-top: 1.5mm; }
 .card-brand { flex: none; font-size: 13.2pt; line-height: 1; }
 .card-brand span { font-size: 10pt; margin-left: 1.6mm; }

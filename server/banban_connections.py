@@ -13,21 +13,29 @@ from aiohttp.resolver import DefaultResolver
 
 DEFAULT_BASE_URL = 'https://api.deepseek.com'
 DEFAULT_MODEL = 'deepseek-flash'
+_IPV6_GLOBAL_UNICAST = ipaddress.IPv6Network('2000::/3')
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network('64:ff9b::/96')
+_IPV6_IETF_PROTOCOL = ipaddress.IPv6Network('2001::/23')
+_IPV6_DOCUMENTATION = ipaddress.IPv6Network('3fff::/20')
 
 
 def public_address(address):
     try:
         ip = ipaddress.ip_address(address)
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        if isinstance(ip, ipaddress.IPv6Address):
-            if ip.sixtofour or ip.teredo:
-                return False
-            if ip in ipaddress.ip_network('64:ff9b::/96') and not public_address(str(ipaddress.IPv4Address(int(ip) & 0xffffffff))):
-                return False
-        return ip.is_global and not ip.is_multicast and not ip.is_unspecified
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        mapped = ip.ipv4_mapped
+        if mapped is not None:
+            ip = mapped
+        elif ip in _NAT64_WELL_KNOWN:
+            ip = ipaddress.IPv4Address(int(ip) & 0xffffffff)
+        elif (ip not in _IPV6_GLOBAL_UNICAST or ip in _IPV6_IETF_PROTOCOL
+              or ip in _IPV6_DOCUMENTATION or ip.sixtofour is not None):
+            # Excludes former translation formats, discard space, Teredo and 6to4.
+            return False
+    return ip.is_global and not (ip.is_private or ip.is_reserved or ip.is_multicast
+                                 or ip.is_unspecified or ip.is_loopback or ip.is_link_local)
 
 
 def normalize_base_url(value):
@@ -65,6 +73,20 @@ def normalize_base_url(value):
 
 def completion_url(cfg):
     return normalize_base_url(cfg.get('baseUrl', DEFAULT_BASE_URL)) + '/chat/completions'
+
+
+def completion_messages(messages):
+    # Compatible endpoints can require alternating roles. Coalesce adjacent
+    # text user messages at the wire boundary, without modifying the turn,
+    # tool replies or multimodal messages.
+    result = []
+    for message in messages:
+        if (result and message['role'] == result[-1]['role'] == 'user'
+                and isinstance(message['content'], str) and isinstance(result[-1]['content'], str)):
+            result[-1] = {**result[-1], 'content': result[-1]['content'] + '\n\n' + message['content']}
+        else:
+            result.append(message)
+    return result
 
 
 def provider_options(cfg):

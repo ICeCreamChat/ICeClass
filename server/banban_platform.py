@@ -137,7 +137,7 @@ class BanbanPlatform:
         if admin:
             rows += [('controls', '检查教室设备', '教室控制核对在线、最近联系、电脑信息、版本和音量回报；调整与停用由您确认执行。'),
                      ('classes', '班级换届与绑定', '班级管理可更名、重新对应班级；先核对实际电脑，多个设备不一定是绑错；更名保留原班级历史。'),
-                     ('teachers', '管理平台账号', '用户管理可创建、停用或删除账号；班主任分别设置带班班级和任教班级，任课老师分配任教班级。年级部限负责年级，主任覆盖高一至高三，校长和超级管理员覆盖全校。'),
+                     ('teachers', '管理平台账号', '用户管理可创建、停用或删除账号；班主任分别设置带班班级和任教班级，任课老师分配任教班级。年级部限负责年级，主任覆盖当前学校有年级的班级，校长和超级管理员覆盖全校。'),
                      ('reading', '修改统计规则', '早读统计页的全校统计规则由校长与超级管理员维护星期、起止时间、提醒与声量门槛；本地活动参数在陪伴内设置。')]
         return [{'view': view, 'title': title, 'text': text} for view, title, text in rows]
 
@@ -212,7 +212,7 @@ class BanbanPlatform:
         elif topic == 'help':
             data = {'guides': [g for g in self.guides(admin) if user['role'] != 'subject_teacher' or g['view'] != 'classroom-voice'], 'readOnly': True}
             if user['role'] == 'director':
-                data['scopeNote'] = '主任可分析高一、高二、高三的班级，并管理三个年级范围内的班级、设备及下级账号。'
+                data['scopeNote'] = '主任可分析当前学校有年级的班级，并管理这些班级、设备及下级账号。'
                 card['details'].append(data['scopeNote'])
             elif user['role'] == 'grade_leader':
                 data['scopeNote'] = '年级部可分析负责年级的全部班级，并管理本年级的班级、设备及教师账号。'

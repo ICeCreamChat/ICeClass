@@ -3,6 +3,13 @@ const api = require('../../lib/api');
 const ui = require('../../lib/ui');
 const classroom = require('../../lib/classroom-data');
 
+const scope = user => user && JSON.stringify([user.id, user.school?.code]);
+function revisionOf(response) {
+  const revision = response.revision;
+  if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) throw Error('禁言时间版本格式异常，请重新载入。');
+  return revision;
+}
+
 Page({
   data: {
     periods: [], loaded: false, loading: false, busy: false, canEdit: false,
@@ -13,9 +20,9 @@ Page({
   onShow() {
     this._visible = true;
     if (!ui.requireLogin()) { ++this._generation; return; }
-    const owner = api.getUser().id;
+    const owner = scope(api.getUser());
     if (this._owner !== owner) {
-      this._periods = []; this._baseline = null; this._writing = null;
+      this._periods = []; this._baseline = null; this._revision = undefined; this._writing = null;
       this.setData({ periods: [], loaded: false, dirty: false, busy: false, conflict: false, uncertain: false });
     }
     this._owner = owner;
@@ -24,8 +31,8 @@ Page({
   },
   onHide() { this._visible = false; ++this._generation; ui.setDirty(false); },
   onUnload() { this.onHide(); },
-  active(generation, owner) { const user = api.getUser(); return this._visible && generation === this._generation && this._owner === owner && (!user || user.id === owner); },
-  editable() { const user = api.getUser(); return this.data.canEdit && user && user.id === this._owner && user.permissions && user.permissions.schoolAdmin === true && !this.data.busy && !this.data.loading && !this.data.sessionExpired && this.data.loaded; },
+  active(generation, owner) { const user = api.getUser(); return this._visible && generation === this._generation && this._owner === owner && (!user || scope(user) === owner); },
+  editable() { const user = api.getUser(); return this.data.canEdit && user && scope(user) === this._owner && user.permissions && user.permissions.schoolAdmin === true && !this.data.busy && !this.data.loading && !this.data.sessionExpired && this.data.loaded; },
   present() {
     this.setData({ periods: this._periods.map(period => ({
       ...period, key: period.id,
@@ -38,6 +45,7 @@ Page({
   accept(response) {
     // Validate the entire response before replacing the baseline or a draft.
     classroom.quietPayload(response.periods);
+    this._revision = revisionOf(response);
     this._baseline = classroom.quietSignature(response.periods);
     this._periods = classroom.clone(response.periods);
     this.setData({ loaded: true, dirty: false, conflict: false, uncertain: false, error: '' });
@@ -53,7 +61,8 @@ Page({
       classroom.quietPayload(response.periods);
       if (!this.data.dirty || discard) this.accept(response);
       else {
-        const conflict = this._baseline !== classroom.quietSignature(response.periods);
+        const conflict = this._baseline !== classroom.quietSignature(response.periods) ||
+          this._revision !== undefined && this._revision !== revisionOf(response);
         this.setData({ conflict, uncertain: false, error: conflict ? '学校时间表已被其他管理员修改。草稿已保留，请重新载入最新时间表后编辑。' : '' });
         this.present();
       }
@@ -98,27 +107,32 @@ Page({
     try {
       const confirmed = await ui.confirm('保存全校禁言时间', classroom.quietImpact(payload.periods), '确认保存');
       if (!confirmed || !this.active(generation, owner)) return;
-      // The service has no revision field for this resource. Check the last-read
-      // schedule before a full replacement; do not invent an optimistic token.
-      const current = await api.request('/api/quiet-hours');
-      if (!this.active(generation, owner)) return;
-      if (classroom.quietSignature(current.periods) !== this._baseline) {
-        this.setData({ conflict: true, error: '学校时间表已被其他管理员修改。未提交保存，草稿已保留，请重新载入后编辑。' }); return;
+      let revision = this._revision;
+      if (revision === undefined) {
+        const current = await api.request('/api/quiet-hours');
+        if (!this.active(generation, owner)) return;
+        if (classroom.quietSignature(current.periods) !== this._baseline) {
+          this.setData({ conflict: true, error: '学校时间表已被其他管理员修改。未提交保存，草稿已保留，请重新载入后编辑。' }); return;
+        }
+        revision = revisionOf(current);
       }
       const user = api.getUser();
       if (!user || !user.permissions || user.permissions.schoolAdmin !== true) {
         this.setData({ canEdit: false }); throw Error('当前账号没有全校禁言时间表的编辑权限。');
       }
-      const saved = await api.request('/api/quiet-hours', { method: 'PUT', data: payload });
-      if (this._owner !== owner) return;
-      try { this.accept(saved); }
+      const saved = await api.request('/api/quiet-hours', { method: 'PUT', data: revision === undefined ? payload : { ...payload, revision } });
+      if (this._owner !== owner || scope(api.getUser()) !== owner) return;
+      try {
+        if (revision !== undefined && revisionOf(saved) !== revision + 1) throw Error();
+        this.accept(saved);
+      }
       catch (_) { throw Object.assign(Error('保存已返回，但时间表结果无法核对。请刷新查看，勿重复保存。'), { ambiguous: true }); }
       if (this.active(generation, owner)) {
         this.setData({ activeName: saved.activePeriod && saved.activePeriod.name || '', checkedAt: ui.formatTime(saved.serverTime), status: '全校禁言时间表已保存。' });
         ui.toast('全校时间表已保存');
       }
     } catch (error) {
-      if (error.code !== 'session_changed' && this._owner === owner && (!api.getUser() || api.getUser().id === owner)) {
+      if (error.code !== 'session_changed' && this._owner === owner && (!api.getUser() || scope(api.getUser()) === owner)) {
         this.setData({ uncertain: error.ambiguous === true, conflict: error.status === 409, ...(error.status === 403 ? { canEdit: false } : {}) });
         ui.fail(this, error);
       }

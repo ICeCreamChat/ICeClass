@@ -17,6 +17,8 @@ def encoded(value):
 
 
 def _rename_legacy_table(db, table, columns, expected):
+    if db.one('PRAGMA legacy_alter_table') != {'legacy_alter_table': 0}:
+        raise RuntimeError('旧班班对话表迁移需要 SQLite legacy_alter_table=0，以检测外部引用。')
     # The old shapes have different columns or keys. A custom object may need its own migration.
     if columns != expected or db.one('''SELECT 1 FROM sqlite_master WHERE tbl_name=? COLLATE NOCASE
             AND type IN ('index','trigger') AND sql IS NOT NULL''', (table,)):

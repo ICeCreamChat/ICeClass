@@ -24,7 +24,7 @@ internal static class BanbanNeuralVoicePack
                 ?? throw new FileNotFoundException("缺少班班自然语音。");
             using var document = JsonDocument.Parse(manifest);
             var root = document.RootElement;
-            var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Voice", root.GetProperty("version").GetString()!);
+            var folder = Path.Combine(ReceiverPaths.DataRoot, "Voice", root.GetProperty("version").GetString()!);
             Directory.CreateDirectory(folder);
             var files = root.GetProperty("files").EnumerateArray().ToArray();
             string Target(string name)
@@ -109,6 +109,8 @@ internal sealed class BanbanNeuralSynthesizer : IDisposable
     internal BanbanNeuralSynthesizer(string? folder = null, int? threads = null, bool debug = false)
     {
         folder ??= BanbanNeuralVoicePack.Extract();
+        if (!SenseVoiceRecognizer.CanOpenModelPath(folder))
+            throw new NotSupportedException("当前 Windows 无法从此路径打开离线模型。请更新 Windows。");
         var config = new OfflineTtsConfig();
         _speaker = 0;
         config.Model.Vits.Model = Path.Combine(folder, "model.onnx");

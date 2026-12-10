@@ -598,7 +598,7 @@
       script('card-code-list.js?v=1').then(() => script('cards.js?v=3')),
       script('vendor/qrcodegen.js').then(() => script('qr-code.js'))
     ]);
-    await script('print-card.js?v=12');
+    await script('print-card.js?v=13');
   }
   $('student-card-form').onsubmit = async event => {
     event.preventDefault();

@@ -6,7 +6,7 @@ internal static class DesktopShortcut
 {
     public static void EnsureCreated()
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!OperatingSystem.IsWindows() || !ReceiverConfig.AllowsInstallIntegration) return;
         object? shell = null, shortcut = null;
         try
         {
@@ -54,7 +54,7 @@ internal static class DesktopShortcut
         try
         {
             // A separate icon path also refreshes shortcuts cached from older EXEs.
-            var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "icons");
+            var folder = Path.Combine(ReceiverPaths.DataRoot, "icons");
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, "app-icon-rounded.ico");
             using var input = AppIconFactory.CreateStream();

@@ -13,12 +13,31 @@ MAX_REPORT_BYTES = 1024 * 1024
 MAX_STORED_BYTES = 64 * 1024 * 1024
 WEEK = 7 * 86400000
 SHANGHAI = timezone(timedelta(hours=8))
+_HEADER_SECRETS = r'Authorization|(?:Set-)?Cookie|X-API-Key|X-ICeClass-(?:Scanner|Device-Token)'
+_CUSTOM_HEADERS = r'X-(?:[a-z0-9_-]+-)?(?:API-Key|Token|Secret)'
+# A separator or capital letter starts the credential suffix in a prefixed key.
+_FIELD_PREFIX = r'(?:[a-z0-9_-]*(?:[_-]|(?=(?-i:[A-Z]))))?'
+_PASSWORDS = r'password|passwd|pwd'
+_VALUE_SECRETS = (rf'{_FIELD_PREFIX}(?:{_PASSWORDS}|api[_-]?key|token|secret)'
+                  r'|(?:access|refresh|device|csrf)token|csrf|iceclass_session')
+_KEY_BOUNDARY = r'''(?<![\w"'-])'''
+_QUOTED_VALUE = r'"(?:[^"\\\r\n]|\\[^\r\n])*"' r"|'(?:[^'\\\r\n]|\\[^\r\n])*'"
+_JSON_SECRET = re.compile(
+    rf'''(["'](?:{_HEADER_SECRETS}|{_CUSTOM_HEADERS}|{_VALUE_SECRETS})["']\s*[:=]\s*)({_QUOTED_VALUE}|[-+\w.]+)''', re.I)
+_HEADER_LINE = re.compile(
+    rf'({_KEY_BOUNDARY}(?:(?:{_HEADER_SECRETS})[ \t]*[:=]|(?:{_CUSTOM_HEADERS})[ \t]*:)[ \t]*)[^\r\n]*', re.I)
+_PASSWORD_LINE = re.compile(rf'(^[ \t]*{_FIELD_PREFIX}(?:{_PASSWORDS})[ \t]*:[ \t]*)[^\r\n]*', re.I | re.M)
+_INLINE_SECRET = re.compile(rf'({_KEY_BOUNDARY}(?:{_VALUE_SECRETS})[ \t]*[:=][ \t]*)(?:{_QUOTED_VALUE}|[^\s,;&]+)', re.I)
+_PEM_PRIVATE_KEY = re.compile(
+    r'-----BEGIN ((?:[A-Z0-9-]+ )*PRIVATE KEY)-----.*?(?:-----END \1-----|\Z)', re.I | re.S)
 
 
 def redact(text: str) -> str:
-    text = re.sub(r'''(?im)(["']?(?:Set-)?Cookie["']?\s*[:=])[^\r\n]*''', r'\1 [已隐藏]', text)
-    text = re.sub(r'''(?i)(["']?Authorization["']?\s*[:=]\s*["']?)(?:Bearer|Basic)\s+[^\s"']+''', r'\1[已隐藏]', text)
-    text = re.sub(r'''(?i)(["']?(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|device[_-]?token|csrf(?:[_-]?token)?|iceclass_session|token|secret)["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&\r\n]+)''', r'\1[已隐藏]', text)
+    text = _PEM_PRIVATE_KEY.sub('[已隐藏]', text)
+    text = _JSON_SECRET.sub(lambda match: match[1] + ("'[已隐藏]'" if match[2].startswith("'") else '"[已隐藏]"'), text)
+    text = _HEADER_LINE.sub(r'\1[已隐藏]', text)
+    text = _PASSWORD_LINE.sub(r'\1[已隐藏]', text)
+    text = _INLINE_SECRET.sub(r'\1[已隐藏]', text)
     text = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1[已隐藏]@', text)
     return re.sub(r'\bsk-[A-Za-z0-9_-]{12,}\b', '[已隐藏]', text)
 

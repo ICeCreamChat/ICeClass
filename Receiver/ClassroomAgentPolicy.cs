@@ -29,7 +29,7 @@ internal sealed class ClassroomAgentPolicy
     public List<string> Applications { get; set; } = [];
     public List<string> Folders { get; set; } = [];
     internal static string Root => ReceiverConfig.UsesAcceptanceProfile ? Path.Combine(AppContext.BaseDirectory, "ComputerControl") :
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "ComputerControl");
+        Path.Combine(ReceiverPaths.DataRoot, "ComputerControl");
     internal static ClassroomAgentPolicy Load() => LoadFrom(Root);
 
     internal static ClassroomAgentPolicy LoadFrom(string root) => LoadFrom(root, "settings.json");

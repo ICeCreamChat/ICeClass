@@ -17,9 +17,14 @@
       <text class="label">班级名称</text>
       <input class="input" value="{{name}}" bindinput="inputName" aria-label="班级名称" placeholder="例如：高一（1）班" maxlength="80" disabled="{{busy}}" />
     </view>
+    <view class="field">
+      <text class="label">年级（选填）</text>
+      <input class="input" value="{{grade}}" bindinput="inputGrade" aria-label="年级" placeholder="例如 初一、2026 级" maxlength="20" disabled="{{busy}}" />
+      <picker wx:if="{{gradeOptions.length}}" class="picker" mode="selector" range="{{gradeOptions}}" bindchange="chooseGrade" aria-label="从本校年级选择" disabled="{{busy}}"><view class="picker-value">从本校年级选择</view></picker>
+    </view>
     <text wx:if="{{editId}}" class="muted">更名会同步到教室。修改和启停计入 1 次班班操作次数。</text>
     <view class="button-row">
-      <button class="primary" bindtap="saveClass" loading="{{busy}}" disabled="{{busy || loading || uncertain || sessionExpired}}">{{editId ? '保存名称' : '创建班级'}}</button>
+      <button class="primary" bindtap="saveClass" loading="{{busy}}" disabled="{{busy || loading || uncertain || sessionExpired}}">{{editId ? '保存班级' : '创建班级'}}</button>
       <button class="secondary" bindtap="cancelEdit" disabled="{{busy}}">取消编辑</button>
     </view>
   </view>
@@ -30,12 +35,12 @@
     <view class="list">
       <view wx:for="{{classes}}" wx:key="id" class="class-item">
         <view class="row">
-          <view class="row-main"><text class="row-title">{{item.name}}</text><text class="row-meta">{{item.teacherCountLabel}}</text></view>
+          <view class="row-main"><text class="row-title">{{item.name}}</text><text class="row-meta">{{item.managedGrade ? item.managedGrade + ' · ' : ''}}{{item.teacherCountLabel}}</text></view>
           <text class="badge">{{item.isEnabled ? '启用' : '已停用'}}</text>
         </view>
         <text class="row-meta">设备最近连接：{{item.lastSeenLabel}}</text>
         <view wx:if="{{item.canManage}}" class="button-row">
-          <button class="secondary" data-id="{{item.id}}" bindtap="editClass" aria-label="编辑{{item.name}}" disabled="{{busy || editorOpen || sessionExpired}}">编辑名称</button>
+          <button class="secondary" data-id="{{item.id}}" bindtap="editClass" aria-label="编辑{{item.name}}" disabled="{{busy || editorOpen || sessionExpired}}">编辑班级</button>
           <button class="{{item.isEnabled ? 'danger' : 'secondary'}}" data-id="{{item.id}}" bindtap="toggleClass" aria-label="{{item.isEnabled ? '停用' : '启用'}}{{item.name}}" disabled="{{busy || loading || uncertain || sessionExpired}}">{{item.isEnabled ? '停用班级' : '启用班级'}}</button>
         </view>
       </view>

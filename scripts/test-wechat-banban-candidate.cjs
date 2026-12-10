@@ -2,15 +2,24 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const { buildWechatBanban } = require('./build-wechat-banban.cjs');
 const teacher = path.join(__dirname, '..', 'miniprogram', 'teacher');
-const candidate = buildWechatBanban('wx0000000000000001', 'https://iceclass-preview.example.invalid');
+let candidate, createClient, model;
 const candidateFile = file => path.join(candidate, file);
-const { createClient } = require(candidateFile('lib/api'));
-const model = require(candidateFile('lib/banban-data'));
+let scratch;
+test.before(() => {
+  scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'iceclass-wechat-banban-'));
+  candidate = buildWechatBanban('wx0000000000000001', 'https://iceclass-preview.example.invalid', scratch);
+  ({ createClient } = require(candidateFile('lib/api')));
+  model = require(candidateFile('lib/banban-data'));
+});
+test.after(() => {
+  if (scratch) fs.rmSync(scratch, { recursive: true });
+});
 
 const user = (schoolCode, csrfToken) => ({ id: 'teacher', csrfToken,
   school: { code: schoolCode, name: schoolCode === 'mas22' ? '马鞍山市第二十二中学' : '含山县第三中学' } });
@@ -54,6 +63,39 @@ test('the candidate routes login to the selected school and rotates the write pr
   await api.request('/api/classes', { method: 'POST', data: { name: '汽修一班' } });
   assert.equal(calls[2].header['X-CSRF-Token'], 'new');
   assert.equal(calls[2].header.Cookie, 'iceclass_session=fixture');
+});
+
+test('the built candidate sends a dotted second-school cookie and recovers a stale school without replaying a write', async () => {
+  const calls = [];
+  let active = user('mashs3', 'new');
+  const api = createClient({
+    request(options) {
+      calls.push(options);
+      queueMicrotask(() => {
+        const route = new URL(options.url).pathname;
+        const scoped = options.header['X-ICeClass-School'];
+        if (scoped && scoped !== active.school.code) {
+          options.success({ statusCode: 409, data: { code: 'school_changed' } });
+          return;
+        }
+        const data = route === '/api/auth/login' ? { user: active }
+          : route === '/api/session' ? { authenticated: true, user: active } : {};
+        options.success({ statusCode: 200, data, header: { 'Set-Cookie': 'iceclass_session=mashs3.fixture; Max-Age=3600' } });
+      });
+    },
+    setStorageSync() {}, removeStorageSync() {}
+  });
+  await api.login('teacher', 'password', () => true, 'mashs3');
+  await api.request('/api/classes');
+  assert.equal(calls.at(-1).header.Cookie, 'iceclass_session=mashs3.fixture');
+  assert.equal(calls.at(-1).header['X-ICeClass-School'], 'mashs3');
+  api.selectClass('old-class');
+  active = user('mas22', 'rotated');
+  await assert.rejects(api.request('/api/classes', { method: 'POST', data: { name: '过期草稿' } }), { code: 'school_changed' });
+  await api.restoreSession();
+  assert.equal(api.getClassId(), '');
+  assert.equal(calls.at(-1).header['X-ICeClass-School'], undefined);
+  assert.equal(calls.filter(call => call.method === 'POST' && call.url.endsWith('/api/classes')).length, 1);
 });
 
 test('chunked Chinese replies are decoded and an incomplete reply remains ambiguous', async () => {

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import base64
 import io
 import smtplib
+import threading
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from aiohttp import FormData
@@ -31,7 +34,7 @@ class FeedbackTests(ServerTestCase):
         self.settings_patch.stop()
         await super().asyncTearDown()
 
-    async def send(self, *, description='', logs=b'diagnostic log', image=None, report=None, csrf=True, extra=None):
+    async def send(self, *, description='', logs=b'diagnostic log', image=None, report=None, csrf=True, extra=None, headers=None):
         form = FormData()
         form.add_field('report', json.dumps(report if report is not None else {
             'description': description, 'version': '2.5.1',
@@ -43,8 +46,21 @@ class FeedbackTests(ServerTestCase):
             form.add_field('screenshot', image, filename='untrusted-name.exe', content_type='image/png')
         if extra:
             form.add_field(*extra)
-        response = await self.client.post('/api/feedback', data=form, headers=self.headers(csrf=csrf))
+        response = await self.client.post('/api/feedback', data=form,
+                                          headers=self.headers(csrf=csrf) if headers is None else headers)
         return response, await response.json()
+
+    async def another_teacher(self, number):
+        username = f'feedback-test-{number}'
+        response, data = await self.json_request('POST', '/api/teachers', {
+            'username': username, 'displayName': '反馈测试教师', 'password': 'TestPassword123',
+            'role': 'teacher', 'classIds': []}, csrf=True)
+        self.assertEqual(response.status, 201, data)
+        response = await self.client.post('/api/auth/login', json={'username': username, 'password': 'TestPassword123'})
+        data = await response.json()
+        self.assertEqual(response.status, 200, data)
+        return {'Cookie': response.headers['Set-Cookie'].split(';', 1)[0],
+                'X-CSRF-Token': data['user']['csrfToken']}
 
     async def test_login_and_csrf_are_required(self):
         response, _ = await self.send()
@@ -94,6 +110,16 @@ class FeedbackTests(ServerTestCase):
         self.assertEqual(attachments[1].get_filename(), '截图1.png')
         self.assertNotIn('test-only', message.as_string())
 
+    async def test_log_attachment_is_redacted_before_smtp(self):
+        await self.bootstrap_and_login()
+        response, data = await self.send(logs=b'Authorization: Bearer test-auth\n'
+                                              b'X-ICeClass-Scanner: test-scanner\nCookie: session=test-cookie\n'
+                                              b'diagnostic log')
+        self.assertEqual(response.status, 201, data)
+        attachment = next(self.mail.call_args.args[1].iter_attachments())
+        self.assertEqual(attachment.get_payload(decode=True).decode(), 'Authorization: [已隐藏]\n'
+                         'X-ICeClass-Scanner: [已隐藏]\nCookie: [已隐藏]\ndiagnostic log')
+
     async def test_description_only_is_valid_and_empty_feedback_is_rejected(self):
         await self.bootstrap_and_login()
         response, data = await self.send(description='浮岛日期发虚', logs=None)
@@ -132,6 +158,81 @@ class FeedbackTests(ServerTestCase):
         self.mail.side_effect = None
         response, data = await self.send()
         self.assertEqual(response.status, 201, data)
+
+    async def test_three_smtp_failures_do_not_count_toward_success_limit(self):
+        await self.bootstrap_and_login()
+        self.mail.side_effect = [OSError('fixture unavailable')] * 3 + [None]
+        for status in (503, 503, 503, 201):
+            response, data = await self.send()
+            self.assertEqual(response.status, status, data)
+        self.assertEqual(self.mail.call_count, 4)
+
+    async def test_smtp_limit_and_timed_out_workers_keep_capacity_until_they_finish(self):
+        await self.bootstrap_and_login()
+        users = [self.headers(csrf=True)]
+        users += [await self.another_teacher(index) for index in range(feedback.SMTP_WORKERS)]
+        loop, all_started, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+        started = 0
+
+        def started_one():
+            nonlocal started
+            started += 1
+            if started == feedback.SMTP_WORKERS:
+                all_started.set()
+
+        def blocked_mail(*args):
+            loop.call_soon_threadsafe(started_one)
+            if not release.wait(10):
+                raise OSError('fixture wait expired')
+
+        self.mail.side_effect = blocked_mail
+        with patch.object(feedback, 'SMTP_TOTAL_TIMEOUT', .5):
+            requests = [asyncio.create_task(self.send(headers=user)) for user in users[:-1]]
+            try:
+                async with asyncio.timeout(5):
+                    await all_started.wait()
+                    response, _ = await self.send(headers=users[-1])
+                    self.assertEqual(response.status, 503)
+                    for response, _ in await asyncio.gather(*requests):
+                        self.assertEqual(response.status, 503)
+                    self.assertEqual((await self.send(headers=users[0]))[0].status, 429)
+                    self.assertEqual((await self.send(headers=users[-1]))[0].status, 503)
+                    self.assertEqual(self.mail.call_count, feedback.SMTP_WORKERS)
+            finally:
+                release.set()
+                await asyncio.gather(*requests, return_exceptions=True)
+
+    async def test_circuit_opens_then_allows_one_probe_and_recovers(self):
+        await self.bootstrap_and_login()
+        other = await self.another_teacher(1)
+        now = 100
+        clock = SimpleNamespace(monotonic=lambda: now)
+        with patch.object(feedback, 'time', clock):
+            self.mail.side_effect = OSError('fixture unavailable')
+            for _ in range(feedback.SMTP_FAILURE_LIMIT + 1):
+                self.assertEqual((await self.send())[0].status, 503)
+            self.assertEqual(self.mail.call_count, feedback.SMTP_FAILURE_LIMIT)
+
+            loop, started, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+
+            def probe(*args):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(10):
+                    raise OSError('fixture probe expired')
+
+            now += feedback.SMTP_COOLDOWN + 1
+            self.mail.side_effect = probe
+            trial = asyncio.create_task(self.send())
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                self.assertEqual((await self.send(headers=other))[0].status, 503)
+            finally:
+                release.set()
+                response, data = await trial
+            self.assertEqual(response.status, 201, data)
+            self.mail.side_effect = None
+            self.assertEqual((await self.send(headers=other))[0].status, 201)
+            self.assertEqual(self.mail.call_count, feedback.SMTP_FAILURE_LIMIT + 2)
 
     async def test_authenticated_mail_attempts_are_rate_limited(self):
         await self.bootstrap_and_login()

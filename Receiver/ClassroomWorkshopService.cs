@@ -64,10 +64,10 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     internal bool IsRunning => _child?.Process is { HasExited: false };
 
     internal ClassroomWorkshopService(string? root = null, string? boothData = null)
-        : this(new ClassroomPluginPackage(root ?? ClassroomPluginPackage.ProfileRoot(AppContext.BaseDirectory, preview: false),
+        : this(new ClassroomPluginPackage(root ?? ReceiverPaths.PluginDirectory(AppContext.BaseDirectory),
             RuntimeInformation.OSArchitecture == Architecture.X86 ? "win-x86" : "win-x64",
             ClassroomPluginTrust.ReadEmbedded(), Path.Combine(AppContext.BaseDirectory, ClassroomPluginPackage.BundledArchivePath)),
-            boothData ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver", "VideoBooth", "data"))
+            boothData ?? ReceiverPaths.BoothData)
     {
         if (!_damaged && _package.NeedsBundledProvision(_installation))
             Dispatcher.UIThread.Post(async () => await PrepareBundledAsync(), DispatcherPriority.Background);

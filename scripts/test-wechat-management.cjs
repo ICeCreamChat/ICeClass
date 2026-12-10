@@ -124,6 +124,25 @@ test('grade normalization and class creation match server scope rules', () => {
   assert.throws(() => manage.classPayload('班'.repeat(41), actor()), /2 至 40/);
 });
 
+test('grade choices and edit payloads follow custom grades in the active school', () => {
+  const director = actor('director', {school: {code: 'maslg'}});
+  const leader = actor('grade_leader', {grade: '2026 级', school: {code: 'maslg'}});
+  const rooms = manage.classesFrom({classes: [
+    {id: 'a', name: '汽修一班', grade: '2026 级', managedGrade: '2026 级', enabled: 1},
+    {id: 'b', name: '融通一班', grade: '初一', managedGrade: '初一', enabled: 1},
+    {id: 'c', name: '毕业留存班', grade: null, managedGrade: null, enabled: 1},
+  ]});
+  assert.deepEqual(manage.assignableGrades(rooms, director), ['2026 级', '初一']);
+  assert.deepEqual(manage.assignableGrades(rooms, leader), ['2026 级']);
+  assert.deepEqual(manage.assignableGrades([], director), []);
+  assert.equal(manage.managesGrade(director, rooms[2].managedGrade), false);
+  assert.deepEqual(manage.classPayload(' 新汽修班 ', leader, {grade: '2026　级'}), {name: '新汽修班', grade: '2026 级'});
+  assert.throws(() => manage.classPayload('新汽修班', leader, {grade: '初一'}), /负责年级/);
+  assert.deepEqual(manage.classPayload('汽修新名', leader, {grade: '2026 级', existing: rooms[0]}), {name: '汽修新名'});
+  const account = {username: 'grade.other', displayName: '负责人', role: 'grade_leader', grade: ' 初一 ', password: 'Password2026'};
+  assert.equal(manage.userPayload(account, {roles: ['grade_leader'], classes: rooms, actor: director}).grade, '初一');
+});
+
 test('assignable roles come from the response and never invent superadmin or fall back to the actor role', () => {
   assert.deepEqual(manage.rolesFrom(['teacher', 'superadmin', 'teacher', 'unknown', 'subject_teacher']), ['teacher', 'subject_teacher']);
   assert.deepEqual(manage.rolesFrom([]), []);

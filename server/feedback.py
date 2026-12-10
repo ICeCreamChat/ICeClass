@@ -9,18 +9,25 @@ import smtplib
 import ssl
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr
 from urllib.parse import urlsplit, urlunsplit
 
 from aiohttp import web
+from client_diagnostics import redact
 
 MAX_LOG_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_TOTAL = 3 * 1024 * 1024
 MAX_IMAGES = 3
 MAX_REPORT_BYTES = 24576
+SMTP_WORKERS = 4
+SMTP_SOCKET_TIMEOUT = 10
+SMTP_TOTAL_TIMEOUT = 30
+SMTP_FAILURE_LIMIT = 4
+SMTP_COOLDOWN = 30
 
 
 def mail_settings() -> dict[str, str | int] | None:
@@ -89,7 +96,7 @@ def build_message(settings, user, report, logs, images, report_id):
 
 def send_mail(settings, message):
     client = smtplib.SMTP_SSL(str(settings['SMTP_HOST']), int(settings['SMTP_PORT']),
-                             timeout=15, context=ssl.create_default_context())
+                             timeout=SMTP_SOCKET_TIMEOUT, context=ssl.create_default_context())
     try:
         client.login(settings['SMTP_USER'], settings['SMTP_PASSWORD'])
         refused = client.send_message(message)
@@ -107,8 +114,14 @@ def send_mail(settings, message):
 def install_feedback(app: web.Application, service) -> None:
     attempts: dict[str, list[float]] = {}
     sending: set[str] = set()
+    executor = ThreadPoolExecutor(max_workers=SMTP_WORKERS, thread_name_prefix='iceclass-feedback')
+    failures, retry_at, probing = 0, 0.0, False
+
+    async def close(_app):
+        executor.shutdown(wait=False, cancel_futures=True)
 
     async def submit(request: web.Request) -> web.Response:
+        nonlocal failures, retry_at, probing
         # Feedback is a teacher login feature, not a device-token endpoint.
         if service.is_classroom_request(request):
             return service.json_response({'error': '请先在教师端登录后反馈。'}, 401)
@@ -141,8 +154,8 @@ def install_feedback(app: web.Application, service) -> None:
                 if name == 'report':
                     report = json.loads(raw.decode('utf-8'))
                 elif name == 'logs':
-                    raw.decode('utf-8')
-                    logs = raw if raw.strip() else b''
+                    log_text = raw.decode('utf-8')
+                    logs = redact(log_text).encode('utf-8') if log_text.strip() else b''
                 else:
                     kind = image_type(raw)
                     if kind is None:
@@ -174,19 +187,49 @@ def install_feedback(app: web.Application, service) -> None:
             if not attempts[key]:
                 del attempts[key]
         recent = attempts.get(user['id'], [])
-        if user['id'] in sending or len(recent) >= 3:
+        user_id = user['id']
+        if user_id in sending or len(recent) >= 3:
             return service.json_response({'error': '反馈发送较频繁，请稍后再试。'}, 429)
-        attempts[user['id']] = [*recent, now]
-        sending.add(user['id'])
+        unavailable = {'error': '邮件暂未发送成功，内容已保留，请稍后重试。'}
+        if len(sending) >= SMTP_WORKERS or now < retry_at or probing:
+            return service.json_response(unavailable, 503)
+        probe = bool(retry_at)
         report_id = str(uuid.uuid4())
         message = build_message(settings, user, report, logs, images, report_id)
+        future = asyncio.get_running_loop().run_in_executor(executor, send_mail, settings, message)
+        sending.add(user_id)
+        if probe:
+            probing = True
+
+        def release(completed):
+            sending.discard(user_id)
+            if not completed.cancelled():
+                completed.exception()
+
         try:
-            await asyncio.to_thread(send_mail, settings, message)
+            async with asyncio.timeout(SMTP_TOTAL_TIMEOUT):
+                await asyncio.shield(future)
         except (OSError, smtplib.SMTPException) as error:
             request.app[service.LOGGER_KEY].warning('Feedback mail failed: %s', type(error).__name__)
-            return service.json_response({'error': '邮件暂未发送成功，内容已保留，请稍后重试。'}, 503)
+            if probe or not retry_at:
+                failures += 1
+                if failures >= SMTP_FAILURE_LIMIT:
+                    retry_at = time.monotonic() + SMTP_COOLDOWN
+            return service.json_response(unavailable, 503)
+        else:
+            if probe or not retry_at:
+                failures, retry_at = 0, 0.0
+            attempts[user_id] = [*recent, time.monotonic()]
+            return service.json_response({'id': report_id, 'status': 'sent'}, 201)
         finally:
-            sending.discard(user['id'])
-        return service.json_response({'id': report_id, 'status': 'sent'}, 201)
+            if probe:
+                probing = False
+            # A timed-out request cannot cancel a running SMTP call. Keep its
+            # slot and user reserved until the worker has actually exited.
+            if future.done():
+                release(future)
+            else:
+                future.add_done_callback(release)
 
     app.router.add_post('/api/feedback', submit)
+    app.on_cleanup.append(close)

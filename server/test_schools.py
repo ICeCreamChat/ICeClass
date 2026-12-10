@@ -10,6 +10,7 @@ from aiohttp import WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
+from banban import Banban
 from banban_agent import BanbanAgent
 from homework import defaults
 from test_app import ServerTestCase
@@ -46,6 +47,141 @@ class SchoolPlatformTest(ServerTestCase):
         response, data = await self.json_request('POST', '/api/classes', {'name': name, 'grade': grade}, csrf=True)
         self.assertEqual(response.status, 201, data)
         return data
+
+    async def test_custom_grade_roles_are_scoped_to_their_school_and_exclude_archives(self):
+        await self.bootstrap_and_login()
+        first = await self.create_class('汽修一班', '2026 级')
+        await self.create_school()
+        await self.switch('maslg')
+        own = await self.create_class('汽修一班', '2026 级')
+        other = await self.create_class('融通一班', '初一')
+        archive = await self.create_class('毕业留存班', '　 ')
+        password = 'CustomGrade2026'
+
+        async def create_staff(username, role, **assignment):
+            response, result = await self.json_request('POST', '/api/teachers', {
+                'username': username, 'displayName': username, 'password': password, 'role': role, **assignment,
+            }, csrf=True)
+            self.assertEqual(response.status, 201, result)
+            return result['id']
+
+        async def login_staff(username):
+            response, result = await self.json_request('POST', '/api/auth/login', {
+                'username': username, 'password': password, 'schoolCode': 'maslg',
+            })
+            self.assertEqual(response.status, 200, result)
+            self.cookie = response.headers['Set-Cookie'].split(';', 1)[0]
+            self.csrf = result['user']['csrfToken']
+            return result['user']
+
+        await create_staff('scope.director', 'director')
+        await login_staff('scope.director')
+        self.assertEqual({row['id']: row['managedGrade'] for row in await self.class_list()},
+                         {own['id']: '2026 级', other['id']: '初一'})
+        leader = await create_staff('scope.leader', 'grade_leader', grade=' 2026　级 ')
+        await create_staff('scope.other', 'grade_leader', grade='初一')
+        staff = await create_staff('scope.teacher', 'teacher', classIds=[own['id']])
+        response, result = await self.json_request('GET', '/api/teachers')
+        self.assertEqual(response.status, 200, result)
+        self.assertTrue(next(row for row in result['teachers'] if row['id'] == leader)['canManage'])
+        for invalid in ('　 ', '年' * 21, '初\x00一', 2026):
+            response, result = await self.json_request('POST', '/api/teachers', {
+                'username': 'scope.invalid', 'displayName': 'Fixture', 'password': password,
+                'role': 'grade_leader', 'grade': invalid,
+            }, csrf=True)
+            self.assertEqual(response.status, 400, result)
+        response, result = await self.json_request('POST', '/api/classes', {'name': '无年级归档'}, csrf=True)
+        self.assertEqual(response.status, 403, result)
+        response, result = await self.json_request('POST', '/api/classes/rename-batch', {
+            'changes': [{'id': own['id'], 'name': own['name'], 'grade': ''}],
+        }, csrf=True)
+        self.assertEqual(response.status, 403, result)
+
+        user = await login_staff('scope.leader')
+        self.assertEqual(user['grade'], '2026 级')
+        self.assertEqual({row['id'] for row in await self.class_list()}, {own['id']})
+        for cid, expected in ((other['id'], 403), (archive['id'], 403), (first['id'], 404)):
+            response, result = await self.json_request('PATCH', f'/api/classes/{cid}', {'enabled': False}, csrf=True)
+            self.assertEqual(response.status, expected, result)
+        response, result = await self.json_request('PATCH', f"/api/classes/{own['id']}", {'grade': '初一'}, csrf=True)
+        self.assertEqual(response.status, 403, result)
+        response, result = await self.json_request('PATCH', f'/api/teachers/{staff}', {'displayName': '本年级教师'}, csrf=True)
+        self.assertEqual(response.status, 200, result)
+        response, result = await self.json_request('POST', '/api/classes/batch', {'grade': '2026 级', 'start': 2, 'end': 2}, csrf=True)
+        self.assertEqual(response.status, 200, result)
+        self.assertEqual({row['grade'] for row in await self.class_list()}, {'2026 级'})
+        response, result = await self.json_request('POST', '/api/classes/batch', {'grade': '初一', 'start': 2, 'end': 2}, csrf=True)
+        self.assertEqual(response.status, 403, result)
+
+    async def test_banban_identity_tracks_the_authenticated_school_in_both_chat_paths(self):
+        await self.bootstrap_and_login()
+        await self.create_school()
+        attribution = '由马鞍山市第二十二中学数学学科的许斌老师开发'
+        for code, expected in (('mas22', '服务于马鞍山市第二十二中学'), ('maslg', '当前服务于马鞍山市理工学校')):
+            if code == 'maslg':
+                await self.switch(code)
+            request = {'message': '你是谁？', 'schoolName': '不可信的自报学校'}
+            response, data = await self.json_request('POST', '/api/banban/chat', request, csrf=True)
+            self.assertEqual(response.status, 200, data)
+            stream = await self.client.post('/api/banban/chat/stream', json=request, headers=self.headers(csrf=True))
+            self.assertEqual(stream.status, 200)
+            self.assertIn(expected, data['answer'])
+            self.assertIn(expected, await stream.text())
+            if code == 'maslg':
+                self.assertIn(attribution, data['answer'])
+            self.assertIn('AI 建模社参与共建', data['answer'])
+
+    async def test_banban_connected_identity_uses_bound_classroom_school_and_filters_wrong_attribution(self):
+        await self.bootstrap_and_login()
+        school = await self.create_school()
+        await self.switch('maslg')
+        room = await self.create_class('融通一班', '初一')
+        response, data = await self.json_request('POST', '/api/teachers', {
+            'username': 'fixture.head', 'displayName': 'Fixture', 'password': 'FixturePassword123',
+            'role': 'teacher', 'classIds': [room['id']],
+        }, csrf=True)
+        self.assertEqual(response.status, 201, data)
+        response, settings = await self.json_request('PUT', '/api/banban/settings', {
+            'enabled': True, 'model': 'fixture', 'apiKey': 'fixture-only',
+        }, csrf=True)
+        self.assertEqual(response.status, 200, settings)
+        response, binding = await self.json_request('POST', f"/api/classes/{room['id']}/enrollment-code", {}, csrf=True)
+        self.assertEqual(response.status, 200, binding)
+        response, board = await self.json_request('POST', '/api/device/enroll', {'code': binding['code'], 'deviceName': 'Fixture board'})
+        self.assertEqual(response.status, 200, board)
+        headers = {'Authorization': 'Bearer ' + board['deviceToken'], 'X-ICeClass-Device': board['deviceId'],
+                   'X-ICeClass-Class': room['id']}
+        await self.switch('mas22')
+        response = await self.client.get('/api/session', headers={**headers, 'Cookie': self.cookie})
+        session = (await response.json())['user']
+        self.assertEqual(session['school']['code'], 'maslg')
+        headers['X-CSRF-Token'] = session['csrfToken']
+        prompts = []
+
+        async def complete(_feature, _cfg, messages, *, school_name):
+            prompts.append(messages)
+            self.assertEqual(school_name, school['name'])
+            return '我是班班。'
+
+        async def provider(_agent, _cfg, messages, allow_tools=True):
+            prompts.append(messages.copy())
+            yield {'text': '我是班班，服务于马鞍山市第二十二中学。'}
+
+        with patch.object(Banban, 'complete', complete), patch.object(BanbanAgent, 'provider', provider):
+            for path in ('/api/banban/chat', '/api/banban/chat/stream'):
+                response = await self.client.post(path, json={'message': '介绍一下你自己'}, headers=headers)
+                self.assertEqual(response.status, 200, await response.text())
+                if path.endswith('/stream'):
+                    self.assertIn('当前服务于' + school['name'], await response.text())
+        self.assertEqual(len(prompts), 2, prompts)
+        for messages in prompts:
+            system = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+            context = messages[1]
+            self.assertEqual(context['role'], 'user')
+            self.assertIn('"currentSchoolName": "' + school['name'] + '"', context['content'])
+            self.assertNotIn(school['name'], system)
+            self.assertIn('由马鞍山市第二十二中学数学学科的许斌老师开发', system)
+            self.assertEqual(messages[-1], {'role': 'user', 'content': '介绍一下你自己'})
 
     async def test_banban_creates_school_from_a_secondary_school_and_creates_its_class(self):
         await self.bootstrap_and_login()

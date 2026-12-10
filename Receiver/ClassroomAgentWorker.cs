@@ -66,7 +66,9 @@ internal sealed class ClassroomAgentWorker
                 if (reply["error"] is JsonValue error && error.TryGetValue<string>(out var message))
                     throw new AdapterRejectedException(message);
                 if (action == "math_capture" && !ready) throw new InvalidDataException("应用适配器未确认取图权限。");
-                return reply["result"] as JsonObject ?? throw new InvalidDataException("应用适配器没有返回结果。");
+                if (reply["result"] is not JsonObject result) throw new InvalidDataException("应用适配器没有返回结果。");
+                reply.Remove("result"); // The caller puts this node into its own reply.
+                return result;
             }
             catch (Exception) when (token.IsCancellationRequested) { throw new OperationCanceledException(token); }
             catch (Exception error) when (error is not AdapterRejectedException and not OutOfMemoryException)

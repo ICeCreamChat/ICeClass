@@ -12,12 +12,30 @@ import threading
 import wave
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
+from login_security import request_scheme
+
+
+class RequestSchemeTest(unittest.TestCase):
+    def test_https_forwarding_accepts_first_normalized_value_on_loopback_only(self):
+        for peer, scheme, forwarded, expected in (
+            ('127.0.0.1', 'http', ' HTTPS ', 'https'),
+            ('::1', 'http', ' HtTpS , http', 'https'),
+            ('::ffff:127.0.0.1', 'http', 'HTTPS', 'https'),
+            ('127.0.0.1', 'http', 'http, https', 'http'),
+            ('192.0.2.10', 'http', 'HTTPS', 'http'),
+            (None, 'http', 'HTTPS', 'http'),
+            ('127.0.0.1', 'https', 'http', 'https'),
+        ):
+            with self.subTest(peer=peer, scheme=scheme, forwarded=forwarded):
+                request = SimpleNamespace(remote=peer, scheme=scheme, headers={'X-Forwarded-Proto': forwarded})
+                self.assertEqual(request_scheme(request), expected)
 
 
 class ServerTestCase(unittest.IsolatedAsyncioTestCase):
@@ -526,11 +544,29 @@ class ICeClassServerTest(ServerTestCase):
         response, _ = await self.json_request("GET", f"/api/reading/report?classId={class_ids[-1]}")
         self.assertEqual(response.status, 403)
 
+    async def test_quiet_hours_conflict_preserves_periods_and_audits_the_winning_update(self):
+        await self.bootstrap_and_login()
+        path = '/api/quiet-hours'
+        _, previous = await self.json_request('GET', path)
+        revision = previous.get('revision', 0)
+        results = await asyncio.gather(*(self.json_request('PUT', path, {
+            'revision': revision, 'periods': [{'name': name, 'weekdays': [1], 'startTime': '08:00', 'endTime': '09:00'}],
+        }, csrf=True) for name in ('第一个时段', '第二个时段')))
+        saved, rejected = sorted(results, key=lambda result: result[0].status)
+        self.assertEqual((saved[0].status, rejected[0].status), (200, 409))
+        self.assertEqual(rejected[1]['code'], 'revision_conflict')
+        _, actual = await self.json_request('GET', path)
+        self.assertEqual(actual['periods'], saved[1]['periods'])
+        self.assertEqual(actual['revision'], revision + 1)
+        db = self.app[service.STORE_KEY]
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM audit_events WHERE action='quiet_hours.update'")['n'], 1)
+
     async def test_quiet_hours_require_teacher_confirmation_and_mark_history(self) -> None:
         await self.bootstrap_and_login()
         response, created = await self.json_request("POST", "/api/classes", {"name": "高一（1）班"}, csrf=True)
         self.assertEqual(response.status, 201, created)
         schedule = {
+            "revision": 0,
             "periods": [{"name": "第一节课", "weekdays": [1, 2, 3, 4, 5, 6, 7], "startTime": "00:00", "endTime": "24:00"}]
         }
         response, saved = await self.json_request("PUT", "/api/quiet-hours", schedule, csrf=True)

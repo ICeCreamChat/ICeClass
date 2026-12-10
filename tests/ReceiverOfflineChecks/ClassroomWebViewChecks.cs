@@ -276,7 +276,7 @@ internal static class ClassroomWebViewChecks
     {
         if (!VoiceResourceFiles.Resources.IsReadyAsync(CancellationToken.None).GetAwaiter().GetResult())
             throw new InvalidOperationException("The installed offline voice files failed verification.");
-        if (AppContext.BaseDirectory.All(char.IsAscii))
+        if (SenseVoiceRecognizer.CanOpenModelPath(AppContext.BaseDirectory))
         {
             foreach (var (group, version) in new[] { ("", "wenetspeech-kws-20240101"), ("Asr", "sensevoice-small-int8-2365baea"),
                 ("Vad", "silero-vad-v5-20261025"), ("Speaker", "campplus-zh-en-20261027") })

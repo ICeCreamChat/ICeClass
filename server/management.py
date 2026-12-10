@@ -11,10 +11,15 @@ from datetime import date, datetime, timedelta
 
 from aiohttp import web
 from ideas import IDEAS_KEY
+from login_security import login_source
 from reading import SHANGHAI
-from permissions import MANAGER_ROLES, SCHOOL_ROLES
+from permissions import MANAGER_ROLES, SCHOOL_ROLES, managed_class_grade
 from schools import PLATFORM_KEY
 from teacher_capabilities import teacher_action, teacher_read
+
+
+ENROLLMENT_FAILURE_LIMIT = 5
+ENROLLMENT_FAILURE_WINDOW_MS = 300_000
 
 
 def migrate_schema_v2(db):
@@ -79,24 +84,39 @@ def school_code_valid(db, service, code):
                 hmac.compare_digest(row['code_hash'], service.sha256(service.normalize_code(code))))
 
 
-def check_school_code(request, service, code):
-    db = request.app[service.STORE_KEY]
-    platform = request.app[PLATFORM_KEY]
-    if platform.fixed_code(code):
-        return service.json_response({'error': '请输入学校提供的限时白板绑定码。'}, 403)
-    attempts_db = platform.db
-    source = request.headers.get('X-Real-IP') or request.remote or 'unknown'
-    key, now = service.sha256('enrollment\n' + source), service.now_ms()
-    failure = attempts_db.one('SELECT * FROM login_failures WHERE key=?', (key,))
+def check_enrollment_limit(request, service, *, failed=False):
+    attempts_db = request.app[PLATFORM_KEY].db
+    key, now = service.sha256('enrollment\n' + login_source(request)), service.now_ms()
+    if failed:
+        with attempts_db.transaction():
+            row = attempts_db.one('SELECT * FROM login_failures WHERE key=?', (key,))
+            if row and (row['blocked_until'] or 0) > now:
+                return None
+            in_window = row and now - row['window_started_at'] < ENROLLMENT_FAILURE_WINDOW_MS
+            window = row['window_started_at'] if in_window else now
+            failures = row['failures'] + 1 if in_window else 1
+            blocked_until = now + ENROLLMENT_FAILURE_WINDOW_MS if failures >= ENROLLMENT_FAILURE_LIMIT else None
+            attempts_db.run('''INSERT INTO login_failures(key,failures,window_started_at,blocked_until)
+                VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET failures=excluded.failures,
+                window_started_at=excluded.window_started_at,blocked_until=excluded.blocked_until''',
+                            (key, failures, window, blocked_until))
+        return None
+    failure = attempts_db.one('SELECT blocked_until FROM login_failures WHERE key=?', (key,))
     if failure and (failure['blocked_until'] or 0) > now:
         return service.json_response({'error': '尝试过多，请稍后再试。'}, 429)
+    return None
+
+
+def check_school_code(request, service, code):
+    db = request.app[service.STORE_KEY]
+    if request.app[PLATFORM_KEY].fixed_code(code):
+        return service.json_response({'error': '请输入学校提供的限时白板绑定码。'}, 403)
+    limited = check_enrollment_limit(request, service)
+    if limited is not None:
+        return limited
     if not school_code_valid(db, service, code):
-        window = failure['window_started_at'] if failure and now-failure['window_started_at'] < 300000 else now
-        attempts = failure['failures'] + 1 if failure and window == failure['window_started_at'] else 1
-        attempts_db.run('INSERT INTO login_failures VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET failures=excluded.failures,window_started_at=excluded.window_started_at,blocked_until=excluded.blocked_until',
-               (key, attempts, window, now+300000 if attempts >= 5 else None))
+        check_enrollment_limit(request, service, failed=True)
         return service.json_response({'error': '全校绑定码不正确、已关闭或已过期。'}, 403)
-    attempts_db.run('DELETE FROM login_failures WHERE key=?', (key,))
     return None
 
 
@@ -134,7 +154,7 @@ class Management:
                 grade = self.service.normalize_class_grade(item['grade']) if 'grade' in item else existing['grade']
             except ValueError as error:
                 return self.service.json_response({'error': str(error)}, 400)
-            if not self.service.can_manage_grade(self.db, user, self.service.class_grade(name, grade)):
+            if not self.service.can_manage_grade(self.db, user, managed_class_grade(name, grade)):
                 return self.service.json_response({'error': '只能调整管理范围内的班级。'}, 403)
             proposed[item['id']] = (name, grade)
         names = {name for name, _ in proposed.values()}

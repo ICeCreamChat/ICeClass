@@ -19,19 +19,33 @@ test.before(async () => {
   assert.equal(response.headers.get('x-iceclass-preview'), '1', 'Start the isolated demonstration server before any test writes.');
   assert.equal(response.status, 200);
 });
-function client() {
-  const storage = new Map();
+function client({ storage = new Map(), calls = [] } = {}) {
+  function send(options, method = options.method, body = options.data === undefined ? undefined : JSON.stringify(options.data)) {
+    assert.ok(options.url.startsWith(BASE_URL + '/api/'));
+    const target = new URL(options.url);
+    calls.push({ path: target.pathname, method, header: options.header });
+    fetch(ORIGIN + target.pathname + target.search, { method, headers: options.header, body, redirect: 'error' })
+      .then(async response => {
+        assert.equal(response.headers.get('x-iceclass-preview'), '1', 'Only the isolated demonstration server is allowed.');
+        const meta = { statusCode: response.status, header: { 'Set-Cookie': response.headers.get('set-cookie') || '' } };
+        if (options.filePath) options.success({ ...meta, data: await response.text() });
+        else if (options.method) options.success({ ...meta, data: await response.json() });
+        else {
+          const data = await response.arrayBuffer();
+            options.success({ ...meta, tempFilePath: response.ok && data.byteLength ? 'isolated-export.csv' : '' });
+        }
+      })
+      .catch(error => options.fail({ errMsg: error.message }));
+  }
   return createClient({
     getStorageSync: key => storage.get(key), setStorageSync: (key, value) => storage.set(key, value), removeStorageSync: key => storage.delete(key),
-    request(options) {
-      assert.ok(options.url.startsWith(BASE_URL + '/api/'));
-      const target = new URL(options.url);
-      fetch(ORIGIN + target.pathname + target.search, { method: options.method, headers: options.header, body: options.data === undefined ? undefined : JSON.stringify(options.data), redirect: 'error' })
-        .then(async response => {
-          assert.equal(response.headers.get('x-iceclass-preview'), '1', 'Only the isolated demonstration server is allowed.');
-          options.success({ statusCode: response.status, data: await response.json(), header: { 'Set-Cookie': response.headers.get('set-cookie') || '' } });
-        })
-        .catch(error => options.fail({ errMsg: error.message }));
+    request: options => send(options),
+    downloadFile: options => send(options, 'GET'),
+    uploadFile(options) {
+      const body = new FormData();
+      body.set(options.name, new Blob(['synthetic audio']), options.filePath);
+      for (const [key, value] of Object.entries(options.formData)) body.set(key, String(value));
+      send(options, 'POST', body);
     }
   });
 }
@@ -68,6 +82,7 @@ test('native login, role scope, teaching reports and offline notice use the real
   assert.equal(sent.content_type, 'text');
   assert.equal(sent.alert_level, 'info');
   assert.equal(sent.text, text);
+  assert.equal(await api.download('/api/history/export?classId=' + cid), 'isolated-export.csv');
   await api.logout(); assert.equal(api.getUser(), null);
 });
 
@@ -129,4 +144,79 @@ test('class and device edits still confirm the existing fixed school operations'
     await manage.updateClass(api.request, { id: device.class_id, name: className }, { name }, () => true);
     assert.equal(settings.classesFrom(await api.request('/api/classes')).find(row => row.id === device.class_id).name, name);
   } finally { await api.logout(); }
+});
+
+test('real second-school teacher logs in with a dotted cookie and restores only their class', async () => {
+  const admin = client();
+  const staffStorage = new Map(), calls = [];
+  const staff = client({ storage: staffStorage, calls });
+  const schoolCode = 'maslg';
+  const tag = randomUUID().slice(0, 8);
+  await admin.login('ICe', 'LocalDemo2026');
+  try {
+    const { schools } = await admin.request('/api/schools');
+    if (!schools.some(school => school.code === schoolCode)) {
+      await admin.request('/api/schools', { method: 'POST', data: { code: schoolCode, name: '隔离验收第二校' } });
+    }
+    await admin.request('/api/schools/current', { method: 'PUT', data: { code: schoolCode } });
+    assert.equal((await admin.restoreSession()).school.code, schoolCode);
+    const room = await admin.request('/api/classes', { method: 'POST', data: { name: '第二校回归班 ' + tag } });
+    await admin.request('/api/teachers', { method: 'POST', data: {
+      username: 'staff-' + tag, password: 'LocalSecondTeacher2026', displayName: '第二校演示教师', role: 'teacher', classIds: [room.id]
+    } });
+    assert.equal((await staff.login('staff-' + tag, 'LocalSecondTeacher2026', () => true, schoolCode)).school.code, schoolCode);
+    const restarted = client({ storage: staffStorage, calls });
+    assert.equal((await restarted.restoreSession()).school.code, schoolCode);
+    const { classes } = await restarted.request('/api/classes');
+    assert.deepEqual(classes.map(item => item.id), [room.id]);
+    assert.match(calls.at(-1).header.Cookie, /^iceclass_session=maslg\.[A-Za-z0-9_-]+$/);
+    assert.equal(calls.at(-1).header['X-ICeClass-School'], schoolCode);
+    await assert.rejects(restarted.request('/api/schools/current', { method: 'PUT', data: { code: 'mas22' } }), { status: 403 });
+    await restarted.logout();
+  } finally { await admin.logout(); }
+});
+
+test('real same-session external school switches reject stale reads, writes, uploads, and downloads', async () => {
+  const storage = new Map(), calls = [];
+  const api = client({ storage, calls });
+  await api.login('ICe', 'LocalDemo2026');
+  assert.equal(api.getUser().school.code, 'mas22');
+  const { schools } = await api.request('/api/schools');
+  if (!schools.some(school => school.code === 'maslg')) {
+    await api.request('/api/schools', { method: 'POST', data: { code: 'maslg', name: '隔离验收第二校' } });
+  }
+  let school = 'mas22';
+  const writtenName = '不得跨校写入 ' + randomUUID().slice(0, 8);
+  const switchElsewhere = async () => {
+    const saved = storage.values().next().value;
+    school = school === 'mas22' ? 'maslg' : 'mas22';
+    const response = await fetch(ORIGIN + '/api/schools/current', { method: 'PUT', redirect: 'error',
+      headers: { Cookie: saved.cookie, 'X-CSRF-Token': saved.user.csrfToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: school }) });
+    assert.equal(response.headers.get('x-iceclass-preview'), '1');
+    assert.equal(response.status, 200);
+  };
+  try {
+    for (const [path, send] of [
+      ['/api/classes', () => api.request('/api/classes', { method: 'POST', data: { name: writtenName } })],
+      ['/api/classes', () => api.request('/api/classes')],
+      ['/api/shouts', () => api.upload('/api/shouts', 'local.wav', {})],
+      ['/api/history/export', () => api.download('/api/history/export')]
+    ]) {
+      const previousSchool = school, start = calls.length;
+      api.selectClass('stale-class');
+      await switchElsewhere();
+      await assert.rejects(send(), { status: 409, code: 'school_changed' });
+      assert.equal((await api.restoreSession()).school.code, school);
+      assert.equal(api.getClassId(), '');
+      const attempts = calls.slice(start).filter(call => call.path === path);
+      assert.equal(attempts.length, 1);
+      assert.equal(attempts[0].header['X-ICeClass-School'], previousSchool);
+      assert.ok(calls.slice(start).some(call => call.path === '/api/session' && !call.header['X-ICeClass-School']));
+      assert.ok(!(await api.request('/api/classes')).classes.some(room => room.name === writtenName));
+    }
+  } finally {
+    await api.restoreSession();
+    await api.logout();
+  }
 });

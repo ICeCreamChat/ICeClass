@@ -7,9 +7,8 @@ internal static class AppLog
 {
     private const long MaxBytes = 1_000_000;
     private static readonly object Sync = new();
-    private static readonly string LogDirectory = Path.Combine(ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory :
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass"), "logs");
-    private static readonly string LogPath = Path.Combine(LogDirectory, "receiver.log");
+    private static string LogDirectory => Path.Combine(ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory : ReceiverPaths.DataRoot, "logs");
+    private static string LogPath => Path.Combine(LogDirectory, "receiver.log");
     private static string _storageStatus = "正常";
     internal static string StorageStatus => Volatile.Read(ref _storageStatus);
     internal static event Action<string>? ErrorRecorded;

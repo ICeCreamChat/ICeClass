@@ -33,6 +33,7 @@ class FileRecycleTest(ServerTestCase):
             self.assertEqual(response.status, 200, operation)
             self.assertEqual(operation['status'], 'awaiting_confirmation')
             self.assertEqual(operation['parameters']['file'], '验收文稿.docx')
+            self.assertTrue(operation['target'].endswith(' · 桌面'), operation)
             await self.confirm(operation)
             command = await ws.receive_json()
             self.assertEqual(command['parameters']['fileId'], 'fresh-file')
@@ -41,6 +42,28 @@ class FileRecycleTest(ServerTestCase):
             self.assertEqual((await self.get(operation))['status'], 'unconfirmed')
             await self.ack(ws, command, recycled=True, fileName='验收文稿.docx')
             self.assertEqual((await self.get(operation))['status'], 'succeeded')
+        finally:
+            await ws.close()
+
+    async def test_confirmation_distinguishes_nested_files_with_the_same_name(self):
+        await self.setup_device()
+        ws = await self.socket()
+        try:
+            response, _ = await self.computer('list_files', query='验收文稿')
+            self.assertEqual(response.status, 200)
+            await self.ack(ws, await ws.receive_json(), files=[
+                {'id': 'first-file', 'name': '验收文稿.docx', 'canRecycle': True,
+                 'path': r'C:\同步课件\高一\验收文稿.docx'},
+                {'id': 'second-file', 'name': '验收文稿.docx', 'canRecycle': True,
+                 'folder': r'C:\同步课件', 'relativePath': r'高二\验收文稿.docx'},
+            ])
+            for file_id, folder in (('first-file', r'C:\同步课件\高一'), ('second-file', r'C:\同步课件\高二')):
+                with self.subTest(file_id=file_id):
+                    response, operation = await self.computer('recycle_file', fileId=file_id)
+                    self.assertEqual(response.status, 200, operation)
+                    self.assertEqual(operation['status'], 'awaiting_confirmation')
+                    self.assertEqual(operation['parameters']['file'], '验收文稿.docx')
+                    self.assertTrue(operation['target'].endswith(' · ' + folder), operation)
         finally:
             await ws.close()
 

@@ -11,7 +11,8 @@ import app as service
 import test_banban as fixtures
 from banban import Banban
 from banban_agent import BanbanAgent
-from banban_connections import AccountConnections, PublicResolver, completion_url, normalize_base_url, provider_options
+from banban_connections import AccountConnections, PublicResolver, completion_url, normalize_base_url, provider_options, public_address
+from banban_policy import data_message
 from test_app import ServerTestCase
 
 
@@ -266,6 +267,41 @@ class ConnectionTest(ServerTestCase):
         self.assertNotIn('thinking', kwargs['json'])
         self.assertFalse(kwargs['allow_redirects'])
 
+    async def test_reasoner_merges_adjacent_user_context_in_both_transport_payloads(self):
+        cfg = {**self.personal(), 'model': 'deepseek-reasoner'}
+        question = {'role': 'user', 'content': '分析'}
+        messages = [{'role': 'system', 'content': '静态规则'},
+                    data_message('授权范围', {'class': '测试一班'}),
+                    {'role': 'user', 'content': '上一问'}, {'role': 'assistant', 'content': '上一答'},
+                    data_message('本轮资料', {'record': '测试记录'}), question]
+        expected = [
+            messages[0],
+            {'role': 'user', 'content': messages[1]['content'] + '\n\n上一问'},
+            messages[3],
+            {'role': 'user', 'content': messages[4]['content'] + '\n\n分析'},
+        ]
+        async def sse():
+            yield b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n'
+            yield b'data: [DONE]\n'
+
+        async def complete_bytes(_size):
+            yield b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        manager = AsyncMock()
+        post = unittest.mock.Mock(return_value=manager)
+        session = SimpleNamespace(post=post, close=AsyncMock(), closed=False)
+        manager.__aenter__.return_value = SimpleNamespace(status=200, content=sse())
+        with patch.object(self.agent, '_upstream_client', session):
+            self.assertEqual([event async for event in self.agent.provider(cfg, messages)], [{'text': 'ok'}])
+        self.assertEqual(post.call_args.kwargs['json']['messages'], expected)
+        manager.__aenter__.return_value = SimpleNamespace(status=200, content_length=None,
+                                                           content=SimpleNamespace(iter_chunked=complete_bytes))
+        with patch('banban.ClientSession', return_value=session):
+            self.assertEqual(await self.feature.complete(cfg, messages), 'ok')
+        self.assertEqual(post.call_args.kwargs['json']['messages'], expected)
+        self.assertEqual(len(messages), 6)
+        self.assertIs(messages[-1], question)
+
     async def test_domestic_provider_payloads_use_supported_options_without_sending_them_to_other_hosts(self):
         cases = [
             ('https://api.deepseek.com', 'deepseek-flash', 'required', {'thinking': {'type': 'disabled'}}),
@@ -318,6 +354,19 @@ class ConnectionTest(ServerTestCase):
 
 
 class AddressTest(unittest.TestCase):
+    def test_ipv6_is_limited_to_public_unicast_or_public_ipv4_translation(self):
+        rejected = ('::ffff:0:127.0.0.1', '::ffff:0:10.0.0.1', '::ffff:0:169.254.169.254',
+                    '::127.0.0.1', '::10.0.0.1', '::ffff:127.0.0.1', '64:ff9b::127.0.0.1',
+                    '64:ff9b:1::8.8.8.8', '100::1', '2002:808:808::1', '2001::1',
+                    '2001:db8::1', '3fff::1', 'fe80::1', 'ff02::1', '::', '::1')
+        allowed = ('2606:4700:4700::1111', '2400:3200::1', '64:ff9b::8.8.8.8', '::ffff:8.8.8.8', '8.8.8.8')
+        for address in rejected:
+            with self.subTest(address=address):
+                self.assertFalse(public_address(address))
+        for address in allowed:
+            with self.subTest(address=address):
+                self.assertTrue(public_address(address))
+
     def test_public_https_base_paths_are_preserved_and_full_endpoint_is_normalized(self):
         self.assertEqual(normalize_base_url('https://API.EXAMPLE.ORG:443/compatible/v1/'), 'https://api.example.org/compatible/v1')
         self.assertEqual(normalize_base_url('https://api.example.org/v1/chat/completions/'), 'https://api.example.org/v1')

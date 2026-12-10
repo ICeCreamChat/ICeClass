@@ -24,8 +24,7 @@ internal sealed class ReadingOfflineService : IDisposable
     private ReadingOfflineService(ReceiverConfig config)
     {
         _config = new ReceiverConfig { Endpoint = config.Endpoint, DeviceId = config.DeviceId, DeviceToken = config.DeviceToken, ClassId = config.ClassId, ClassName = config.ClassName };
-        var dataRoot = ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory :
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass");
+        var dataRoot = ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory : ReceiverPaths.DataRoot;
         var root = Path.Combine(dataRoot, "ReadingData",
             Uri.EscapeDataString(config.Endpoint.TrimEnd('/').ToLowerInvariant()), Uri.EscapeDataString(config.DeviceId));
         _outbox = ReadingOutbox.Open(root);

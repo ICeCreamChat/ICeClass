@@ -12,6 +12,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
+from login_security import request_scheme
 from teacher_capabilities import teacher_manual
 
 VOICE_SOCKET_PATH = '/ws/banban-voice'
@@ -23,7 +24,7 @@ TERMS = '教 室 来 音 :4.0/早 读 :2.0/查 高 :1.5'
 
 
 def web_voice_origin(request):
-    scheme = request.headers.get('X-Forwarded-Proto', request.scheme)
+    scheme = request_scheme(request)
     if scheme in {'http', 'https'} and HOST.fullmatch(request.host):
         return f'{scheme}://{request.host}'
     return None

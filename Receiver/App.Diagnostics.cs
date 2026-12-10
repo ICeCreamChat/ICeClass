@@ -25,8 +25,7 @@ public sealed partial class App
         _clientDiagnosticIdentity = identity;
         if (bound)
         {
-            var directory = ReceiverConfig.IsPreview(binding) ? AppContext.BaseDirectory : Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver");
+            var directory = ReceiverConfig.IsPreview(binding) ? AppContext.BaseDirectory : ReceiverPaths.ReceiverDirectory;
             _clientErrors = new(async (id, report, token) => { await SubmitClientDiagnosticsAsync("error", report, token, binding, id); },
                 Path.Combine(directory, "diagnostic-outbox.json"), identity!);
         }

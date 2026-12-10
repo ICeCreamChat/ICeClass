@@ -169,8 +169,7 @@ public sealed class StudentVoiceWindow : Window
                     throw new IOException("客户端缺少教室首页资源，请重新安装最新版本。");
                 var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
                     _config.Endpoint.TrimEnd('/') + "\n" + _config.DeviceId + "\n" + _config.ClassId)))[..24];
-                var root = ReceiverConfig.IsPreview(_config) ? AppContext.BaseDirectory :
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass");
+                var root = ReceiverConfig.IsPreview(_config) ? AppContext.BaseDirectory : ReceiverPaths.DataRoot;
                 await _browser.InitializeAsync(Path.Combine(root, "ClassroomHome", key), cancellation.Token).WaitAsync(cancellation.Token);
                 var core = _browser.Core!;
                 core.SetVirtualHostNameToFolderMapping(Host, assets, CoreWebView2HostResourceAccessKind.DenyCors);

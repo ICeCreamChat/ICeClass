@@ -165,8 +165,7 @@ internal sealed class BanbanVoiceWindow : Window
             else Show();
             stage = "WebView2 initialization";
             var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_origin.AbsoluteUri + "|" + _binding.DeviceId + "|" + _binding.ClassId)))[..20];
-            var root = ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory :
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass");
+            var root = ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory : ReceiverPaths.DataRoot;
             var profile = Path.Combine(root, "BanbanVoice", identity);
             Directory.CreateDirectory(profile);
             await browser.InitializeAsync(profile, initialize.Token).WaitAsync(initialize.Token);

@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import math
+import ntpath
 import re
 import sqlite3
 import uuid
@@ -468,8 +469,12 @@ class Operations:
                 raise ValueError('请选择每周或每月统一清理。')
             target = '全校班班对话'
         if operation == 'reading.update':
-            previous = self.f.reading.config()
-            body = {**{key: previous[key] for key in ('enabled', 'reminderEnabled', 'threshold', 'periods') if key in previous}, **body}
+            current = self.f.reading.settings()
+            previous = current['config']
+            body = {'revision': current['revision'],
+                    **{key: previous[key] for key in ('enabled', 'reminderEnabled', 'threshold', 'periods') if key in previous}, **body}
+        elif operation == 'quiet.update':
+            body.setdefault('revision', self.s.quiet_schedule_revision(self.db))
         return {'operation': operation, 'payload': body, 'match': match, 'source': args,
                 'baseline': self.baseline(operation, match)}, str(target), cid
 
@@ -497,9 +502,9 @@ class Operations:
         elif 'event_id' in match:
             data = self.db.one('SELECT status,handled_at,resolution FROM self_study_events WHERE id=?', (match['event_id'],))
         elif operation == 'quiet.update':
-            data = self.s.quiet_period_rows(self.db)
+            data = self.s.quiet_schedule_revision(self.db)
         elif operation == 'reading.update':
-            data = self.f.reading.config()
+            data = self.f.reading.settings()['revision']
         elif operation == 'banban.history-policy.update':
             data = self.app[HISTORY_KEY].policy()
         elif operation == 'island.visibility.update':
@@ -565,6 +570,7 @@ class Operations:
         safe = {k: v for k, v in args.items() if k not in {'classId', 'className'}}
         safe['deviceId'], safe['classId'] = row['id'], row['class_id']
         display = {}
+        file_location = ''
         recent = self.db.all("SELECT result FROM banban_operations WHERE actor_id=? AND device_id=? AND class_id=? AND kind='computer' AND updated_at>? ORDER BY created_at DESC LIMIT 40",
                              (user['id'], row['id'], row['class_id'], self.s.now_ms() - 120000))
         snapshots = [json.loads(r['result']) for r in recent]
@@ -593,8 +599,15 @@ class Operations:
                           (key != 'controlId' or result.get('targetId') == args.get('targetId'))), None)
             if not found:
                 raise ValueError(f'{label}信息不存在或已过期，请先查看教室电脑、课件或应用控件。')
-            if action == 'recycle_file' and key == 'fileId' and found.get('canRecycle') is not True:
-                raise ValueError('此文件未回报可回收能力，请重新查找；不能永久删除或操作目录。')
+            if action == 'recycle_file' and key == 'fileId':
+                if found.get('canRecycle') is not True:
+                    raise ValueError('此文件未回报可回收能力，请重新查找；不能永久删除或操作目录。')
+                absolute, relative, folder = (found.get(name) for name in ('path', 'relativePath', 'folder'))
+                parent = ntpath.dirname(relative) if isinstance(relative, str) else ''
+                root = folder if isinstance(folder, str) else ''
+                file_location = ntpath.dirname(absolute) if isinstance(absolute, str) else ''
+                if not file_location:
+                    file_location = ntpath.join(root, parent) if parent else root
             if action == 'open_file' and key == 'fileId' and found.get('canOpen') is False:
                 raise ValueError('这个文件类型不能作为文档打开。')
             if action == 'create_presentation' and key == 'appId' and found.get('kind') not in {'powerpoint', 'wps-presentation'}:
@@ -606,6 +619,8 @@ class Operations:
         target = f"{row['class_name']} · {row['name']}"
         if display.get('targetId'):
             target += ' · ' + display['targetId']
+        if file_location:
+            target += ' · ' + file_location
         return safe, target, row
 
     def prepare_paper(self, user, args):

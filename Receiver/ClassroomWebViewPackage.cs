@@ -27,7 +27,7 @@ internal static class ClassroomWebViewPackage
     }
 
     internal static async Task<string> EnsureAsync(string installDirectory, string? installerCab, CancellationToken token,
-        ClassroomPluginLaunchFiles? pluginFiles = null, Architecture pluginArchitecture = Architecture.X64)
+        ClassroomPluginLaunchFiles? pluginFiles = null, Architecture pluginArchitecture = Architecture.X64, string? bundledCab = null)
     {
         var target = IncrementalUpdates.SafePath(installDirectory, "WebView2/" + Package.Version);
         bool TryUsePreparedRuntime()
@@ -44,10 +44,11 @@ internal static class ClassroomWebViewPackage
         try
         {
             if (installerCab is null && TryUsePreparedRuntime()) return target;
-            var cab = installerCab is null ? IncrementalUpdates.SafePath(installDirectory, UpdatePath) : Path.GetFullPath(installerCab);
+            var cab = installerCab ?? bundledCab ?? IncrementalUpdates.SafePath(installDirectory, UpdatePath);
+            cab = Path.GetFullPath(cab);
             if (!File.Exists(cab))
                 throw new FileNotFoundException("找不到白板网页组件。", cab);
-            ClassroomPluginPackage.AssertNoLinks(cab);
+            ReceiverPaths.AssertNoLinks(cab);
             var root = Path.GetDirectoryName(target)!;
 
             // Publish a complete runtime by renaming a directory on the installation volume.
@@ -130,7 +131,7 @@ internal static class ClassroomWebViewPackage
             token.ThrowIfCancellationRequested();
             try
             {
-                ClassroomPluginPackage.AssertNoLinks(path);
+                ReceiverPaths.AssertNoLinks(path);
                 var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 try { ClassroomPluginLaunchFiles.AssertSingleLink(stream.SafeFileHandle); return stream; }
                 catch { stream.Dispose(); throw; }
@@ -143,7 +144,7 @@ internal static class ClassroomWebViewPackage
     private static void LockForPlugin(string directory, Architecture architecture, ClassroomPluginLaunchFiles files, CancellationToken token)
     {
         var root = Path.GetDirectoryName(directory)!;
-        ClassroomPluginPackage.AssertNoLinks(root);
+        ReceiverPaths.AssertNoLinks(root);
         files.LockDirectory(Path.GetDirectoryName(root)!);
         files.LockDirectory(root);
         VerifyTree(directory, token, files);

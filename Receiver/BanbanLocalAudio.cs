@@ -63,7 +63,7 @@ internal sealed class BanbanWakeDetector : IDisposable
 internal static class BanbanVoiceModels
 {
     internal static string CacheDirectory(string version) =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Voice", version);
+        Path.Combine(ReceiverPaths.DataRoot, "Voice", version);
 
     internal static string Resolve(string resourcePrefix, string version)
     {
@@ -78,13 +78,15 @@ internal static class BanbanVoiceModels
         }).ToArray();
         var adjacent = VoiceResourceFiles.PathForResource(resourcePrefix + "manifest.json");
         var installed = adjacent is null ? null : Path.GetDirectoryName(adjacent);
-        if (installed is not null && files.All(item =>
+        if (installed is not null && SenseVoiceRecognizer.CanOpenModelPath(installed) && files.All(item =>
         {
             var path = VoiceResourceFiles.PathForResource(resourcePrefix + item.Name);
-            return path is not null && NativePathSupported(path) && Matches(path, item.Digest);
+            return path is not null && Matches(path, item.Digest);
         })) return installed;
 
         var folder = CacheDirectory(version);
+        if (!SenseVoiceRecognizer.CanOpenModelPath(folder))
+            throw new NotSupportedException("当前 Windows 无法从此路径打开离线模型。请更新 Windows。");
         Directory.CreateDirectory(folder);
         foreach (var (name, expected) in files)
         {
@@ -106,15 +108,6 @@ internal static class BanbanVoiceModels
         return folder;
     }
 
-    private static bool NativePathSupported(string path)
-    {
-        // The current inference wrapper passes Windows ANSI paths to native code.
-        // Preserve the established model cache when the installation path cannot be passed losslessly.
-        var native = Marshal.StringToHGlobalAnsi(path);
-        try { return string.Equals(path, Marshal.PtrToStringAnsi(native), StringComparison.Ordinal); }
-        finally { Marshal.FreeHGlobal(native); }
-    }
-
     private static bool Matches(string path, string digest)
     {
         if (!File.Exists(path)) return false;
@@ -134,7 +127,7 @@ internal static class BanbanVoiceModels
 
     internal static void RetireSpeechModels()
     {
-        var root = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Voice"));
+        var root = Path.GetFullPath(Path.Combine(ReceiverPaths.DataRoot, "Voice"));
         foreach (var version in new[] { "zipformer-bilingual-zh-en-c402e0f4", "zipformer-small-bilingual-zh-en-20230216",
             "zipformer-small-ctc-zh-20250401", "kokoro-zh-v1_1-int8-20261025" })
         {

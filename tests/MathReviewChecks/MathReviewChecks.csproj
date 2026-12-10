@@ -3,6 +3,7 @@
   <ItemGroup>
     <PackageReference Include="SkiaSharp" Version="2.88.9" />
     <Compile Include="../../Receiver/ClassroomAgentPolicy.cs" Link="ClassroomAgentPolicy.cs" />
+    <Compile Include="../../Receiver/ReceiverPaths.cs" Link="ReceiverPaths.cs" />
     <Compile Include="../../Receiver/ClassroomAgentFiles.cs" Link="ClassroomAgentFiles.cs" />
     <Compile Include="../../Receiver/ClassroomAgentDocuments.cs" Link="ClassroomAgentDocuments.cs" />
     <Compile Include="../../Receiver/ClassroomAgentWindows*.cs" Link="%(Filename)%(Extension)" />

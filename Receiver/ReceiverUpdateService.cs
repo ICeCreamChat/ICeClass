@@ -26,6 +26,7 @@ public sealed class ReceiverUpdateService
     public async Task<ReceiverUpdateResult> CheckAndDownloadAsync(ReceiverConfig config, IProgress<UpdateProgress>? progress,
         CancellationToken token)
     {
+        if (ReceiverConfig.UsesPortableMode) return ReceiverUpdateResult.Latest(CurrentVersionText);
         progress?.Report(new(UpdateStage.Checking));
         var origin = new Uri(config.Endpoint.TrimEnd('/') + "/", UriKind.Absolute);
         var query = $"?deviceId={Uri.EscapeDataString(config.DeviceId)}&currentVersion={Uri.EscapeDataString(CurrentVersionText)}";
@@ -50,12 +51,16 @@ public sealed class ReceiverUpdateService
         }
     }
 
-    internal static string? PendingVersion() =>
+    internal static string? PendingVersion() => ReceiverConfig.UsesPortableMode ? null :
         UpdateInstaller.LoadPending(AppContext.BaseDirectory, ExecutableName, CurrentVersionText)?.Version;
 
     public bool TryLaunchInstaller(ReceiverUpdateResult update, out string error)
     {
-        error = "";
+        if (ReceiverConfig.UsesPortableMode)
+        {
+            error = "请更换 U 盘上的便携包以更新。";
+            return false;
+        }
         if (!update.UpdateAvailable)
         {
             error = "没有可安装的更新。";
@@ -64,6 +69,7 @@ public sealed class ReceiverUpdateService
 
         try
         {
+            error = "";
             if (UpdateInstaller.LoadPending(_installDirectory, ExecutableName, CurrentVersionText, _trust)?.Version != update.Version ||
                 !UpdateInstaller.TryLaunchPending(_installDirectory, ExecutableName, RestartArguments(), CurrentVersionText, _trust))
             {
@@ -93,7 +99,7 @@ public sealed class ReceiverUpdateService
     public static void ConfirmUpdatedLaunch()
     {
         // The interactive standalone installer supplies its own marker.
-        if (UpdateInstaller.IsUpdateLaunch) return;
+        if (ReceiverConfig.UsesPortableMode || UpdateInstaller.IsUpdateLaunch) return;
         const string prefix = "--update-marker=";
         var argument = Environment.GetCommandLineArgs().FirstOrDefault(value => value.StartsWith(prefix, StringComparison.Ordinal));
         if (argument is null) return;

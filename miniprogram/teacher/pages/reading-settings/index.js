@@ -3,6 +3,8 @@ const api = require('../../lib/api');
 const ui = require('../../lib/ui');
 const settings = require('../../lib/reading-settings');
 
+const scope = user => user && JSON.stringify([user.id, user.school?.code]);
+
 Page({
   data: {
     loaded: false, loading: false, busy: false, canEdit: false, draft: null, periods: [],
@@ -14,11 +16,12 @@ Page({
     this._visible = true;
     if (!ui.requireLogin()) { ++this._generation; this.setData({ loading: false, sessionExpired: true }); return; }
     const user = api.getUser();
-    if (this._owner !== user.id) {
+    const owner = scope(user);
+    if (this._owner !== owner) {
       this._entry = null; this._writing = null; this._reloadOnIdle = false;
       this.setData({ loaded: false, busy: false, draft: null, periods: [], dirty: false, conflict: false, uncertain: false, error: '', status: '', config: null });
     }
-    this._owner = user.id;
+    this._owner = owner;
     ui.setDirty(Boolean(this._entry && (this._entry.dirty || this._entry.uncertain)));
     this.setData({ canEdit: settings.canEdit(user), sessionExpired: false });
     if (!this.data.canEdit) { ++this._generation; this.setData({ loading: false, error: '仅校长或超级管理员可以维护全校早读规则。' }); return; }
@@ -27,11 +30,11 @@ Page({
   },
   onHide() { this._visible = false; ++this._generation; this.setData({ loading: false }); ui.setDirty(false); },
   onUnload() { this.onHide(); },
-  owns(owner) { const user = api.getUser(); return this._owner === owner && (!user || user.id === owner); },
+  owns(owner) { const user = api.getUser(); return this._owner === owner && (!user || scope(user) === owner); },
   active(generation, owner) { return this._visible && generation === this._generation && this.owns(owner); },
   editable() {
     const user = api.getUser();
-    return Boolean(this._visible && user && user.id === this._owner && settings.canEdit(user) && this.data.canEdit &&
+    return Boolean(this._visible && user && scope(user) === this._owner && settings.canEdit(user) && this.data.canEdit &&
       this._entry && this.data.loaded && !this.data.busy && !this.data.loading && !this.data.sessionExpired);
   },
   present() {
@@ -45,19 +48,22 @@ Page({
   accept(response, discard = false) {
     const profile = settings.profileFrom(response);
     let entry = this._entry;
-    const confirmed = entry && entry.uncertain && entry.pending && settings.signature(profile.config) === settings.signature(entry.pending);
+    const confirmed = entry && entry.uncertain && entry.pending &&
+      (entry.pending.revision === undefined || profile.revision === entry.pending.revision + 1) &&
+      settings.signature(profile.config) === settings.signature(entry.pending);
     if (!entry || (!entry.dirty && !entry.uncertain) || discard) {
-      entry = { profile, baseline: profile.config, draft: settings.draftFrom(profile.config), dirty: false, conflict: false,
+      entry = { profile, baseline: profile.config, revision: profile.revision, draft: settings.draftFrom(profile.config), dirty: false, conflict: false,
         uncertain: false, pending: null, error: '', notice: entry && entry.notice || '' };
       this._entry = entry;
     } else if (confirmed) {
       // A user may continue editing after a timeout. Rebase those later edits,
       // rather than replacing them with the configuration that was just confirmed.
-      Object.assign(entry, { profile, baseline: profile.config, uncertain: false, pending: null, conflict: false,
+      Object.assign(entry, { profile, baseline: profile.config, revision: profile.revision, uncertain: false, pending: null, conflict: false,
         dirty: settings.dirty(entry.draft, profile.config), error: '', notice: '已核对：上次规则已保存。' });
     } else {
       entry.profile = profile;
-      entry.conflict = settings.signature(profile.config) !== settings.signature(entry.baseline);
+      entry.conflict = settings.signature(profile.config) !== settings.signature(entry.baseline) ||
+        entry.revision !== undefined && entry.revision !== profile.revision;
       entry.error = entry.conflict ? '全校早读规则已被其他管理员修改。草稿已保留，请重新载入最新规则后编辑。' :
         entry.uncertain ? '上次保存结果尚未确认，请刷新核对，或重新载入最新规则后编辑。' : '';
     }
@@ -68,7 +74,7 @@ Page({
     if (!this._visible || this.data.busy) return;
     const user = api.getUser();
     if (!user) { this.setData({ sessionExpired: true }); return; }
-    if (!settings.canEdit(user) || user.id !== this._owner) { this.setData({ canEdit: false, error: '仅校长或超级管理员可以维护全校早读规则。' }); return; }
+    if (!settings.canEdit(user) || scope(user) !== this._owner) { this.setData({ canEdit: false, error: '仅校长或超级管理员可以维护全校早读规则。' }); return; }
     const generation = ++this._generation, owner = this._owner;
     this.setData({ loading: true, error: '', sessionExpired: false });
     try {
@@ -117,23 +123,26 @@ Page({
     this._writing = writing; this.setData({ busy: true, error: '', status: '' });
     try {
       if (!await ui.confirm('保存全校早读规则', settings.confirmation(payload), '确认保存') || !this.active(generation, owner)) return;
-      // The service has no version token. Compare before writing, without
-      // pretending this GET/PUT pair provides an atomic concurrency guarantee.
-      const current = settings.profileFrom(await api.request('/api/reading/settings', { method: 'GET' }));
-      if (!this.active(generation, owner)) return;
-      if (settings.signature(current.config) !== settings.signature(entry.baseline)) {
-        this.accept(current); this.setData({ error: '全校早读规则已被其他管理员修改。未提交保存，草稿已保留，请重新载入后编辑。' }); return;
+      let revision = entry.revision;
+      if (revision === undefined) {
+        const current = settings.profileFrom(await api.request('/api/reading/settings', { method: 'GET' }));
+        if (!this.active(generation, owner)) return;
+        if (settings.signature(current.config) !== settings.signature(entry.baseline)) {
+          this.accept(current); this.setData({ error: '全校早读规则已被其他管理员修改。未提交保存，草稿已保留，请重新载入后编辑。' }); return;
+        }
+        revision = current.revision;
       }
       if (!settings.canEdit(api.getUser())) { this.setData({ canEdit: false }); throw Error('当前账号没有全校早读规则的编辑权限。'); }
-      entry.pending = payload;
-      const response = await api.request('/api/reading/settings', { method: 'PUT', data: payload });
+      entry.pending = revision === undefined ? payload : { ...payload, revision };
+      const response = await api.request('/api/reading/settings', { method: 'PUT', data: entry.pending });
       let profile;
       try {
         profile = settings.profileFrom(response);
-        if (settings.signature(profile.config) !== settings.signature(payload)) throw Error();
+        if (settings.signature(profile.config) !== settings.signature(payload) ||
+          revision !== undefined && profile.revision !== revision + 1) throw Error();
       } catch (_) { throw Object.assign(Error('保存已返回，但规则结果无法核对。请先刷新查看，勿重复保存。'), { ambiguous: true }); }
       if (!this.owns(owner) || this._entry !== entry) return;
-      Object.assign(entry, { profile, baseline: profile.config, draft: settings.draftFrom(profile.config), dirty: false,
+      Object.assign(entry, { profile, baseline: profile.config, revision: profile.revision, draft: settings.draftFrom(profile.config), dirty: false,
         conflict: false, uncertain: false, pending: null, error: '', notice: '全校早读规则已保存，适用于所有班级。' });
       if (this._visible) { this.present(); ui.toast('早读规则已保存'); }
     } catch (error) {

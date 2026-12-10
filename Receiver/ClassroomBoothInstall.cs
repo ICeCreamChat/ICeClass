@@ -16,7 +16,7 @@ internal static class ClassroomBoothInstall
             if (preview != (args[4] == "preview")) throw new InvalidOperationException(preview
                 ? "本机预览绑定必须使用预览安装范围。"
                 : "预览安装需要安装目录内有效的本机绑定文件。");
-            var root = ClassroomPluginPackage.ProfileRoot(installation, preview);
+            var root = ReceiverPaths.PluginDirectory(installation, preview);
             var package = new ClassroomPluginPackage(root, RuntimeInformation.OSArchitecture == Architecture.X86 ? "win-x86" : "win-x64",
                 ClassroomPluginTrust.ReadEmbedded(), Path.Combine(installation, ClassroomPluginPackage.BundledArchivePath));
             var transaction = Guid.ParseExact(id, "N");

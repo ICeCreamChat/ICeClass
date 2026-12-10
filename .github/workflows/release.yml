@@ -165,14 +165,46 @@ jobs:
         working-directory: source
         run: node --test --test-concurrency=2 scripts/test-whiteboard-reads.cjs scripts/test-card-quiz-phone.cjs scripts/test-card-quiz-video.cjs scripts/test-card-quiz-classroom.cjs scripts/test-card-quiz-journal.cjs scripts/test-card-quiz-session-knowledge.cjs
 
-      - name: Verify teacher workbench and WeChat flows
+      - name: Verify teacher workbench flows
         working-directory: source
         run: >-
           node --test --test-concurrency=2
           scripts/test-teacher-ui.cjs scripts/test-teacher-resilience.cjs
           scripts/test-card-quiz-admin.cjs scripts/test-card-quiz-recognition.cjs
           scripts/test-reading-controls.cjs scripts/test-reading-appearance.cjs scripts/test-web-audit-csp.cjs
-          scripts/test-wechat-ui.cjs scripts/test-wechat-api.cjs
+
+      - name: Verify student accounts, ideas and the video booth phone
+        working-directory: source
+        run: |
+          $ideas = @(Get-ChildItem -LiteralPath scripts -Filter 'test-ideas-*.cjs' -File | Select-Object -ExpandProperty FullName)
+          $tests = $ideas + @(
+            'scripts/test-student-accounts.cjs', 'scripts/test-student-accounts-ui.cjs',
+            'scripts/test-video-booth-phone.cjs'
+          )
+          # Older tags can predate individual test files.
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tests = @($tests | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+          }
+          if ($tests.Count) { node --test --test-concurrency=2 @tests }
+
+      - name: Compile and verify WeChat mini programs
+        if: ${{ github.event_name != 'workflow_dispatch' || hashFiles('source/scripts/check-wechat.cjs') != '' }}
+        working-directory: source
+        run: |
+          $tools = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('wechat-compiler-' + [Guid]::NewGuid().ToString('N')))
+          $archive = npm pack miniprogram-compiler@0.2.3 --silent --pack-destination $tools.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar -xf (Join-Path $tools.FullName $archive) -C $tools.FullName package/bin/windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:WECHAT_COMPILER_DIR = Join-Path $tools.FullName 'package/bin/windows'
+          node scripts/check-wechat.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $candidate = node scripts/build-wechat-banban.cjs 'wx0000000000000001' 'https://iceclass-preview.example.invalid'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-wechat.cjs --banban $candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wechat = (Get-ChildItem -LiteralPath scripts -Filter 'test-wechat-*.cjs' -File | Where-Object Name -ne 'test-wechat-school.cjs').FullName
+          node --test --test-concurrency=2 @wechat
 
       - name: Verify WeChat with an isolated school server
         working-directory: source
@@ -214,6 +246,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/test_client_archives.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or (Test-Path -LiteralPath 'tests/test_voice_install.py')) {
+            python tests/test_voice_install.py -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           python tests/test_release_authenticode.py -v
 
       - name: Check TypeScript
@@ -235,6 +271,11 @@ jobs:
       - name: Check classroom companion shutdown
         working-directory: source
         run: dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release --no-build --no-launch-profile -- --banban-pet-shutdown-checks output/banban-shutdown-checks
+
+      - name: Check offline voice memory
+        if: ${{ github.event_name != 'workflow_dispatch' || hashFiles('source/tests/ReceiverOfflineChecks/VoiceMemoryChecks.cs') != '' }}
+        working-directory: source
+        run: dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release --no-build --no-launch-profile -- --voice-memory-checks
 
       - name: Check offline reading asset startup and cleanup
         working-directory: source
@@ -290,6 +331,31 @@ jobs:
       - name: Check native math review privacy and lifecycle
         working-directory: source
         run: dotnet run --project tests/MathReviewChecks/MathReviewChecks.csproj -c Release --no-launch-profile
+
+      - name: Check native paper cards, teacher actions and about animation
+        working-directory: source
+        run: |
+          $projects = @(
+            'tests/CardQuizChecks/CardQuizChecks.csproj',
+            'tests/CardQuizServiceChecks/CardQuizServiceChecks.csproj',
+            'tests/DesktopChecks/TeacherActionsChecks.csproj',
+            'tests/NativeAnimationChecks/AboutMotionChecks.csproj'
+          )
+          foreach ($project in $projects) {
+            if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and !(Test-Path -LiteralPath $project)) { continue }
+            dotnet run --project $project -c Release --no-launch-profile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Check startup rollback
+        if: ${{ github.event_name != 'workflow_dispatch' || hashFiles('source/tests/ReceiverOfflineChecks/test-update-startup.ps1') != '' }}
+        working-directory: source
+        run: ./tests/ReceiverOfflineChecks/test-update-startup.ps1
+
+      - name: Check video booth packaging guards
+        if: ${{ github.event_name != 'workflow_dispatch' || hashFiles('source/scripts/test-video-booth-package.ps1') != '' }}
+        working-directory: source
+        run: ./scripts/test-video-booth-package.ps1 -ArtifactRoot (Join-Path $env:RUNNER_TEMP ('iceclass-booth-guards-' + [Guid]::NewGuid().ToString('N')))
 
       - name: Set up the tagged video booth SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0

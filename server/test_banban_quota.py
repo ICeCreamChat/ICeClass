@@ -1,13 +1,16 @@
 """Monthly Banban admission limits use authenticated devices and accounts."""
 import asyncio
 import json
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from aiohttp import TCPConnector, web
 from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
+from banban_agent import BanbanAgent
 from test_app import ServerTestCase
 
 
@@ -323,6 +326,141 @@ class BanbanQuotaTest(ServerTestCase):
                 self.assertEqual(events[-1]['quota']['used'], used)
                 self.assertEqual((await self.own())['used'], used)
         self.assertIsNotNone(self.db.one('SELECT id FROM quiet_periods WHERE name=?', ('原回执保留',)))
+
+    async def test_unexpected_stream_errors_refund_and_release_busy_state(self):
+        await self.policy(account=1)
+        for failure in (RuntimeError('fixture runtime error'), sqlite3.OperationalError('fixture database error')):
+            with self.subTest(failure=type(failure).__name__), patch.object(BanbanAgent, 'run', side_effect=failure):
+                response, stream = await self.request('POST', '/api/banban/chat/stream', {'message': '测试问题'})
+                self.assertEqual(response.status, 200)
+                event = json.loads(stream.splitlines()[-1])
+                self.assertEqual(event['type'], 'error')
+                self.assertEqual(event['quota']['used'], 0)
+                self.assertNotIn('fixture', event['error'])
+                self.assertFalse(self.feature.busy)
+                self.assertEqual((await self.own())['used'], 0)
+
+    async def test_prepare_disconnect_refunds_without_starting_work(self):
+        await self.policy(account=1)
+        prepare = web.StreamResponse.prepare
+
+        async def disconnect(stream, request):
+            if stream.content_type == 'application/x-ndjson':
+                raise ConnectionResetError()
+            return await prepare(stream, request)
+
+        with patch.object(web.StreamResponse, 'prepare', disconnect), patch.object(BanbanAgent, 'run') as run:
+            response, data = await self.request('POST', '/api/banban/chat/stream', {'message': '测试问题'})
+        self.assertEqual(response.status, 503)
+        self.assertEqual(data['quota']['used'], 0)
+        run.assert_not_called()
+        self.assertFalse(self.feature.busy)
+        self.assertEqual((await self.own())['used'], 0)
+
+    async def test_device_stop_refunds_only_without_saved_operation_and_refreshes_done_quota(self):
+        await self.request('PUT', '/api/banban/settings', {
+            'enabled': True, 'model': 'fixture', 'apiKey': 'fixture-only'})
+        await self.policy(account=1)
+        for saved in (False, True):
+            with self.subTest(saved=saved):
+                waiting = asyncio.Event()
+
+                async def provider(agent, cfg, messages, allow_tools=True):
+                    if saved and messages[-1]['role'] == 'user':
+                        yield {'tool_calls': [{'index': 0, 'id': 'quiet-before-stop', 'function': {
+                            'name': 'operate_platform', 'arguments': json.dumps({
+                                'operation': 'quiet.update', 'payload': {'periods': [
+                                    {'name': '停止前已保存', 'weekdays': [1], 'startTime': '08:00', 'endTime': '08:40'}]}})}}]}
+                        return
+                    waiting.set()
+                    await asyncio.Future()
+
+                voice = {'mode': 'voice', 'deviceId': self.device['deviceId'], 'classId': self.device['classId']}
+                with patch.object(BanbanAgent, 'provider', provider):
+                    async with self.client.post('/api/banban/chat/stream', headers=self.admin, json={
+                            'message': '更新禁言设置' if saved else '说说今天的工作', 'voice': voice}) as stream:
+                        self.assertEqual(stream.status, 200)
+                        async with asyncio.timeout(5):
+                            await waiting.wait()
+                            path = '/api/receiver/computer/stop?deviceId=' + voice['deviceId']
+                            response, value = await self.request('POST', path, {'classId': voice['classId']}, self.classroom)
+                            self.assertEqual(response.status, 200, value)
+                            self.assertEqual(value['cancelledTurns'], 1)
+                            events = [json.loads(line) async for line in stream.content if line.strip()]
+                self.assertEqual(events[-1]['type'], 'done', events)
+                self.assertIn('已停止', events[-1]['message']['content'])
+                self.assertEqual(events[-1]['quota']['used'], int(saved))
+                self.assertEqual((await self.own())['used'], int(saved))
+        self.assertIsNotNone(self.db.one('SELECT id FROM quiet_periods WHERE name=?', ('停止前已保存',)))
+
+    async def test_client_disconnect_after_upstream_dispatch_retains_debit(self):
+        await self.request('PUT', '/api/banban/settings', {
+            'enabled': True, 'model': 'fixture', 'apiKey': 'fixture-only'})
+        await self.policy(account=1)
+        dispatched, release = asyncio.Event(), asyncio.Event()
+
+        async def completion(request):
+            await request.json()
+            dispatched.set()
+            await release.wait()
+            return web.Response()
+
+        upstream = web.Application()
+        upstream.router.add_post('/chat/completions', completion)
+        async with TestServer(upstream) as server:
+            with patch('banban_agent.upstream_connector', side_effect=lambda: TCPConnector()), \
+                    patch('banban_agent.completion_url', return_value=str(server.make_url('/chat/completions'))):
+                stream = await self.client.post('/api/banban/chat/stream', headers=self.admin,
+                                                json={'message': '说说今天的工作'})
+                try:
+                    async with asyncio.timeout(5):
+                        await dispatched.wait()
+                        stream.close()
+                        while self.feature.busy:
+                            await asyncio.sleep(.02)
+                    self.assertEqual((await self.own())['used'], 1)
+                finally:
+                    stream.close()
+                    release.set()
+
+    async def test_client_disconnect_before_upstream_dispatch_refunds(self):
+        await self.policy(account=1)
+        started = asyncio.Event()
+
+        async def wait_before_provider(*args):
+            started.set()
+            await asyncio.Future()
+
+        with patch.object(BanbanAgent, 'run', wait_before_provider), patch.object(BanbanAgent, 'provider') as provider:
+            async with self.client.post('/api/banban/chat/stream', headers=self.admin,
+                                        json={'message': '说说今天的工作'}) as stream:
+                async with asyncio.timeout(5):
+                    await started.wait()
+                    stream.close()
+                    while self.feature.busy:
+                        await asyncio.sleep(.02)
+            provider.assert_not_called()
+        self.assertEqual((await self.own())['used'], 0)
+
+    async def test_unexpected_plain_chat_and_draft_errors_refund(self):
+        await self.request('PUT', '/api/banban/settings', {
+            'enabled': True, 'model': 'fixture', 'apiKey': 'fixture-only'})
+        await self.policy(account=1)
+
+        async def draft_provider(*args, **kwargs):
+            yield {'text': '部分答案'}
+            raise sqlite3.OperationalError('fixture draft storage error')
+
+        with patch.object(self.feature, 'complete', side_effect=RuntimeError('fixture chat error')), \
+                patch.object(BanbanAgent, 'provider', draft_provider):
+            for path, body in (('/api/banban/chat', {'message': '说说今天的工作'}),
+                               ('/api/banban/draft/correct', {'text': '草稿'})):
+                with self.subTest(path=path):
+                    response, data = await self.request('POST', path, body)
+                    self.assertEqual(response.status, 500)
+                    self.assertEqual(data['quota']['used'], 0)
+                    self.assertNotIn('fixture', data['error'])
+                    self.assertEqual((await self.own())['used'], 0)
 
     async def test_exhaustion_keeps_explicit_device_stop_available(self):
         ws = await self.client.ws_connect('/ws/device?deviceId=' + self.device['deviceId'],

@@ -46,7 +46,8 @@ class OfflineReadingTest(ServerTestCase):
         self.started = clock[0]
 
     async def configure(self, threshold=30, start=440, end=450):
-        value = {**DEFAULT, 'enabled': True, 'threshold': threshold,
+        _, current = await self.json_request('GET', '/api/reading/settings')
+        value = {**DEFAULT, 'enabled': True, 'threshold': threshold, 'revision': current['revision'],
                  'periods': [{'weekdays': [1, 2, 3, 4, 5, 6, 7], 'start': start, 'end': end}]}
         response, data = await self.json_request('PUT', '/api/reading/settings', value, csrf=True)
         self.assertEqual(response.status, 200, data)

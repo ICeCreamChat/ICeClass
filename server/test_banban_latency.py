@@ -106,9 +106,13 @@ class VoiceLatencyTest(ServerTestCase):
         async def provider(agent, cfg, messages, allow_tools=True):
             if messages[-1]['role'] == 'user':
                 first_contexts.append(json.dumps(messages, ensure_ascii=False))
-                fresh = next(m['content'] for m in messages if m['role'] == 'system' and m['content'].startswith('本轮电脑观察'))
-                observed = json.loads(fresh.split('\n', 1)[1])
+                fresh = next(m['content'] for m in messages if m['role'] == 'user' and m['content'].startswith('本轮电脑观察'))
+                label, begin, payload, end = fresh.splitlines()
+                self.assertEqual((begin, end), ('<资料>', '</资料>'), label)
+                observed = json.loads(payload)
                 self.assertEqual([a['id'] for a in observed['openApplications']], ['writer-observed-now'])
+                self.assertEqual(messages[-1], {'role': 'user', 'content': '把这台电脑的文稿窗口最大化'})
+                self.assertFalse(any('当前独立文稿' in m['content'] for m in messages if m['role'] == 'system'))
                 if 'writer-observed-now' not in first_contexts[-1]:
                     yield {'text': '还没读取当前窗口。'}
                     return

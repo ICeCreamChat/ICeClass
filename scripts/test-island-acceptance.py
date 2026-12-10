@@ -11,6 +11,7 @@ import asyncio
 import copy
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -28,7 +29,8 @@ async def run(args):
     output.mkdir(parents=True, exist_ok=False)
     client = output / "native-client"
     shutil.copytree(args.checks.parent, client, ignore=shutil.ignore_patterns(
-        "config.json", "island-settings.json", "IslandData", "ReadingData", "ReadingOffline", "WebView2", "logs", "*.log"))
+        "config.json", "island-settings.json", "IslandData", "ReadingData", "ReadingOffline",
+        "Reading", "ReadingAssets", "WebView2", "logs", "*.log"))
     assembly = client / args.checks.name
     application = service.create_app(output / "acceptance.db")
     with application[service.STORE_KEY].transaction():
@@ -124,7 +126,8 @@ async def run(args):
                 print(f"Running {stage}: isolated native process", flush=True)
                 with log.open("wb") as stream:
                     process = await asyncio.create_subprocess_exec(str(args.dotnet), str(assembly), flag, str(config), str(output),
-                        stdout=stream, stderr=asyncio.subprocess.STDOUT, cwd=ROOT)
+                        stdout=stream, stderr=asyncio.subprocess.STDOUT, cwd=ROOT,
+                        env={**os.environ, "ICECLASS_ACCEPTANCE_PROFILE": "1"})
                     try:
                         code = await asyncio.wait_for(process.wait(), 240)
                     except asyncio.TimeoutError:

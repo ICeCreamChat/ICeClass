@@ -8,8 +8,7 @@ namespace ICeClass.Receiver;
 internal sealed class ReadingReminderService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private readonly ReadingReminderHistory _history = new(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "reading-reminders.json"));
+    private readonly ReadingReminderHistory _history = new(Path.Combine(ReceiverPaths.DataRoot, "reading-reminders.json"));
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
     private CancellationTokenSource? _cancellation;
     private ReceiverConfig? _config;

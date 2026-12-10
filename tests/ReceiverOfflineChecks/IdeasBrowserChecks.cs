@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
@@ -15,10 +16,24 @@ internal static class IdeasBrowserChecks
     private static readonly JsonSerializerOptions JsonOptions = new()
         { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     private sealed record Result(string Name, bool Passed, object? Details = null);
-    private static T Field<T>(object target, string name) =>
-        (T)(target.GetType().GetField(name, Private)?.GetValue(target)
-            ?? throw new InvalidOperationException($"Missing native field: {name}"));
+    private static T Field<T>(object target, string name)
+    {
+        for (var type = target.GetType(); type is not null; type = type.BaseType)
+            if (type.GetField(name, Private | BindingFlags.DeclaredOnly)?.GetValue(target) is T value)
+                return value;
+        throw new InvalidOperationException($"Missing native field: {name}");
+    }
     private static string Js(string value) => JsonSerializer.Serialize(value);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Point { public int X, Y; }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(nint hwnd, out Win32Rect rect);
+    [DllImport("user32.dll")]
+    private static extern bool ClientToScreen(nint hwnd, ref Win32Point point);
 
     internal static void Run(string bindingPath, string output)
     {
@@ -264,22 +279,44 @@ internal static class IdeasBrowserChecks
         }
         async Task Bounds(string label, double? targetWidth = null, double? targetHeight = null)
         {
+            var host = browser ?? throw new InvalidOperationException("No native ideas browser is available.");
+            var controller = Field<CoreWebView2Controller>(host, "_controller");
             var settled = 0;
-            await Until(async () =>
+            object? geometry = null;
+            async Task<bool> Stable()
             {
-                var matches = browser is not null && browser.Bounds.Width > 0
-                    && (!targetWidth.HasValue || (Math.Abs(window!.Bounds.Width - targetWidth.Value) <= 1
+                var origin = new Win32Point();
+                if (!GetClientRect(controller.ParentWindow, out var parent) || !ClientToScreen(controller.ParentWindow, ref origin))
+                    throw new InvalidOperationException("Could not read the WebView2 parent's client bounds.");
+                var scale = window!.RenderScaling;
+                var native = controller.Bounds;
+                var expectedOrigin = host.PointToScreen(default);
+                var page = JsonSerializer.Deserialize<JsonElement>(await controller.CoreWebView2.ExecuteScriptAsync(
+                    "({width: innerWidth, height: innerHeight, devicePixelRatio})"));
+                geometry = new { scale, browser = new { host.Bounds.Width, host.Bounds.Height },
+                    browserPixels = new { expectedOrigin.X, expectedOrigin.Y, width = host.Bounds.Width * scale, height = host.Bounds.Height * scale },
+                    parent = new { origin.X, origin.Y, width = parent.Right - parent.Left, height = parent.Bottom - parent.Top },
+                    controller = new { native.X, native.Y, native.Width, native.Height }, page };
+                var matches = host.Bounds.Width > 0
+                    && (!targetWidth.HasValue || (Math.Abs(window.Bounds.Width - targetWidth.Value) <= 1
                         && Math.Abs(window.ClientSize.Width - targetWidth.Value) <= 1))
-                    && (!targetHeight.HasValue || Math.Abs(window!.Bounds.Height - targetHeight.Value) <= 1)
-                    && browser.GetType().GetField("_controller", Private)?.GetValue(browser) is CoreWebView2Controller controller
-                    && Math.Abs(controller.Bounds.Width - browser.Bounds.Width * window!.RenderScaling) <= 3
-                    && Math.Abs(controller.Bounds.Height - browser.Bounds.Height * window.RenderScaling) <= 3;
+                    && (!targetHeight.HasValue || Math.Abs(window.Bounds.Height - targetHeight.Value) <= 1)
+                    && native.X == parent.Left && native.Y == parent.Top
+                    && native.Width == parent.Right - parent.Left && native.Height == parent.Bottom - parent.Top
+                    && Math.Abs(origin.X - expectedOrigin.X) <= 1 && Math.Abs(origin.Y - expectedOrigin.Y) <= 1
+                    && Math.Abs(native.Width - host.Bounds.Width * scale) <= 3
+                    && Math.Abs(native.Height - host.Bounds.Height * scale) <= 3;
                 if (matches && targetWidth.HasValue)
-                    matches = await Is(browser!, "Math.abs(window.innerWidth - " + (int)targetWidth.Value + ") <= 1");
+                    matches = Math.Abs(page.GetProperty("width").GetInt32() - targetWidth.Value) <= 1;
                 settled = matches ? settled + 1 : 0;
                 return settled >= 2;
-            }, targetWidth.HasValue ? "native bounds, controller and page viewport settle at the requested width"
-                : "WebView controller follows stable native layout");
+            }
+            try
+            {
+                await Until(Stable, targetWidth.HasValue ? "native bounds, controller and page viewport settle at the requested width"
+                    : "WebView controller follows stable native layout");
+            }
+            finally { Console.WriteLine("GEOMETRY " + JsonSerializer.Serialize(geometry)); }
             var screen = window!.Screens.ScreenFromWindow(window) ?? window.Screens.Primary
                 ?? throw new InvalidOperationException("No native screen is available.");
             var work = screen.WorkingArea;
@@ -291,9 +328,8 @@ internal static class IdeasBrowserChecks
                 && await Is(browser!, "document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"),
                 new { x = window.Position.X, y = window.Position.Y, width = window.Bounds.Width, height = window.Bounds.Height,
                     targetWidth, targetHeight, client = new { window.ClientSize.Width, window.ClientSize.Height },
-                    frame = new { size.Width, size.Height }, browser = new { browser!.Bounds.Width, browser.Bounds.Height },
-                    controller = Field<CoreWebView2Controller>(browser, "_controller").Bounds,
-                    scale = window.RenderScaling, work = new { work.X, work.Y, work.Width, work.Height } });
+                    frame = new { size.Width, size.Height }, geometry,
+                    work = new { work.X, work.Y, work.Width, work.Height } });
         }
 
         try

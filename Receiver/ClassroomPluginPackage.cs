@@ -175,10 +175,6 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
     private const long MaximumExpandedBytes = 3L * 1024 * 1024 * 1024;
     private Dictionary<string, (long Length, byte[] Sha256)>? _approvedFiles;
 
-    internal static string ProfileRoot(string installation, bool preview) => preview
-        ? Path.Combine(installation, "Plugins")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver", "Plugins");
-
     internal bool HasApprovedBuild => trust is { Size: > 0 and <= MaximumArchiveBytes, Sha256.Length: 64 }
         && (trust.Runtime is null || trust.Runtime == runtime)
         && trust.Sha256.All(char.IsAsciiHexDigit) && Version.TryParse(trust.Version, out _);
@@ -189,10 +185,10 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
 
     internal ClassroomPluginInstallation? Read()
     {
-        AssertNoLinks(_root);
+        ReceiverPaths.AssertNoLinks(_root);
         if (!Directory.Exists(InstalledDirectory)) return null;
         var manifestPath = Path.Combine(InstalledDirectory, "plugin.json");
-        AssertNoLinks(manifestPath);
+        ReceiverPaths.AssertNoLinks(manifestPath);
         using var manifestFile = File.OpenRead(manifestPath);
         var manifest = ParseManifest(ReadManifestBytes(manifestFile));
         using var state = ReadState() ?? throw new InvalidDataException("插件安装登记不完整。");
@@ -279,9 +275,9 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
 
     internal static void PrepareBoothData(string path, SecurityIdentifier sid)
     {
-        AssertNoLinks(path);
+        ReceiverPaths.AssertNoLinks(path);
         var directory = Directory.CreateDirectory(path);
-        AssertNoLinks(directory.FullName);
+        ReceiverPaths.AssertNoLinks(directory.FullName);
         GrantAppContainerAccess(directory, sid, writable: true);
     }
 
@@ -400,7 +396,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             var incoming = Path.Combine(transaction, "incoming", PluginId);
             var incomingState = Path.Combine(transaction, "incoming", Path.GetFileName(StatePath));
             var previous = Path.Combine(transaction, "previous");
-            AssertNoLinks(StatePath);
+            ReceiverPaths.AssertNoLinks(StatePath);
             if (!File.Exists(incomingState) && File.Exists(StatePath)) File.Move(StatePath, incomingState);
             if (!Directory.Exists(incoming) && Directory.Exists(InstalledDirectory))
             {
@@ -415,13 +411,13 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
     private string BundledInstallPath(Guid id)
     {
         var path = Path.Combine(_root, ".package-" + id.ToString("N"));
-        AssertNoLinks(path);
+        ReceiverPaths.AssertNoLinks(path);
         return path;
     }
 
     private async Task InstallAsync(FileStream file, bool bundled, CancellationToken token)
     {
-        AssertNoLinks(_root);
+        ReceiverPaths.AssertNoLinks(_root);
         if (Directory.Exists(InstalledDirectory)) throw new InvalidOperationException("此插件已安装，请先卸载再安装新包。展台资料会保留。");
         using var archive = await OpenApprovedAsync(file, token);
         InspectApproved(archive);
@@ -472,7 +468,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
 
     internal void Uninstall()
     {
-        AssertNoLinks(_root);
+        ReceiverPaths.AssertNoLinks(_root);
         if (Directory.Exists(InstalledDirectory)) AssertTree(InstalledDirectory);
         Directory.CreateDirectory(_root);
         SaveState(false, uninstalled: true);
@@ -482,7 +478,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
 
     private JsonDocument? ReadState()
     {
-        AssertNoLinks(StatePath);
+        ReceiverPaths.AssertNoLinks(StatePath);
         if (!File.Exists(StatePath)) return null;
         using var file = File.OpenRead(StatePath);
         return JsonDocument.Parse(ReadManifestBytes(file));
@@ -490,7 +486,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
 
     private void SaveState(bool enabled, bool uninstalled = false)
     {
-        AssertNoLinks(StatePath);
+        ReceiverPaths.AssertNoLinks(StatePath);
         var temporary = StatePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try { File.WriteAllText(temporary, JsonSerializer.Serialize(new { enabled, uninstalled }, Json)); File.Move(temporary, StatePath, true); }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
@@ -499,7 +495,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
     // Keep this read-only handle open from confirmation through installation.
     internal static FileStream Open(string path)
     {
-        AssertNoLinks(path);
+        ReceiverPaths.AssertNoLinks(path);
         var file = ClassroomPluginLaunchFiles.OpenSingleFile(path, useAsync: true);
         if (file.Length is > 0 and <= MaximumArchiveBytes) return file;
         file.Dispose();
@@ -669,22 +665,9 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         return resolved;
     }
 
-    internal static void AssertNoLinks(string path)
-    {
-        for (string? current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
-        {
-            try
-            {
-                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                    throw new InvalidDataException("插件目录不能包含符号链接或目录联接。");
-            }
-            catch (FileNotFoundException) { }
-            catch (DirectoryNotFoundException) { }
-        }
-    }
     internal static IEnumerable<string> EnumerateFiles(string path, Action<string>? lockDirectory = null)
     {
-        AssertNoLinks(path);
+        ReceiverPaths.AssertNoLinks(path);
         var directories = new Stack<string>();
         directories.Push(path);
         var count = 0;

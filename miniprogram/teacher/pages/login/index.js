@@ -75,7 +75,7 @@ Page({
     if (!this.data.accepted) { this.setData({ error: '请先阅读协议并勾选同意。不同意可取消登录。' }); return; }
     if (!this.data.username.trim() || !this.data.password) { this.setData({ error: '请输入学校账号和密码。' }); return; }
     const schoolCode = this.data.selectSchool ? this.data.schoolCode.trim().toLowerCase() : undefined;
-    if (this.data.selectSchool && !/^[a-z0-9]{1,24}$/.test(schoolCode)) { this.setData({ error: '请输入有效的学校编码。' }); return; }
+    if (schoolCode && !/^[a-z0-9]{1,24}$/.test(schoolCode)) { this.setData({ error: '请输入有效的学校编码。' }); return; }
     const attempt = this._attempt = {};
     const isCurrent = () => this._attempt === attempt;
     this.setData({ busy: true, error: '' });

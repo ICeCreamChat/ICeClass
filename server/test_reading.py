@@ -1,9 +1,10 @@
 import asyncio
 from datetime import datetime, timezone, timedelta
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import app as service
-from reading import DEFAULT
+from reading import COOKIE, DEFAULT
 from test_app import ServerTestCase
 
 
@@ -23,10 +24,12 @@ class ReadingTest(ServerTestCase):
         return (await response.json())['sessionId'], launch
 
     async def configure(self, start=440, end=450):
-        value = {**DEFAULT, 'enabled': True, 'periods': [{'weekdays': [1,2,3,4,5,6,7], 'start': start, 'end': end}]}
+        _, current = await self.json_request('GET', '/api/reading/settings')
+        value = {**DEFAULT, 'enabled': True, 'revision': current['revision'],
+                 'periods': [{'weekdays': [1,2,3,4,5,6,7], 'start': start, 'end': end}]}
         response, data = await self.json_request('PUT', '/api/reading/settings', value, csrf=True)
         self.assertEqual(response.status, 200, data)
-        return value
+        return {**value, 'revision': data['revision']}
 
     async def test_window_clipping_threshold_pause_replay_and_class_dedup(self):
         clock = [timestamp(7,19,55)]
@@ -95,6 +98,45 @@ class ReadingTest(ServerTestCase):
         response = await self.client.get('/api/reading/device/settings')
         self.assertEqual(response.status, 401)
 
+    async def test_forwarded_https_controls_reading_cookie_and_origin_only_through_loopback(self):
+        device = await self.enroll_test_device()
+        feature = self.app[service.ROOMS_KEY].reading
+        for peer, accepted_origin in [('192.0.2.10', 'http://school.example'), ('127.0.0.1', 'https://school.example')]:
+            with self.subTest(peer=peer):
+                launch = await self.client.post('/api/reading/launch?deviceId=' + device['deviceId'],
+                                                headers={'Authorization': 'Bearer ' + device['deviceToken']})
+                request = SimpleNamespace(remote=peer, scheme='http', host='school.example', method='POST',
+                                          headers={'X-Forwarded-Proto': 'https'},
+                                          json=AsyncMock(return_value=await launch.json()), cookies={})
+                response = await feature.connect_browser(request)
+                self.assertEqual(response.status, 200)
+                cookie = response.cookies[COOKIE]
+                self.assertEqual(bool(cookie['secure']), accepted_origin.startswith('https:'))
+                request.cookies[COOKIE] = cookie.value
+                request.headers['Origin'] = accepted_origin
+                self.assertEqual(feature.browser_device(request)['id'], device['deviceId'])
+                request.headers['Origin'] = ('http' if accepted_origin.startswith('https:') else 'https') + '://school.example'
+                self.assertIsNone(feature.browser_device(request))
+
+    async def test_reading_settings_reject_stale_revision_and_audit_only_the_saved_write(self):
+        await self.bootstrap_and_login()
+        path = '/api/reading/settings'
+        _, previous = await self.json_request('GET', path)
+        before = {**previous['config'], 'revision': previous.get('revision', 0)}
+        first, second = await asyncio.gather(
+            self.json_request('PUT', path, {**before, 'threshold': 36}, csrf=True),
+            self.json_request('PUT', path, {**before, 'threshold': 46}, csrf=True),
+        )
+        saved, rejected = sorted((first, second), key=lambda result: result[0].status)
+        self.assertEqual((saved[0].status, rejected[0].status), (200, 409))
+        self.assertEqual(rejected[1]['code'], 'revision_conflict')
+        _, actual = await self.json_request('GET', path)
+        self.assertEqual(actual['config'], saved[1]['config'])
+        self.assertEqual(actual['revision'], before['revision'] + 1)
+        rows = self.app[service.STORE_KEY].all("SELECT actor_id, detail FROM audit_events WHERE action='reading.settings.update'")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['actor_id'], self.app[service.STORE_KEY].one("SELECT id FROM users WHERE username='ICe'")['id'])
+
     async def test_teacher_permissions_config_validation_and_export(self):
         device = await self.enroll_test_device()
         config = await self.configure()
@@ -142,10 +184,11 @@ class ReadingTest(ServerTestCase):
                 'periods': config['periods'], 'serverTime': clock[0], 'classId': device['classId'], 'className': '高一（1）班'})
             response, _ = await self.json_request('PUT', '/api/reading/settings', {**config, 'reminderEnabled': 'yes'}, csrf=True)
             self.assertEqual(response.status, 400)
-            response, _ = await self.json_request('PUT', '/api/reading/settings', {**config, 'reminderEnabled': False}, csrf=True)
+            response, saved = await self.json_request('PUT', '/api/reading/settings', {**config, 'reminderEnabled': False}, csrf=True)
             self.assertEqual(response.status, 200)
             # Saving with an older editor does not silently re-enable reminders.
             old_editor = {k: v for k, v in config.items() if k != 'reminderEnabled'}
+            old_editor['revision'] = saved['revision']
             response, data = await self.json_request('PUT', '/api/reading/settings', old_editor, csrf=True)
             self.assertFalse(data['config']['reminderEnabled'])
             response = await self.client.get(path, headers=headers)

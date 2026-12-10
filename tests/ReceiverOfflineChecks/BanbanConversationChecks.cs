@@ -29,7 +29,7 @@ internal static class BanbanConversationChecks
             })]);
             complete.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
         }
-        void Set(string field, object value) => typeof(BanbanVoiceService).GetField(field, Private)!.SetValue(voice, value);
+        void Set(string field, object? value) => typeof(BanbanVoiceService).GetField(field, Private)!.SetValue(voice, value);
         bool Active() => (bool)typeof(BanbanVoiceService).GetField("_active", Private)!.GetValue(voice)!;
         void Tick() => typeof(BanbanVoiceService).GetMethod("Tick", Private)!.Invoke(voice, null);
         foreach (var phrase in new[] { "退下吧", "班班，你先离开吧", "斑斑，请先退下吧", "你先休息吧", "再见班班", "结束对话" })
@@ -43,7 +43,7 @@ internal static class BanbanConversationChecks
             Check(BanbanVoiceService.Intent(phrase) == "transcript" && BanbanVoiceService.SpeechControl(phrase) is null,
                 "discussion or negation does not dismiss: " + phrase);
         var captured = new List<BanbanSpeechResult>();
-        using (var audio = new BanbanLocalAudio(_ => { }, (result, _) => captured.Add(result), _ => { }, error => throw error))
+        using var audio = new BanbanLocalAudio(_ => { }, (result, _) => captured.Add(result), _ => { }, error => throw error);
         {
             // Construct the real pipeline without starting microphone capture.
             audio.SetConversation(true, DateTime.MinValue, controlsOnly: true);
@@ -63,10 +63,14 @@ internal static class BanbanConversationChecks
         }
         var events = new List<BanbanVoiceEvent>();
         voice.Changed += events.Add;
+        bool InWakeStandby() => events.Last(e => e.Kind == "state").State == "standby" && voice.Status.Contains("等候");
         OnVoice(() => {
+            Set("_audio", audio);
+            // Deliberately leave startup resource readiness uninspected. The
+            // constructed local pipeline is the wake listener for this fixture.
             Set("_enabled", true); Set("_ready", true); Set("_active", true); Set("_speaking", true);
             typeof(BanbanVoiceService).GetMethod("Heard", Private)!.Invoke(voice, ["退下吧", "speech-control"]);
-            Check(!Active() && voice.Enabled && voice.Status.Contains("等候") && events.Any(e => e.Kind == "leave")
+            Check(!Active() && voice.Enabled && InWakeStandby() && events.Any(e => e.Kind == "leave")
                 && !events.Any(e => e.Kind == "transcript"), "spoken departure stops the session while preserving wake standby");
             Set("_enabled", false); Set("_ready", false); Set("_active", false); Set("_speaking", false);
         });
@@ -87,6 +91,8 @@ internal static class BanbanConversationChecks
             Set("_enabled", false); Set("_ready", false);
         });
         OnVoice(() => {
+            Set("_enabled", true); Set("_ready", true);
+            Set("_speechRetryAfter", DateTime.MaxValue);
             Set("_active", true);
             Set("_lastActivity", DateTime.UtcNow.AddSeconds(-100));
             Tick();
@@ -97,14 +103,15 @@ internal static class BanbanConversationChecks
             Check(Active(), "native conversation remains open until its three-minute idle wait expires");
             Set("_lastActivity", DateTime.UtcNow.AddSeconds(-181));
             Tick();
-            Check(!Active() && voice.Status.Contains("等候"), "three minutes of silence returns to wake standby");
+            Check(!Active() && InWakeStandby() && events.Last().Kind == "idle",
+                "three minutes of silence returns to the same wake standby as explicit departure");
             Set("_active", true); Set("_workState", "thinking");
             Tick();
             Check(Active(), "waiting for a task response does not consume the conversation idle wait");
-            Set("_workState", "listening"); Set("_speaking", true);
+            Set("_workState", "listening"); Set("_speaking", true); Set("_speechProgress", DateTime.UtcNow);
             Tick();
             Check(Active(), "playing an answer does not consume the conversation idle wait");
-            Set("_active", false); Set("_speaking", false);
+            Set("_active", false); Set("_speaking", false); Set("_enabled", false); Set("_ready", false); Set("_audio", null);
         });
         File.WriteAllText(Path.Combine(output, "conversation-checks.json"), JsonSerializer.Serialize(checks, new JsonSerializerOptions { WriteIndented = true }));
         if (failures.Count > 0) throw new InvalidOperationException(string.Join("\n", failures));

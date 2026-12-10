@@ -4,6 +4,9 @@ using ICeClass.Receiver;
 
 if (args.Length == 4 && args[0] == "--iceclass-pipe" && args[2] == "--data") { await WorkshopLifecycleChecks.FakePluginAsync(args[1]); return; }
 if (args is ["--workshop-checks"]) { WorkshopLifecycleChecks.Run(); return; }
+if (args is ["--portable-checks", var portableRoot]) { await PortableChecks.RunAsync(portableRoot); return; }
+if (args is ["--portable-asset-checks", var portableAssetRoot, var portableClassroom])
+{ PortableChecks.CheckAssets(portableAssetRoot, portableClassroom); return; }
 if (args is ["--workshop-camera-checks", var worksheet]) { WorkshopLifecycleChecks.RunCamera(worksheet); return; }
 if (args is ["--workshop-package-checks", var workshopPackage]) { WorkshopLifecycleChecks.Run(workshopPackage); return; }
 if (args is ["--workshop-package-checks", var bundledWorkshopPackage, var boothRuntimeCandidate])
@@ -78,6 +81,18 @@ if (args is ["--manual-update-probe", var updateMode, var updateEndpoint, var up
 }
 if (args is ["--manual-update-checks"]) { try { await ManualUpdateChecks.Run(); } catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; } return; }
 if (args is ["--update-activity-checks"]) { UpdateActivityChecks.Run(); return; }
+if (args is [("--voice-memory-checks" or "--voice-memory-playback-checks")])
+{
+    try { VoiceMemoryChecks.Run(args[0] == "--voice-memory-playback-checks"); }
+    catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+    return;
+}
+if (args is ["--voice-memory-fixture", var voiceMemoryFixture])
+{
+    try { VoiceMemoryChecks.Fixture(voiceMemoryFixture); }
+    catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+    return;
+}
 if (args is ["--voice-resource-state-checks"])
 {
     try { await VoiceResourceStateChecks.Run(); }

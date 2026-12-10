@@ -34,7 +34,7 @@ internal sealed partial class DesktopWindow
         preparation.Failed += DesktopLog.Write;
     }
 
-    internal SettingsWindow CreateSettingsWindow(DesktopSettings current) => new(current, _voicePreparation!);
+    internal SettingsWindow CreateSettingsWindow(DesktopSettings current) => new(current, _voicePreparation!, Program.Options.Portable);
 
     private void StartVoiceDownload() => _app.RequestVoiceDownload();
 

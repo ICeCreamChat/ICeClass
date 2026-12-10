@@ -62,8 +62,10 @@ public sealed class EnrollmentWindow : Window
         _code.MaxLength = 40;
         _code.Watermark = existing is null ? "输入全校绑定码" : "输入绑定码以更换班级";
         _startup.Content = "开机后自动接收班级通知";
-        _startup.IsChecked = existing?.StartWithWindows ?? true;
-        _updateProgress.SetState($"当前版本 {ReceiverUpdateService.CurrentVersionText}", false);
+        _startup.IsChecked = !ReceiverConfig.UsesPortableMode && (existing?.StartWithWindows ?? true);
+        _checkUpdate.IsVisible = !ReceiverConfig.UsesPortableMode;
+        _updateProgress.SetState(ReceiverConfig.UsesPortableMode
+            ? $"便携版 {ReceiverUpdateService.CurrentVersionText}" : $"当前版本 {ReceiverUpdateService.CurrentVersionText}", false);
         _error.Foreground = DesktopStyle.Brush("#B42318");
         AutomationProperties.SetLiveSetting(_error, AutomationLiveSetting.Polite);
         AutomationProperties.SetLiveSetting(_lookupStatus, AutomationLiveSetting.Polite);
@@ -251,6 +253,13 @@ public sealed class EnrollmentWindow : Window
     }
     private void UpdateStartupControl()
     {
+        if (ReceiverConfig.UsesPortableMode)
+        {
+            _startup.IsChecked = false;
+            _startup.IsEnabled = false;
+            _startup.Content = "便携版不开机启动";
+            return;
+        }
         var local = Uri.TryCreate(_endpoint.Text, UriKind.Absolute, out var endpoint) && endpoint.IsLoopback;
         _startup.IsEnabled = !local;
         _startup.Content = local ? "本地验收不会修改电脑的开机启动设置" : "开机后自动接收班级通知";

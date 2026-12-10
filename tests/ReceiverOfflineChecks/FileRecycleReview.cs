@@ -13,9 +13,11 @@ internal static class FileRecycleReview
         var file = Path.Combine(folder, name);
         File.WriteAllText(file, "仅供班班回收功能验收，不是用户文稿。");
         File.WriteAllText(Path.Combine(folder, "not-a-document.ps1"), "fixture");
-        var policy = new ClassroomAgentPolicy { AllowAllFolders = false, Folders = [folder] };
+        var policy = new ClassroomAgentPolicy { Enabled = true, AllowInteraction = true, Folders = [folder] };
         var config = new ReceiverConfig { Endpoint = "http://127.0.0.1:8866", DeviceId = Guid.NewGuid().ToString(), ClassId = Guid.NewGuid().ToString() };
-        using var service = new ClassroomAgentService(() => policy);
+        var state = Path.Combine(output, "state");
+        policy.SaveLocal(state, config);
+        using var service = new ClassroomAgentService(() => policy, stateRoot: state);
         var checks = new List<string>();
         void Check(bool condition, string label) { if (!condition) throw new Exception(label); checks.Add(label); }
         JsonElement Command(object parameters, string? id = null) => JsonSerializer.SerializeToElement(new {
@@ -25,7 +27,8 @@ internal static class FileRecycleReview
         async Task<string> Find()
         {
             var result = await RunAction(new { action = "list_files", query = name });
-            var files = result["result"]!["files"]!.AsArray();
+            if (result["result"]?["files"] is not JsonArray files)
+                throw new InvalidOperationException("Fixture file listing failed: " + result["error"]?.GetValue<string>());
             Check(files.Count == 1 && files[0]!["name"]!.GetValue<string>() == name, "the exact fixture is found in its allowed folder");
             Check(files[0]!["canRecycle"]?.GetValue<bool>() == true, "a local document advertises recyclable capability");
             return files[0]!["id"]!.GetValue<string>();
@@ -55,11 +58,14 @@ internal static class FileRecycleReview
             fileId = await Find();
             var command = Command(new { action = "recycle_file", fileId });
             var recycled = await service.ExecuteAsync(command, config, CancellationToken.None);
+            if (recycled["success"]?.GetValue<bool>() != true)
+                throw new InvalidOperationException("Fixture recycle failed: " + recycled["error"]?.GetValue<string>());
             Check(recycled["success"]!.GetValue<bool>() && recycled["result"]!["verified"]!.GetValue<bool>() &&
                 recycled["result"]!["recycled"]!.GetValue<bool>() && !File.Exists(file), "the Windows recycle operation reports success and removes the exact source");
             File.WriteAllText(file, "不能因重复消息删除后来新建的同名文件。");
-            await service.ExecuteAsync(command, config, CancellationToken.None);
-            Check(File.Exists(file), "replaying a completed command cannot delete a replacement file");
+            var replay = await service.ExecuteAsync(command, config, CancellationToken.None);
+            Check(replay["success"]?.GetValue<bool>() == false && replay["error"]!.GetValue<string>().Contains("此操作编号已处理") &&
+                File.Exists(file), "replaying a completed command is rejected and cannot delete a replacement file");
             var stale = await RunAction(new { action = "recycle_file", fileId });
             Check(stale["success"]!.GetValue<bool>() == false && File.Exists(file), "a consumed file identity cannot select a replacement");
             var scripts = await RunAction(new { action = "list_files", query = "not-a-document" });

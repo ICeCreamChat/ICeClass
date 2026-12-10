@@ -6,7 +6,8 @@ const manage = require('../../lib/manage-data');
 Page({
   data: {
     classes: [], loading: false, busy: false, error: '', sessionExpired: false, status: '',
-    canManage: false, editorOpen: false, editId: '', editOriginalName: '', name: '',
+    canManage: false, editorOpen: false, editId: '', editOriginalName: '', editOriginalGrade: '', name: '',
+    grade: '', gradeOptions: [],
     uncertain: false, scopeLabel: ''
   },
 
@@ -19,12 +20,12 @@ Page({
     }
     const actor = api.getUser();
     if (this._actorId && this._actorId !== actor.id) {
-      this.setData({ classes: [], editorOpen: false, editId: '', name: '', uncertain: false, status: '', error: '' });
+      this.setData({ classes: [], editorOpen: false, editId: '', name: '', grade: '', gradeOptions: [], uncertain: false, status: '', error: '' });
     }
     this._actorId = actor.id;
     this.setData({
       sessionExpired: false, canManage: manage.permission(actor, 'manageClasses'),
-      scopeLabel: actor.role === 'grade_leader' ? `负责年级：${actor.grade || '未分配'}` : actor.role === 'director' ? '管理范围：高一、高二、高三' : ''
+      scopeLabel: actor.role === 'grade_leader' ? `负责年级：${actor.grade || '未分配'}` : actor.role === 'director' ? '管理范围：本校有年级的班级' : ''
     });
     return this.load();
   },
@@ -48,11 +49,11 @@ Page({
       const response = await api.request('/api/classes');
       if (!manage.current(this, generation) || !api.getUser() || api.getUser().id !== actor.id) return;
       const classes = manage.classesFrom(response).map(item => ({
-        ...item, canManage: manage.permission(actor, 'manageClasses') && manage.managesGrade(actor, item.gradeLabel),
+        ...item, canManage: manage.managesGrade(actor, item.managedGrade),
         lastSeenLabel: ui.formatTime(item.last_seen_at),
         teacherCountLabel: typeof item.teacher_count === 'number' ? `${item.teacher_count} 位班主任` : '班主任数量未返回'
       }));
-      this.setData({ classes, uncertain: false, sessionExpired: false });
+      this.setData({ classes, gradeOptions: manage.assignableGrades(classes, actor), uncertain: false, sessionExpired: false });
     } catch (error) {
       if (manage.current(this, generation)) ui.fail(this, error);
     } finally {
@@ -62,45 +63,54 @@ Page({
 
   newClass() {
     if (this.data.busy || !this.data.canManage || this.data.sessionExpired) return;
-    if (this.data.editorOpen && (this.data.name || this.data.editId)) { ui.toast('请先保存或取消当前班级编辑。'); return; }
-    this.setData({ editorOpen: true, editId: '', editOriginalName: '', name: '', error: '', status: '' });
+    if (this.data.editorOpen) { ui.toast('请先保存或取消当前班级编辑。'); return; }
+    const grade = api.getUser()?.grade || '';
+    this.setData({ editorOpen: true, editId: '', editOriginalName: '', editOriginalGrade: grade, name: '', grade, error: '', status: '' });
   },
   editClass(event) {
     if (this.data.busy || this.data.sessionExpired) return;
     const target = this.data.classes.find(item => item.id === event.currentTarget.dataset.id);
     if (!target || !target.canManage) return;
-    if (this.data.editorOpen && (this.data.name || this.data.editId)) { ui.toast('请先保存或取消当前班级编辑。'); return; }
-    this.setData({ editorOpen: true, editId: target.id, editOriginalName: target.name, name: target.name, error: '', status: '' });
+    if (this.data.editorOpen) { ui.toast('请先保存或取消当前班级编辑。'); return; }
+    const grade = target.grade || '';
+    this.setData({ editorOpen: true, editId: target.id, editOriginalName: target.name, editOriginalGrade: grade, name: target.name, grade, error: '', status: '' });
   },
   inputName(event) { if (!this.data.busy) this.setData({ name: event.detail.value }); },
+  inputGrade(event) { if (!this.data.busy) this.setData({grade: event.detail.value}); },
+  chooseGrade(event) {
+    const grade = this.data.gradeOptions[Number(event.detail.value)];
+    if (!this.data.busy && grade) this.setData({grade});
+  },
   async cancelEdit() {
     if (this.data.busy) return;
-    if (this.data.name !== (this.data.editId ? this.data.editOriginalName : '') &&
-      !await ui.confirm('放弃班级草稿', '尚未保存的班级名称会被清除。', '放弃草稿')) return;
+    if ((this.data.name !== this.data.editOriginalName || this.data.grade !== this.data.editOriginalGrade) &&
+      !await ui.confirm('放弃班级草稿', '尚未保存的班级修改会被清除。', '放弃草稿')) return;
     if (!this._visible || this.data.busy) return;
-    this.setData({ editorOpen: false, editId: '', editOriginalName: '', name: '' });
+    this.setData({ editorOpen: false, editId: '', editOriginalName: '', editOriginalGrade: '', name: '', grade: '' });
   },
 
   async saveClass() {
     if (this.data.busy || this.data.uncertain || this.data.sessionExpired || !this.data.canManage) return;
     const actor = api.getUser();
     if (!actor) { this.setData({ sessionExpired: true }); return; }
-    let payload;
-    try { payload = manage.classPayload(this.data.name, actor); }
-    catch (error) { ui.fail(this, error); return; }
     const editId = this.data.editId;
     const target = editId ? this.data.classes.find(item => item.id === editId) : null;
-    if (editId && (!target || !target.canManage || target.name !== this.data.editOriginalName)) {
+    if (editId && (!target || !target.canManage || target.name !== this.data.editOriginalName || (target.grade || '') !== this.data.editOriginalGrade)) {
       ui.fail(this, new Error('班级已变化或不在管理范围内，请刷新列表后核对草稿。')); return;
     }
-    if (target && target.name === payload.name) { ui.toast('班级名称没有变化。'); return; }
+    let payload;
+    try { payload = manage.classPayload(this.data.name, actor, {grade: this.data.grade, existing: target}); }
+    catch (error) { ui.fail(this, error); return; }
+    if (target && target.name === payload.name && !('grade' in payload)) { ui.toast('班级信息没有变化。'); return; }
     const title = target ? '确认修改班级' : '确认新建班级';
-    const content = target ? `将“${target.name}”更名为“${payload.name}”，名称会同步到教室端。\n通过既有确认接口执行，计入 1 次班班操作次数。` :
-      `将创建并启用班级“${payload.name}”。`;
+    const summary = target && target.name !== payload.name ? `将“${target.name}”更名为“${payload.name}”，名称会同步到教室端。` :
+      target ? `将修改班级“${target.name}”。` : `将创建并启用班级“${payload.name}”。`;
+    const gradeNote = 'grade' in payload ? `\n年级：${payload.grade || '按班级名称识别，无法识别时留空'}` : '';
+    const content = summary + gradeNote + (target ? '\n通过既有确认接口执行，计入 1 次班班操作次数。' : '');
     return this.write(title, content, async stillCurrent => {
       if (target) await manage.updateClass((path, options) => api.request(path, options), target, payload, stillCurrent);
       else await api.request('/api/classes', { method: 'POST', data: payload });
-    }, `班级“${payload.name}”已${target ? '更名' : '创建'}。`, true);
+    }, `班级“${payload.name}”已${target ? '更新' : '创建'}。`, true);
   },
 
   toggleClass(event) {
@@ -127,7 +137,7 @@ Page({
       await action(stillCurrent);
       refresh = true;
       if (!stillCurrent()) return;
-      this.setData({ status: successMessage, ...(closeEditor ? { editorOpen: false, editId: '', editOriginalName: '', name: '' } : {}) });
+      this.setData({ status: successMessage, ...(closeEditor ? { editorOpen: false, editId: '', editOriginalName: '', editOriginalGrade: '', name: '', grade: '' } : {}) });
     } catch (error) {
       if (manage.current(this, generation)) {
         ui.fail(this, error);

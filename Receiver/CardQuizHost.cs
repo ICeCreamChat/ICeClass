@@ -94,8 +94,7 @@ internal sealed class CardQuizHost : IDisposable
         try
         {
             var assets = await ReadingLocalAssets.EnsureAsync(_lifetime.Token);
-            var root = ReceiverConfig.IsPreview(_config) ? AppContext.BaseDirectory :
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass");
+            var root = ReceiverConfig.IsPreview(_config) ? AppContext.BaseDirectory : ReceiverPaths.DataRoot;
             var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_config.Endpoint + "\n" + _config.ClassId + "\n" + _config.DeviceId)))[..24];
             await Browser.InitializeAsync(Path.Combine(root, "CardQuizBrowser", key), _lifetime.Token);
             var core = Browser.Core!;

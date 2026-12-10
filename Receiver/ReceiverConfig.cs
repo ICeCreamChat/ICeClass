@@ -12,14 +12,15 @@ public sealed class ReceiverConfig
     public string ClassId { get; set; } = "";
     public string ClassName { get; set; } = "";
     public string DeviceName { get; set; } = "教室电脑";
-    public bool StartWithWindows { get; set; } = true;
+    public bool StartWithWindows { get; set; } = !UsesPortableMode;
 
-    internal static bool UsesAcceptanceProfile => Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") == "1";
+    internal static bool UsesPortableMode => ReceiverPaths.PortableRoot is not null;
+    internal static bool UsesAcceptanceProfile => !UsesPortableMode && Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") == "1";
+    internal static bool AllowsInstallIntegration => !UsesPortableMode && !UsesAcceptanceProfile;
     internal static string InstallationProfileDirectory(string installation) => UsesAcceptanceProfile
         ? Path.Combine(installation, "AcceptanceProfile") : installation;
-    private static ReceiverConfigStore Store => new(InstallationProfileDirectory(AppContext.BaseDirectory),
-        UsesAcceptanceProfile ? InstallationProfileDirectory(AppContext.BaseDirectory) :
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver"));
+    private static ReceiverConfigStore Store => new(UsesPortableMode ? null : InstallationProfileDirectory(AppContext.BaseDirectory),
+        UsesAcceptanceProfile ? InstallationProfileDirectory(AppContext.BaseDirectory) : ReceiverPaths.ReceiverDirectory);
 
     public static string? TryLoadDefaultEndpoint()
     {
@@ -52,7 +53,9 @@ public sealed class ReceiverConfig
 
     public static bool TryLoad(out ReceiverConfig config)
     {
-        return Store.TryLoad(out config);
+        if (!Store.TryLoad(out config)) return false;
+        if (UsesPortableMode) config.StartWithWindows = false;
+        return true;
     }
 
     internal static bool CanUseDefaultBinding(ReceiverConfig requested) => Store.CanUseDefaultBinding(requested);
@@ -62,7 +65,7 @@ public sealed class ReceiverConfig
     public static void Save(ReceiverConfig config, bool updateStartup = true)
     {
         Store.Save(config);
-        if (updateStartup && !UsesAcceptanceProfile) StartupManager.SetEnabled(config);
+        if (updateStartup && AllowsInstallIntegration) StartupManager.SetEnabled(config);
     }
 
     public static string NormalizeEndpoint(string endpoint) => endpoint.Trim().TrimEnd('/');
@@ -75,11 +78,11 @@ public sealed class ReceiverConfig
         ClassId = config.ClassId,
         ClassName = config.ClassName,
         DeviceName = config.DeviceName,
-        StartWithWindows = config.StartWithWindows,
+        StartWithWindows = !UsesPortableMode && config.StartWithWindows,
     };
 
-    internal static bool IsPreview(ReceiverConfig config) => UsesAcceptanceProfile ||
-        Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback;
+    internal static bool IsPreview(ReceiverConfig config) => !UsesPortableMode && (UsesAcceptanceProfile ||
+        Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback);
 
     internal static bool TryRead(string path, out ReceiverConfig config)
     {
@@ -128,13 +131,13 @@ public sealed class ReceiverConfig
     }
 }
 
-internal sealed class ReceiverConfigStore(string installationDirectory, string userDataDirectory)
+internal sealed class ReceiverConfigStore(string? installationDirectory, string userDataDirectory)
 {
     private static readonly object Sync = new();
-    private string LegacyPath => Path.Combine(installationDirectory, "config.json");
+    private string? LegacyPath => installationDirectory is null ? null : Path.Combine(installationDirectory, "config.json");
     private string UserPath => Path.Combine(userDataDirectory, "config.json");
 
-    public bool HasBindingFile() => IsPresent(LegacyPath) || IsPresent(UserPath);
+    public bool HasBindingFile() => (LegacyPath is { } legacy && IsPresent(legacy)) || IsPresent(UserPath);
 
     private static bool IsPresent(string path)
     {
@@ -150,7 +153,7 @@ internal sealed class ReceiverConfigStore(string installationDirectory, string u
     {
         lock (Sync)
         {
-            if (!ReceiverConfig.TryRead(LegacyPath, out var legacy))
+            if (LegacyPath is not { } legacyPath || !ReceiverConfig.TryRead(legacyPath, out var legacy))
                 return ReceiverConfig.TryRead(UserPath, out var user) && !ReceiverConfig.IsPreview(user) && SameBinding(user, requested);
 
             if (!SameBinding(legacy, requested)) return false;
@@ -164,7 +167,7 @@ internal sealed class ReceiverConfigStore(string installationDirectory, string u
     {
         lock (Sync)
         {
-            if (ReceiverConfig.TryRead(LegacyPath, out config))
+            if (LegacyPath is { } legacyPath && ReceiverConfig.TryRead(legacyPath, out config))
             {
                 // Local QA copies keep their separate configuration and never replace a real classroom's binding.
                 if (ReceiverConfig.IsPreview(config)) return true;
@@ -173,7 +176,7 @@ internal sealed class ReceiverConfigStore(string installationDirectory, string u
                     Write(UserPath, config);
                     if (ReceiverConfig.TryRead(UserPath, out var verified) &&
                         verified.DeviceId == config.DeviceId && verified.DeviceToken == config.DeviceToken)
-                        File.Delete(LegacyPath);
+                        File.Delete(legacyPath);
                 }
                 catch (Exception error) { AppLog.Error("Migrate classroom configuration failed; original retained", error); }
                 return true;
@@ -185,7 +188,7 @@ internal sealed class ReceiverConfigStore(string installationDirectory, string u
     public void Save(ReceiverConfig config)
     {
         lock (Sync)
-            Write(ReceiverConfig.IsPreview(config) ? LegacyPath : UserPath, config);
+            Write(ReceiverConfig.IsPreview(config) && LegacyPath is { } legacyPath ? legacyPath : UserPath, config);
     }
 
     private static void Write(string path, ReceiverConfig config)

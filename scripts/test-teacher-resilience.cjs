@@ -468,6 +468,72 @@ test('Save-and-continue retains reading edits after failure and retries the exac
   assert.equal(saved.threshold,42);
 });
 
+test('Reading settings keep the stale draft until the administrator confirms reloading', async t => {
+  let revision = 4, threshold = 30;
+  const writes = [];
+  const config = () => ({enabled:true, reminderEnabled:true, threshold, periods:[]});
+  const {page} = await setup(t, {width:390, handle:({url,request}) => {
+    if (url.pathname !== '/api/reading/settings') return;
+    if (request.method() === 'PUT') {
+      const value = request.postDataJSON();
+      writes.push(value.revision);
+      if (value.revision !== revision) return {status:409,json:{code:'revision_conflict', error:'晨读参数已被修改，请重新载入后核对。'}};
+      threshold = value.threshold;
+      revision++;
+    }
+    return {json:{config:config(), revision}};
+  }});
+  await editReading(page);
+  revision++;
+  threshold = 55;
+  const form = page.locator('#readingSettingsForm');
+  await form.getByRole('button', {name:'保存早读规则', exact:true}).click();
+  await form.getByRole('alert').filter({hasText:'已被修改'}).waitFor();
+  const editor = form.getByRole('spinbutton');
+  assert.equal(await editor.inputValue(), '42');
+  await form.getByRole('button', {name:'重新载入早读规则'}).press('Enter');
+  await page.locator('#workbenchConfirm').getByRole('button', {name:'重新载入', exact:true}).click();
+  await page.waitForFunction(() => document.getElementById('readingThreshold').value === '55');
+  await editor.fill('57');
+  await form.getByRole('button', {name:'保存早读规则', exact:true}).click();
+  await page.getByText('早读规则已保存', {exact:false}).filter({visible:true}).first().waitFor();
+  assert.deepEqual(writes, [4,5]);
+  assert.equal(threshold, 57);
+});
+
+test('Quiet hours reject a stale editor revision and reload the saved schedule on confirmation', async t => {
+  let revision = 2, name = '原时间表';
+  const writes = [];
+  const {page} = await setup(t, {handle:({url,request}) => {
+    if (url.pathname !== '/api/quiet-hours') return;
+    if (request.method() === 'PUT') {
+      const value = request.postDataJSON();
+      writes.push(value.revision);
+      if (value.revision !== revision) return {status:409,json:{code:'revision_conflict', error:'禁言时间表已被修改，请重新载入后核对。'}};
+      name = value.periods[0].name;
+      revision++;
+    }
+    return {json:{revision, activePeriod:null, periods:[{id:'p1',name,startTime:'08:00',endTime:'08:40',weekdays:[1]}]}};
+  }});
+  await navigate(page, 'quiet');
+  const editor = page.locator('#quietScheduleList [data-schedule-field="name"]');
+  await page.waitForFunction(() => document.querySelector('#quietScheduleList [data-schedule-field="name"]')?.value === '原时间表');
+  await editor.fill('未保存草稿');
+  revision++;
+  name = '另一位管理员已保存';
+  await page.locator('#saveQuietSchedule').click();
+  await page.locator('#quietScheduleError').filter({hasText:'已被修改'}).waitFor();
+  assert.equal(await editor.inputValue(), '未保存草稿');
+  await page.locator('#reloadQuietSchedule').press('Enter');
+  await page.locator('#workbenchConfirm').getByRole('button', {name:'重新载入', exact:true}).click();
+  await page.waitForFunction(() => document.querySelector('#quietScheduleList [data-schedule-field="name"]')?.value === '另一位管理员已保存');
+  await editor.fill('核对后保存');
+  await page.locator('#saveQuietSchedule').click();
+  await page.getByText('禁言时间已保存', {exact:true}).waitFor();
+  assert.deepEqual(writes, [2,3]);
+  assert.equal(name, '核对后保存');
+});
+
 test('The timetable editor loads on entry once and a failed script load can be retried',async t => {
   const {page,context} = await setup(t);
   const loaded = await page.evaluate(() => performance.getEntriesByType('resource').some(item => new URL(item.name).pathname === '/island-admin.js'));

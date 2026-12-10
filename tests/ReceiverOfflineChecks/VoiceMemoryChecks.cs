@@ -7,23 +7,6 @@ internal static class VoiceMemoryChecks
 {
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
 
-    // This opt-in entry keeps the independent voice checks in this file.
-    // The normal offline suite and its existing entry point are unchanged.
-    [ModuleInitializer]
-    internal static void Entry()
-    {
-        var args = Environment.GetCommandLineArgs();
-        if (args is not [_, "--voice-memory-checks" or "--voice-memory-playback-checks"]
-            && args is not [_, "--voice-memory-fixture", _]) return;
-        try
-        {
-            if (args.Length == 3) Fixture(args[2]);
-            else Run(args[1] == "--voice-memory-playback-checks");
-            Environment.Exit(0);
-        }
-        catch (Exception error) { Console.Error.WriteLine(error); Environment.Exit(1); }
-    }
-
     internal static void Run(bool playback = false)
     {
         var failures = new List<string>();
@@ -166,7 +149,7 @@ internal static class VoiceMemoryChecks
         Console.WriteLine($"{checks} voice memory checks passed.");
     }
 
-    private static void Fixture(string output)
+    internal static void Fixture(string output)
     {
         using var completed = new ManualResetEventSlim();
         var errors = new ConcurrentQueue<Exception>();

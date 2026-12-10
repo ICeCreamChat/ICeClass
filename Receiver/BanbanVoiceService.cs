@@ -172,22 +172,32 @@ internal sealed class BanbanVoiceService : IDisposable
         _speaker!.Enqueue(SpeechText(text), end);
     });
     internal void StopSpeaking() => Post(() => { StopSpeech(); _audio?.DiscardUtterance(); if (_active) State(_workState, StateText(_workState)); });
-    internal void Standby() => Post(() => { StopSpeech(); _active = false; _workState = "listening"; UpdateListening(); SetStandbyState(); });
+    internal void Standby() => Post(() => { ResetConversation(); SetStandbyState(); });
     internal void Leave(long conversation) => Post(() =>
     {
         if (_active && conversation == _conversationGeneration) LeaveConversation();
     });
     private void LeaveConversation()
     {
-        StopSpeech(); _audio?.DiscardUtterance(); _active = false; _workState = "listening";
-        UpdateListening(); Emit("leave");
+        ResetConversation();
+        Emit("leave");
         SetStandbyState();
+    }
+    private void ResetConversation()
+    {
+        StopSpeech(); _audio?.DiscardUtterance(); _active = false; _workState = "listening";
+        UpdateListening();
     }
     private void SetStandbyState()
     {
-        if (_enabled && _ready && !VoiceResourceFiles.Resources.Ready)
+        if (!_enabled || !_ready)
+            State("off", "语音已关闭");
+        else if (_audio is not null)
+            State("standby", "等候“你好班班”");
+        else if (!VoiceResourceFiles.Resources.Ready)
             State("resources", "语音资源尚未就绪，可在教室设置中下载");
-        else State(_enabled && _ready ? "standby" : "off", _enabled && _ready ? "等候“你好班班”" : "语音已关闭");
+        else
+            State("error", "麦克风正在恢复，请稍后再呼叫班班。");
     }
 
     private void Post(Action action)
@@ -260,7 +270,7 @@ internal sealed class BanbanVoiceService : IDisposable
         _audio = audio;
         audio.Start();
         EnsureSpeaker();
-        _active = false; State("standby", "等候“你好班班”");
+        _active = false; SetStandbyState();
     }
 
     private void ObserveAudio(BanbanAudioObservation observation)
@@ -441,7 +451,7 @@ internal sealed class BanbanVoiceService : IDisposable
         }
         if (!_active || _speaking || _workState == "thinking") return;
         if ((DateTime.UtcNow - _lastActivity).TotalMinutes < 3) return;
-        StopSpeech(); _active = false; _workState = "listening"; UpdateListening(); State("standby", "等候“你好班班”"); Emit("idle");
+        ResetConversation(); SetStandbyState(); Emit("idle");
     }
     private static string StateText(string state) => state switch { "thinking" => "正在处理…", "confirming" => "等您确认", _ => "您说，我在听" };
     private void State(string state, string text)
@@ -464,7 +474,7 @@ internal sealed class BanbanVoiceService : IDisposable
 
 internal static class BanbanVoicePreferences
 {
-    private static string PathName => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Receiver", "banban-voice.json");
+    private static string PathName => Path.Combine(ReceiverPaths.ReceiverDirectory, "banban-voice.json");
     internal static bool Load(string? path = null)
     {
         try { return JsonSerializer.Deserialize<Preference>(File.ReadAllText(path ?? PathName))?.Enabled == true; }

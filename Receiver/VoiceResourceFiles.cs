@@ -3,7 +3,10 @@ namespace ICeClass.Receiver;
 /// <summary>Opens embedded manifests and the adjacent voice files supplied by offline installation or updates.</summary>
 internal static class VoiceResourceFiles
 {
-    internal static readonly ICeClass.Updates.VoiceResources Resources = ICeClass.Updates.VoiceResources.ForClient(typeof(VoiceResourceFiles).Assembly, teacher: false);
+    private static readonly Lazy<ICeClass.Updates.VoiceResources> CurrentResources = new(() =>
+        ICeClass.Updates.VoiceResources.ForClient(typeof(VoiceResourceFiles).Assembly, teacher: false,
+            readOnlyDirectory: ReceiverConfig.UsesPortableMode ? AppContext.BaseDirectory : null));
+    internal static ICeClass.Updates.VoiceResources Resources => CurrentResources.Value;
     internal static Stream? Open(string logicalName)
     {
         var embedded = typeof(VoiceResourceFiles).Assembly.GetManifestResourceStream(logicalName);

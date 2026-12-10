@@ -22,6 +22,7 @@
     <EmbeddedResource Include="desktop-diagnostics.js" LogicalName="ICeClass.Desktop.diagnostics.js" />
     <EmbeddedResource Include="teacher-actions.js" LogicalName="ICeClass.Desktop.teacher-actions.js" />
     <Compile Include="..\Receiver\ReadingBrowser.cs" Link="Shared\ReadingBrowser.cs" />
+    <Compile Include="..\Receiver\ClassroomWebViewBrowser.cs" Link="Shared\ClassroomWebViewBrowser.cs" />
     <Compile Include="..\Receiver\DesktopStyle.cs" Link="Shared\DesktopStyle.cs" />
     <Compile Include="..\Receiver\ClassroomGlassHost.cs" Link="Shared\ClassroomGlassHost.cs" />
     <Compile Include="..\Receiver\UpdateProgressView.cs" Link="Shared\UpdateProgressView.cs" />

@@ -76,10 +76,13 @@ class VoiceTest(ServerTestCase):
         config, messages = seen[0]
         self.assertEqual(config['answerTokens'], 450)
         policy = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+        data = next(m['content'] for m in messages if m['role'] == 'user' and m['content'].startswith('本轮语音教室'))
         self.assertIn('本轮为语音对话', policy)
-        self.assertIn(device['deviceId'], policy)
+        self.assertIn(device['deviceId'], data)
+        self.assertNotIn(device['deviceId'], policy)
         self.assertIn('用户明确说出的执行要求已包含本次操作授权', policy)
         self.assertNotIn(device['deviceToken'], policy)
+        self.assertNotIn(device['deviceToken'], data)
 
     async def test_committed_sentences_stream_before_done_without_planning_drafts(self):
         await self.enroll_test_device()

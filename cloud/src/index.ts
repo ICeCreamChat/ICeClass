@@ -1,3 +1,4 @@
+// 已废弃的单校通知 Worker，仅保留作历史参考。学校部署入口为 server/。
 import { ClassRoom } from "./room";
 import {
   createSession,

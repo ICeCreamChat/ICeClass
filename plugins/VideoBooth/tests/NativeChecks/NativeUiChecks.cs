@@ -630,19 +630,24 @@ internal static class NativeUiChecks
         try
         {
             var core = window.Browser.CoreWebView2;
-            // Give the test window the foreground through a real click, even if the test runner started in the background.
-            Cursor.Position = new Point(middleX, bounds.Top + (int)Math.Round(95 * window.DeviceDpi / 96d));
-            MouseEvent(2, 0, 0, 0, 0);
-            MouseEvent(4, 0, 0, 0, 0);
-            await Wait(() => Task.FromResult(GetForegroundWindow() == window.Handle));
+            // Use one real click to bring the form forward, away from the picture's drag handler.
+            // Wait for Chromium to process its release before injecting the first edge press.
+            await WaitForWebViewSize(window);
             await core.ExecuteScriptAsync("""
-                window.__resizeTestPointerReleased = false;
-                window.addEventListener('pointerup', () => window.__resizeTestPointerReleased = true, { once: true });
+                window.__resizeActivated = false;
+                const target = document.createElement('button');
+                target.style.cssText = 'position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:44px;height:44px;z-index:2147483647;opacity:0';
+                target.addEventListener('click', () => { target.remove(); window.__resizeActivated = true; }, { once: true });
+                document.body.append(target);
                 """);
+            var activateAt = new Point(middleX, middleY);
+            if (GetAncestor(WindowFromPoint(activateAt), 2) != window.Handle)
+                throw new InvalidOperationException("The resize fixture is obscured at its activation point.");
+            Cursor.Position = activateAt;
             MouseEvent(2, 0, 0, 0, 0);
-            await Task.Delay(50);
-            MouseEvent(4, 0, 0, 0, 0);
-            await Wait(async () => await core.ExecuteScriptAsync("window.__resizeTestPointerReleased") == "true");
+            try { await Wait(() => Task.FromResult(GetForegroundWindow() == window.Handle)); }
+            finally { MouseEvent(4, 0, 0, 0, 0); }
+            await Wait(async () => await core.ExecuteScriptAsync("window.__resizeActivated") == "true");
             await Drag("active left edge resizes the native frame", EdgePoint(-1, 0), -20, 0,
                 Constrain(Rectangle.FromLTRB(bounds.Left - 20, bounds.Top, bounds.Right, bounds.Bottom), 1));
 

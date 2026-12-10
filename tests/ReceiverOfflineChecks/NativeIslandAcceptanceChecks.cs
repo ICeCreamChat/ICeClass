@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Http.Json;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Avalonia;
@@ -129,7 +131,8 @@ internal static class NativeIslandAcceptanceChecks
             {
                 anchor = new Window { Title = "ICeClass 本地全屏验收", Width = 420, Height = 200,
                     Content = new TextBlock { Text = "正在检查全屏课件与悬浮岛恢复", Margin = new Thickness(24) } };
-                anchor.Show(); anchor.Activate();
+                anchor.Show();
+                await FocusAnchor(anchor);
                 receiver.ConnectionStateChanged += (_, state) => Dispatcher.UIThread.Post(() => { connected = state.Connected; island.SetConnection(state); });
                 receiver.BindingChanged += (_, config) => Dispatcher.UIThread.Post(() => island.SetBinding(config));
                 await receiver.StartAsync(binding);
@@ -154,6 +157,7 @@ internal static class NativeIslandAcceptanceChecks
                 await Until(ReadingOnline, "initial reading rules sync");
                 await Control("offline");
                 await Until(() => !connected && !Sync().Snapshot.Online && !ReadingOnline(), "offline connection status");
+                await FocusAnchor(anchor);
                 Invoke(island, "Refresh");
                 Assert(Sync().Snapshot is { Revision: 1, Revoked: false, Profile.Slots.Count: 2 } && window.IsVisible,
                     "losing HTTP and WebSocket connections preserves the visible cached timetable");
@@ -173,7 +177,7 @@ internal static class NativeIslandAcceptanceChecks
                 await Until(() => readingOffline.Snapshot()["pendingCount"]?.GetValue<int>() == 1, "offline reading batch saved through the WebView bridge");
                 Assert(!ReadingOnline(), "the synthetic reading event is queued locally before reconnecting");
                 await ReadingExperience.StopAsync();
-                anchor.Activate();
+                await FocusAnchor(anchor);
 
                 await Control("online", new { update = true });
                 await Until(() => connected && Sync().Snapshot is { Online: true, Revision: 2 }, "automatic reconnection and revision 2 sync", 40);
@@ -207,15 +211,29 @@ internal static class NativeIslandAcceptanceChecks
                     "the backend counts the offline reading event and the receiver clears the acknowledged batch");
                 island.Clear();
 
-                anchor.Activate();
+                await FocusAnchor(anchor);
+                await Until(() => window.IsVisible, "island is visible over the non-fullscreen test window");
                 probe = Process.Start(Child("--island-fullscreen-probe", probePath))!;
                 await Until(() => File.Exists(probePath + ".ready"), "external fullscreen window readiness");
-                await Until(() => IslandPlatform.ForegroundFullscreen(window), "external foreground fullscreen detection", 30);
-                Invoke(island, "Refresh");
-                Assert(!window.IsVisible, "the island hides for a real fullscreen window in a separate process");
+                var probeWindow = (nint)long.Parse(File.ReadAllText(probePath + ".ready"), CultureInfo.InvariantCulture);
+                GetWindowThreadProcessId(probeWindow, out var probePid);
+                if (probePid != probe.Id) throw new InvalidOperationException("The fullscreen window does not belong to the launched probe.");
+                await FocusAnchor(anchor);
+                if (!AllowSetForegroundWindow(probe.Id))
+                    throw new InvalidOperationException($"Could not grant foreground activation to test PID {probe.Id}: {Marshal.GetLastWin32Error()}.");
+                File.WriteAllText(probePath + ".activate", "");
+                try
+                {
+                    await Until(() => GetForegroundWindow() == probeWindow, "external probe owns the Windows foreground", 8);
+                    await Until(() => GetForegroundWindow() == probeWindow && IslandPlatform.ForegroundFullscreen(window)
+                        && !window.IsVisible, "external foreground fullscreen detection", 30);
+                    Assert(GetForegroundWindow() == probeWindow && !window.IsVisible,
+                        "the island hides for a real fullscreen window in a separate process");
+                }
+                finally { Console.WriteLine($"Fullscreen probe {DescribeWindow(probeWindow)}; foreground {DescribeWindow(GetForegroundWindow())}"); }
                 File.WriteAllText(probePath + ".stop", "stop");
                 await probe.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8));
-                anchor.Activate(); Invoke(island, "Refresh");
+                await FocusAnchor(anchor);
                 await Until(() => window.IsVisible, "island restoration after external fullscreen");
                 Assert(window.IsVisible, "the island automatically returns after the external fullscreen window closes");
 
@@ -224,12 +242,14 @@ internal static class NativeIslandAcceptanceChecks
                 Assert(ReadingReady(reading),
                     "the actual embedded reading browser loads successfully without starting a microphone session: " + Field<TextBlock>(reading, "_errorTitle").Text);
                 reading.WindowState = WindowState.Normal;
+                await FocusAnchor(anchor);
                 await Until(() => window.IsVisible, "island restoration on reading exit from fullscreen");
                 Assert(ReadingExperience.IsOpen && window.IsVisible, "leaving reading fullscreen restores the island while keeping reading open");
                 await CheckReadingNavigation(reading, Assert);
                 reading.BringForward(); await Until(() => !window.IsVisible, "reading fullscreen re-entry");
                 await ReadingExperience.StopAsync();
-                anchor.Activate(); Invoke(island, "Refresh"); await Until(() => !ReadingExperience.IsOpen && window.IsVisible, "reading close restoration");
+                await FocusAnchor(anchor);
+                await Until(() => !ReadingExperience.IsOpen && window.IsVisible, "reading close restoration");
                 Assert(window.IsVisible && !ReadingExperience.IsOpen, "returning from reading closes its browser and restores the island");
                 Capture(window, Path.Combine(output, "restored.png"));
             }
@@ -238,6 +258,7 @@ internal static class NativeIslandAcceptanceChecks
         {
             failure = error.ToString(); Console.Error.WriteLine(error);
             Console.Error.WriteLine($"Connection={connected}, sync={Sync().Snapshot.Online}, revision={Sync().Snapshot.Revision}, status={Sync().Snapshot.Status}, visible={window.IsVisible}, enabled={island.Enabled}, fullscreen={IslandPlatform.ForegroundFullscreen(window)}");
+            Console.Error.WriteLine($"Foreground {DescribeWindow(GetForegroundWindow())}");
             Environment.ExitCode = 1;
         }
         finally
@@ -314,8 +335,10 @@ internal static class NativeIslandAcceptanceChecks
             reading.SetClassName(originalName);
             if (mode is "classic" or "rocket")
             {
-                await UntilPage("!!document.querySelector('iframe')?.contentDocument?.getElementById('dashboard')");
-                assert(await core.ExecuteScriptAsync("(() => {const doc=document.querySelector('iframe').contentDocument;return doc.defaultView.getComputedStyle(doc.getElementById('fullscreen-btn')).display==='none';})()") == "true",
+                const string childFullscreenHidden = "(() => {const doc=document.querySelector('iframe')?.contentDocument;"
+                    + "const button=doc?.getElementById('fullscreen-btn');return !!button && doc.defaultView.getComputedStyle(button).display==='none';})()";
+                await UntilPage(childFullscreenHidden);
+                assert(fullscreen.IsVisible && await core.ExecuteScriptAsync(childFullscreenHidden) == "true",
                     mode + " has only one visible fullscreen action outside fullscreen");
                 await core.ExecuteScriptAsync("document.querySelector('iframe').dataset.navigationReview='previous';");
             }
@@ -330,10 +353,12 @@ internal static class NativeIslandAcceptanceChecks
             {
                 reading.WindowState = WindowState.FullScreen;
                 await UntilPage("document.documentElement.dataset.desktopFullscreen === 'true'");
-                // Let the activity's own control observer settle after the host event.
-                await Task.Delay(250);
+                const string childFullscreenExitVisible = "(() => {const doc=document.querySelector('iframe')?.contentDocument;"
+                    + "const button=doc?.getElementById('fullscreen-btn');return !!button && doc.defaultView.getComputedStyle(button).display!=='none'"
+                    + " && button.textContent==='退出全屏';})()";
+                await UntilPage(childFullscreenExitVisible);
                 assert(!Field<Border>(reading, "_chrome").IsVisible
-                    && await core.ExecuteScriptAsync("(() => {const doc=document.querySelector('iframe').contentDocument;const button=doc.getElementById('fullscreen-btn');return doc.defaultView.getComputedStyle(button).display!=='none' && button.textContent==='退出全屏';})()") == "true",
+                    && await core.ExecuteScriptAsync(childFullscreenExitVisible) == "true",
                     mode + " fullscreen hides the native bar and exposes one exit-fullscreen action in the activity");
                 await core.ExecuteScriptAsync("document.querySelector('iframe').contentDocument.getElementById('fullscreen-btn').click();");
                 await UntilPage("document.documentElement.dataset.desktopFullscreen === 'false'");
@@ -351,18 +376,104 @@ internal static class NativeIslandAcceptanceChecks
     {
         AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect().AfterSetup(_ => Dispatcher.UIThread.Post(() =>
         {
-            var window = new Window { Title = "ICeClass 全屏课件验收", WindowState = WindowState.FullScreen,
+            var window = new Window { Title = "ICeClass 全屏课件验收", WindowState = WindowState.FullScreen, ShowActivated = false,
                 Content = new TextBlock { Text = "本地全屏课件验收", FontSize = 32, Margin = new Thickness(48) } };
-            window.Show(); window.Activate();
+            window.Show();
+            var hwnd = window.TryGetPlatformHandle()!.Handle;
             var clock = Stopwatch.StartNew();
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+            var activated = false;
             timer.Tick += (_, _) =>
             {
-                if (!File.Exists(path + ".ready") && window.WindowState == WindowState.FullScreen) File.WriteAllText(path + ".ready", Environment.ProcessId.ToString());
-                if (File.Exists(path + ".stop") || clock.Elapsed.TotalSeconds > 30)
-                { timer.Stop(); window.Close(); ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(); }
+                if (File.Exists(path + ".stop") || clock.Elapsed.TotalSeconds > 45)
+                {
+                    timer.Stop(); window.Close();
+                    ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown();
+                    return;
+                }
+                if (window.WindowState != WindowState.FullScreen) return;
+                if (!File.Exists(path + ".ready"))
+                {
+                    File.WriteAllText(path + ".pending", hwnd.ToInt64().ToString(CultureInfo.InvariantCulture));
+                    File.Move(path + ".pending", path + ".ready");
+                }
+                if (activated || !File.Exists(path + ".activate")) return;
+                activated = true;
+                var requested = SetForegroundWindow(hwnd);
+                var monitor = window.Screens.ScreenFromWindow(window);
+                Console.WriteLine($"Fullscreen activation={requested}; probe {DescribeWindow(hwnd)}; foreground {DescribeWindow(GetForegroundWindow())}; monitor={monitor?.Bounds}");
             };
             timer.Start();
         })).StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);
     }
+
+    private static async Task FocusAnchor(Window anchor)
+    {
+        var hwnd = anchor.TryGetPlatformHandle()!.Handle;
+        anchor.Activate();
+        await Task.Delay(100);
+        if (GetForegroundWindow() == hwnd) return;
+
+        // Click the fixture itself when Windows declines programmatic activation.
+        // Verify the native hit target before sending any input.
+        anchor.Topmost = true;
+        try
+        {
+            await Task.Delay(100);
+            var center = anchor.PointToScreen(new Point(anchor.ClientSize.Width / 2, anchor.ClientSize.Height / 2));
+            var hit = WindowFromPoint(new NativePoint { X = center.X, Y = center.Y });
+            var target = GetAncestor(hit, 2);
+            if (target != hwnd)
+                throw new InvalidOperationException($"Test click at {center} hits {DescribeWindow(hit)}, root {DescribeWindow(target)}, expected {DescribeWindow(hwnd)}; foreground {DescribeWindow(GetForegroundWindow())}.");
+            if (!GetCursorPos(out var previous))
+                throw new InvalidOperationException("Could not read the cursor on the acceptance desktop.");
+            try
+            {
+                if (!SetCursorPos(center.X, center.Y) || GetAncestor(WindowFromPoint(new NativePoint { X = center.X, Y = center.Y }), 2) != hwnd)
+                    throw new InvalidOperationException("Could not place the test click inside the acceptance window.");
+                Input[] click = [new() { Mouse = new() { Flags = 2 } }, new() { Mouse = new() { Flags = 4 } }];
+                if (SendInput((uint)click.Length, click, Marshal.SizeOf<Input>()) != click.Length)
+                    throw new InvalidOperationException($"Could not send a click to the acceptance window: {Marshal.GetLastWin32Error()}.");
+            }
+            finally { SetCursorPos(previous.X, previous.Y); }
+            await Until(() => GetForegroundWindow() == hwnd, "foreground activation of the acceptance window", 5);
+        }
+        finally { anchor.Topmost = false; }
+    }
+
+    private static string DescribeWindow(nint hwnd)
+    {
+        GetWindowThreadProcessId(hwnd, out var pid);
+        GetWindowRect(hwnd, out var rect);
+        return $"hwnd=0x{hwnd:x}, pid={pid}, dpi={GetDpiForWindow(hwnd)}, rect=({rect.Left},{rect.Top})-({rect.Right},{rect.Bottom})";
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint { public int X, Y; }
+
+    // INPUT with its MOUSEINPUT union member; Type == 0 means mouse input.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input { public uint Type; public MouseInput Mouse; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int X, Y;
+        public uint Data, Flags, Time;
+        public nuint ExtraInfo;
+    }
+
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool AllowSetForegroundWindow(int pid);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out WindowRect rect);
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(NativePoint point);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out NativePoint point);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, Input[] inputs, int size);
 }

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using SherpaOnnx;
 
 namespace ICeClass.Receiver;
@@ -7,8 +8,17 @@ internal sealed class SenseVoiceRecognizer : IDisposable
 {
     private readonly OfflineRecognizer _recognizer;
 
+    // Sherpa's managed configuration marshals paths with the process ANSI code page.
+    // The native library interprets those bytes as UTF-8.
+    internal static bool CanOpenModelPath(string path) => path.All(char.IsAscii) || GetACP() == 65001;
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint GetACP();
+
     internal SenseVoiceRecognizer(string modelFolder, string language = "auto", bool useInverseTextNormalization = true)
     {
+        if (!CanOpenModelPath(modelFolder))
+            throw new NotSupportedException("当前 Windows 无法从此路径打开离线模型。请使用只含英文字母和数字的路径，或更新 Windows。");
         var config = new OfflineRecognizerConfig();
         config.FeatConfig.SampleRate = 16000;
         config.FeatConfig.FeatureDim = 80;

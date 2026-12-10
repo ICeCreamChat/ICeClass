@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  web-and-server:
+    name: Check web and school server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: server/requirements*.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install development dependencies
+        run: |
+          python -m pip install -r server/requirements.txt -r server/requirements-dev.txt
+          npm ci
+
+      - name: Check Ruff, ESLint and TypeScript
+        run: |
+          python -m ruff check server scripts tests
+          npm run lint
+          npm run typecheck
+
+      - name: Run Vitest
+        run: npm test
+
+      - name: Run school server tests
+        run: python -m unittest discover -s server -p 'test_*.py'
+
+      - name: Run core Node tests
+        run: |
+          wechat=()
+          for test_file in scripts/test-wechat-*.cjs; do
+            if [[ "$test_file" != scripts/test-wechat-school.cjs ]]; then
+              wechat+=("$test_file")
+            fi
+          done
+          node --test --test-concurrency=2 "${wechat[@]}" \
+            scripts/test-ideas-*.cjs \
+            scripts/test-card-quiz-model.cjs scripts/test-card-quiz-journal.cjs \
+            scripts/test-card-quiz-print-origin.cjs scripts/test-island-schedule.cjs \
+            scripts/test-island-ribbon.cjs scripts/test-reading-controls.cjs \
+            tests/test_desktop_update_work.cjs
+
+  windows:
+    name: Check repository tests and compile Windows test projects
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: server/requirements.txt
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+
+      - name: Install server dependencies
+        run: python -m pip install -r server/requirements.txt
+
+      - name: Run repository Python tests
+        run: python -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Compile every .NET test project
+        run: |
+          $projects = @(Get-ChildItem -LiteralPath 'tests', 'plugins/VideoBooth/tests' -Filter '*.csproj' -Recurse -File | Sort-Object FullName)
+          if (!$projects.Count) { throw 'No .NET test projects were found.' }
+          $artifacts = Join-Path $env:RUNNER_TEMP 'iceclass-dotnet-tests'
+          $failed = @()
+          foreach ($project in $projects) {
+            $relative = [IO.Path]::GetRelativePath($PWD.Path, $project.FullName)
+            Write-Host "::group::$relative"
+            dotnet build $project.FullName -c Release --artifacts-path $artifacts -p:EmbedVoiceResources=false --nologo
+            if ($LASTEXITCODE -ne 0) { $failed += $relative }
+            Write-Host '::endgroup::'
+          }
+          if ($failed.Count) { throw "Failed .NET test projects: $($failed -join ', ')" }
+          Write-Host "Compiled $($projects.Count) .NET test projects."

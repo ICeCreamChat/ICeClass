@@ -252,7 +252,7 @@ internal sealed class ClassroomVoiceNoticeWindow : Window
     }
     private async Task TranscribeAsync(bool download = false)
     {
-        if (_closed || _busy || _transcribing || _current is not { } message) return;
+        if (_closed || _busy || _transcribing || (download && _prepareVoice is null) || _current is not { } message) return;
         _inbox.Diagnostics?.Record("voice", download ? "下载并转文字" : "转文字");
         _transcribing = true; UpdateNavigation(); _transcriptionPanel.IsVisible = true;
         _transcribe.Content = "取消转写"; _download.IsVisible = false; _listen.IsEnabled = false;
@@ -273,8 +273,9 @@ internal sealed class ClassroomVoiceNoticeWindow : Window
             }
             if (!await ClassroomVoiceTranscriber.ModelsReadyAsync(cancellation.Token))
             {
-                _transcriptionStatus.Text = "转文字模型尚未就绪，课间空闲时自动准备，也可手动下载。仍可收听原音。";
-                _download.IsVisible = true;
+                _transcriptionStatus.Text = _prepareVoice is null ? "U 盘语音资源不完整，仍可收听原音。"
+                    : "转文字模型尚未就绪，课间空闲时自动准备，也可手动下载。仍可收听原音。";
+                _download.IsVisible = _prepareVoice is not null;
                 return;
             }
             cancellation.Token.ThrowIfCancellationRequested();

@@ -50,7 +50,7 @@ internal sealed class CardQuizService : IDisposable
             DeviceToken = config.DeviceToken, ClassId = config.ClassId, ClassName = config.ClassName };
         var key = BindingKey(_config);
         var root = ReceiverConfig.IsPreview(config) ? Path.Combine(AppContext.BaseDirectory, "CardQuizData", key) :
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "CardQuiz", key);
+            Path.Combine(ReceiverPaths.DataRoot, "CardQuiz", key);
         Store = new CardQuizStore(root, _config.ClassId, _config.DeviceId);
         _revoked = Store.LoadCache("context")?["revoked"]?.GetValue<bool>() == true;
         _worker = Task.Run(() => RunAsync(_lifetime.Token));

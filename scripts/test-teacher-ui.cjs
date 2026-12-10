@@ -1096,6 +1096,55 @@ if (require.main === module) {
     assert.equal(await trigger.getAttribute('aria-expanded'),'false');
     assert.equal(await page.getByRole('region',{name:'用户列表，可左右滚动'}).getAttribute('tabindex'),'0');
   });
+  test('Custom school grades populate the web filters and can be assigned by keyboard', async t => {
+    const school = {code:'maslg', name:'理工学校 fixture'};
+    const classes = [
+      {id:'c1', name:'汽修一班', grade:'2026 级', managedGrade:'2026 级', enabled:1},
+      {id:'c2', name:'融通一班', grade:'初一', managedGrade:'初一', enabled:1},
+      {id:'archive', name:'毕业留存班', grade:null, managedGrade:null, enabled:1},
+    ];
+    let assignment;
+    const {page} = await setup(t, {width:390, handle:({url, request}) => {
+      const defaults = fixture(url);
+      if (url.pathname === '/api/session') return {json:{...defaults, user:{...defaults.user, school}}};
+      if (url.pathname === '/api/schools') return {json:{schools:[school]}};
+      if (url.pathname === '/api/classes') return {json:{classes}};
+      if (url.pathname === '/api/teachers' && request.method() === 'POST') {
+        assignment = request.postDataJSON();
+        return {status:201, json:{id:'new-grade-leader'}};
+      }
+      if (url.pathname === '/api/teachers') return {json:{...defaults, teachers:[
+        {id:'leader', username:'grade.fixture', display_name:'年级负责人', enabled:1, role:'grade_leader', canManage:true,
+          grade:'2026 级', classes:[classes[0]], headClasses:[], teachingClasses:[]},
+      ]}};
+    }});
+    await navigate(page, 'teachers');
+    await page.getByText('年级负责人', {exact:true}).waitFor();
+    assert.deepEqual(await page.locator('#userGradeFilter option').allTextContents(), ['全部年级','2026 级','初一','无年级']);
+    await page.locator('#userGradeFilter').selectOption('初一');
+    await page.getByText('没有符合条件的用户', {exact:true}).waitFor();
+    await page.locator('#userGradeFilter').selectOption('2026 级');
+    await page.getByText('年级负责人', {exact:true}).waitFor();
+    await page.getByRole('button', {name:'编辑权限'}).click();
+    assert.equal(await page.locator('#permissionGrade').inputValue(), '2026 级');
+    await page.locator('#permissionDialog [data-close]').first().click();
+    await page.locator('#addTeacherButton').click();
+    await page.locator('#teacherUsername').fill('fixture.new');
+    await page.locator('#teacherDisplayName').fill('自定义年级负责人');
+    await page.locator('#teacherRole').selectOption('grade_leader');
+    const grade = page.locator('#teacherDialog').getByLabel('负责年级', {exact:true});
+    assert.equal(await grade.evaluate(field => field.tagName), 'INPUT');
+    await grade.fill('七年级');
+    assert.equal(await grade.getAttribute('list'), 'classGrades');
+    for (const name of ['2026 级', '初一']) await page.locator(`#classGrades option[value="${name}"]`).waitFor({state:'attached'});
+    await grade.press('Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'teacherPassword');
+    await page.locator('#teacherPassword').fill('FixturePassword123');
+    await page.locator('#teacherDialog').getByRole('button', {name:'创建账号'}).click();
+    await page.locator('#teacherDialog').waitFor({state:'hidden'});
+    assert.equal(assignment.grade, '七年级');
+    assert.equal(assignment.role, 'grade_leader');
+  });
   test('Refreshing classroom voice releases audio URLs and late downloads stay detached', async t => {
     let version=1,release; const gate=new Promise(resolve => {release=resolve;});
     const message=() => ({id:'voice-'+version,class_name:'高一（1）班',audio_duration_ms:2000,created_at:1794000000000,audio_url:'/api/review-audio?version='+version});

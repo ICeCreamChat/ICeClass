@@ -42,6 +42,7 @@ internal static class ClassroomAgentFiles
         try { using var available = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None); }
         catch (IOException)
         {
+            CheckFile();
             if (!ClassroomAgentDocuments.CloseSavedFile(path, applications, token))
                 throw new InvalidOperationException("文件正在使用，无法核实并安全关闭这份文稿；尚未删除。");
             try { using var available = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None); }
@@ -63,7 +64,9 @@ internal static class ClassroomAgentFiles
             CheckFile();
             Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out item));
             Marshal.ThrowExceptionForHR(operation.DeleteItem(item, IntPtr.Zero));
-            token.ThrowIfCancellationRequested();
+            // The shell queues the path before acting on it. Verify the same
+            // file and its ancestors again immediately before that action.
+            CheckFile();
             Marshal.ThrowExceptionForHR(operation.PerformOperations());
             Marshal.ThrowExceptionForHR(operation.GetAnyOperationsAborted(out var aborted));
             if (aborted || File.Exists(path)) throw new InvalidOperationException("文件尚未移入回收站，请重新查看文件状态。");

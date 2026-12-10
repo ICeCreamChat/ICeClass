@@ -11,6 +11,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from aiohttp import web
+from login_security import request_scheme
 from teacher_capabilities import teacher_action, teacher_read, teacher_manual
 
 
@@ -111,28 +112,33 @@ def migrate_schema_v2(db):
 
 
 class ReadingFeature:
-    def __init__(self, db, rooms, *, user, admin, authenticate, access, reply, clock, digest, class_sort=None):
+    def __init__(self, db, rooms, *, user, admin, authenticate, access, reply, clock, digest, audit, class_sort=None):
         self.db, self.rooms = db, rooms
         self.user, self.admin, self.authenticate, self.access = user, admin, authenticate, access
         self.reply, self.clock, self.digest = reply, clock, digest
+        self.audit = audit
         self.class_sort = class_sort or (lambda name: name)
         from offline_reading import OfflineReading
         self.offline = OfflineReading(self)
 
+    def settings(self):
+        row = self.db.one("SELECT value,revision FROM reading_settings WHERE id=1")
+        return {"config": json.loads(row["value"]), "revision": row["revision"]}
+
     def config(self):
-        return json.loads(self.db.one("SELECT value FROM reading_settings WHERE id=1")["value"])
+        return self.settings()["config"]
 
     def payload(self):
         now = self.clock()
-        config = self.config()
-        return {"config": config, "serverTime": now, "inPeriod": inside_period(now, config)}
+        settings = self.settings()
+        return {**settings, "serverTime": now, "inPeriod": inside_period(now, settings["config"])}
 
     @teacher_read('reading', '查看晨读参数', roles=('principal', 'superadmin'))
     async def get_settings(self, request):
         user = self.admin(request)
         return user if isinstance(user, web.Response) else self.reply(self.payload())
 
-    @teacher_action('reading.update', '修改晨读参数', fields='enabled reminderEnabled threshold periods',
+    @teacher_action('reading.update', '修改晨读参数', fields='enabled reminderEnabled threshold periods revision',
                     roles=('principal', 'superadmin'), impact='将修改全校晨读参数；以平台校验结果为准。')
     async def save_settings(self, request):
         user = self.admin(request)
@@ -140,16 +146,32 @@ class ReadingFeature:
             return user
         try:
             body = await request.json()
-            # Gameplay stays in the companion's local controls; this endpoint only changes statistics.
-            previous = self.config()
-            fields = {key: body[key] for key in ('enabled', 'reminderEnabled', 'threshold', 'periods') if key in body} if isinstance(body, dict) else {}
-            config = validate_config({**{mode: previous[mode] for mode in MODES}, 'reminderEnabled': previous.get('reminderEnabled', True), **fields})
+            if not isinstance(body, dict):
+                raise ValueError
         except (ValueError, TypeError):
             return self.reply({"error": "请检查声量门槛、星期和起止时间。"}, 400)
+        revision = body.get('revision')
+        if type(revision) is not int or not 0 <= revision < 2**63:
+            return self.reply({'error': '请重新载入晨读参数，核对后再保存。'}, 400)
         with self.db.transaction():
-            self.db.run("UPDATE reading_settings SET value=? WHERE id=1", (json.dumps(config),))
+            current = self.settings()
+            if revision != current['revision']:
+                return self.reply({'error': '晨读参数已被修改，请重新载入后核对。', 'code': 'revision_conflict'}, 409)
+            # Preserve gameplay controls and the reminder choice when an editor does not change them.
+            previous = current['config']
+            fields = {key: body[key] for key in ('enabled', 'reminderEnabled', 'threshold', 'periods') if key in body}
+            try:
+                config = validate_config({**{mode: previous[mode] for mode in MODES},
+                                          'reminderEnabled': previous.get('reminderEnabled', True), **fields})
+            except (ValueError, TypeError):
+                return self.reply({"error": "请检查声量门槛、星期和起止时间。"}, 400)
+            self.db.run("UPDATE reading_settings SET value=?,revision=revision+1 WHERE id=1", (json.dumps(config),))
             self.offline.save_rule(config)
-        return self.reply(self.payload())
+            self.audit(self.db, user['id'], 'reading.settings.update', 'reading_settings', None,
+                       json.dumps({'revision': revision + 1, 'enabled': config['enabled'],
+                                   'reminderEnabled': config['reminderEnabled'], 'threshold': config['threshold'],
+                                   'periodCount': len(config['periods'])}))
+            return self.reply(self.payload())
 
     @teacher_manual('晨读日程供已绑定设备凭证读取；教师查看晨读参数，打开晨读使用单设备确认回执的电脑操作。')
     async def schedule(self, request):
@@ -195,14 +217,14 @@ class ReadingFeature:
             self.db.run("INSERT INTO reading_browser_sessions VALUES(?,?,?)", (self.digest(browser_token), device["id"], now + 12 * 3600_000))
         response = self.reply({"className": device["name"], **self.payload()})
         response.set_cookie(COOKIE, browser_token, max_age=12*3600, httponly=True, samesite="Strict",
-                            secure=request.headers.get("X-Forwarded-Proto", request.scheme) == "https", path="/api/reading/device")
+                            secure=request_scheme(request) == "https", path="/api/reading/device")
         return response
 
     def browser_device(self, request):
         token = request.cookies.get(COOKIE, "")
         # Device cookies are restricted to the reading routes. Check origin on writes as well.
         origin = request.headers.get("Origin")
-        if request.method != "GET" and origin and origin != f"{request.headers.get('X-Forwarded-Proto', request.scheme)}://{request.host}":
+        if request.method != "GET" and origin and origin != f"{request_scheme(request)}://{request.host}":
             return None
         return self.db.one("""SELECT d.id,d.class_id,c.name FROM reading_browser_sessions b
             JOIN devices d ON d.id=b.device_id JOIN classes c ON c.id=d.class_id

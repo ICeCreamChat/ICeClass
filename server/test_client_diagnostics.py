@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import unittest
 import uuid
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
@@ -8,6 +9,70 @@ from unittest.mock import patch
 from test_app import ServerTestCase
 import app as service
 from banban_agent import BanbanAgent
+from client_diagnostics import redact
+
+
+class DiagnosticRedactionTests(unittest.TestCase):
+    def test_http_credentials_and_multiword_passwords_are_redacted(self):
+        lines = {
+            'Authorization': 'Digest username="example", response="fixture-digest"',
+            'authorization': 'ApiKey fixture-key',
+            'AUTHORIZATION': 'Token fixture-token',
+            'x-iceclass-scanner': 'fixture-scanner',
+            'X-ICeClass-Device-Token': 'fixture-device',
+            'X-API-Key': 'fixture-api',
+            'X-Custom-API-Key': 'fixture custom key',
+            'X-Auth-Token': 'fixture-auth',
+            'X-Scanner-Token': 'fixture-scan',
+            'X-Custom-Secret': 'fixture custom secret',
+            'Cookie': 'session=fixture-cookie; other=value',
+            'Set-Cookie': 'session=fixture-set-cookie; Secure',
+            'password': 'example with spaces',
+            'db_password': 'fixture database password',
+        }
+        original = '\r\n'.join(f'{name}: {value}' for name, value in lines.items())
+        expected = '\r\n'.join(f'{name}: [已隐藏]' for name in lines)
+        self.assertEqual(redact(original + '\r\n状态：正常'), expected + '\r\n状态：正常')
+
+    def test_json_credentials_preserve_unrelated_fields_and_valid_json(self):
+        original = {
+            'Authorization': 'Digest username="example", response="fixture-digest"',
+            'x-iceclass-scanner': 'fixture-scanner',
+            'X-ICeClass-Device-Token': 'fixture-device',
+            'X-API-Key': 'fixture-api',
+            'Cookie': 'session=fixture-cookie',
+            'password': 'example with spaces',
+            'count': 2,
+            'state': '正常',
+        }
+        self.assertEqual(
+            json.loads(redact(json.dumps(original))),
+            {key: '[已隐藏]' for key in original if key not in ('count', 'state')} | {'count': 2, 'state': '正常'},
+        )
+
+    def test_prefixed_json_and_inline_credentials_preserve_token_counts(self):
+        keys = ('X-Custom-API-Key', 'X-Auth-Token', 'X-Scanner-Token', 'X-Custom-Secret',
+                'client_secret', 'deepseek_api_key', 'user_password', 'db_password', 'auth_token',
+                'clientSecret', 'deepseekApiKey', 'userPassword', 'sessionToken', 'refreshtoken')
+        counts = {'max_tokens': 900, 'prompt_tokens': 17, 'completion_tokens': 9,
+                  'inputTokens': 17, 'outputTokens': 9, 'token_count': 26}
+        with self.subTest(format='JSON'):
+            secrets = dict.fromkeys(keys, 'fixture "quoted" value') | {'numeric_token': 1e+20}
+            self.assertEqual(json.loads(redact(json.dumps(secrets | counts))), dict.fromkeys(secrets, '[已隐藏]') | counts)
+        with self.subTest(format='inline'):
+            stats = ' '.join(f'{key}={value}' for key, value in counts.items())
+            log = ' '.join(f'{key}=fixture-value' for key in keys) + ' ' + stats
+            self.assertEqual(redact(log), ' '.join(f'{key}=[已隐藏]' for key in keys) + ' ' + stats)
+
+    def test_pem_keys_and_existing_embedded_redactions(self):
+        for label in ('PRIVATE KEY', 'RSA PRIVATE KEY', 'OPENSSH PRIVATE KEY', 'ENCRYPTED PRIVATE KEY'):
+            with self.subTest(label=label):
+                private_key = f'-----BEGIN {label}-----\nfixture-contents\n-----END {label}-----'
+                self.assertEqual(redact('before\n' + private_key + '\nafter'), 'before\n[已隐藏]\nafter')
+                self.assertEqual(json.loads(redact(json.dumps({'key': private_key, 'state': 'ok'}))),
+                                 {'key': '[已隐藏]', 'state': 'ok'})
+        self.assertEqual(redact('https://fixture-user:fixture-pass@example.com/?api_key=fixture&mode=demo sk-fixture-not-a-real-key'),
+                         'https://[已隐藏]@example.com/?api_key=[已隐藏]&mode=demo [已隐藏]')
 
 
 class ClientDiagnosticTests(ServerTestCase):

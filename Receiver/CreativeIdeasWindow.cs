@@ -134,8 +134,8 @@ public sealed class CreativeIdeasWindow : Window
             {
                 var profileKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
                     _origin.AbsoluteUri + "\n" + _config.DeviceId + "\n" + _config.ClassId)))[..24];
-                var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ICeClass", "Ideas", profileKey);
+                var root = ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory : ReceiverPaths.DataRoot;
+                var profile = Path.Combine(root, "Ideas", profileKey);
                 await _browser.InitializeAsync(profile, linked.Token).WaitAsync(linked.Token);
                 if (_closed || _closing) return;
                 var core = _browser.Core!;

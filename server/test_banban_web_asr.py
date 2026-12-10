@@ -1,9 +1,10 @@
 """Browser recording protocol using the school router and real session checks."""
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiohttp import WSServerHandshakeError
 
-from banban_web_asr import VOICE_SOCKET_PATH, WebVoiceRecognition
+from banban_web_asr import VOICE_SOCKET_PATH, WebVoiceRecognition, web_voice_origin
 from test_app import ServerTestCase
 
 
@@ -42,6 +43,16 @@ class WebVoiceSocketTest(ServerTestCase):
 
     async def socket(self, origin=None):
         return await self.client.ws_connect(VOICE_SOCKET_PATH, origin=origin or self.origin, headers=self.headers())
+
+    async def test_origin_uses_forwarded_https_only_on_loopback(self):
+        request = SimpleNamespace(scheme='http', host='school.example', remote='192.0.2.10',
+                                  headers={'X-Forwarded-Proto': 'https'})
+        self.assertEqual(web_voice_origin(request), 'http://school.example')
+        request.remote = '::1'
+        self.assertEqual(web_voice_origin(request), 'https://school.example')
+        request.scheme = 'https'
+        request.headers['X-Forwarded-Proto'] = 'http'
+        self.assertEqual(web_voice_origin(request), 'https://school.example')
 
     async def test_requires_origin_session_and_current_csrf(self):
         with self.assertRaises(WSServerHandshakeError) as rejected:

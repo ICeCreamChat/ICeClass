@@ -9,7 +9,7 @@ internal static class StartupManager
 
     public static void SetEnabled(ReceiverConfig config)
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!OperatingSystem.IsWindows() || !ReceiverConfig.AllowsInstallIntegration) return;
         // A localhost review copy must not replace or remove a school's startup entry.
         if (Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var endpoint) && endpoint.IsLoopback) return;
         var enabled = config.StartWithWindows;

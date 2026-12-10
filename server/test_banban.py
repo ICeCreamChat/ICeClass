@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 import app as service
 from banban import Banban, migrate_schema_v2
+from banban_policy import IDENTITY, PRIVATE_TECHNOLOGY
 from reading import SHANGHAI
 from test_app import ServerTestCase
 
@@ -180,10 +181,17 @@ class BanbanTest(ServerTestCase):
             self.assertEqual(data['mode'], 'deepseek')
             messages = complete.call_args.args[1]
             context = messages[1]['content']
+            self.assertEqual([m['role'] for m in messages], ['system', 'user', 'assistant', 'user'])
+            self.assertEqual(messages[-1], {'role': 'user', 'content': '分析'})
+            self.assertIn('\n<资料>\n', context)
+            self.assertTrue(context.endswith('\n</资料>'))
             for secret in ['高二（2）班', '高二班级专属通知', '/private/', self.device['deviceToken'],
                            'PRIVATE-AUDIO-BODY-NEVER-SEND', 'SECRET-SENDER-NAME', 'apiKey', 'fingerprint']:
                 self.assertNotIn(secret, context)
             self.assertIn('图书借阅通知', context)
+            self.assertIn('高一（1）班', context)
+            for literal in ('图书借阅通知', '高一（1）班'):
+                self.assertFalse(any(literal in m['content'] for m in messages if m['role'] == 'system'))
             # Access is rechecked even when an earlier answer remains in the conversation.
             self.db.run('DELETE FROM teacher_classes WHERE user_id=?', (staff['id'],))
             _, second = await self.json_request('POST', '/api/banban/chat', {'message': '继续', 'scope': self.scope()}, csrf=True)
@@ -275,7 +283,7 @@ class BanbanTest(ServerTestCase):
         await self.json_request('PUT', '/api/banban/settings',
             {'enabled': True, 'model': 'deepseek-flash', 'apiKey': 'sk-test-key-not-real'}, csrf=True)
         entered, release = asyncio.Event(), asyncio.Event()
-        async def delayed(*_):
+        async def delayed(*_, school_name=None):
             entered.set()
             await release.wait()
             return '回答完成'
@@ -322,6 +330,28 @@ class BanbanTest(ServerTestCase):
             with self.assertRaisesRegex(ValueError, '回答过长'):
                 await self.feature.complete(cfg, [])
             factory.assert_called_once()
+
+    async def test_nonstreaming_completion_filters_claims_across_newlines(self):
+        choice = {'message': {'content': ''}}
+
+        async def chunks(_):
+            yield json.dumps({'choices': [choice]}).encode()
+
+        response = SimpleNamespace(status=200, content_length=None, content=SimpleNamespace(iter_chunked=chunks))
+        manager = AsyncMock()
+        manager.__aenter__.return_value = response
+        session = SimpleNamespace(post=Mock(return_value=manager), close=AsyncMock())
+        cfg = {'apiKey': 'fixture-only', 'model': 'fixture'}
+        cases = (
+            ('前文。采用GPT\n4处理。后文。', f'前文。{IDENTITY}{PRIVATE_TECHNOLOGY}后文。'),
+            ('前文。developed\nby Example Team。后文。', f'前文。{IDENTITY}后文。'),
+            ('第一行\n第二行。', '第一行\n第二行。'),
+        )
+        with patch('banban.ClientSession', return_value=session):
+            for content, expected in cases:
+                with self.subTest(content=content):
+                    choice['message']['content'] = content
+                    self.assertEqual(await self.feature.complete(cfg, []), expected)
 
     async def test_json_completion_keeps_structure_and_closes_the_shared_client(self):
         content = json.dumps({'review': '核对这一题。DeepSeek 不影响 JSON 结构。'}, ensure_ascii=False)

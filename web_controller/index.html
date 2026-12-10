@@ -413,6 +413,7 @@
             <p class="wb-inline-note"><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-clock"/></svg><span>北京时间 · 仅统计所设时段 · 00:00 表示当天结束</span></p>
             <div id="readingPeriods"></div><button id="readingAddPeriod" class="btn" type="button">添加统计时段</button>
             <p id="readingSettingsError" class="form-error" role="alert"></p>
+            <button id="reloadReadingSettings" class="btn" type="button" hidden>重新载入早读规则</button>
             <button class="btn primary" type="submit">保存早读规则</button>
           </form>
         </details>
@@ -462,6 +463,7 @@
           <div class="view-head"><h2>每周时间表</h2><button id="addQuietPeriod" class="btn" type="button" data-admin><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-plus"/></svg>添加时段</button></div>
           <div id="quietScheduleList" class="schedule-list"></div>
           <p id="quietScheduleError" class="form-error" role="alert" data-admin></p>
+          <button id="reloadQuietSchedule" class="btn" type="button" data-admin hidden>重新载入时间表</button>
         </section>
       </section>
 
@@ -505,7 +507,7 @@
         <section class="users-panel" aria-label="学校用户">
           <div class="users-filterbar">
             <div class="user-search"><label class="sr-only" for="userSearch">搜索姓名、账号或班级</label><input id="userSearch" type="search" placeholder="搜索姓名、账号或班级" autocomplete="off"></div>
-            <label class="sr-only" for="userGradeFilter">年级范围</label><select id="userGradeFilter"><option value="">全部年级</option><option>高一</option><option>高二</option><option>高三</option><option>其他</option></select>
+            <label class="sr-only" for="userGradeFilter">年级范围</label><select id="userGradeFilter"><option value="">全部年级</option></select>
             <label class="sr-only" for="userStatusFilter">账号状态</label><select id="userStatusFilter"><option value="all">全部状态</option><option value="enabled">启用</option><option value="disabled">已停用</option><option value="unassigned">待分配</option></select>
             <button id="userClearFilters" class="btn" type="button">清除筛选</button>
           </div>
@@ -513,7 +515,7 @@
           <div id="teachersContainer" tabindex="-1"></div>
           <div id="userPagination" class="users-pagination"><span>每页 12 位</span><div><button id="userPrevPage" class="btn" type="button">上一页</button><span id="userPageLabel" aria-live="polite"></span><button id="userNextPage" class="btn" type="button">下一页</button></div></div>
         </section>
-        <details class="user-permission-guide"><summary>身份与权限说明</summary><dl><div><dt>校长</dt><dd>全校功能、用户、班级、设备与学校设置。</dd></div><div><dt>主任</dt><dd>高一、高二、高三的班级、设备、数据与下级账号管理。</dd></div><div><dt>年级部</dt><dd>所负责年级的班级、设备、数据与教师账号管理。</dd></div><div><dt>班主任</dt><dd>管理带班班级的课表、浮岛、通知、来音与教室控制。</dd></div><div><dt>任课老师</dt><dd>查看任教班级，发送通知、控制教室；课表与浮岛只读，不接收来音。</dd></div></dl><p class="hint">同一账号可分别分配带班班级和任教班级。全校规则由校长或超级管理员维护。</p></details>
+        <details class="user-permission-guide"><summary>身份与权限说明</summary><dl><div><dt>校长</dt><dd>全校功能、用户、班级、设备与学校设置。</dd></div><div><dt>主任</dt><dd>管理本校有年级的班级、设备、数据与下级账号。</dd></div><div><dt>年级部</dt><dd>所负责年级的班级、设备、数据与教师账号管理。</dd></div><div><dt>班主任</dt><dd>管理带班班级的课表、浮岛、通知、来音与教室控制。</dd></div><div><dt>任课老师</dt><dd>查看任教班级，发送通知、控制教室；课表与浮岛只读，不接收来音。</dd></div></dl><p class="hint">同一账号可分别分配带班班级和任教班级。全校规则由校长或超级管理员维护。</p></details>
         <div id="userActionsPopover" class="user-actions-popover" role="menu" hidden></div>
       </section>
 
@@ -666,7 +668,7 @@
     <form id="batchForm">
       <div class="dialog-head"><h2 id="batchDialogTitle">批量创建班级</h2><button class="btn icon" type="button" data-close aria-label="关闭">×</button></div>
       <div class="dialog-body">
-        <div class="field"><label for="batchGrade">年级</label><select id="batchGrade"><option>高一</option><option>高二</option><option>高三</option></select></div>
+        <div class="field"><label for="batchGrade">年级</label><input id="batchGrade" name="grade" list="classGrades" autocomplete="off" maxlength="20" placeholder="例如 2026 级" required></div>
         <div class="options-row"><div class="field"><label for="batchStart">起始班号</label><input id="batchStart" type="number" min="1" max="60" value="1" required></div><div class="field"><label for="batchEnd">结束班号</label><input id="batchEnd" type="number" min="1" max="60" value="16" required></div></div>
         <p id="batchError" class="form-error" role="alert"></p>
       </div>
@@ -690,7 +692,7 @@
         <div class="field"><label for="teacherUsername">登录用户名</label><input id="teacherUsername" required maxlength="64" pattern="[A-Za-z0-9_.@-]{3,64}"></div>
         <div class="field"><label for="teacherDisplayName">姓名</label><input id="teacherDisplayName" required maxlength="40"></div>
         <div class="field"><label for="teacherRole">身份</label><select id="teacherRole"><option value="teacher">班主任</option><option value="subject_teacher">任课老师</option><option value="grade_leader">年级部</option><option value="director">主任</option><option value="principal">校长</option></select><p id="newStaffRoleHint" class="hint"></p></div>
-        <div id="newStaffGradeScope" class="field hidden"><label for="teacherGrade">负责年级</label><select id="teacherGrade"><option value="">请选择年级</option><option>高一</option><option>高二</option><option>高三</option></select></div>
+        <div id="newStaffGradeScope" class="field hidden"><label for="teacherGrade">负责年级</label><input id="teacherGrade" name="grade" list="classGrades" autocomplete="off" maxlength="20" placeholder="选择或输入年级"></div>
         <div class="field"><label for="teacherPassword">初始密码</label><input id="teacherPassword" type="password" autocomplete="new-password" required minlength="10" maxlength="128"><p class="hint">至少 10 位，同时包含字母和数字。</p></div>
         <fieldset id="newStaffScope" class="field staff-scope"><legend class="label">带班班级</legend><div id="newTeacherClasses" class="check-grid"></div></fieldset>
         <fieldset id="newTeachingScope" class="field staff-scope"><legend class="label">任教班级</legend><div id="newTeachingClasses" class="check-grid"></div></fieldset>
@@ -707,7 +709,7 @@
         <p id="permissionTeacher"></p>
         <div class="field"><label for="permissionDisplayName">姓名</label><input id="permissionDisplayName" required maxlength="40"></div>
         <div class="field"><label for="permissionRole">身份</label><select id="permissionRole"><option value="teacher">班主任</option><option value="subject_teacher">任课老师</option><option value="grade_leader">年级部</option><option value="director">主任</option><option value="principal">校长</option></select><p id="permissionRoleHint" class="hint"></p></div>
-        <div id="permissionGradeScope" class="field hidden"><label for="permissionGrade">负责年级</label><select id="permissionGrade"><option value="">请选择年级</option><option>高一</option><option>高二</option><option>高三</option></select></div>
+        <div id="permissionGradeScope" class="field hidden"><label for="permissionGrade">负责年级</label><input id="permissionGrade" name="grade" list="classGrades" autocomplete="off" maxlength="20" placeholder="选择或输入年级"></div>
         <fieldset id="permissionScope" class="field staff-scope"><legend class="label">带班班级</legend><div id="permissionClasses" class="check-grid"></div></fieldset>
         <fieldset id="permissionTeachingScope" class="field staff-scope"><legend class="label">任教班级</legend><div id="permissionTeachingClasses" class="check-grid"></div></fieldset>
         <input id="permissionTeacherId" type="hidden"><p id="permissionError" class="form-error" role="alert"></p>
@@ -751,7 +753,7 @@
       let historyLoading = null, voiceLoading = null, recentLoading = null, sessionEnding = false;
       let noticePreparing = false, noticeSending = false, pendingNotice = null;
       let recordingRequest = 0, recordingRequested = false, recordingTimer, recordingClock;
-      let scheduleFieldId = 0;
+      let scheduleFieldId = 0, quietEditorRevision;
       const roleLabels = { superadmin: "超级管理员", teacher: "班主任", subject_teacher: "任课老师", grade_leader: "年级部", director: "主任", principal: "校长" };
       const isSchoolAdmin = () => ["superadmin", "principal"].includes(state.user?.role);
       const isManager = () => ["superadmin", "principal", "director", "grade_leader"].includes(state.user?.role);
@@ -772,6 +774,13 @@
         if (grade) return grade;
         const match = String(name || "").normalize("NFKC").replace(/\s/g, "").match(/^高([一二三]|[123](?=[^0-9]|$))/);
         return match ? "高" + ({1:"一", 2:"二", 3:"三"}[match[1]] || match[1]) : "其他";
+      }
+
+      const ungradedClass = "\u0001";
+      function managedClassGrade(room) {
+        if (room.managedGrade !== undefined) return room.managedGrade;
+        const legacy = classGrade(room.name);
+        return room.grade || (legacy === "其他" ? null : legacy);
       }
 
       function readingGrade(room) {
@@ -1059,7 +1068,7 @@
         // These modules also handle background notifications, the initial reading view and settings links.
         const scripts = [
           "/teacher-header.js?v=5", "/self-study-admin.js?v=12",
-          "/reading-calendar.js?v=4", "/reading-ranking.js?v=6", "/reading-admin.js?v=17",
+          "/reading-calendar.js?v=4", "/reading-ranking.js?v=6", "/reading-admin.js?v=18",
           "/management.js?v=6", "/account-settings.js?v=5"
         ];
         return Promise.all([styles("workbench"), ...scripts.map(script)]);
@@ -1086,7 +1095,7 @@
         } finally { retry.removeAttribute("aria-disabled"); }
       }
       const viewAssets = {
-        teachers: () => script("/users.js?v=20261201.1"),
+        teachers: () => script("/users.js?v=20261210.1"),
         settings: () => Promise.all([styles("settings"), script("/client-diagnostics.js?v=3"),
           script("/acknowledgements.js?v=5"), script("/banban-quota.js?v=7")]),
         ideas: () => Promise.all([styles("ideas"), script("/ideas-admin.js?v=4")]),
@@ -1393,10 +1402,12 @@
         const before = filters.map(select => select.value);
         state.classes = data.classes;
         const gradeSelect = $("classGradeFilter"), previousGrade = gradeSelect.value;
-        const grades = [...new Set(state.classes.map(item => classGrade(item.name, item.grade)))];
-        gradeSelect.replaceChildren(new Option("全部年级", ""), ...grades.map(grade => new Option(grade === "其他" ? "其他班级" : grade, grade)));
+        const grades = [...new Set(state.classes.map(item => managedClassGrade(item) ?? ungradedClass))];
+        gradeSelect.replaceChildren(new Option("全部年级", ""), ...grades.map(grade => new Option(grade === ungradedClass ? "无年级" : grade, grade)));
         gradeSelect.value = grades.includes(previousGrade) ? previousGrade : "";
-        $("classGrades").replaceChildren(...[...new Set(["高一", "高二", "高三", ...grades.filter(grade => grade !== "其他")])].map(grade => new Option(grade, grade)));
+        const knownGrades = [...new Set([...grades.filter(grade => grade !== ungradedClass), state.user.grade].filter(Boolean))];
+        const suggestions = !knownGrades.length && state.user.school?.code === "mas22" ? ["高一", "高二", "高三"] : knownGrades;
+        $("classGrades").replaceChildren(...suggestions.map(grade => new Option(grade, grade)));
         fillClassSelects();
         if (before[0] !== filters[0].value) {
           cancelNoticePreparation();
@@ -1736,6 +1747,9 @@
 
       function renderQuietEditor() {
         const schedule = state.quietSchedule || { periods: [] };
+        quietEditorRevision = schedule.revision;
+        $("quietScheduleError").textContent = "";
+        $("reloadQuietSchedule").hidden = true;
         const list = $("quietScheduleList");
         list.replaceChildren();
         if (!schedule.periods?.length && !isSchoolAdmin()) {
@@ -1766,11 +1780,29 @@
         const button = $("saveQuietSchedule");
         button.disabled = true; $("quietScheduleError").textContent = "";
         try {
-          state.quietSchedule = await api("/api/quiet-hours", { method: "PUT", body: JSON.stringify({ periods: collectQuietPeriods() }) });
+          const body = { periods: collectQuietPeriods(), revision: quietEditorRevision };
+          state.quietSchedule = await api("/api/quiet-hours", { method: "PUT", body: JSON.stringify(body) });
           setQuietScheduleDirty(false);
           renderQuietSchedule(); toast("禁言时间已保存");
-        } catch (error) { $("quietScheduleError").textContent = error.message; }
+        } catch (error) {
+          $("quietScheduleError").textContent = error.message;
+          if (error.data?.code === "revision_conflict") $("reloadQuietSchedule").hidden = false;
+        }
         finally { button.disabled = false; }
+      }
+
+      async function reloadQuietSchedule() {
+        const reload = $("reloadQuietSchedule");
+        const save = $("saveQuietSchedule");
+        if (save.disabled || !await window.ICeClassUI.ask({title:"重新载入禁言时间表？",
+          message:"重新载入会放弃未保存的修改。", acceptLabel:"重新载入"})) return;
+        reload.disabled = save.disabled = true;
+        try {
+          await loadQuietHours({refreshEditor:false});
+          renderQuietEditor();
+        } catch (error) { $("quietScheduleError").textContent = error.message; }
+        finally { reload.disabled = save.disabled = false; }
+        if (reload.hidden) save.focus();
       }
 
       function renderHistory() {
@@ -1851,7 +1883,7 @@
         const search = $("classSearch").value.trim().toLocaleLowerCase();
         const visible = state.classes.filter(item => {
           const status = Number(item.enabled) === 1 ? "active" : "disabled";
-          return (!filterStatus || status === filterStatus) && (!filterGrade || classGrade(item.name, item.grade) === filterGrade)
+          return (!filterStatus || status === filterStatus) && (!filterGrade || (managedClassGrade(item) ?? ungradedClass) === filterGrade)
             && item.name.toLocaleLowerCase().includes(search);
         });
         $("classCount").textContent = `显示 ${visible.length} 个班级 · 共 ${state.classes.length} 个`;
@@ -1860,13 +1892,13 @@
         table.classList.add('classes-table');
         let previousGrade = "";
         for (const item of visible) {
-          const grade = classGrade(item.name, item.grade);
+          const grade = managedClassGrade(item);
           if (!filterGrade && grade !== previousGrade) {
             const group = table.tBodies[0].insertRow();
             group.className = "grade-divider";
             const cell = group.insertCell();
             cell.colSpan = 5;
-            cell.textContent = grade === "其他" ? "其他班级" : grade;
+            cell.textContent = grade || "无年级";
             previousGrade = grade;
           }
           const row = table.tBodies[0].insertRow();
@@ -2115,13 +2147,9 @@
         for (const id of ["teacherRole", "permissionRole"]) for (const option of $(id).options) {
           option.disabled = !roles.includes(option.value); option.hidden = option.disabled;
         }
-        for (const id of ["teacherGrade", "permissionGrade", "batchGrade"]) for (const option of $(id).options) {
-          option.disabled = state.user.role === "grade_leader" && option.value && option.value !== state.user.grade;
-        }
-        if (state.user.role === "grade_leader") {
-          $("batchGrade").value = state.user.grade;
-          $("allClassesButton").classList.add("hidden");
-        }
+        const gradeLeader = state.user.role === "grade_leader";
+        $("batchGrade").readOnly = gradeLeader;
+        $("allClassesButton").classList.toggle("hidden", gradeLeader);
       }
 
       function updateStaffScope(editing = false) {
@@ -2132,7 +2160,7 @@
         $(editing ? "permissionGrade" : "teacherGrade").required = role === "grade_leader";
         $(editing ? "permissionRoleHint" : "newStaffRoleHint").textContent = {
           principal: "管理全校及学校统一设置。",
-          director: "管理高一、高二、高三及下级账号。",
+          director: "管理本校有年级的班级及下级账号。",
           grade_leader: "管理所选年级及教师账号。",
           teacher: "带班班级可管理；其他任教班级的课表与浮岛只读。",
           subject_teacher: "任教班级可发通知、控制教室；课表与浮岛只读，不接收来音。"
@@ -2184,7 +2212,7 @@
         const selectedSet = new Set(selected);
         let lastGrade = "", group;
         for (const item of state.classes.filter(row => Number(row.enabled) === 1 || selectedSet.has(row.id))) {
-          const grade = classGrade(item.name, item.grade);
+          const grade = managedClassGrade(item) || "无年级";
           if (grade !== lastGrade) { group = el("div", "staff-class-grade"); group.append(el("h3", "", grade)); container.append(group); lastGrade = grade; }
           const label = el("label", "check-item");
           const input = document.createElement("input");
@@ -2520,6 +2548,7 @@
         $("classroomVoiceClass").addEventListener("change", () => void loadClassroomVoice());
         $("refreshClassroomVoice").addEventListener("click", () => void loadClassroomVoice());
         $("addQuietPeriod").addEventListener("click", () => { $("quietScheduleList").append(createScheduleItem()); setQuietScheduleDirty(); });
+        $("reloadQuietSchedule").addEventListener("click", reloadQuietSchedule);
         $("quietScheduleList").addEventListener("input", () => setQuietScheduleDirty());
         $("quietScheduleList").addEventListener("change", () => setQuietScheduleDirty());
         $("saveQuietSchedule").addEventListener("click", saveQuietSchedule);
@@ -2546,8 +2575,14 @@
            school.hidden = !school.textContent;
            $("classDialog").showModal();
          });
-         $("batchGrade").addEventListener("change", () => { $("batchEnd").value = $("batchGrade").value === "高一" ? "16" : "14"; });
-         $("batchClassButton").addEventListener("click", () => { $("batchError").textContent = ""; $("batchDialog").showModal(); });
+        $("batchClassButton").addEventListener("click", () => {
+          $("batchForm").reset();
+          $("batchGrade").value = state.user.grade || $("classGrades").options[0]?.value || "";
+          const grade = $("batchGrade").value;
+          $("batchEnd").value = grade === "高一" ? "16" : ["高二", "高三"].includes(grade) ? "14" : "1";
+          $("batchError").textContent = "";
+          $("batchDialog").showModal();
+        });
         const batchSubmit = $("batchForm").querySelector('[type="submit"]'), preset = $("allClassesButton");
         const setBatchBusy = value => {
           batchSubmit.disabled = preset.disabled = value;
