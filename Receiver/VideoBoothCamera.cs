@@ -205,7 +205,7 @@ internal sealed class VideoBoothCamera(Action<string> disconnected, CoreWebView2
         {
             if (e.Request.Uri == VideoModule && e.ResourceContext == CoreWebView2WebResourceContext.Script)
             {
-                var module = typeof(VideoBoothCamera).Assembly.GetManifestResourceStream("ICeClass.VideoBooth.shared.js");
+                var module = typeof(VideoBoothCamera).Assembly.GetManifestResourceStream("ICeClass.VideoBooth.Site.shared.js");
                 if (module is not null)
                 {
                     e.Response = core.Environment.CreateWebResourceResponse(module, 200, "OK",

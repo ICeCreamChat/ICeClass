@@ -19,7 +19,11 @@ public static class SiteAssets
 
     private static byte[]? Load(string file)
     {
-        using var stream = typeof(SiteAssets).Assembly.GetManifestResourceStream("ICeClass.VideoBooth.Site." + file);
+        var resource = "ICeClass.VideoBooth.Site." + file;
+#if ICECLASS_RECEIVER
+        if (file == "banban-portrait.webp") resource = "ICeClass.Island.banban.portrait.webp";
+#endif
+        using var stream = typeof(SiteAssets).Assembly.GetManifestResourceStream(resource);
         if (stream is null) return null;
         var bytes = new byte[stream.Length];
         stream.ReadExactly(bytes);

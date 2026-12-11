@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -16,6 +18,8 @@ using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using Avalonia.Threading;
 using ICeClass.Receiver;
+using ICeClass.VideoBooth;
+using ICeClass.VideoBooth.Transport;
 using ICeClass.WebViews;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32.SafeHandles;
@@ -356,6 +360,7 @@ internal static partial class WorkshopLifecycleChecks
             Assert(!service.IsRunning && descendant.HasExited, "the job stops a nonresponsive plugin and its descendant");
             Assert(!Directory.Exists(installed) && package.Read() is null && File.ReadAllText(personal) == "keep synthetic settings",
                 "uninstall removes the stopped runtime and preserves separate booth settings");
+            await CheckBuiltInAsync(root, archivePath, trust, owner, binding, Assert, predicate => Wait(predicate, 12));
             Console.WriteLine($"PASS {checks} real-process workshop lifecycle checks; fixture root: {root}");
         }
         catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
@@ -365,6 +370,108 @@ internal static partial class WorkshopLifecycleChecks
             if (service is not null) try { await service.DisposeAsync(); } catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
             ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(Environment.ExitCode);
         }
+    }
+
+    private static async Task CheckBuiltInAsync(string root, string archive, ClassroomPluginTrust trust, Window owner, ReceiverConfig binding,
+        Action<bool, string> assert, Func<Func<bool>, Task> wait)
+    {
+        var package = new ClassroomPluginPackage(Path.Combine(root, "BuiltInPlugins"), "win-x64", trust);
+        using (var candidate = ClassroomPluginPackage.Open(archive)) await package.InstallAsync(candidate, CancellationToken.None);
+        package.SetEnabled(true);
+        var data = Path.Combine(root, "BuiltInBooth");
+        var attempts = 0;
+        var policyError = 4551;
+        ClassroomPluginProcess RejectLaunch(ClassroomPluginLaunchFiles files, string pipeName, string directory,
+            out NamedPipeServerStream pipe, bool prepare)
+        {
+            attempts++;
+            throw ClassroomPluginProcess.ProcessCreationError(policyError);
+        }
+        await using var service = new ClassroomWorkshopService(package, data) { LaunchPlugin = RejectLaunch };
+        using var opening = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var bounds = Task.FromResult<PixelRect?>(new PixelRect(80, 80, 480, 270));
+        var exitCode = Environment.ExitCode;
+        var browserFolder = Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable);
+        var profileFolder = Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.ProfileVariable);
+        var receiverThread = Environment.CurrentManagedThreadId;
+        var tokenCheck = JsonSerializer.Serialize(binding.DeviceToken);
+        async Task OpenAsync(ReceiverConfig current)
+        {
+            await service.HandleAsync("open", owner, current, opening.Token, bounds);
+            var snapshot = JsonSerializer.SerializeToElement(service.Snapshot());
+            assert(service.IsRunning && snapshot.GetProperty("ready").GetBoolean() && !snapshot.GetProperty("needsAttention").GetBoolean(),
+                $"simulated CreateProcess {policyError} completes hello, ready and activation without a launch error");
+        }
+        bool Released()
+        {
+            if (service.IsRunning) return false;
+            try { using var lease = DataDirectoryLease.Acquire(data); return true; }
+            catch (IOException) { return false; }
+        }
+        foreach (var code in new[] { 4551, 1260 })
+        {
+            policyError = code;
+            await OpenAsync(binding);
+            var form = System.Windows.Forms.Application.OpenForms.OfType<WorkbenchForm>().Single();
+            var check = (Task<(bool, string, int)>)form.Invoke((Func<Task<(bool, string, int)>>)(async () =>
+            {
+                var core = form.Browser.CoreWebView2;
+                await core.ExecuteScriptAsync($$"""
+                    (async () => {
+                      const response = await fetch('/api/desktop' + location.search);
+                      const config = await response.text();
+                      const visible = [document.documentElement.outerHTML, config, JSON.stringify(window.nativeBooth),
+                        JSON.stringify(localStorage), JSON.stringify(sessionStorage)].join('\n');
+                      window.workshopCredentialCheck = response.ok && !visible.includes({{tokenCheck}}) && !/deviceToken|apiKey/i.test(config)
+                        && window.nativeBooth.hostCamera === true;
+                    })().catch(() => { window.workshopCredentialCheck = false; });
+                    """);
+                var safe = await core.ExecuteScriptAsync("window.workshopCredentialCheck ?? null");
+                for (var attempt = 0; safe == "null" && attempt < 60; attempt++)
+                {
+                    await Task.Delay(50, opening.Token);
+                    safe = await core.ExecuteScriptAsync("window.workshopCredentialCheck ?? null");
+                }
+                var ready = form.TopMost && form.Visible && Environment.CurrentManagedThreadId != receiverThread &&
+                    Thread.CurrentThread.GetApartmentState() == ApartmentState.STA &&
+                    string.Equals(core.Environment.UserDataFolder, Path.Combine(data, "browser-profile"), StringComparison.OrdinalIgnoreCase);
+                return (ready, safe, form.DeviceDpi);
+            }));
+            var (topmost, safe, dpi) = await check.WaitAsync(opening.Token);
+            assert(topmost && safe == "true", $"built-in STA WebView is visible and topmost at {dpi} DPI, desktop state stays scoped");
+            var portFile = JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(Path.Combine(data, "ports.json")));
+            if (code == 4551)
+            {
+                form.BeginInvoke((Action)form.Close);
+                await wait(() => Released() && JsonSerializer.SerializeToElement(service.Snapshot()).GetProperty("message").GetString()!
+                    .Contains("可以重新打开", StringComparison.Ordinal));
+            }
+            else await service.StopAsync();
+            assert(Released() && !System.Windows.Forms.Application.OpenForms.OfType<WorkbenchForm>().Any(),
+                "built-in teardown releases its window and data lease");
+            using var http = new TcpListener(IPAddress.Any, portFile.GetProperty("http").GetInt32());
+            using var https = new TcpListener(IPAddress.Any, portFile.GetProperty("https").GetInt32());
+            using var stun = new UdpClient(portFile.GetProperty("stun").GetInt32());
+            http.Start(); https.Start();
+            assert(true, "built-in HTTP, HTTPS and STUN ports can be rebound after close");
+        }
+        await OpenAsync(binding);
+        var rebound = new ReceiverConfig
+        {
+            Endpoint = binding.Endpoint, DeviceId = binding.DeviceId,
+            ClassId = "another-fixture-class", DeviceToken = binding.DeviceToken
+        };
+        service.SetBinding(rebound);
+        await wait(Released);
+        await service.StopAsync();
+        assert(attempts == 3 && Environment.ExitCode == exitCode &&
+            Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable) == browserFolder &&
+            Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.ProfileVariable) == profileFolder,
+            "reopen and rebinding release the built-in booth without changing host WebView or exit state");
+        await OpenAsync(rebound);
+        await service.DisposeAsync();
+        assert(Released() && !System.Windows.Forms.Application.OpenForms.OfType<WorkbenchForm>().Any(),
+            "disposing the classroom service with the built-in booth open completes shutdown");
     }
 
     private static async Task CheckPackageAsync(string archivePath, string? installedBrowserFolder)

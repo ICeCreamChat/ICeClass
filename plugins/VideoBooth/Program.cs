@@ -1,35 +1,60 @@
 using System.Globalization;
+using System.Drawing;
+using System.Windows.Forms;
 using ICeClass.VideoBooth.Transport;
 
 namespace ICeClass.VideoBooth;
 
 internal static class Program
 {
+    private static bool formsInitialized;
+
+#if !ICECLASS_RECEIVER
     [STAThread]
-    private static void Main(string[] args)
+    private static int Main(string[] args)
     {
-        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
+        try { return Run(StartupOptions.Parse(args)); }
+        catch (Exception error)
+        {
+            if (!args.Contains("--iceclass-pipe", StringComparer.Ordinal))
+                MessageBox.Show(error.Message, "视频展台", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
+    }
+#endif
+
+    internal static int Run(StartupOptions options, BoothHostSettings? host = null, CancellationToken stopping = default)
+    {
         Task<BoothServer>? server = null;
         IceClassPipeClient? client = null;
         DataDirectoryLease? lease = null;
-        string? data = null;
-        var managed = args.Contains("--iceclass-pipe", StringComparer.Ordinal);
+        var managed = options.PipeName is not null;
+        var exitCode = 0;
         try
         {
-            var options = StartupOptions.Parse(args);
-            data = options.DataDirectory;
+            // The receiver's manifest already selects PerMonitorV2. Do not set it
+            // again after Avalonia has created windows.
+            if (!formsInitialized)
+            {
+                if (host is null) Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                formsInitialized = true;
+            }
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException, threadScope: true);
+            stopping.ThrowIfCancellationRequested();
             if (options.PipeName is { } pipe)
             {
                 client = IceClassPipeClient.Connect(pipe).GetAwaiter().GetResult();
                 client.Send("state", StatusPayload("正在打开展台…")).GetAwaiter().GetResult();
             }
-            lease = DataDirectoryLease.Acquire(data);
-            server = Task.Run(() => BoothServer.Start(options.DataDirectory, managed));
-            if (client?.Disconnected.IsCancellationRequested == true) return;
+            stopping.ThrowIfCancellationRequested();
+            if (client?.Disconnected.IsCancellationRequested == true) return 0;
+            lease = DataDirectoryLease.Acquire(options.DataDirectory);
+            server = Task.Run(() => BoothServer.Start(options.DataDirectory, managed, host));
             using var workbench = new WorkbenchForm(options.DataDirectory, server, client, options.FloatingBounds,
-                hostCamera: client is not null, prepareFloat: options.Prepare, browserFolder: options.BrowserFolder);
+                hostCamera: client is not null, prepareFloat: options.Prepare, browserFolder: options.BrowserFolder, host: host);
+            using var cancel = stopping.Register(workbench.RequestClose);
             if (options.Prepare)
             {
                 workbench.FormClosed += (_, _) => Application.ExitThread();
@@ -37,23 +62,42 @@ internal static class Program
                 Application.Run();
             }
             else Application.Run(workbench);
+            if (workbench.Initialized.Exception is not null) exitCode = 1;
         }
         catch (Exception error)
         {
-            if (client?.Disconnected.IsCancellationRequested == true) return;
-            Environment.ExitCode = 1;
-            if (lease is not null && data is not null)
-                try { File.WriteAllText(Path.Combine(data, "last-error.txt"), error.ToString()); } catch (IOException) { }
+            if (stopping.IsCancellationRequested || client?.Disconnected.IsCancellationRequested == true) return 0;
+            exitCode = 1;
+            if (lease is not null) WriteStartupError(options.DataDirectory, error, host is not null);
             if (client is not null)
-                try { client.Send("state", StatusPayload("展台启动失败：" + error.Message)).GetAwaiter().GetResult(); } catch (Exception) { }
+                try { client.Send("state", StatusPayload(StartupFailure(error, host is not null))).GetAwaiter().GetResult(); } catch (Exception) { }
             if (!managed) MessageBox.Show(error.Message, "视频展台", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
         {
-            if (server is not null) Task.Run(() => ReleaseServerAsync(server)).GetAwaiter().GetResult();
-            client?.Dispose();
-            lease?.Dispose();
+            try { if (server is not null) Task.Run(() => ReleaseServerAsync(server)).GetAwaiter().GetResult(); }
+            catch (Exception error) { WriteStartupError(options.DataDirectory, error, host is not null); exitCode = 1; }
+            finally
+            {
+                try { client?.Dispose(); }
+                finally { lease?.Dispose(); }
+            }
         }
+        return exitCode;
+    }
+
+    internal static string StartupFailure(Exception error, bool builtIn) => builtIn
+        ? "展台启动失败：请重新打开视频展台。若仍无法打开，请使用教室端安装包修复 WebView2。"
+        : "展台启动失败：" + error.Message;
+
+    internal static void WriteStartupError(string data, Exception error, bool builtIn)
+    {
+        try
+        {
+            File.WriteAllText(Path.Combine(data, "last-error.txt"),
+                builtIn ? $"{error.GetType().Name} (0x{error.HResult:X8})" : error.ToString());
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException) { }
     }
 
     internal static object StatusPayload(string message)

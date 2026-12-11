@@ -49,6 +49,7 @@ internal sealed class ClassroomPluginLaunchFiles(string entryPoint, bool usesHos
     private readonly List<IDisposable> _handles = [];
     internal string EntryPoint { get; } = entryPoint;
     internal bool UsesHostWebView2 { get; } = usesHostWebView2;
+    internal bool HasApprovedOnlineSettings { get; set; }
     internal string? BrowserFolder { get; set; }
     internal string? FixedRuntimeFolder { get; set; }
 
@@ -209,6 +210,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         try
         {
             // Keep verified loadable files open without write/delete sharing while the process runs.
+            lease.HasApprovedOnlineSettings = files.ContainsKey("online-service.json");
             lease.LockDirectory(_root);
             var remaining = new HashSet<string>(files.Keys, StringComparer.Ordinal);
             var checks = new List<(FileStream File, byte[] Hash)>(files.Count);
@@ -273,12 +275,12 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             GrantAppContainerAccess(directory, new SecurityIdentifier(sid), writable: false);
     }
 
-    internal static void PrepareBoothData(string path, SecurityIdentifier sid)
+    internal static void PrepareBoothData(string path, SecurityIdentifier? sid = null)
     {
         ReceiverPaths.AssertNoLinks(path);
         var directory = Directory.CreateDirectory(path);
         ReceiverPaths.AssertNoLinks(directory.FullName);
-        GrantAppContainerAccess(directory, sid, writable: true);
+        if (sid is not null) GrantAppContainerAccess(directory, sid, writable: true);
     }
 
     internal static void GrantAppContainerAccess(DirectoryInfo directory, SecurityIdentifier sid, bool writable)

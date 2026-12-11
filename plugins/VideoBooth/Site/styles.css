@@ -708,6 +708,7 @@ a { color: var(--action); text-underline-offset: 3px }
 :is(.phone, .setup) .primary:is(:enabled:hover, :enabled:active) { background: #0057b5 }
 .phone-status, .small-note { line-height: 1.65; overflow-wrap: anywhere }
 .phone-status { font-size: 15px }
+.phone-wake-video { position: fixed; inset: 0 auto auto 0; width: 1px; height: 1px; opacity: .01; pointer-events: none }
 .phone-status.error, .phone-notice, .phone-browser-help {
   padding: 9px 12px; border-radius: 10px; background: var(--phone-tint);
   color: #315875; font-size: 14px; line-height: 1.55; overflow-wrap: anywhere;

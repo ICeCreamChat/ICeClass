@@ -14,6 +14,10 @@ namespace ICeClass.Receiver;
 internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job, ClassroomPluginLaunchFiles files) : IDisposable
 {
     internal Process Process { get; } = process;
+    internal delegate ClassroomPluginProcess Launch(ClassroomPluginLaunchFiles files, string pipeName, string dataDirectory,
+        out NamedPipeServerStream pipe, bool prepare);
+
+    internal sealed class PolicyBlocked(int code) : Win32Exception(code, "Windows 应用策略阻止了独立视频展台。");
 
     internal static ClassroomPluginProcess Start(ClassroomPluginLaunchFiles files, string pipeName, string dataDirectory,
         out NamedPipeServerStream pipe, bool prepare = false)
@@ -63,7 +67,7 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
             const uint flags = 0x08000000 | 0x00080000 | 0x00000400 | 0x00000004; // No console, extended startup info, Unicode environment, suspended
             if (!CreateProcess(entry, command, IntPtr.Zero, IntPtr.Zero, false, flags, environment,
                     Path.GetDirectoryName(entry)!, ref startup, out var info))
-                throw StartupError();
+                throw ProcessCreationError(Marshal.GetLastWin32Error());
             using var initialProcess = new SafeFileHandle(info.Process, ownsHandle: true);
             using var thread = new SafeFileHandle(info.Thread, ownsHandle: true);
             process = Process.GetProcessById((int)info.ProcessId);
@@ -118,14 +122,18 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
         return new Win32Exception(code, $"Windows 无法以 AppContainer 权限启动视频展台（错误 {code}）。");
     }
 
-    private static NamedPipeServerStream CreatePipe(string name, SecurityIdentifier appSid)
+    internal static Win32Exception ProcessCreationError(int code) => code is 4551 or 1260 ? new PolicyBlocked(code)
+        : new Win32Exception(code, "Windows 未能启动视频展台。请重新打开；若仍失败，请用教室端安装包修复。");
+
+    internal static NamedPipeServerStream CreatePipe(string name, SecurityIdentifier? appSid = null)
     {
         using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
         var user = identity.User ?? throw new InvalidOperationException("无法确认视频展台宿主的 Windows 用户。");
         var owner = identity.Owner ?? throw new InvalidOperationException("无法确认视频展台宿主的 Windows 令牌所有者。");
         // CurrentUserOnly checks the token's default owner, which can differ from the user SID.
         // The low-integrity client still has to pass both the user and the AppContainer SID checks.
-        var sddl = $"O:{owner}D:P(A;;GA;;;{user})(A;;GRGW;;;{appSid})S:(ML;;NW;;;LW)";
+        var sddl = $"O:{owner}D:P(A;;GA;;;{user})";
+        if (appSid is not null) sddl += $"(A;;GRGW;;;{appSid})S:(ML;;NW;;;LW)";
         if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out var descriptor, out _)) throw StartupError();
         try
         {

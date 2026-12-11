@@ -1,8 +1,10 @@
+using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Windows.Forms;
 using ICeClass.VideoBooth.Transport;
 using ICeClass.WebViews;
 using Microsoft.Web.WebView2.Core;
@@ -27,6 +29,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
     private readonly IceClassPipeClient? client;
     private readonly bool hostCamera;
     private readonly bool prepareFloat;
+    private readonly BoothHostSettings? host;
     private readonly CancellationTokenSource lifetime = new();
     private readonly HashSet<string> requests = new(StringComparer.Ordinal);
     private readonly TaskCompletionSource initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -53,7 +56,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         : this(server.DataDirectory, Task.FromResult(server), client, floatingBounds, hostCamera) { }
 
     internal WorkbenchForm(string dataDirectory, Task<BoothServer> serverStartup, IceClassPipeClient? client,
-        Rectangle? floatingBounds, bool hostCamera, bool prepareFloat = false, string? browserFolder = null)
+        Rectangle? floatingBounds, bool hostCamera, bool prepareFloat = false, string? browserFolder = null, BoothHostSettings? host = null)
     {
         this.dataDirectory = dataDirectory;
         this.browserFolder = browserFolder;
@@ -61,6 +64,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         this.client = client;
         this.hostCamera = hostCamera;
         this.prepareFloat = prepareFloat;
+        this.host = host;
         Text = "视频展台";
         using var iconStream = typeof(WorkbenchForm).Assembly.GetManifestResourceStream("ICeClass.VideoBooth.Assets.app.ico");
         if (iconStream is not null) Icon = new Icon(iconStream);
@@ -91,8 +95,13 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         PositionBooth(floatingBounds);
         if (client is not null && floatingBounds.HasValue) TopMost = false;
         if (client is not null)
-            _ = client.Run(DispatchCommand,
-                () => { if (IsHandleCreated && !IsDisposed) BeginInvoke(Close); });
+            _ = client.Run(DispatchCommand, RequestClose);
+    }
+
+    internal void RequestClose()
+    {
+        try { if (IsHandleCreated && !IsDisposed) BeginInvoke(Close); }
+        catch (InvalidOperationException) { /* The window already finished closing. */ }
     }
 
     private Task DispatchCommand(JsonElement message)
@@ -145,15 +154,16 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             var profile = Path.Combine(dataDirectory, "browser-profile");
             var local = Path.Combine(AppContext.BaseDirectory, "browser");
             var runtime = browserFolder ?? (ClassroomWebViewBrowser.IsCompatible(local, RuntimeInformation.ProcessArchitecture) ? local : null);
-            if (browserFolder is not null)
+            if (browserFolder is not null && host is null)
             {
                 // WebView2's loader applies these overrides even when CreateAsync specifies a folder.
                 Environment.SetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable, browserFolder);
                 Environment.SetEnvironmentVariable(ClassroomWebViewBrowser.ProfileVariable, profile);
             }
-            var options = CreateBrowserOptions(AppContext.BaseDirectory, HttpClient.DefaultProxy);
+            var options = host is null ? CreateBrowserOptions(AppContext.BaseDirectory, HttpClient.DefaultProxy)
+                : CreateBrowserOptions(host.OnlineService is { } online && ConnectionChoice.UsesLoopbackProxy(new Uri(online.Url), HttpClient.DefaultProxy));
             var environment = await CoreWebView2Environment.CreateAsync(runtime, profile, options).WaitAsync(lifetime.Token);
-            if (!ClassroomWebViewBrowser.IsSuitableVersion(environment.BrowserVersionString) || browserFolder is not null &&
+            if (!ClassroomWebViewBrowser.IsSuitableVersion(environment.BrowserVersionString) || (browserFolder is not null || host is not null) &&
                 !string.Equals(environment.UserDataFolder, profile, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("无法使用展台所需的 WebView2 运行组件或资料目录。");
             var controllerOptions = environment.CreateCoreWebView2ControllerOptions();
@@ -241,9 +251,8 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
                 return;
             }
             initialized.TrySetException(error);
-            Environment.ExitCode = 1;
-            try { File.WriteAllText(Path.Combine(dataDirectory, "last-error.txt"), error.ToString()); } catch (IOException) { }
-            await ReportStatus("展台启动失败：" + error.Message);
+            Program.WriteStartupError(dataDirectory, error, host is not null);
+            await ReportStatus(Program.StartupFailure(error, host is not null));
             Close();
         }
     }
@@ -252,11 +261,14 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         && uri.GetLeftPart(UriPartial.Path) == new Uri(DesktopUrl).GetLeftPart(UriPartial.Path)
         && uri.Query == new Uri(DesktopUrl).Query && uri.UserInfo.Length == 0;
 
-    internal static CoreWebView2EnvironmentOptions CreateBrowserOptions(string directory, IWebProxy proxy)
+    internal static CoreWebView2EnvironmentOptions CreateBrowserOptions(string directory, IWebProxy proxy) =>
+        CreateBrowserOptions(ConnectionChoice.OnlineServiceUsesLoopbackProxy(directory, proxy));
+
+    private static CoreWebView2EnvironmentOptions CreateBrowserOptions(bool useDirectConnection)
     {
         // Both the local host offer and a phone on the same network need numeric ICE candidates.
         var arguments = "--disable-features=WebRtcHideLocalIpsWithMdns";
-        if (ConnectionChoice.OnlineServiceUsesLoopbackProxy(directory, proxy)) arguments += " --no-proxy-server";
+        if (useDirectConnection) arguments += " --no-proxy-server";
         return new CoreWebView2EnvironmentOptions(arguments);
     }
 
@@ -378,7 +390,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             await ReportStatus("正在准备手机连接…");
             if (onlineOnly)
             {
-                var online = ConnectionChoice.ReadSettings(AppContext.BaseDirectory);
+                var online = Server.ReadOnlineService();
                 if (online is null || !await Server.ProbeOnline(online.Url, lifetime.Token))
                 {
                     await ReportStatus(onlineError);
@@ -393,7 +405,8 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             await Server.RefreshNetworks(lifetime.Token);
             if (Server.RelayUrl is not null)
                 await Server.Configure(new ConnectionSettings(), persist: false, cancellation: lifetime.Token);
-            if (!Server.UsesPublicPhone && Server.PhonePreparation is null && ManagedPreparation.ReadSettings(AppContext.BaseDirectory) is { CameraDomain: not null } settings)
+            if (host is null && !Server.UsesPublicPhone && Server.PhonePreparation is null &&
+                ManagedPreparation.ReadSettings(AppContext.BaseDirectory) is { CameraDomain: not null } settings)
                 await Server.EnablePhonePreparation(settings, cancellation: lifetime.Token);
             if (Server.Address == "127.0.0.1")
                 throw new InvalidOperationException("请检查电脑网络连接后重试，或让手机与电脑连接同一 Wi-Fi。");
@@ -845,10 +858,19 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         e.Cancel = true;
         if (closing) return;
         closing = true;
-        lifetime.Cancel();
-        try { if (Browser.CoreWebView2 is not null) await StopPageAsync("close").WaitAsync(TimeSpan.FromSeconds(2)); }
+        try
+        {
+            lifetime.Cancel();
+            if (Browser.CoreWebView2 is not null) await StopPageAsync("close").WaitAsync(TimeSpan.FromSeconds(2));
+        }
         catch (Exception) { /* Disposing WebView also releases every capture track on engine failure. */ }
-        finally { closingAllowed = true; Browser.Dispose(); Close(); }
+        finally
+        {
+            closingAllowed = true;
+            try { Browser.Dispose(); }
+            catch (Exception error) when (error is InvalidOperationException or COMException) { }
+            finally { Close(); }
+        }
     }
 
     protected override CreateParams CreateParams

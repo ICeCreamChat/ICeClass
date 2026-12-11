@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -10,6 +11,7 @@ using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using ICeClass.Updates;
+using ICeClass.VideoBooth.Transport;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 
@@ -40,11 +42,14 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     private readonly string _boothData;
     private readonly string? _installedBrowserFolder;
     internal CoreWebView2EnvironmentOptions? CameraEnvironmentOptions { private get; init; }
+    internal ClassroomPluginProcess.Launch LaunchPlugin { private get; init; } = ClassroomPluginProcess.Start;
     private readonly SemaphoreSlim _operations = new(1, 1), _writes = new(1, 1);
     private readonly SemaphoreSlim _cameraStarts = new(1, 1);
     private readonly Dictionary<(object Owner, string Id), CancellationTokenSource> _cameraOpenings = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ClassroomPluginMessage>> _pending = new();
     private ClassroomPluginProcess? _child;
+    private ClassroomPluginLaunchFiles? _builtInFiles;
+    private Task<int>? _boothExit;
     private NamedPipeServerStream? _pipe;
     private CancellationTokenSource? _run;
     private ClassroomPluginInstallation? _installation;
@@ -61,7 +66,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     internal event Action? Changed;
     internal event Action<string, JsonElement>? ActionRequested;
     internal event Action? ReviewInvalidated;
-    internal bool IsRunning => _child?.Process is { HasExited: false };
+    internal bool IsRunning => _boothExit is { IsCompleted: false };
 
     internal ClassroomWorkshopService(string? root = null, string? boothData = null)
         : this(new ClassroomPluginPackage(root ?? ReceiverPaths.PluginDirectory(AppContext.BaseDirectory),
@@ -299,17 +304,32 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             if (_scope != Scope(binding)) throw new InvalidOperationException("教室绑定已变化，请重新打开工坊。");
             var name = "ICeClass.VideoBooth." + Guid.NewGuid().ToString("N");
             var prepare = _waitingForPlacement;
-            var (child, pipe) = await Task.Run(() =>
+            NamedPipeServerStream pipe;
+            int pid;
+            try
             {
-                var process = ClassroomPluginProcess.Start(files, name, _boothData, out var channel, prepare);
-                return (process, channel);
-            }, opening.Token);
-            _child = child;
+                var (child, channel) = await Task.Run(() =>
+                {
+                    var process = LaunchPlugin(files, name, _boothData, out var channel, prepare);
+                    return (process, channel);
+                }, opening.Token);
+                _child = child;
+                pipe = channel;
+                pid = child.Process.Id;
+                _boothExit = ObserveExitAsync(child.Process);
+            }
+            catch (ClassroomPluginProcess.PolicyBlocked error)
+            {
+                AppLog.Info($"VideoBooth standalone blocked by Windows policy ({error.NativeErrorCode}); starting built-in workshop.");
+                (pipe, _boothExit) = await StartBuiltInAsync(files, name, prepare, run.Token, opening.Token);
+                _builtInFiles = files;
+                pid = Environment.ProcessId;
+            }
             _pipe = pipe;
-            files = null; // Transferred to the managed process.
+            files = null; // The active booth owns the verified files.
             var hello = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var ready = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _ = ListenAsync(pipe, child, hello, ready, prepare, run.Token);
+            _ = ListenAsync(pipe, pid, _boothExit, hello, ready, prepare, run.Token);
             await hello.Task.WaitAsync(TimeSpan.FromSeconds(15), opening.Token);
             if (placement is null) _ = WatchReadinessAsync(pipe, ready.Task, run.Token);
             else
@@ -331,6 +351,58 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             throw;
         }
         finally { _waitingForPlacement = false; files?.Dispose(); }
+    }
+
+    private async Task<(NamedPipeServerStream Pipe, Task<int> Exit)> StartBuiltInAsync(ClassroomPluginLaunchFiles files, string name,
+        bool prepare, CancellationToken stopping, CancellationToken opening)
+    {
+        try
+        {
+            // Only the compiled-in entry point and assets run here. The verified
+            // package contributes its online configuration and host browser selection.
+            var browser = files.UsesHostWebView2 ? files.BrowserFolder! :
+                await ClassroomWebViewRuntime.SelectForPluginAsync(files, RuntimeInformation.ProcessArchitecture, _installedBrowserFolder, opening);
+            opening.ThrowIfCancellationRequested();
+            return await Task.Run(() =>
+            {
+                opening.ThrowIfCancellationRequested();
+                ClassroomPluginPackage.PrepareBoothData(_boothData);
+                var online = files.HasApprovedOnlineSettings ? ConnectionChoice.ReadSettings(Path.GetDirectoryName(files.EntryPoint)!) : null;
+                var pipe = ClassroomPluginProcess.CreatePipe(name);
+                try
+                {
+                    var exited = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var thread = new Thread(() =>
+                    {
+                        try
+                        {
+                            var options = new VideoBooth.StartupOptions(_boothData, name, null, prepare, browser);
+                            exited.TrySetResult(VideoBooth.Program.Run(options, new BoothHostSettings(online), stopping));
+                        }
+                        catch (Exception error)
+                        {
+                            AppLog.Info($"VideoBooth built-in workshop stopped: {error.GetType().Name} (0x{error.HResult:X8}).");
+                            exited.TrySetResult(1);
+                        }
+                    }) { IsBackground = true, Name = "ICeClass VideoBooth" };
+                    thread.SetApartmentState(ApartmentState.STA);
+                    thread.Start();
+                    return (pipe, exited.Task);
+                }
+                catch { pipe.Dispose(); throw; }
+            }, opening);
+        }
+        catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
+        {
+            AppLog.Info($"VideoBooth built-in startup failed: {error.GetType().Name} (0x{error.HResult:X8}).");
+            throw new InvalidOperationException("内置视频展台未能打开。请重新打开；若仍失败，请用教室端安装包修复 WebView2。", error);
+        }
+    }
+
+    private static async Task<int> ObserveExitAsync(Process process)
+    {
+        await process.WaitForExitAsync();
+        return process.ExitCode;
     }
 
     private async Task WatchReadinessAsync(NamedPipeServerStream pipe, Task<string?> ready, CancellationToken token)
@@ -371,34 +443,29 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         }
     }
 
-    private async Task ListenAsync(NamedPipeServerStream pipe, ClassroomPluginProcess child, TaskCompletionSource helloCompletion,
+    private async Task ListenAsync(NamedPipeServerStream pipe, int processId, Task<int> exited, TaskCompletionSource helloCompletion,
         TaskCompletionSource<string?> readiness, bool prepared, CancellationToken token)
     {
-        var process = child.Process;
         string? startupFailure = null;
         try
         {
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(token);
             handshake.CancelAfter(TimeSpan.FromSeconds(15));
-            using (var exitWatch = CancellationTokenSource.CreateLinkedTokenSource(handshake.Token))
+            var connection = pipe.WaitForConnectionAsync(handshake.Token);
+            if (await Task.WhenAny(connection, exited) == exited && !connection.IsCompletedSuccessfully)
             {
-                var connection = pipe.WaitForConnectionAsync(handshake.Token);
-                var exited = process.WaitForExitAsync(exitWatch.Token);
-                if (await Task.WhenAny(connection, exited) == exited)
-                {
-                    await exited;
-                    handshake.Token.ThrowIfCancellationRequested();
-                    startupFailure = $"展台启动失败：插件进程在连接前退出（退出码 0x{process.ExitCode:X8}）。";
-                    handshake.Cancel();
-                }
-                exitWatch.Cancel();
-                await connection;
+                handshake.Token.ThrowIfCancellationRequested();
+                startupFailure = processId == Environment.ProcessId
+                    ? "内置视频展台未能打开，请重新打开视频展台。"
+                    : $"展台启动失败：插件在连接前退出（退出码 0x{await exited:X8}）。";
+                handshake.Cancel();
             }
-            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid) || pid != process.Id || process.HasExited)
+            await connection;
+            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid) || pid != processId || exited.IsCompleted)
                 throw new InvalidDataException("插件连接与启动实例不匹配。");
             var hello = await ClassroomPluginProtocol.ReadAsync(pipe, handshake.Token);
             if (hello.Type != "hello" || hello.Payload.GetProperty("pluginId").GetString() != ClassroomPluginPackage.PluginId ||
-                hello.Payload.GetProperty("processId").GetInt32() != process.Id) throw new InvalidDataException("视频展台插件握手失败。");
+                hello.Payload.GetProperty("processId").GetInt32() != processId) throw new InvalidDataException("视频展台插件握手失败。");
             helloCompletion.TrySetResult();
             while (!token.IsCancellationRequested)
             {
@@ -499,14 +566,13 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                     if (!ReferenceEquals(_pipe, pipe)) return;
                     CloseBoothCamera(pipe);
                     InvalidateReview();
-                    // The workbench closes its end of the pipe just before the process returns.
+                    // The pipe closes just before the process or built-in window exits.
                     var closedNormally = false;
                     if (startupFailure is null && error is EndOfStreamException && !IsStopping)
                     {
                         try
                         {
-                            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2));
-                            closedNormally = process.ExitCode == 0;
+                            closedNormally = await exited.WaitAsync(TimeSpan.FromSeconds(2)) == 0;
                         }
                         catch (TimeoutException) { }
                     }
@@ -795,13 +861,13 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         {
             CloseBoothCamera();
             if (_pipe is { } pipe) CancelCameraOpenings(pipe);
-            if (_child?.Process is { HasExited: false } process)
+            if (_boothExit is { IsCompleted: false } exited)
             {
                 SetMessage("正在停止视频展台…");
                 try { await CommandAsync("exit", new { }, CancellationToken.None); }
                 catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or OperationCanceledException) { }
                 _run?.Cancel(); _pipe?.Dispose();
-                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+                try { await exited.WaitAsync(TimeSpan.FromSeconds(10)); }
                 catch (TimeoutException) { }
             }
             await EndRunAsync();
@@ -821,12 +887,15 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         pipe?.Dispose();
         if (pipe is not null) CancelCameraOpenings(pipe);
         CloseBoothCamera();
-        if (_child is not { } child) return;
-        child.EndJob();
-        try { await child.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+        if (_boothExit is not { } exited) return;
+        _child?.EndJob();
+        try { await exited.WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (TimeoutException) { throw new InvalidOperationException("视频展台尚未停止，文件已保留。请关闭展台后重试。"); }
+        _boothExit = null;
+        _child?.Dispose();
         _child = null;
-        child.Dispose();
+        _builtInFiles?.Dispose();
+        _builtInFiles = null;
     }
 
     private void SessionSwitch(object sender, SessionSwitchEventArgs args) { if (args.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff) Suspend(); }

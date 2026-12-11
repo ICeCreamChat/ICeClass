@@ -31,25 +31,5 @@
     <EmbeddedResource Include="../../web_controller/assets/banban/portrait.webp" LogicalName="ICeClass.VideoBooth.Site.banban-portrait.webp" />
     <InternalsVisibleTo Include="ICeClass.VideoBooth.NativeChecks" />
   </ItemGroup>
-  <Target Name="UseOnlyWinFormsWebView" BeforeTargets="ResolveAssemblyReferences">
-    <ItemGroup><Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" /></ItemGroup>
-  </Target>
-  <!-- The .NET 8 desktop runtime pack contains both UI stacks. Filter the exact assets
-       before the SDK computes the publish files and dependency manifest. -->
-  <Target Name="UseOnlyWinFormsRuntimeAssets" AfterTargets="ResolveRuntimePackAssets"
-          Condition="'$(SelfContained)' == 'true' And '$(UseWPF)' != 'true'">
-    <ItemGroup>
-      <_BoothUnusedDesktopAssembly Include="DirectWriteForwarder;PresentationCore;PresentationUI;ReachFramework;WindowsBase;WindowsFormsIntegration" />
-      <_BoothUnusedDesktopAssembly Include="PresentationFramework;PresentationFramework.Aero;PresentationFramework.Aero2;PresentationFramework.AeroLite;PresentationFramework.Classic;PresentationFramework.Luna;PresentationFramework.Royale" />
-      <_BoothUnusedDesktopAssembly Include="PresentationFramework-SystemCore;PresentationFramework-SystemData;PresentationFramework-SystemDrawing;PresentationFramework-SystemXml;PresentationFramework-SystemXmlLinq" />
-      <_BoothUnusedDesktopAssembly Include="System.Printing;System.Windows.Controls.Ribbon;System.Windows.Input.Manipulations;System.Windows.Presentation;System.Xaml" />
-      <_BoothUnusedDesktopAssembly Include="UIAutomationClient;UIAutomationClientSideProviders;UIAutomationProvider;UIAutomationTypes" />
-      <_BoothUnusedDesktopAssembly Include="System.Design;System.Drawing.Design;System.Windows.Forms.Design;System.Windows.Forms.Design.Editors" />
-      <_BoothUnusedDesktopFile Include="@(_BoothUnusedDesktopAssembly->'%(Identity).dll');@(_BoothUnusedDesktopAssembly->'%(Identity).resources.dll');D3DCompiler_47_cor3.dll;PenImc_cor3.dll;PresentationNative_cor3.dll;vcruntime140_cor3.dll;wpfgfx_cor3.dll">
-        <NuGetPackageId>Microsoft.WindowsDesktop.App.Runtime.$(RuntimeIdentifier)</NuGetPackageId>
-      </_BoothUnusedDesktopFile>
-      <RuntimePackAsset Remove="@(_BoothUnusedDesktopFile)" MatchOnMetadata="NuGetPackageId;Filename;Extension" />
-      <ReferenceCopyLocalPaths Remove="@(_BoothUnusedDesktopFile)" MatchOnMetadata="NuGetPackageId;Filename;Extension" />
-    </ItemGroup>
-  </Target>
+  <Import Project="WinFormsRuntime.targets" />
 </Project>

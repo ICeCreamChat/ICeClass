@@ -19,6 +19,7 @@ using QRCoder;
 namespace ICeClass.VideoBooth.Transport;
 
 public sealed record ConnectionSettings(string? Address = null, string? RelayUrl = null, JsonElement[]? IceServers = null, bool? AddressSelected = null);
+internal sealed record BoothHostSettings(OnlineServiceSettings? OnlineService);
 
 public sealed class BoothServer : IAsyncDisposable
 {
@@ -27,6 +28,7 @@ public sealed class BoothServer : IAsyncDisposable
     private readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(15) };
     private readonly HttpClient directHttp = new(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(15) };
     private readonly bool managed;
+    private readonly BoothHostSettings? host;
     private readonly SemaphoreSlim configuring = new(1);
     private bool addressSelected;
     private JsonElement[]? configuredIceServers;
@@ -34,8 +36,8 @@ public sealed class BoothServer : IAsyncDisposable
     private Task? networkMonitoring;
     private long lastDesktopPoll;
     public RoomStore Rooms { get; } = new();
-    private readonly LocalStunResponder localStun;
-    public int StunPort => localStun.Port;
+    private LocalStunResponder? localStun;
+    public int StunPort => localStun?.Port ?? 0;
     public Certificates Certificates { get; }
     private TrustedEndpoint trustedEndpoint;
     private readonly List<TrustedEndpoint> retiredEndpoints = [];
@@ -56,15 +58,18 @@ public sealed class BoothServer : IAsyncDisposable
     public string Address { get; private set; }
     public string? RelayUrl { get; private set; }
     public string DataDirectory { get; }
-    internal bool OnlineServiceConfigured => File.Exists(Path.Combine(AppContext.BaseDirectory, ConnectionChoice.SettingsFileName));
+    internal bool OnlineServiceConfigured => host is not null ? host.OnlineService is not null
+        : File.Exists(Path.Combine(AppContext.BaseDirectory, ConnectionChoice.SettingsFileName));
+    internal OnlineServiceSettings? ReadOnlineService() => host is not null ? host.OnlineService
+        : ConnectionChoice.ReadSettings(AppContext.BaseDirectory);
     public string? StartupNotice { get; private set; }
     public string DesktopUrl => $"https://127.0.0.1:{HttpsPort}/desktop?key={DesktopKey}";
 
-    private BoothServer(string directory, bool managed, LocalPorts? ports = null)
+    private BoothServer(string directory, bool managed, BoothHostSettings? host, LocalPorts? ports = null)
     {
         this.managed = managed;
+        this.host = host;
         DataDirectory = Path.GetFullPath(directory);
-        localStun = new LocalStunResponder(ports?.Stun ?? 0);
         Networks = NetworkSelection.Read();
         Address = Networks.FirstOrDefault()?.Address ?? "127.0.0.1";
         Certificates = new Certificates(DataDirectory, Networks.Select(n => IPAddress.Parse(n.Address)));
@@ -72,6 +77,7 @@ public sealed class BoothServer : IAsyncDisposable
         PublicPhone = new PublicPhonePairing(DataDirectory);
         Rooms.Register(Registration);
         var builder = WebApplication.CreateSlimBuilder();
+        if (host is not null) builder.Configuration.Sources.Clear();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options =>
         {
@@ -317,21 +323,30 @@ public sealed class BoothServer : IAsyncDisposable
         app.MapGet("/certificate.mobileconfig", () => Results.File(Certificates.AppleProfile(), "application/x-apple-aspen-config", "VideoBooth.mobileconfig"));
     }
 
-    public static async Task<BoothServer> Start(string dataDirectory, bool managed = false)
+    public static Task<BoothServer> Start(string dataDirectory, bool managed = false) => Start(dataDirectory, managed, null);
+
+    internal static async Task<BoothServer> Start(string dataDirectory, bool managed, BoothHostSettings? host)
     {
         var ports = ReadPorts(dataDirectory);
-        var server = new BoothServer(dataDirectory, managed, ports);
         string? portNotice = null;
+        BoothServer? server = null;
         try
         {
-            try { await server.app.StartAsync(); }
+            try
+            {
+                server = new BoothServer(dataDirectory, managed, host, ports);
+                await server.app.StartAsync();
+            }
             catch (Exception error) when (ports is not null && PortUnavailable(error))
             {
-                await server.DisposeAsync();
-                server = new BoothServer(dataDirectory, managed);
+                if (server is not null) await server.DisposeAsync();
+                server = null;
+                server = new BoothServer(dataDirectory, managed, host);
                 await server.app.StartAsync();
+                ports = null;
                 portNotice = "原连接地址暂时不可用，已自动换用可用地址。手机再次出现摄像头权限提示时，请点“允许”。";
             }
+            server.localStun = new LocalStunResponder(ports?.Stun ?? 0);
             var addresses = server.app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses;
             server.HttpPort = new Uri(addresses.Single(a => a.StartsWith("http:"))).Port;
             server.HttpsPort = new Uri(addresses.Single(a => a.StartsWith("https:"))).Port;
@@ -367,7 +382,7 @@ public sealed class BoothServer : IAsyncDisposable
             server.networkMonitoring = server.MonitorNetworks();
             return server;
         }
-        catch { await server.DisposeAsync(); throw; }
+        catch { if (server is not null) await server.DisposeAsync(); throw; }
     }
 
     private static LocalPorts? ReadPorts(string directory)
@@ -685,15 +700,21 @@ public sealed class BoothServer : IAsyncDisposable
                 }
                 catch (Exception error) when (error is HttpRequestException or OperationCanceledException) { }
             }
-            await Rooms.DisposeAsync();
-            await localStun.DisposeAsync();
             using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             try { await app.StopAsync(shutdown.Token).WaitAsync(shutdown.Token); }
             catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
         }
         finally
         {
-            try { await app.DisposeAsync(); }
+            try
+            {
+                try { await Rooms.DisposeAsync(); }
+                finally
+                {
+                    try { if (localStun is not null) await localStun.DisposeAsync(); }
+                    finally { await app.DisposeAsync(); }
+                }
+            }
             finally
             {
                 http.Dispose();

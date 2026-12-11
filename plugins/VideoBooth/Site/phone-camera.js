@@ -10,9 +10,6 @@ export function phoneNotice(message, kind = '', retry) {
 }
 
 export function invalidPair() { phoneNotice(rescan); }
-export function wakeLockHint() {
-  return typeof navigator.wakeLock?.request === 'function' ? '' : '请保持屏幕常亮，或改用系统浏览器打开。';
-}
 
 export function cameraHardware() {
   const controls = byId('phoneHardware'), torch = byId('phoneTorch'), label = byId('phoneZoomLabel');
@@ -101,35 +98,141 @@ export function cameraHardware() {
   };
 }
 
-export function screenWakeLock() {
+// A 1 s, 16×16 H.264 MP4 with an AAC track that decodes to digital silence.
+// Chromium's media wake lock needs an audio track with the element unmuted.
+const wakeVideoBytes =
+  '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';
+
+export function screenWakeLock(onChange) {
   let wanted = false, pending = false, lock, retry, generation = 0;
-  function schedule() {
-    if (wanted && !document.hidden) retry ??= setTimeout(() => { retry = undefined; void request(); }, 3000);
+  let state = 'idle', fallback, nativeFailed = false, mediaFailed = false, played = false, tapped = false;
+  const eligible = () => wanted && !document.hidden;
+  function publish(next) {
+    if (state !== next) { state = next; onChange?.(state); }
   }
-  async function request() {
+  function stopFallback() {
+    if (!fallback) return;
+    const { video, url } = fallback;
+    fallback = null;
+    video.pause(); video.removeAttribute('src'); video.load(); video.remove();
+    URL.revokeObjectURL(url);
+  }
+  function startFallback(fromGesture) {
+    if (!onChange || !eligible() || lock || !nativeFailed || fallback || mediaFailed) return;
+    function failed(error) {
+      if (fallback?.video !== video) return;
+      mediaFailed = fromGesture || error?.name !== 'NotAllowedError';
+      if (!mediaFailed) played = false;
+      stopFallback();
+      publish(mediaFailed ? 'unavailable' : 'needs-tap');
+    }
+    const video = document.createElement('video');
+    video.className = 'phone-wake-video';
+    video.loop = video.playsInline = true;
+    video.setAttribute('aria-hidden', 'true');
+    video.addEventListener('playing', () => {
+      if (fallback?.video !== video || !eligible()) return;
+      played = true; publish('fallback');
+    });
+    video.addEventListener('error', failed);
+    video.addEventListener('pause', failed);
+    try {
+      const bytes = Uint8Array.from(atob(wakeVideoBytes), char => char.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
+      fallback = { video, url };
+      video.src = url;
+      document.body.append(video);
+      video.play()?.catch(failed);
+    } catch {
+      if (fallback) failed();
+      else { mediaFailed = true; publish('unavailable'); }
+    }
+  }
+  function schedule() {
+    if (eligible() && typeof navigator.wakeLock?.request === 'function')
+      retry ??= setTimeout(() => { retry = undefined; void request(); }, 3000);
+  }
+  function noNativeLock(fromGesture = false) {
+    nativeFailed = true;
+    if (!fallback) {
+      publish(mediaFailed ? 'unavailable' : 'needs-tap');
+      const activeTap = tapped && navigator.userActivation?.isActive;
+      if (played || activeTap) startFallback(fromGesture || activeTap);
+    }
+    schedule();
+  }
+
+  async function request(fromGesture = false) {
     if (lock?.released) lock = null;
-    if (!wanted || document.hidden || pending || lock || typeof navigator.wakeLock?.request !== 'function') return;
+    if (!eligible() || pending || lock) return;
+    if (typeof navigator.wakeLock?.request !== 'function') { noNativeLock(fromGesture); return; }
     const current = generation;
     pending = true;
     try {
       const result = await navigator.wakeLock.request('screen');
-      if (current !== generation || !wanted || document.hidden) { await result.release(); return; }
-      if (result.released) { schedule(); return; }
+      if (current !== generation || !eligible()) { if (!result.released) await result.release(); return; }
+      if (result.released) { noNativeLock(); return; }
       lock = result;
       lock.addEventListener('release', () => {
         if (lock !== result) return;
-        lock = null; schedule();
+        lock = null; if (eligible()) noNativeLock();
       }, { once: true });
-    } catch { if (current === generation) schedule(); }
+      nativeFailed = mediaFailed = false;
+      clearTimeout(retry); retry = undefined;
+      stopFallback();
+      publish('active');
+    } catch { if (current === generation && eligible()) noNativeLock(); }
     finally { if (current === generation) pending = false; }
   }
+
+  function gesture(event) {
+    if (!event.isTrusted || !eligible() || lock && !lock.released) return;
+    if (event.type === 'pointerdown' && navigator.userActivation?.isActive === false) return;
+    if (event.type === 'pointerdown') { void request(true); return; }
+    tapped = true;
+    // Do both calls within the gesture when a prior native request was rejected.
+    // If the native request wins, its result immediately disposes the video.
+    if (!fallback) mediaFailed = false;
+    void request(true);
+    startFallback(true);
+  }
+  if (onChange) {
+    document.addEventListener('pointerdown', gesture, { passive: true });
+    document.addEventListener('click', gesture, { passive: true });
+  }
   return active => {
+    active = !!active && !document.hidden;
+    if (active === wanted) return;
     wanted = active;
     if (active) { void request(); return; }
     ++generation; pending = false;
+    nativeFailed = mediaFailed = tapped = false;
     clearTimeout(retry); retry = undefined;
     const previous = lock;
     lock = null;
-    if (previous) previous.release().catch(() => {});
+    if (previous && !previous.released) previous.release().catch(() => {});
+    stopFallback();
+    publish('idle');
   };
 }

@@ -1,12 +1,14 @@
 import { readJson, cameraError, stopTracks, requireCamera, capturePhoneCamera, Signal, MediaPeer, RelayBandwidthRecovery, reportPhoneStep, inWeChat, browserOpenHint, videoStats } from './shared.js';
 import { VideoOrientation, renderOrientationControls } from './orientation.js';
-import { cameraHardware, invalidPair, phoneNotice, screenWakeLock, wakeLockHint } from './phone-camera.js';
+import { cameraHardware, invalidPair, phoneNotice, screenWakeLock } from './phone-camera.js';
 
 const $ = id => document.getElementById(id);
 const video = $('phoneVideo');
 const query = new URLSearchParams(location.search);
 const phoneApi = 'api/phone?room=' + encodeURIComponent(query.get('room') || '') + '&join=' + encodeURIComponent(query.get('join') || '');
-const hardware = cameraHardware(), wake = screenWakeLock();
+const hardware = cameraHardware();
+let wakeState = 'idle', statusMessage = '', statusError = false;
+const wake = screenWakeLock(state => { wakeState = state; renderStatus(); });
 let config, signal, media, stream = null, pendingStream = null, facing = 'environment';
 let wanted = false, viewer = false, everConnected = false, ready = false, busy = false, negotiating = null, offerAgain = false;
 let epoch = 0, fatal = false, live = false, frameAck = false, mediaFailed = false, loading = false, disposed = false;
@@ -21,13 +23,23 @@ const orientation = new VideoOrientation(video, (state, changed) => {
 }, true);
 function reportOrientation() { signal?.send('orientation', { state: orientation.state }); }
 
-function status(message, error) { $('phoneStatus').textContent = message || (live ? wakeLockHint() : ''); $('phoneStatus').classList.toggle('error', !!error); }
+function renderStatus() {
+  let hint = '';
+  if (!statusError && wakeState === 'needs-tap') hint = '轻点屏幕任意位置，保持常亮不黑屏';
+  else if (!statusError && wakeState === 'unavailable') hint = inWeChat()
+    ? '请点微信右上角「…」，用浏览器打开以保持屏幕常亮。'
+    : '无法保持常亮，请关闭省电模式或调长手机自动息屏时间。';
+  $('phoneStatus').textContent = [statusMessage, hint].filter(Boolean).join(' ');
+  $('phoneStatus').classList.toggle('error', statusError);
+}
+function status(message, error) { statusMessage = message || ''; statusError = !!error; renderStatus(); }
 function connection(message, state = 'connecting') {
   const badge = $('phoneConnection');
   badge.dataset.state = state;
   badge.textContent = message;
 }
 function render() {
+  wake((wanted || !!stream) && !fatal && !disposed);
   const manualStart = cameraInterrupted || !!autoAttempt?.showButton;
   $('phoneSheet').hidden = !config || fatal;
   $('phoneEmpty').hidden = !!stream;
@@ -64,7 +76,6 @@ function release(retryPending = false) {
   if (media) media.close();
   stopTracks(pendingStream); pendingStream = null;
   stopTracks(stream); stream = null; video.srcObject = null;
-  wake(false);
   render();
 }
 function report(message, stage) { if (signal) signal.send('state', { stage, streaming: !!stream, message }); }
@@ -190,7 +201,7 @@ async function resume(nextFacing, { automatic = false, recover = false } = {}) {
     track.onended = () => cameraEnded(next);
     await video.play();
     if (!isCurrent()) return;
-    render(); wake(true);
+    render();
     if (reused) {
       if (live && !recover) {
         status(restored ? '切换未成功，已恢复原摄像头。' : '');
@@ -213,7 +224,6 @@ async function resume(nextFacing, { automatic = false, recover = false } = {}) {
     if (next !== stream && next?.getVideoTracks()[0]?.readyState === 'live') stopTracks(next);
     if (stream === previous && previousTrack?.readyState === 'live') {
       previousTrack.onended = previousEnded;
-      if (isCurrent()) wake(true);
     }
     if (attempt) clearTimeout(attempt.timer);
     if (busy === current) {
@@ -409,9 +419,9 @@ document.addEventListener('visibilitychange', () => {
     if (stream || busy || wanted) { release(); reportPhoneStep('background'); status('回到此页面后继续展示。'); report('手机页面已切到后台，回到手机页面后会恢复。', 'background'); }
   } else {
     if (config && !config.online) scheduleCertificateMaintenance();
+    wake((wanted || !!stream) && !fatal && !disposed);
     if (!signal || fatal || !(wanted || autoStart) || foregroundResume) return;
     cameraInterrupted = false;
-    if (wanted) wake(true);
     const resuming = foregroundResume = {};
     const settle = new Promise(resolve => setTimeout(resolve, 300));
     void Promise.all([settle, signal.probe()]).then(() => {

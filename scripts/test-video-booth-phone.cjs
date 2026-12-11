@@ -18,7 +18,8 @@ let browser;
 before(async () => { browser = await chromium.launch({ channel: 'msedge', headless: true }); });
 after(async () => { await browser?.close(); });
 
-async function phonePage(t, { portal = false, blank = false, online = false, query = '?room=room&join=join', phoneStatuses = [200], legacyTimeout = false, userAgent } = {}) {
+async function phonePage(t, { portal = false, blank = false, online = false, query = '?room=room&join=join',
+  phoneStatuses = [200], legacyTimeout = false, userAgent, wakeMode = 'native', narrow = false } = {}) {
   const base = online ? prefix : '';
   const pageOrigin = online ? 'https://videobooth.example.test' : origin;
   const signalUrl = pageOrigin.replace(/^http/, 'ws') + base + '/signal';
@@ -32,7 +33,7 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
     'Referrer-Policy': 'no-referrer',
     'Cache-Control': 'no-store'
   } : {};
-  const viewport = online ? { width: 390, height: 844 } : { width: 360, height: 760 };
+  const viewport = online ? { width: narrow ? 320 : 390, height: 844 } : { width: 360, height: 760 };
   const page = await browser.newPage({ viewport, hasTouch: online, isMobile: online, reducedMotion: 'reduce', userAgent });
   t.after(() => page.close());
   const errors = [], requests = [], responses = [];
@@ -66,7 +67,7 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
   });
   await page.clock.install();
   const candidate = 'a=candidate:1 1 udp 2122260223 192.168.0.2 12345 typ host\r\n';
-  await page.addInitScript(({ candidate, online, legacyTimeout }) => {
+  await page.addInitScript(({ candidate, online, legacyTimeout, wakeMode }) => {
     window.captures = []; window.peers = []; window.wire = []; window.constraints = []; window.hardwareChanges = [];
     window.cspViolations = [];
     document.addEventListener('securitypolicyviolation', event => cspViolations.push([event.violatedDirective, event.blockedURI]));
@@ -79,8 +80,33 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
         return fetch(url, options);
       };
     }
-    if (!online) HTMLMediaElement.prototype.play = async () => {};
-    Object.defineProperty(navigator, 'wakeLock', { value: undefined, configurable: true });
+    const wakeFixture = window.wakeFixture = { denied: wakeMode !== 'native', blockNextPlay: false, locks: [], created: [], revoked: [] };
+    const realPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (this.matches('.phone-wake-video') && (wakeMode === 'blocked' || wakeFixture.blockNextPlay)) {
+        wakeFixture.blockNextPlay = false;
+        return Promise.reject(new DOMException('', 'NotAllowedError'));
+      }
+      return online ? realPlay.call(this) : Promise.resolve();
+    };
+    Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: wakeMode === 'missing' ? undefined : {
+      async request() {
+        if (wakeFixture.denied) throw new DOMException('', 'NotAllowedError');
+        const lock = Object.assign(new EventTarget(), { released: false, async release() {
+          this.released = true;
+          this.dispatchEvent(new Event('release'));
+        } });
+        wakeFixture.locks.push(lock);
+        return lock;
+      }
+    } });
+    const createUrl = URL.createObjectURL.bind(URL), revokeUrl = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = blob => {
+      const url = createUrl(blob);
+      if (blob.type === 'video/mp4') wakeFixture.created.push({ url, type: blob.type, size: blob.size });
+      return url;
+    };
+    URL.revokeObjectURL = url => { wakeFixture.revoked.push(url); revokeUrl(url); };
     document.addEventListener('click', event => {
       if (event.target.closest('#startPhone')) window.cameraClicked = true;
     }, true);
@@ -159,7 +185,7 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
       get currentRemoteDescription() { return this.remoteDescription; }
       close() { this.connectionState = 'closed'; }
     };
-  }, { candidate, online, legacyTimeout });
+  }, { candidate, online, legacyTimeout, wakeMode });
   const pair = gzipSync(JSON.stringify({ v: 1, nonce: 'a'.repeat(48), key: Buffer.alloc(32, 1).toString('base64url'),
     endpoint: 'http://192.168.0.2/pair-phone', offer: { type: 'offer', sdp: 'v=0\r\n' + candidate } })).toString('base64url');
   await page.goto(pageOrigin + base + (blank ? '/blank' : portal ? '/portal.html#pair=' + pair : '/phone' + query));
@@ -312,6 +338,99 @@ async function startOnlineDisplay(page) {
   });
   await page.getByText('白板展示中 · 仅画面静音', { exact: true }).waitFor();
 }
+
+const keepAwakeHint = '轻点屏幕任意位置，保持常亮不黑屏';
+test('the native screen lock is retained while the phone reconnects and released on stop', async t => {
+  const { page } = await phonePage(t, { online: true });
+  await startOnlineDisplay(page);
+  await page.locator('#phoneVideo').tap();
+  assert.deepEqual(await page.evaluate(() => [wakeFixture.locks.length, wakeFixture.created.length]), [1, 0]);
+  await page.evaluate(() => socket.onclose({ code: 1006 }));
+  assert.equal(await page.evaluate(() => wakeFixture.locks[0].released), false);
+  await page.getByRole('button', { name: '停止展示' }).press('Enter');
+  assert.equal(await page.evaluate(() => wakeFixture.locks[0].released), true);
+});
+
+for (const wakeMode of ['missing', 'denied']) test('one tap starts the silent MP4 under the phone CSP (' + wakeMode + ')', async t => {
+  const { page } = await phonePage(t, { online: true, wakeMode, narrow: true });
+  await startOnlineDisplay(page);
+  await page.getByText(keepAwakeHint, { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => wakeFixture.created.length), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.locator('#phoneVideo').tap();
+  await page.waitForFunction(() => {
+    const video = document.querySelector('.phone-wake-video');
+    return video?.currentTime > 0 && !document.getElementById('phoneStatus').textContent;
+  });
+  assert.deepEqual(await page.evaluate(() => {
+    const video = document.querySelector('.phone-wake-video');
+    return [wakeFixture.created.length, wakeFixture.created[0].size, video.currentSrc.startsWith('blob:'),
+      video.muted, video.loop, video.playsInline, video.getAttribute('aria-hidden'), cspViolations];
+  }), [1, 1636, true, false, true, true, 'true', []]);
+  await page.evaluate(() => socket.onclose({ code: 1006 }));
+  assert.equal(await page.evaluate(() => wakeFixture.revoked.length), 0);
+  if (wakeMode === 'denied') {
+    await page.evaluate(() => { wakeFixture.denied = false; });
+    await page.locator('#phoneConnection').tap();
+    await page.waitForFunction(() => wakeFixture.locks.length === 1 && wakeFixture.revoked.length === 1);
+  }
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.equal(await page.locator('.phone-wake-video').count(), 0);
+  assert.deepEqual(await page.evaluate(() => [
+    wakeFixture.locks.every(lock => lock.released),
+    wakeFixture.revoked[0] === wakeFixture.created[0].url
+  ]), [true, true]);
+});
+
+test('a blocked foreground replay asks for another tap', async t => {
+  const { page } = await phonePage(t, { online: true, wakeMode: 'missing' });
+  await startOnlineDisplay(page);
+  await page.locator('#phoneVideo').tap();
+  await page.waitForFunction(() => document.querySelector('.phone-wake-video')?.currentTime > 0);
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.equal(await page.locator('.phone-wake-video').count(), 0);
+  assert.equal(await page.evaluate(() => wakeFixture.revoked[0] === wakeFixture.created[0].url), true);
+
+  await page.evaluate(() => {
+    wakeFixture.blockNextPlay = true;
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+    socket.receive({ type: 'pong' });
+  });
+  await page.waitForFunction(() => wakeFixture.revoked.length === 2);
+  assert.equal(await page.locator('.phone-wake-video').count(), 0);
+  assert.equal(await page.evaluate(() => wakeFixture.revoked[1] === wakeFixture.created[1].url), true);
+  await page.waitForFunction(() => wire.filter(message => message.type === 'offer').length === 2);
+  await page.evaluate(() => {
+    const peer = peers.at(-1);
+    peer.connectionState = 'connected';
+    peer.onconnectionstatechange();
+  });
+  assert.equal(await page.locator('#phoneStatus').textContent(), keepAwakeHint);
+
+  await page.locator('#phoneVideo').tap();
+  await page.waitForFunction(() => {
+    const video = document.querySelector('.phone-wake-video');
+    return video?.currentTime > 0 && video.currentSrc === wakeFixture.created[2]?.url && !document.getElementById('phoneStatus').textContent;
+  });
+});
+
+for (const weChat of [false, true]) test('blocked screen protection reports a browser-specific hint (' + weChat + ')', async t => {
+  const { page } = await phonePage(t, { online: true, wakeMode: 'blocked', userAgent: weChat ? 'Android MicroMessenger' : undefined });
+  await startOnlineDisplay(page);
+  await page.getByText(keepAwakeHint, { exact: true }).waitFor();
+  await page.locator('#phoneVideo').tap();
+  await page.getByText(weChat ? /用浏览器打开以保持屏幕常亮/ : /关闭省电模式或调长手机自动息屏时间/).waitFor();
+  assert.equal(await page.locator('.phone-wake-video').count(), 0);
+  assert.deepEqual(await page.evaluate(() => [wakeFixture.created.length, wakeFixture.revoked.length]), [1, 1]);
+});
 
 test('first online ready requests the rear camera once and displays after permission is granted', async t => {
   const { page, requests } = await phonePage(t, { online: true });
@@ -998,7 +1117,7 @@ test('online phone times out while connecting, refreshes ICE once, and offers a 
     socket.receive({ type: 'state', payload: { stage: 'frame-received', id } });
   });
   await page.getByText('正在展示', { exact: true }).waitFor();
-  assert.equal(await page.locator('#phoneStatus').textContent(), '请保持屏幕常亮，或改用系统浏览器打开。');
+  assert.equal(await page.locator('#phoneStatus').textContent(), '', 'a working screen lock needs no hint after reconnect');
   assert.equal(await retry.isVisible(), false);
   assert.equal(await page.evaluate(() => captures.length), 1, 'reconnecting keeps the current camera');
 });
