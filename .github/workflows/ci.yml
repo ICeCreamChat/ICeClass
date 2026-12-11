@@ -85,6 +85,16 @@ jobs:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: server/requirements.txt
+
+      - name: Normalize Windows temporary paths
+        run: |
+          $releaseTemp = (python -c "from pathlib import Path; import tempfile; print(Path(tempfile.gettempdir()).resolve())").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $releaseTemp -PathType Container)) {
+            throw 'Cannot resolve the Windows temporary directory.'
+          }
+          "TEMP=$releaseTemp" >> $env:GITHUB_ENV
+          "TMP=$releaseTemp" >> $env:GITHUB_ENV
+
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           global-json-file: global.json

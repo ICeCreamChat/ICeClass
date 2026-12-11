@@ -275,7 +275,24 @@ jobs:
       - name: Check offline voice memory
         if: ${{ github.event_name != 'workflow_dispatch' || hashFiles('source/tests/ReceiverOfflineChecks/VoiceMemoryChecks.cs') != '' }}
         working-directory: source
-        run: dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release --no-build --no-launch-profile -- --voice-memory-checks
+        run: |
+          $project = 'tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj'
+          $targetDir = dotnet msbuild $project -nologo -p:Configuration=Release -getProperty:TargetDir
+          if ($LASTEXITCODE -ne 0 -or $targetDir -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($targetDir)) {
+            throw 'Cannot resolve the classroom checks output directory.'
+          }
+          $voiceRoot = Join-Path (Resolve-Path -LiteralPath $targetDir).ProviderPath 'VoiceResources'
+          if (Test-Path -LiteralPath $voiceRoot) { throw 'The classroom checks output already contains voice resources.' }
+          $parts = @(Get-ChildItem -LiteralPath 'Receiver/Assets/Voice/Tts' -Filter '*.pack' -File)
+          if (!$parts.Count) { throw 'No prepared TTS model parts were found.' }
+          try {
+            $tts = New-Item -ItemType Directory -Path (Join-Path $voiceRoot 'Tts') -ErrorAction Stop
+            Copy-Item -LiteralPath $parts.FullName -Destination $tts.FullName -ErrorAction Stop
+            dotnet run --project $project -c Release --no-build --no-launch-profile -- --voice-memory-checks
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path -LiteralPath $voiceRoot) { Remove-Item -LiteralPath $voiceRoot -Recurse -ErrorAction Stop }
+          }
 
       - name: Check offline reading asset startup and cleanup
         working-directory: source
