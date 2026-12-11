@@ -1800,7 +1800,7 @@ for (const [width, height, deviceScaleFactor] of [[580, 440, 1], [360, 280, 1], 
   assert.equal(await stats.isVisible(), false);
   await page.locator('#connectCamera').click();
   await page.locator('#sourcePanel').waitFor({ state: 'hidden' });
-  await showTools(page);
+  await page.getByRole('button', { name: '显示展台工具栏' }).press('Enter');
   await page.locator('#sourceButton').click();
   await stats.filter({ hasText: /电脑 \/ USB · 640×480 · [\d.]+\s+fps/ }).waitFor({ timeout: 5000 });
   assert.ok(await inFirstView(page, 'sourceStats', 12));
