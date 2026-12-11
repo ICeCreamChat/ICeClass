@@ -10,9 +10,9 @@
 
 | 组件 | 源码版本 | 技术 |
 | --- | --- | --- |
-| Windows 教室端 | 2.5.40 | .NET 8 / Avalonia / WebView2 |
-| Windows 教师端 | 2.5.40 | .NET 8 / Avalonia / WebView2 |
-| 学校服务 | 2.5.40 | Python / aiohttp / SQLite / WebSocket |
+| Windows 教室端 | 2.5.41 | .NET 8 / Avalonia / WebView2 |
+| Windows 教师端 | 2.5.41 | .NET 8 / Avalonia / WebView2 |
+| 学校服务 | 2.5.41 | Python / aiohttp / SQLite / WebSocket |
 | 视频展台插件 | 1.1.0 | .NET 8 / Windows Forms / WebView2 |
 
 本仓库包含教室端创意工坊中的视频展台和纸卡答题。源码、Release 附件和学校服务器分别更新，公开下载入口以实际发布内容为准。
