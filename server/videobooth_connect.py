@@ -34,6 +34,8 @@ ASSETS = {
     'phone.js': 'text/javascript', 'shared.js': 'text/javascript',
     'orientation.js': 'text/javascript', 'phone-camera.js': 'text/javascript',
     'preparation-client.js': 'text/javascript', 'banban-portrait.webp': 'image/webp',
+    'process-recorder.js': 'text/javascript', 'lesson-audio.js': 'text/javascript',
+    'lesson-audio-worklet.js': 'text/javascript',
 }
 PRIVATE = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff'}
 

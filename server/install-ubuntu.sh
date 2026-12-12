@@ -90,7 +90,8 @@ chmod -R a+rX "$STAGING_DIR/web_controller"
 if [[ -f "$STAGING_DIR/server/videobooth_connect.py" ]]; then
     booth_site=plugins/VideoBooth/Site
     install -d -m 0755 "$STAGING_DIR/$booth_site"
-    for asset in phone.html phone.js phone-camera.js shared.js orientation.js preparation-client.js styles.css control-focus.css; do
+    for asset in phone.html phone.js phone-camera.js shared.js orientation.js preparation-client.js \
+        process-recorder.js lesson-audio.js lesson-audio-worklet.js styles.css control-focus.css; do
         install -m 0644 "$PACKAGE_ROOT/$booth_site/$asset" "$STAGING_DIR/$booth_site/"
     done
 fi

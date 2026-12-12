@@ -139,6 +139,7 @@ class VideoBoothChecks(IsolatedAsyncioTestCase):
         self.assertEqual((await board.receive(timeout=2)).type, WSMsgType.CLOSE)
 
     async def test_public_asset_allowlist_and_camera_policy(self):
+        self.assertTrue({'process-recorder.js', 'lesson-audio.js', 'lesson-audio-worklet.js'} <= ASSETS.keys())
         paths = ['/phone', *('/assets/' + name for name in ASSETS)]
         for path in paths:
             async with self.client.get(PREFIX + path) as response:
