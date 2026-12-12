@@ -220,6 +220,29 @@ class ManagementTest(ServerTestCase):
         await self.json_request('DELETE', path, {}, csrf=True)
         self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'board22'})).status, 403)
 
+    async def test_own_school_code_can_be_configured_renewed_and_revoked(self):
+        device = await self.enroll_test_device()
+        path = '/api/enrollment/school-code'
+        self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})).status, 403)
+        response, first = await self.json_request('POST', path, {'code': 'mas22', 'validDays': 30}, csrf=True)
+        self.assertEqual(response.status, 200, first)
+        self.assertEqual(first['code'], 'mas22')
+        response, renewed = await self.json_request('POST', path, {'code': 'MAS-22', 'validDays': 90}, csrf=True)
+        self.assertEqual(response.status, 200, renewed)
+        self.assertGreater(renewed['expiresAt'], first['expiresAt'])
+        for variant in ('mas22', 'MAS22', 'mas-22'):
+            lookup = await self.client.post('/api/device/enrollment/classes', json={'code': variant})
+            self.assertEqual(lookup.status, 200)
+            self.assertEqual(len((await lookup.json())['classes']), 1)
+        enrolled = await self.client.post('/api/device/enroll', json={
+            'code': 'mas22', 'classId': device['classId'], 'deviceName': '本校编码绑定教室',
+        })
+        self.assertEqual(enrolled.status, 200, await enrolled.text())
+        with patch.object(service, 'now_ms', return_value=renewed['expiresAt'] + 1):
+            self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})).status, 403)
+        await self.json_request('DELETE', path, {}, csrf=True)
+        self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})).status, 403)
+
     async def test_enrollment_rate_limit_covers_direct_enroll(self):
         device = await self.enroll_test_device()
         await self.json_request('POST', '/api/enrollment/school-code', {'code': 'board22'}, csrf=True)

@@ -109,8 +109,6 @@ def check_enrollment_limit(request, service, *, failed=False):
 
 def check_school_code(request, service, code):
     db = request.app[service.STORE_KEY]
-    if request.app[PLATFORM_KEY].fixed_code(code):
-        return service.json_response({'error': '请输入学校提供的限时白板绑定码。'}, 403)
     limited = check_enrollment_limit(request, service)
     if limited is not None:
         return limited
@@ -380,7 +378,7 @@ class Management:
             if not 5 <= len(cleaned) <= len(code) <= 40 or not code.isascii() or not code.replace('-', '').isalnum():
                 return self.service.json_response({'error': '绑定码需要 5 至 40 位英文字母或数字，可包含短横线。'}, 400)
             if not platform.available_bind_code(cleaned, replacing=self.db.school_code):
-                return self.service.json_response({'error': '该码已用作学校编码或有效绑定码，请更换。'}, 409)
+                return self.service.json_response({'error': '该码已用作其他学校编码或有效绑定码，请更换。'}, 409)
         else:
             alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
             while True:

@@ -394,18 +394,28 @@ class SchoolPlatformTest(ServerTestCase):
         await self.json_request('PATCH', '/api/classes/' + stopped['id'], {'enabled': False}, csrf=True)
         response, _ = await self.json_request('POST', '/api/enrollment/school-code', {'code': original_code}, csrf=True)
         self.assertEqual(response.status, 409)
+        response, _ = await self.json_request('POST', '/api/enrollment/school-code', {'code': 'mas22'}, csrf=True)
+        self.assertEqual(response.status, 409)
         response, binding = await self.json_request('POST', '/api/enrollment/school-code', {'validDays': 1}, csrf=True)
         self.assertEqual(response.status, 200, binding)
         code = binding['code']
-        for fixed in ('MAS22', 'MAS-LG'):
-            self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': fixed})).status, 403)
-            self.assertEqual((await self.client.post('/api/device/enroll', json={'code': fixed})).status, 403)
+        for unset in ('MAS22', 'MAS-LG'):
+            self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': unset})).status, 403)
+            self.assertEqual((await self.client.post('/api/device/enroll', json={'code': unset})).status, 404)
         response = await self.client.post('/api/device/enrollment/classes', json={'code': code})
         self.assertEqual(await response.json(), {'school': school, 'classes': [room]})
         for token, cid in ((code, old_board['classId']), (original_code, room['id']), (code, stopped['id'])):
             response = await self.client.post('/api/device/enroll', json={'code': token, 'classId': cid})
             self.assertEqual(response.status, 404)
-        response = await self.client.post('/api/device/enroll', json={'code': code, 'classId': room['id']})
+        response, own_binding = await self.json_request('POST', '/api/enrollment/school-code', {'code': 'maslg', 'validDays': 7}, csrf=True)
+        self.assertEqual(response.status, 200, own_binding)
+        self.assertEqual(own_binding['code'], 'maslg')
+        for own_code in ('maslg', 'MAS-LG'):
+            response = await self.client.post('/api/device/enrollment/classes', json={'code': own_code})
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {'school': school, 'classes': [room]})
+        self.assertEqual((await self.client.post('/api/device/enroll', json={'code': 'maslg', 'classId': old_board['classId']})).status, 404)
+        response = await self.client.post('/api/device/enroll', json={'code': 'maslg', 'classId': room['id']})
         self.assertEqual(response.status, 200, await response.text())
         board = await response.json()
         async with self.client.ws_connect('/ws/device?deviceId=' + board['deviceId'],
@@ -418,8 +428,14 @@ class SchoolPlatformTest(ServerTestCase):
         self.app = service.create_app(Path(self.temp.name) / 'test.db')
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
+        response = await self.client.post('/api/device/enrollment/classes', json={'code': 'maslg'})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), {'school': school, 'classes': [room]})
         _, session = await self.json_request('GET', '/api/session')
         self.assertEqual(session['user']['school']['code'], 'maslg')
+        response, _ = await self.json_request('DELETE', '/api/enrollment/school-code', {}, csrf=True)
+        self.assertEqual(response.status, 200)
+        self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'maslg'})).status, 403)
         self.assertEqual(len(await self.class_list()), 2)
         for device in (board, old_board):
             headers = {'Authorization': 'Bearer ' + device['deviceToken']}
@@ -603,7 +619,7 @@ class SchoolPlatformTest(ServerTestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual((await response.json())['student']['username'], username)
 
-    async def test_upgrade_preserves_legacy_class_binding_and_revokes_fixed_code(self):
+    async def test_upgrade_preserves_legacy_class_binding_and_active_school_code(self):
         device = await self.enroll_test_device()
         old_class = device['classId']
         await self.client.close()
@@ -631,7 +647,13 @@ class SchoolPlatformTest(ServerTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(result, {'created': [], 'skipped': 16})
         _, data = await self.json_request('GET', '/api/enrollment/school-code')
-        self.assertFalse(data['enabled'])
+        self.assertTrue(data['enabled'])
+        response = await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(len((await response.json())['classes']), 44)
+        response, _ = await self.json_request('DELETE', '/api/enrollment/school-code', {}, csrf=True)
+        self.assertEqual(response.status, 200)
+        self.assertEqual((await self.client.post('/api/device/enrollment/classes', json={'code': 'mas22'})).status, 403)
         async with self.client.ws_connect('/ws/device?deviceId=' + device['deviceId'],
                                           headers={'Authorization': 'Bearer ' + device['deviceToken']}) as socket:
             self.assertEqual((await socket.receive_json())['className'], '高一(1)班')

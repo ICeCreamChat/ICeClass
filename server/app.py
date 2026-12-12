@@ -1311,8 +1311,6 @@ async def enroll_device(request: web.Request) -> web.Response:
     device_name = str(body.get("deviceName", "")).strip()[:80] or "教室电脑"
     if not code:
         return json_response({"error": "请输入绑定码。"}, 400)
-    if request.app[PLATFORM_KEY].fixed_code(code):
-        return json_response({"error": "请输入学校提供的限时白板绑定码。"}, 403)
     school_class_id = body.get("classId")
     service = sys.modules[__name__]
     denied = (check_school_code(request, service, code) if school_class_id is not None

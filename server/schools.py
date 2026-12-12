@@ -94,8 +94,6 @@ class SchoolPlatform:
                 seed_default_classes(self.db, now)
 
     def install(self):
-        self.db.run('DELETE FROM school_enrollment WHERE code_hash=?',
-                    (self.service.sha256(DEFAULT_SCHOOL.upper()),))
         self.app.middlewares.insert(1, self.route_school)
         self.app.on_startup.append(self.start)
         self.app.on_shutdown.append(self.shutdown)
@@ -139,11 +137,12 @@ class SchoolPlatform:
         runner = self.runners.get(code)
         return runner.app[self.service.STORE_KEY] if runner else None
 
-    def fixed_code(self, binding_code):
-        return self.school(binding_code.lower()) is not None
+    def reserved_school_code(self, binding_code, *, replacing=None):
+        school = self.school(binding_code.lower())
+        return school is not None and school['code'] != replacing
 
     def available_bind_code(self, code, *, replacing=None, single_use=False):
-        if self.fixed_code(code):
+        if self.reserved_school_code(code, replacing=None if single_use else replacing):
             return False
         key = self.service.sha256(code), self.service.now_ms()
         return not any(
@@ -160,7 +159,7 @@ class SchoolPlatform:
             yield code, runner.app[self.service.STORE_KEY]
 
     def binding_school(self, code, reusable):
-        if not code or len(code) > 40 or self.fixed_code(code):
+        if not code or len(code) > 40:
             return DEFAULT_SCHOOL
         table = 'school_enrollment' if reusable else 'enrollment_codes'
         key = self.service.sha256(code), self.service.now_ms()
