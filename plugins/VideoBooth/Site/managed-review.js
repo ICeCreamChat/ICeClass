@@ -1,6 +1,20 @@
 const verdicts = { correct: '作答正确', incorrect: '有需修正的地方', incomplete: '还差一步', uncertain: '暂无法判断' };
 const states = { awaiting_selection: '请框选本次题目', error: '点评未完成，请重试。' };
 
+export function drawOrientedFrame(context, canvas, video, rotation, mirrored) {
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.translate(canvas.width / 2, canvas.height / 2);
+  context.rotate(rotation * Math.PI / 180);
+  context.scale(mirrored ? -1 : 1, 1);
+  const targetWidth = rotation % 180 ? canvas.height : canvas.width;
+  const targetHeight = rotation % 180 ? canvas.width : canvas.height;
+  context.drawImage(video, -targetWidth / 2, -targetHeight / 2, targetWidth, targetHeight);
+}
+export function imageBytes(dataUrl, prefix) {
+  const padding = dataUrl.endsWith('==') ? 2 : dataUrl.endsWith('=') ? 1 : 0;
+  return (dataUrl.length - prefix.length) * 3 / 4 - padding;
+}
+
 // Copy from the single existing video element. Never capture a window or acquire another stream.
 export function captureFrame(video, { rotation = 0, mirrored = false, lastFrameAt, now = performance.now(), createCanvas = () => document.createElement('canvas') }) {
   if (!video.videoWidth || !video.videoHeight || !Number.isFinite(lastFrameAt) || now - lastFrameAt > 2000 || now < lastFrameAt)
@@ -17,18 +31,11 @@ export function captureFrame(video, { rotation = 0, mirrored = false, lastFrameA
     canvas.width = Math.max(1, Math.floor(width * scale));
     canvas.height = Math.max(1, Math.floor(height * scale));
     const context = canvas.getContext('2d', { alpha: false });
-    context.translate(canvas.width / 2, canvas.height / 2);
     // Match the live picture's orientation. Presentation zoom leaves the full answer available.
-    context.rotate(rotation * Math.PI / 180);
-    context.scale(mirrored ? -1 : 1, 1);
-    const targetWidth = rotation % 180 ? canvas.height : canvas.width;
-    const targetHeight = rotation % 180 ? canvas.width : canvas.height;
-    context.drawImage(video, -targetWidth / 2, -targetHeight / 2, targetWidth, targetHeight);
+    drawOrientedFrame(context, canvas, video, rotation, mirrored);
     const dataUrl = canvas.toDataURL('image/png');
     if (!dataUrl.startsWith(prefix)) break;
-    const padding = dataUrl.endsWith('==') ? 2 : dataUrl.endsWith('=') ? 1 : 0;
-    const bytes = (dataUrl.length - prefix.length) * 3 / 4 - padding;
-    if (bytes <= 2 * 1024 * 1024) return { dataUrl, width: canvas.width, height: canvas.height, capturedAt, rotation, mirrored };
+    if (imageBytes(dataUrl, prefix) <= 2 * 1024 * 1024) return { dataUrl, width: canvas.width, height: canvas.height, capturedAt, rotation, mirrored };
   }
   throw new Error('画面未能保存为 2 MiB 以内的 PNG，请调整镜头后重试。');
 }
@@ -71,6 +78,7 @@ export class ManagedReview {
     if (!payload || !['preparing', 'analysing', 'awaiting_selection', 'complete', 'error'].includes(payload.state)) throw new Error('点评状态无效。');
     this.requireCurrent(payload);
     let title = '', message = payload.message || states[payload.state] || '', knowledgePoints = [];
+    let processLabel = '';
     if (typeof message !== 'string' || [...message].length > 120) throw new Error('点评正文不能超过120字。');
     if (payload.state === 'complete') {
       if (!this.frame) throw new Error('本次作答尚未固定，不能显示点评。');
@@ -79,14 +87,21 @@ export class ManagedReview {
       title = verdicts[payload.verdict];
       if (![payload.strength, payload.nextStep].every(value => value == null || typeof value === 'string')) throw new Error('点评正文无效。');
       message = [payload.strength, payload.nextStep].filter(Boolean).join('');
-      if ([...message].length > 120) throw new Error('点评正文不能超过120字。');
+      if (payload.processDurationMs !== undefined) {
+        if (!Number.isInteger(payload.processDurationMs) || payload.processDurationMs < 8000 || payload.processDurationMs > 300000 ||
+            typeof payload.hasTranscript !== 'boolean') throw new Error('点评过程标记无效。');
+        const seconds = Math.floor(payload.processDurationMs / 1000);
+        const minutes = Math.floor(seconds / 60), rest = seconds % 60;
+        processLabel = payload.hasTranscript ? '全程含讲题' : `全程 · ${minutes ? `${minutes}分` : ''}${rest || !minutes ? `${rest}秒` : ''}`;
+      }
+      if ([...message].length > (processLabel ? 160 : 120)) throw new Error('点评正文过长。');
       knowledgePoints = payload.knowledgePoints;
       if (!Array.isArray(knowledgePoints) || knowledgePoints.length > 2 || (payload.verdict !== 'uncertain' && knowledgePoints.length < 1)
           || knowledgePoints.some(point => typeof point !== 'string' || !point.trim() || [...point].length > 24)) throw new Error('点评知识点无效。');
     }
     this.state = payload.state;
     this.hasQuestion = this.state === 'complete' && payload.hasQuestion !== false;
-    this.render({ frame: this.frame, state: this.state, verdict: title ? payload.verdict : undefined, title, message, knowledgePoints,
+    this.render({ frame: this.frame, state: this.state, verdict: title ? payload.verdict : undefined, title, message, knowledgePoints, processLabel,
       hasQuestion: this.hasQuestion, busy: this.state !== 'complete' && this.state !== 'error', active: true });
   }
 }

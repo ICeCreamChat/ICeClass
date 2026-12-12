@@ -13,10 +13,11 @@ internal sealed class VoiceResources
     private readonly string? _asrCache;
     private readonly HashSet<string> _available = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private volatile bool _ready, _speechReady;
+    private volatile bool _ready, _speechReady, _recognitionReady;
     internal IReadOnlyList<VoiceResourceFile> Files { get; }
     internal bool Ready => _ready;
     internal bool SpeechReady => _speechReady;
+    internal bool RecognitionReady => _recognitionReady;
     internal bool ReadOnly { get; }
     internal event Action? Changed;
     internal static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
@@ -37,7 +38,8 @@ internal sealed class VoiceResources
         RefreshState();
     }
 
-    internal static VoiceResources ForClient(Assembly assembly, bool teacher, string? readOnlyDirectory = null)
+    internal static VoiceResources ForClient(Assembly assembly, bool teacher, string? readOnlyDirectory = null,
+        bool useSharedCache = true)
     {
         var files = new List<VoiceResourceFile>();
         string? cache = null;
@@ -48,7 +50,7 @@ internal sealed class VoiceResources
             using var source = assembly.GetManifestResourceStream(prefix + "manifest.json")
                 ?? throw new InvalidDataException("缺少语音资源清单。");
             using var manifest = JsonDocument.Parse(source);
-            if (group == "Asr" && readOnlyDirectory is null) cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            if (group == "Asr" && useSharedCache && readOnlyDirectory is null) cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "ICeClass", "Voice", manifest.RootElement.GetProperty("version").GetString()!);
             var entries = manifest.RootElement.TryGetProperty("parts", out var parts) ? parts : manifest.RootElement.GetProperty("files");
             foreach (var entry in entries.EnumerateArray())
@@ -104,9 +106,15 @@ internal sealed class VoiceResources
     private void RefreshState()
     {
         _ready = _available.Count == Files.Count;
-        var speech = Files.Where(f => f.Path.StartsWith("VoiceResources/Tts/", StringComparison.Ordinal)).ToArray();
-        _speechReady = speech.Length > 0 && speech.All(f => _available.Contains(f.Path));
+        _speechReady = GroupReady("VoiceResources/Tts/");
+        _recognitionReady = GroupReady("VoiceResources/Asr/") && GroupReady("VoiceResources/Vad/");
         Changed?.Invoke();
+    }
+
+    private bool GroupReady(string prefix)
+    {
+        var group = Files.Where(file => file.Path.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+        return group.Length > 0 && group.All(file => _available.Contains(file.Path));
     }
 
     internal async Task PrepareAsync(Uri origin, HttpClient client, IProgress<UpdateProgress>? progress, CancellationToken token)

@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const { test, before, after } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createServer } = require('node:http');
+const { once } = require('node:events');
 const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '../plugins/VideoBooth/Site');
 const shots = process.env.BOOTH_SCREENSHOTS_DIR || path.resolve(__dirname, '../output/playwright/video-booth-workbench');
@@ -15,11 +17,11 @@ after(async () => { await browser?.close(); });
 function initialConfig() {
   return { room: 'synthetic-room', key: 'synthetic-key', signalUrl: 'ws://127.0.0.1/signal', iceServers: [], joinUrl: 'http://127.0.0.1/phone?room=synthetic-room&join=synthetic-join', qrUrl: '/api/qr', wifiQrUrl: '/api/wifi-qr', networkAvailable: true, localOnly: true, equipment: { certificateReady: false }, publicPhone: { enabled: false, generation: 'first', ready: false }, connection: { ready: true } };
 }
-async function environment(t, { width = 580, height = 440, managed = true, forcedColors = 'none', hasTouch = false, deviceScaleFactor = 1, preparedFloat = false, desktopConfig = initialConfig() } = {}) {
+async function environment(t, { width = 580, height = 440, managed = true, forcedColors = 'none', hasTouch = false, deviceScaleFactor = 1, preparedFloat = false, desktopConfig = initialConfig(), observeMedia = false, origin = 'http://127.0.0.1' } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, reducedMotion: 'reduce', forcedColors, hasTouch, deviceScaleFactor });
   t.after(() => context.close());
   let config = desktopConfig, configError = false, publicAnswer = null;
-  const requests = [], sockets = new Map(), errors = [];
+  const requests = [], sockets = new Map(), errors = [], signalMessages = [];
   await context.route('**/*', async route => {
     const url = new URL(route.request().url());
     assert.equal(url.hostname, '127.0.0.1', 'test must not contact external services');
@@ -56,14 +58,31 @@ async function environment(t, { width = 580, height = 440, managed = true, force
     const other = () => sockets.get(role === 'viewer' ? 'sender' : 'viewer');
     socket.onMessage(message => {
       const payload = JSON.parse(message);
+      if (observeMedia) signalMessages.push(payload);
       if (payload.type === 'ping') return socket.send(JSON.stringify({ type: 'pong' }));
       other()?.send(message);
     });
     if (other()) { socket.send(JSON.stringify({ type: 'peer', present: true })); other().send(JSON.stringify({ type: 'peer', present: true })); }
     socket.onClose(() => { if (sockets.get(role) === socket) { sockets.delete(role); other()?.send(JSON.stringify({ type: 'peer', present: false })); } });
   });
-  await context.addInitScript(preparedFloat => {
+  await context.addInitScript(({ preparedFloat, observeMedia }) => {
     if (preparedFloat) window.nativeBooth = { hostCamera: true };
+    if (observeMedia) {
+      window.__mediaPeers = [];
+      window.__audioContexts = [];
+      window.__workletLoads = [];
+      const addModule = Worklet.prototype.addModule;
+      Worklet.prototype.addModule = async function (...args) {
+        try { await addModule.apply(this, args); window.__workletLoads.push('loaded'); }
+        catch (error) { window.__workletLoads.push(error.message); throw error; }
+      };
+      window.RTCPeerConnection = class extends RTCPeerConnection {
+        constructor(config) { super(config); window.__mediaPeers.push(this); }
+      };
+      window.AudioContext = class extends AudioContext {
+        constructor() { super(); window.__audioContexts.push(this); }
+      };
+    }
     window.__messages = []; window.__captures = []; window.__cameraCalls = 0; window.__cameraEnumerations = 0;
     window.__synthRunning = true; window.__cameraLabel = '合成摄像头'; window.__cameraError = null; window.__delayCamera = false;
     window.chrome ||= {};
@@ -72,13 +91,43 @@ async function environment(t, { width = 580, height = 440, managed = true, force
       ++window.__cameraEnumerations;
       return [{ kind: 'videoinput', deviceId: 'synthetic-camera', label: '合成摄像头' }];
     } });
-    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => {
+    window.__microphoneCalls = [];
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async constraints => {
+      if (constraints.audio) {
+        window.__microphoneCalls.push(constraints);
+        if (window.__denyMicrophone) throw new DOMException('测试拒绝麦克风', 'NotAllowedError');
+        const context = new AudioContext();
+        const remote = context.createMediaStreamDestination();
+        const oscillator = context.createOscillator();
+        oscillator.connect(remote); oscillator.start();
+        await context.resume();
+        const track = remote.stream.getAudioTracks()[0], stop = track.stop.bind(track);
+        track.stop = () => { stop(); void context.close(); };
+        return remote.stream;
+      }
       ++window.__cameraCalls;
       if (window.__cameraError) throw new DOMException('合成摄像头错误', window.__cameraError);
       const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 480;
       window.__cameraCanvas = canvas;
       const ctx = canvas.getContext('2d'); let counter = 0;
-      const draw = () => { if (!window.__synthRunning) return; ctx.fillStyle = '#fffefa'; ctx.fillRect(0, 0, 640, 480); ctx.fillStyle = '#be2736'; ctx.fillRect(0, 0, 200, 130); ctx.fillStyle = '#194f91'; ctx.font = '30px sans-serif'; ctx.fillText('合成视频 · 非真实学生作答', 40, 200); ctx.fillText('x² - 5x + 6 = 0', 90, 285); ctx.fillText('x = 2 或 x = 3', 90, 345); ctx.fillText(String(counter++), 520, 440); };
+      const draw = () => {
+        if (!window.__synthRunning) return;
+        ctx.fillStyle = '#fffefa'; ctx.fillRect(0, 0, 640, 480);
+        const sheet = window.__writingSheet;
+        if (sheet !== undefined) {
+          ctx.fillStyle = '#252b34'; ctx.font = '30px sans-serif';
+          ctx.fillText('x² - 5x + 6 = 0', 90, 95);
+          if (sheet >= 1) ctx.fillText('(x - 2)(x - 3) = 0', 90, 155);
+          if (sheet >= 2) ctx.fillText('x = 2 或 x = 3', 90, 215);
+          if (sheet === 3) for (let y = 0; y < 480; y += 48) for (let x = 0; x < 640; x += 80) {
+            if ((x / 80 + y / 48) % 2) ctx.fillRect(x, y, 80, 48);
+          }
+          return;
+        }
+        ctx.fillStyle = '#be2736'; ctx.fillRect(0, 0, 200, 130); ctx.fillStyle = '#194f91'; ctx.font = '30px sans-serif';
+        ctx.fillText('合成视频 · 非真实学生作答', 40, 200); ctx.fillText('x² - 5x + 6 = 0', 90, 285);
+        ctx.fillText('x = 2 或 x = 3', 90, 345); ctx.fillText(String(counter++), 520, 440);
+      };
       draw(); const timer = setInterval(draw, 40), stream = canvas.captureStream(24);
       const track = stream.getVideoTracks()[0], stop = track.stop.bind(track);
       Object.defineProperty(track, 'label', { value: window.__cameraLabel });
@@ -89,13 +138,259 @@ async function environment(t, { width = 580, height = 440, managed = true, force
       if (window.__delayCamera) await new Promise(resolve => { window.__resolveCamera = resolve; });
       return stream;
     } });
-  }, preparedFloat);
+  }, { preparedFloat, observeMedia });
   const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, [], 'uncaught browser errors'));
-  await page.goto(`http://127.0.0.1/desktop?key=test${managed ? '&managed=1' : ''}`);
+  await page.goto(`${origin}/desktop?key=test${managed ? '&managed=1' : ''}`);
   await page.waitForFunction(() => window.booth?.ready, null, { timeout: 5000 }).catch(async error => { throw new Error(`Page readiness: ${errors.join('; ')}; ${await page.locator('#status').textContent()}; ${error.message}`); });
-  return { context, page, requests, sockets, setConfig(value) { config = value; }, getConfig() { return config; }, failConfig(value) { configError = value; }, setAnswer(value) { publicAnswer = value; } };
+  return { context, page, requests, sockets, signalMessages, setConfig(value) { config = value; }, getConfig() { return config; }, failConfig(value) { configError = value; }, setAnswer(value) { publicAnswer = value; } };
 }
+test('writing timeline waits out a hand, keeps local ink and resets an entirely new sheet', async t => {
+  const { page } = await environment(t);
+  const result = await page.evaluate(async () => {
+    const { WritingTimeline } = await import('/assets/process-recorder.js');
+    const origin = Date.now();
+    let resets = 0;
+    const timeline = new WritingTimeline(() => resets++);
+    const base = new Uint8Array(160 * 90).fill(234), mark = base.slice(), next = mark.slice();
+    for (let i = 23 * 160 + 25; i < 23 * 160 + 52; i++) { mark[i] = 35; next[i] = 35; next[i + 1600] = 50; }
+    const hand = base.slice(), newPage = base.slice();
+    for (let y = 20; y < 65; y++) hand.fill(100, y * 160 + 40, y * 160 + 110);
+    for (let y = 0; y < 90; y++) for (let x = 0; x < 160; x++) if ((Math.floor(x / 10) + Math.floor(y / 10)) % 2) newPage[y * 160 + x] = 90;
+    const sample = (time, gray) => timeline.sample(origin + time, gray, at => ({ capturedAt: at }));
+    const steady = (from, gray, count = 4) => { for (let i = 0; i < count; i++) sample(from + i * 500, gray); };
+    steady(0, base);
+    steady(2000, hand, 2);
+    steady(3000, base);
+    const before = timeline.snapshot(origin + 4600, base);
+    steady(5000, mark);
+    steady(14000, next);
+    const after = timeline.snapshot(origin + 16000, next);
+    steady(17000, newPage);
+    const afterTurn = timeline.snapshot(origin + 19000, newPage);
+    // Many real changes keep the first node and bounded highlights.
+    const writing = newPage.slice();
+    for (let row = 0; row < 17; row++) {
+      const y = 12 + row * 4;
+      writing.set(new Uint8Array(30).fill(10), y * 160 + 25);
+      steady(20000 + row * 3000, writing.slice());
+    }
+    const capped = timeline.snapshot(origin + 71000, writing);
+    const candidateCount = timeline.nodes.length;
+    const expired = timeline.snapshot(origin + 390000, writing);
+    return { before: !!before, after, afterTurn: !!afterTurn, resets, capped, candidateCount, expired: !!expired };
+  });
+  assert.equal(result.before, false);
+  assert.equal(result.after.frames.length, 2);
+  assert.deepEqual(result.after.pauses, [{ startMs: 4000, endMs: 14000 }]);
+  assert.equal(result.afterTurn, false);
+  assert.equal(result.resets, 1);
+  assert.equal(result.capped.frames.length, 5);
+  assert.equal(result.candidateCount, 12);
+  assert.equal(result.expired, false);
+});
+
+test('dense handwriting is recorded and a stable solid hand is ignored', async t => {
+  const { page } = await environment(t);
+  const result = await page.evaluate(async () => {
+    const { WritingTimeline } = await import('/assets/process-recorder.js');
+    let resets = 0;
+    const timeline = new WritingTimeline(() => resets++);
+    const base = new Uint8Array(160 * 90).fill(234), writing = base.slice();
+    for (const top of [22, 42, 62]) {
+      for (let y = top; y < top + 4; y++) writing.fill(35, y * 160 + 20, y * 160 + 120);
+    }
+    const hand = writing.slice();
+    for (let y = 20; y < 60; y++) hand.fill(112, y * 160 + 40, y * 160 + 110);
+    const steady = (from, gray) => {
+      for (let i = 0; i < 3; i++) timeline.sample(from + 500 * i, gray, capturedAt => ({ capturedAt }));
+    };
+    steady(1000, base);
+    steady(5000, writing);
+    const dense = timeline.tiles.filter(count => count >= 40).length;
+    steady(8000, hand);
+    steady(9500, hand);
+    return { dense, resets, captured: timeline.nodes.map(node => node.at) };
+  });
+  assert.equal(result.dense, 30, 'three rows of heavy strokes cover thirty dense tiles');
+  assert.deepEqual(result.captured, [2000, 6000]);
+  assert.equal(result.resets, 0);
+});
+
+test('an immediate snapshot counts new ink in the final answer and clears a replaced sheet', async t => {
+  const { page } = await environment(t);
+  const result = await page.evaluate(async () => {
+    const { WritingTimeline } = await import('/assets/process-recorder.js');
+    let resets = 0;
+    const timeline = new WritingTimeline(() => resets++);
+    const base = new Uint8Array(160 * 90).fill(234), first = base.slice();
+    first.fill(35, 22 * 160 + 25, 22 * 160 + 65);
+    const final = first.slice(), replacement = base.slice();
+    final.fill(35, 42 * 160 + 25, 42 * 160 + 65);
+    for (let y = 0; y < 90; y++) {
+      for (let x = 0; x < 160; x++) {
+        if ((Math.floor(x / 10) + Math.floor(y / 10)) % 2) replacement[y * 160 + x] = 90;
+      }
+    }
+    for (let i = 0; i < 3; i++) timeline.sample(1000 + i * 500, base, capturedAt => ({ capturedAt }));
+    for (let i = 0; i < 3; i++) timeline.sample(5000 + i * 500, first, capturedAt => ({ capturedAt }));
+    const unchanged = timeline.snapshot(11000, first);
+    const finalStep = timeline.snapshot(11000, final);
+    const changedSheet = timeline.snapshot(11000, replacement);
+    return { unchanged: !!unchanged, finalStep, changedSheet: !!changedSheet, resets };
+  });
+  assert.equal(result.unchanged, false);
+  assert.equal(result.finalStep.durationMs, 9000);
+  assert.deepEqual(result.finalStep.frames.map(frame => frame.capturedAt), [2000, 6000]);
+  assert.equal(result.changedSheet, false);
+  assert.equal(result.resets, 1);
+});
+
+test('writing on live video attaches valid historical JPEGs after 定格 and AI 点评', async t => {
+  const { page } = await environment(t);
+  const showSheet = phase => page.evaluate(value => { window.__writingSheet = value; }, phase);
+  await showSheet(0); await start(page);
+  await page.waitForTimeout(2400);
+  await showSheet(1);
+  await page.waitForTimeout(8200);
+  await showSheet(2);
+  await page.waitForTimeout(2300);
+  await showTools(page); await page.locator('#pauseVideo').press('Enter');
+  const paused = await page.locator('#frozenFrame').getAttribute('src');
+  const generation = await request(page), frame = await freeze(page, generation, true);
+  assert.equal(frame.dataUrl, paused);
+  assert.ok(frame.process.durationMs >= 8000);
+  assert.equal(frame.process.frames.length, 2);
+  for (const node of frame.process.frames) {
+    assert.match(node.dataUrl, /^data:image\/jpeg;base64,/);
+    const bytes = Buffer.from(node.dataUrl.split(',')[1], 'base64');
+    assert.ok(bytes.length <= 220 * 1024 && bytes.readUInt16BE() === 0xffd8);
+    assert.equal(node.width, 640); assert.equal(node.height, 480);
+    assert.ok(node.capturedAt < frame.capturedAt);
+  }
+  assert.ok(frame.process.frames[0].capturedAt < frame.process.frames[1].capturedAt);
+  await page.locator('#resumeReview').press('Enter');
+  await showSheet(3); await page.waitForTimeout(2200);
+  const next = await freeze(page, await request(page));
+  assert.equal(next.process, undefined);
+});
+
+for (const deviceScaleFactor of [1, 1.5]) test(`lesson controls and compact process verdict at DPR ${deviceScaleFactor}`, async t => {
+  const { page } = await environment(t, { width: 360, height: 280, deviceScaleFactor });
+  await start(page, { clean: true });
+  const listen = page.getByRole('button', { name: '听讲题', exact: true });
+  assert.equal(await listen.isVisible(), false);
+  await showTools(page);
+  const box = await listen.boundingBox();
+  assert.ok(box.width >= 44 && box.height >= 44 && box.x >= 0 && box.x + box.width <= 360);
+  assert.equal(await listen.getAttribute('aria-pressed'), 'false');
+  await page.locator('#pauseVideo').focus(); await page.keyboard.press('Tab');
+  assert.equal(await listen.evaluate(button => button === document.activeElement && button.matches(':focus-visible')), true);
+  await page.keyboard.press('Space');
+  assert.equal(await listen.getAttribute('aria-pressed'), 'true');
+  const source = () => page.evaluate(() => window.__messages.findLast(msg => msg.type === 'lesson_audio_state')?.payload);
+  const enabled = await source(); assert.equal(enabled.source, 'local');
+  await page.locator('#moreButton').press('Enter');
+  await page.getByRole('button', { name: '重新记录过程', exact: true }).press('Enter');
+  assert.ok((await source()).epoch > enabled.epoch);
+  assert.equal(await page.locator('#morePanel').isVisible(), false);
+  const generation = await request(page);
+  assert.equal((await source()).source, 'hold');
+  assert.equal((await freeze(page, generation)).process, undefined, 'a result-only sheet needs no timeline');
+  await page.evaluate(generation => window.booth.setReviewState({
+    generation, state: 'complete', verdict: 'correct', strength: '过程清晰。', nextStep: '最后可加一步检验。',
+    hasQuestion: false, knowledgePoints: ['等价变形'], processDurationMs: 90000, hasTranscript: false
+  }), generation);
+  assert.equal(await page.locator('#reviewPhase').textContent(), '全程 · 1分30秒');
+  assert.equal(await page.locator('#reviewTitle').textContent(), '作答正确');
+  assert.ok(await page.locator('#reviewCopy').evaluate(copy => copy.scrollWidth <= copy.clientWidth));
+  await page.locator('#toggleReview').press('Enter');
+  assert.equal(await page.locator('#reviewDetails').isVisible(), false);
+  await page.locator('#resumeReview').press('Enter');
+  assert.equal(await page.locator('#reviewPanel').isVisible(), false);
+  await showTools(page);
+  assert.equal(await listen.getAttribute('aria-pressed'), 'true');
+  if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, `lesson-tools-${deviceScaleFactor}.png`) });
+});
+
+for (const localMic of [false, true]) test(`phone microphone sends muted WebRTC audio and restores the whiteboard preference (local mic: ${localMic})`, async t => {
+  // Chromium can load an AudioWorklet outside the page's network interception.
+  const server = createServer((request, response) => {
+    if (request.url !== '/assets/lesson-audio-worklet.js') { response.writeHead(404).end(); return; }
+    response.writeHead(200, { 'Content-Type': 'text/javascript' })
+      .end(fs.readFileSync(path.join(root, 'lesson-audio-worklet.js')));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const config = { ...initialConfig(), online: true, relayUrl: 'https://videobooth.example.test/videobooth-connect',
+    onlineServiceConfigured: true, iceRefreshUrl: '/api/desktop-ice' };
+  const { page, context, signalMessages } = await environment(t, { desktopConfig: config, observeMedia: true, origin });
+  await page.locator('#choosePhone').click();
+  const phone = await context.newPage();
+  // The phone stays in the foreground on a separate device while the teacher uses the whiteboard.
+  await phone.addInitScript(() => Object.defineProperty(document, 'hidden', { get: () => false }));
+  await phone.goto(`${origin}/phone?room=synthetic-room&join=synthetic-join`);
+  await phone.getByText('白板展示中 · 仅画面静音').waitFor();
+  assert.deepEqual(await phone.evaluate(() => window.__microphoneCalls), []);
+  await page.bringToFront();
+  const listen = page.locator('#listenLesson');
+  const readPreference = () => page.evaluate(() => localStorage.getItem('iceclass.video-booth.listen-lesson'));
+  if (localMic) {
+    await showTools(page);
+    await listen.click();
+  }
+  assert.equal(await readPreference(), localMic ? '1' : null);
+  const lastSource = source => page.waitForFunction(value => window.__messages.findLast(item =>
+    item.type === 'lesson_audio_state')?.payload.source === value, source, { timeout: 7000 });
+  if (localMic) await lastSource('local');
+  await phone.bringToFront();
+  await phone.evaluate(() => { window.__denyMicrophone = true; });
+  await phone.locator('#phoneAudio').click();
+  await phone.getByText('手机未能开启收音，画面继续展示。').waitFor();
+  await phone.evaluate(() => { window.__denyMicrophone = false; });
+  await phone.locator('#phoneAudio').click();
+  await phone.getByText('白板展示中 · 手机收音中（不外放）').waitFor();
+  await page.bringToFront();
+  const explainMediaFailure = async error => {
+    const media = side => side.evaluate(async () => ({
+      hidden: document.hidden,
+      audio: window.__audioContexts.map(context => context.state),
+      worklets: window.__workletLoads,
+      peers: await Promise.all(window.__mediaPeers.map(async peer => ({
+        state: peer.connectionState,
+        tracks: peer.getTransceivers().map(item => [item.receiver.track.kind, item.currentDirection,
+          item.receiver.track.muted, item.sender.track?.readyState]),
+        audioPackets: [...(await peer.getStats()).values()].filter(item => item.kind === 'audio')
+          .map(item => [item.type, item.packetsSent ?? item.packetsReceived, item.totalAudioEnergy])
+      })))
+    }));
+    const flags = signalMessages.map(item => item.payload).filter(payload => payload?.stage === 'phone-audio');
+    throw new Error(`${error.message}\n${JSON.stringify(await Promise.all([media(page), media(phone)]))}\n${JSON.stringify(flags)}`);
+  };
+  await lastSource('phone').catch(explainMediaFailure);
+  await page.waitForFunction(() => window.__messages.some(item =>
+    item.type === 'lesson_audio_pcm' && atob(item.payload.pcm).length === 8000), null, { timeout: 7000 }).catch(explainMediaFailure);
+  assert.equal(await page.locator('#video').evaluate(video => video.muted && video.srcObject.getVideoTracks().length === 1), true);
+  assert.equal(await listen.getAttribute('aria-pressed'), 'true');
+  assert.equal(await listen.getAttribute('aria-disabled'), 'true');
+  assert.match(await listen.getAttribute('title'), /在手机上关闭/);
+  assert.equal(await readPreference(), localMic ? '1' : null);
+  await phone.bringToFront();
+  await phone.locator('#phoneAudio').click();
+  await page.bringToFront();
+  await lastSource(localMic ? 'local' : 'off');
+  assert.equal(await listen.getAttribute('aria-pressed'), String(localMic));
+  assert.equal(await listen.getAttribute('aria-disabled'), 'false');
+  assert.equal(await readPreference(), localMic ? '1' : null);
+  if (!localMic) assert.equal(await page.evaluate(() => window.__messages.some(item =>
+    item.type === 'lesson_audio_state' && item.payload.source === 'local')), false);
+  assert.equal(await page.locator('#stage.has-video').count(), 1);
+  assert.deepEqual(await phone.evaluate(() => window.__microphoneCalls.at(-1)), {
+    video: false, audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+  });
+});
 async function showTools(page) {
   const show = page.getByRole('button', { name: '显示展台工具栏' });
   if (await show.isVisible()) await show.press('Enter');
@@ -835,7 +1130,7 @@ async function openRecoveryPhone(t, { autoSwitch = true } = {}) {
     };
   }, autoSwitch);
   await page.waitForFunction(() => window.__r2.ready);
-  assert.deepEqual(await page.evaluate(() => window.__r2.ready), { frameAck: true, softRecovery: true });
+  assert.deepEqual(await page.evaluate(() => window.__r2.ready), { frameAck: true, softRecovery: true, phoneAudio: true });
   await page.evaluate(() => window.__r2.offer('original', false));
   await page.waitForFunction(() => window.__r2.acks.includes('original'));
   return { page, requests };
@@ -1394,7 +1689,7 @@ test('capture keeps the 2 MiB PNG and freshness limits with adaptive downscaling
     const { captureFrame } = await import('/assets/managed-review.js'); const now = performance.now(), source = document.getElementById('video');
     let stale = '', large = '';
     try { captureFrame(source, { lastFrameAt: now - 2001, now }); } catch (error) { stale = error.message; }
-    const fake = () => ({ width: 0, height: 0, getContext: () => ({ translate() {}, rotate() {}, scale() {}, drawImage() {} }), toDataURL: () => 'data:image/png;base64,' + 'A'.repeat(3 * 1024 * 1024) });
+    const fake = () => ({ width: 0, height: 0, getContext: () => ({ setTransform() {}, translate() {}, rotate() {}, scale() {}, drawImage() {} }), toDataURL: () => 'data:image/png;base64,' + 'A'.repeat(3 * 1024 * 1024) });
     try { captureFrame(source, { lastFrameAt: now, now, createCanvas: fake }); } catch (error) { large = error.message; }
     const minimal = () => ({ ...fake(), toDataURL: () => 'data:image/png;base64,AA==' });
     const scaled = captureFrame({ videoWidth: 4000, videoHeight: 3000 }, { lastFrameAt: now, now, createCanvas: minimal });
@@ -1727,7 +2022,7 @@ function inFirstView(page, id, size = 44) {
   }, size);
 }
 async function assertPicturePanelFits(page) {
-  for (const id of ['rotateVideo', 'mirrorVideo', 'zoomOut', 'zoomReset', 'zoomIn', 'openWorkshop']) {
+  for (const id of ['rotateVideo', 'mirrorVideo', 'zoomOut', 'zoomReset', 'zoomIn', 'resetProcess', 'openWorkshop']) {
     assert.ok(await inFirstView(page, id), `${id} has a fully reachable 44px target`);
   }
   const layout = await page.locator('#morePanel').evaluate(panel => {

@@ -186,15 +186,7 @@ internal sealed class BanbanSpeechSegmenter : IDisposable
             return new([], true, TooLong: true, DuringPlayback: _duringPlayback);
         }
         if (_silence >= TrailingSilenceSamples)
-        {
-            // Keep the decoder's previous tail context without waiting for
-            // another quarter-second of real microphone silence.
-            var complete = new float[Math.Min(MaximumSamples, _samples.Count + 4000)];
-            _samples.CopyTo(complete);
-            var result = new BanbanSpeechAudio(complete, true, DuringPlayback: _duringPlayback,
-                SpeechSamples: _speech, CapturedSamples: _samples.Count);
-            Reset(); return result;
-        }
+            return Flush();
         // At most one preview during playback, used only for interruption.
         // Ordinary requests always wait for the complete utterance.
         if (preview && !_previewed && _speech >= PreviewSpeechSamples)
@@ -204,6 +196,18 @@ internal sealed class BanbanSpeechSegmenter : IDisposable
                 SpeechSamples: _speech, CapturedSamples: _samples.Count);
         }
         return null;
+    }
+
+    internal BanbanSpeechAudio? Flush()
+    {
+        if (!_active || _discarding) return null;
+        // Keep the decoder's tail context without sampling beyond the end of the input.
+        var complete = new float[Math.Min(MaximumSamples, _samples.Count + 4000)];
+        _samples.CopyTo(complete);
+        var result = new BanbanSpeechAudio(complete, true, DuringPlayback: _duringPlayback,
+            SpeechSamples: _speech, CapturedSamples: _samples.Count);
+        Reset();
+        return result;
     }
 
     internal void Reset()

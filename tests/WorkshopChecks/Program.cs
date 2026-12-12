@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
 using ICeClass.Receiver;
+using ICeClass.VideoBooth.Transport;
 
 if (args is ["--inspect-package", var runtime, var archivePath] && runtime is "win-x64" or "win-x86")
 {
@@ -32,6 +33,23 @@ async Task RejectAsync(Func<Task> action, string text)
     catch (InvalidDataException) { count++; return; }
     throw new Exception("Accepted " + text);
 }
+Check(ClassroomPluginProtocol.MaximumBytes == 6 * 1024 * 1024, "receiver and plugin have a six MiB envelope");
+using (var framePipe = new MemoryStream())
+{
+    string request = Guid.NewGuid().ToString("N");
+    await ClassroomPluginProtocol.WriteAsync(framePipe, "frame", request, new { data = new string('x', 4_500_000) }, default);
+    framePipe.Position = 0;
+    var received = await ClassroomPluginProtocol.ReadAsync(framePipe, default);
+    Check(received.RequestId == request && received.Payload.GetProperty("data").GetString()!.Length == 4_500_000, "IPC carries the PNG and five JPEGs in one message");
+    framePipe.Position = 0;
+    await RejectAsync(() => ClassroomPluginProtocol.WriteAsync(framePipe, "frame", request,
+        new { data = new string('x', ClassroomPluginProtocol.MaximumBytes) }, default), "oversized process message");
+}
+Reject(() => WritingProcess.Parse(JsonSerializer.SerializeToElement(new
+{
+    durationMs = 9000, pauses = Array.Empty<object>(),
+    frames = new[] { new { dataUrl = "data:image/jpeg;base64,ZmFrZQ==", width = 8, height = 8, capturedAt = 6500 } }
+}), 14500), "a claimed process JPEG cannot carry other bytes");
 string Package(string name, string? entry = null, string runtime = "win-x64", string? extra = null, bool duplicate = false,
     bool link = false, string resourceContent = "approved bytes") {
     var path = Path.Combine(root, name + ".zip");
@@ -169,7 +187,7 @@ Check(wire.Writes == 1, "pipe header and payload are sent in one write");
 wire.Position=0;
 var message=await ClassroomPluginProtocol.ReadAsync(wire,CancellationToken.None);
 Check(message.Type=="freeze_frame" && message.RequestId.Length==32,"pipe framing round trip");
-foreach(var length in new[]{0,-1,3*1024*1024+1}) {
+foreach(var length in new[]{0,-1,ClassroomPluginProtocol.MaximumBytes+1}) {
     using var bad=new MemoryStream(BitConverter.GetBytes(length));
     try {await ClassroomPluginProtocol.ReadAsync(bad,CancellationToken.None);throw new Exception("unbounded pipe frame");} catch(InvalidDataException){count++;}
 }

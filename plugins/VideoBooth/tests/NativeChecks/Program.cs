@@ -83,7 +83,34 @@ internal static class Program
         Expect(ProtocolValidation.PhoneSummary(JsonSerializer.SerializeToElement(new { @event = "private-key\r\nclose" })) is null,
             "unknown phone report events are discarded");
         Reject(() => IceClassProtocol.Decode(Encoding.UTF8.GetBytes("{\"protocolVersion\":1,\"protocolVersion\":1,\"requestId\":\"" + id + "\",\"type\":\"activate\",\"payload\":{}}")), "duplicate envelope fields rejected");
-        Reject(() => IceClassProtocol.Decode(new byte[IceClassProtocol.MaximumMessageBytes + 1]), "3 MiB bound");
+        Reject(() => IceClassProtocol.Decode(new byte[IceClassProtocol.MaximumMessageBytes + 1]), "6 MiB bound");
+        var pcm = Convert.ToBase64String(new byte[LessonAudioPcm.BlockBytes]);
+        Expect(LessonAudioPcm.Parse(JsonSerializer.SerializeToElement(new { epoch = 1, endedAt = 400, pcm })).Pcm == pcm,
+            "local audio bridge accepts one 250 ms PCM block");
+        Reject(() => LessonAudioPcm.Parse(JsonSerializer.SerializeToElement(new { epoch = 1, endedAt = 400, pcm = pcm + "a" })),
+            "local audio bridge rejects overlong PCM");
+        Expect(LessonAudioState.Parse(JsonSerializer.SerializeToElement(new { epoch = 1, source = "phone" })).Source == LessonAudioSource.Phone,
+            "the phone audio state is recognized");
+        Reject(() => LessonAudioState.Parse(JsonSerializer.SerializeToElement(new { epoch = 1, source = "phone", transcript = "untrusted" })),
+            "audio source messages accept only known fields");
+        using (var jpegStream = new MemoryStream())
+        using (var jpegBitmap = new Bitmap(32, 24))
+        {
+            jpegBitmap.Save(jpegStream, System.Drawing.Imaging.ImageFormat.Jpeg);
+            string dataUrl = "data:image/png;base64," + new string('+', 2796200);
+            var jpeg = "data:image/jpeg;base64," + Convert.ToBase64String(jpegStream.ToArray());
+            object Message(int width, params int[] times) => new
+            {
+                dataUrl, width = 32, height = 24, capturedAt = 13000, rotation = 0, mirrored = false, generation = 1, processEpoch = 2,
+                process = new { durationMs = 9000, frames = times.Select(at => new { dataUrl = jpeg, width, height = 24, capturedAt = at }), pauses = Array.Empty<object>() }
+            };
+            var frame = ProtocolValidation.Frame(JsonSerializer.SerializeToElement(Message(32, 4000, 8000)));
+            var processPacket = IceClassProtocol.Encode("frame", frame, id);
+            Expect(IceClassProtocol.Decode(processPacket[4..]).GetProperty("payload").GetProperty("process").GetProperty("frames").GetArrayLength() == 2 &&
+                processPacket.Length < IceClassProtocol.MaximumMessageBytes, "frozen frame plus validated JPEGs fits the IPC body");
+            Reject(() => ProtocolValidation.Frame(JsonSerializer.SerializeToElement(Message(31, 4000, 8000))), "JPEG header must agree with dimensions");
+            Reject(() => ProtocolValidation.Frame(JsonSerializer.SerializeToElement(Message(32, 8000, 4000))), "process timestamps must increase");
+        }
         Reject(() => IceClassProtocol.Decode(Encoding.UTF8.GetBytes("{}")), "missing envelope fields");
         Reject(() => IceClassProtocol.ReadAsync(new MemoryStream([0xff,0xff,0xff,0x7f]), default).GetAwaiter().GetResult(), "length rejected before allocation");
         foreach (var value in new[] { "0", "1720000000000", "1.72e12", "9007199254740991" })

@@ -284,7 +284,9 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         if (!IsTrustedDesktop(e.Source)) return;
         try
         {
-            using var json = JsonDocument.Parse(e.WebMessageAsJson, new JsonDocumentOptions { MaxDepth = 16 });
+            var raw = e.WebMessageAsJson;
+            if (raw.Length > 32 * 1024) return;
+            using var json = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 16 });
             var root = json.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var typeValue) || typeValue.ValueKind != JsonValueKind.String
                 || !root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object) return;
@@ -294,6 +296,22 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             switch (type)
             {
                 case "ready": pageReady.TrySetResult(); break;
+                case "lesson_audio_state":
+                    if (client is not null)
+                    {
+                        _ = LessonAudioState.Parse(payload);
+                        await client.Send(type, payload);
+                    }
+                    break;
+                case "lesson_audio_pcm":
+                    if (client is not null && !sendingLessonAudio)
+                    {
+                        _ = LessonAudioPcm.Parse(payload);
+                        sendingLessonAudio = true;
+                        try { await client.Send(type, payload); }
+                        finally { sendingLessonAudio = false; }
+                    }
+                    break;
                 case "review_requested": case "resume_requested": case "review_invalidated": case "question_requested": case "compare_review_requested":
                     var values = ProtocolValidation.EventPayload(type, payload);
                     if (client is not null)
@@ -378,6 +396,8 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         catch (Exception error) when (error is JsonException or InvalidOperationException or InvalidDataException or KeyNotFoundException or IOException or OperationCanceledException or ArgumentException or CryptographicException)
         { if (!closing) await ReportStatus(error.Message); }
     }
+
+    private bool sendingLessonAudio;
 
     private async Task PreparePhone()
     {

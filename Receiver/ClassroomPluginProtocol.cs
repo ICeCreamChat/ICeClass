@@ -7,7 +7,7 @@ internal sealed record ClassroomPluginMessage(string RequestId, string Type, Jso
 
 internal static class ClassroomPluginProtocol
 {
-    internal const int MaximumBytes = 3 * 1024 * 1024;
+    internal const int MaximumBytes = 6 * 1024 * 1024;
     internal static async Task<ClassroomPluginMessage> ReadAsync(Stream stream, CancellationToken token)
     {
         var header = new byte[4];

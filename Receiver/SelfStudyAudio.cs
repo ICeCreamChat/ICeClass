@@ -17,13 +17,16 @@ internal sealed class SelfStudyAudio : IDisposable
     private readonly Action<SelfStudySound>? _sound;
     private readonly Func<bool> _analyze;
     private readonly string _sensitivity;
+    private readonly Action<float[], long>? _captureOnly;
     private int _disposed, _overflow;
     private long _captureOrigin, _capturedSamples;
     internal SelfStudyAudio(Action<BanbanSpeechAudio> segment, Action speech, Action failed, Action discontinuity,
-        Action<SelfStudySound>? sound = null, Func<bool>? analyze = null, string sensitivity = "balanced")
+        Action<SelfStudySound>? sound = null, Func<bool>? analyze = null, string sensitivity = "balanced",
+        Action<float[], long>? captureOnly = null)
     {
         _segment = segment; _speech = speech; _failed = failed; _discontinuity = discontinuity;
         _sound = sound; _analyze = analyze ?? (() => true); _sensitivity = sensitivity;
+        _captureOnly = captureOnly;
         using var devices = new MMDeviceEnumerator();
         using var microphone = devices.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
         var deviceNumber = -1;
@@ -71,6 +74,7 @@ internal sealed class SelfStudyAudio : IDisposable
                     segmenter?.Reset(); activity?.Reset(); gate.Reset(); speechSinceLevel = false;
                     _discontinuity(); _sound?.Invoke(new(0, false)); continue;
                 }
+                if (_captureOnly is not null) { _captureOnly(frame.Samples, frame.EndedAt); continue; }
                 var enabled = _analyze();
                 if (enabled != analyzing)
                 {

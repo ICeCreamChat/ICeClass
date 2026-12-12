@@ -1,3 +1,3 @@
 """Version of the school service packaged in this source tree."""
 
-SERVER_VERSION = "2.5.41"
+SERVER_VERSION = "2.5.42"

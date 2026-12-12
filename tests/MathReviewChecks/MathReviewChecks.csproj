@@ -9,5 +9,6 @@
     <Compile Include="../../Receiver/ClassroomAgentWindows*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../../Receiver/ClassroomMathReview.cs" Link="ClassroomMathReview.cs" />
     <Compile Include="../../Receiver/ClassroomMathReviewInput.cs" Link="ClassroomMathReviewInput.cs" />
+    <Compile Include="../../plugins/VideoBooth/Transport/WritingProcess.cs" Link="WritingProcess.cs" />
   </ItemGroup>
 </Project>

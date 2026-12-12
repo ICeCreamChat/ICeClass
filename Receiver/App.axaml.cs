@@ -84,9 +84,13 @@ public sealed partial class App : Application
             captureApproval: ClassroomAgentCapturePrompt.ConfirmAsync));
         ReceiverConfig.TryLoad(out var workshopBinding);
         var workshopPreview = workshopBinding is not null && ReceiverConfig.IsPreview(workshopBinding);
+        var lessonAudio = new ClassroomLessonAudio(() => ReadingExperience.IsOpen || _selfStudy?.UsesMicrophone == true ||
+            _banbanVoiceWindow?.IsBusy == true || _studentVoiceWindow?.IsBusy == true || _creativeIdeasWindow?.IsVisible == true ||
+            _speech?.IsBusy == true);
         _workshop = new ClassroomWorkshopService(ReceiverPaths.PluginDirectory(AppContext.BaseDirectory, workshopPreview),
-            workshopPreview ? Path.Combine(AppContext.BaseDirectory, "PluginData", "VideoBooth", "data") : null);
-        _mathReview = new ClassroomMathReview(_workshop, () => ReceiverConfig.TryLoad(out var current) ? current : null);
+            workshopPreview ? Path.Combine(AppContext.BaseDirectory, "PluginData", "VideoBooth", "data") : null) { LessonAudio = lessonAudio };
+        _mathReview = new ClassroomMathReview(_workshop, () => ReceiverConfig.TryLoad(out var current) ? current : null,
+            transcript: lessonAudio.SnapshotAsync);
         _workshop.Changed += () => Dispatcher.UIThread.Post(() => _studentVoiceWindow?.SetWorkshopState(_workshop.Snapshot()));
         _workshop.ActionRequested += (action, _) => { if (action == "open_workshop") { PresentStudentVoice(); _studentVoiceWindow?.OpenWorkshop(); } };
         _readingReminders = new ReadingReminderService();

@@ -20,10 +20,15 @@ internal static class PortableChecks
     {
         Environment.SetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE", "1");
         Check(ReceiverConfig.UsesAcceptanceProfile && !ReceiverConfig.UsesPortableMode, "existing acceptance profile still works");
+        Check(!VoiceResourceFiles.CreateResources().ReadOnly, "acceptance profile can replenish voice resources");
         var installedRoot = ReceiverPaths.DataRoot;
+        Check(installedRoot == ReceiverConfig.InstallationProfileDirectory(AppContext.BaseDirectory) &&
+            BanbanVoiceModels.CacheDirectory("fixture") == Path.Combine(installedRoot, "Voice", "fixture"),
+            "acceptance mode keeps local model caches under its own profile");
         ReceiverPaths.InitializePortable(root);
         Check(ReceiverConfig.UsesPortableMode && !ReceiverConfig.UsesAcceptanceProfile,
             "portable startup retains the real classroom service path even with the acceptance flag inherited");
+        Check(VoiceResourceFiles.CreateResources().ReadOnly, "portable voice resources stay read-only");
         Check(!ReceiverConfig.AllowsInstallIntegration && !new ReceiverConfig().StartWithWindows,
             "portable disables shortcuts, startup registration and automatic/pending updates");
         Check(ReceiverPaths.DataRoot == root && ReceiverPaths.DataRoot != installedRoot &&

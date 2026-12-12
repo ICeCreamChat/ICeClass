@@ -292,12 +292,12 @@ class VideoBoothConnect:
         return socket
 
 
-def static_headers(request):
+def static_headers(request, *, phone=False):
     origin = signal_origin(request)
     connect = "'self'" if origin is None else "'self' " + origin
     return {
         **PRIVATE,
-        'Permissions-Policy': 'camera=(self), microphone=()',
+        'Permissions-Policy': 'camera=(self), microphone=(self)' if phone else 'camera=(self), microphone=()',
         'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; "
         f"img-src 'self'; media-src 'self' blob:; connect-src {connect}; "
         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -312,7 +312,7 @@ async def static_file(request):
     path = ROOT / 'web_controller' / 'assets' / 'banban' / 'portrait.webp' if name == 'banban-portrait.webp' else site / (name or 'phone.html')
     if not path.is_file():
         return failure(404)
-    headers = static_headers(request)
+    headers = static_headers(request, phone=name is None)
     headers['Content-Type'] = (ASSETS[name] if name else 'text/html') + ('' if name == 'banban-portrait.webp' else '; charset=utf-8')
     return web.FileResponse(path, headers=headers)
 

@@ -17,6 +17,7 @@ let cameraInterrupted = false, foregroundResume = null;
 let lowSourceSamples = 0, cameraRecoveries = 0, lastCameraRecoveryAt = -Infinity;
 let canRecoverBandwidth = false, recoveringBandwidth = false, bandwidthRecovery = new RelayBandwidthRecovery();
 let certificateTimer, certificateRequest, certificateUnavailable = false;
+let phoneAudioSupported = false, microphone = null, microphoneRequest = null;
 const orientation = new VideoOrientation(video, (state, changed) => {
   renderOrientationControls(state, !!stream && !busy && !fatal);
   if (changed) reportOrientation();
@@ -44,6 +45,10 @@ function render() {
   $('phoneSheet').hidden = !config || fatal;
   $('phoneEmpty').hidden = !!stream;
   $('phoneOnBoard').hidden = !stream || !live;
+  $('phoneOnBoard').textContent = microphone ? '白板展示中 · 手机收音中（不外放）' : '白板展示中 · 仅画面静音';
+  $('phoneAudio').hidden = !stream;
+  $('phoneAudio').disabled = !microphone && (!live || !!microphoneRequest);
+  $('phoneAudio').setAttribute('aria-pressed', String(!!microphone));
   hardware(stream?.getVideoTracks()[0], busy || fatal);
   video.parentElement.classList.toggle('has-video', !!stream);
   orientation.mirror = facing === 'user'; orientation.refresh();
@@ -73,10 +78,49 @@ function release(retryPending = false) {
   }
   live = false; mediaFailed = false; negotiating = null; offerAgain = false; lowSourceSamples = 0;
   recoveringBandwidth = false; bandwidthRecovery.interrupt();
+  stopMicrophone();
   if (media) media.close();
   stopTracks(pendingStream); pendingStream = null;
   stopTracks(stream); stream = null; video.srcObject = null;
   render();
+}
+function stopMicrophone() {
+  const pendingTrack = microphoneRequest?.track;
+  microphoneRequest = null;
+  $('phoneAudioStatus').textContent = '';
+  pendingTrack?.stop();
+  if (microphone || pendingTrack) void media.replacePhoneAudio(null);
+  if (!microphone) return;
+  microphone.stop();
+  microphone = null;
+  signal?.send('state', { stage: 'phone-audio', enabled: false });
+}
+async function toggleMicrophone() {
+  if (microphone) { stopMicrophone(); render(); return; }
+  if (!allowed() || !live || !stream || microphoneRequest) return;
+  if (!phoneAudioSupported) { $('phoneAudioStatus').textContent = '当前白板连接仅支持画面。'; return; }
+  const request = microphoneRequest = {};
+  $('phoneAudioStatus').textContent = '';
+  render();
+  let track;
+  try {
+    const audio = await navigator.mediaDevices.getUserMedia({
+      video: false, audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+    track = audio.getAudioTracks()[0];
+    if (microphoneRequest !== request || !allowed()) return;
+    request.track = track;
+    if (!track || !await media.replacePhoneAudio(track)) throw new Error('Audio sender not available');
+    if (microphoneRequest !== request || !allowed()) return;
+    microphone = track;
+    track.addEventListener('ended', () => { if (microphone === track) { stopMicrophone(); render(); } }, { once: true });
+    signal.send('state', { stage: 'phone-audio', enabled: true });
+  } catch {
+    if (microphoneRequest === request) $('phoneAudioStatus').textContent = '手机未能开启收音，画面继续展示。';
+  } finally {
+    if (track !== microphone) track?.stop();
+    if (microphoneRequest === request) { microphoneRequest = null; render(); }
+  }
 }
 function report(message, stage) { if (signal) signal.send('state', { stage, streaming: !!stream, message }); }
 function allowed() {
@@ -106,7 +150,7 @@ async function offer(retry = '') {
   report('正在连接手机画面…', 'connecting');
   render();
   try { await media.offer(stream, { force: !!retry, automatic: retry === 'automatic', waitForFrame: frameAck,
-    watchBandwidth: canRecoverBandwidth }); }
+    watchBandwidth: canRecoverBandwidth, phoneAudio: phoneAudioSupported }); }
   finally {
     if (negotiating === operation) {
       negotiating = null;
@@ -254,7 +298,7 @@ function checkBandwidth(stats) {
   if (!bandwidthRecovery.sample(stats, performance.now())) return;
   recoveringBandwidth = true; lowSourceSamples = 0;
   render();
-  void media.offer(stream, { recovery: true, watchBandwidth: true, waitForFrame: true });
+  void media.offer(stream, { recovery: true, watchBandwidth: true, waitForFrame: true, phoneAudio: phoneAudioSupported });
 }
 function pause(resumeLater, message) {
   if (!resumeLater) { autoStart = false; wanted = false; cameraInterrupted = false; bandwidthRecovery = new RelayBandwidthRecovery(); }
@@ -302,6 +346,8 @@ async function connect() {
           viewer = true; everConnected = true; ready = true;
           frameAck = message.payload?.frameAck === true;
           canRecoverBandwidth = frameAck && message.payload?.softRecovery === true;
+          phoneAudioSupported = message.payload?.phoneAudio === true;
+          if (!phoneAudioSupported) stopMicrophone();
           if (!stream) connection('电脑已连接', 'connected');
           reportOrientation();
           await resumeWhenReady();
@@ -404,6 +450,7 @@ $('startPhone').onclick = async () => {
 };
 $('stopPhone').onclick = () => { autoStart = false; wanted = false; cameraInterrupted = false; release(); if (viewer) connection('电脑已连接', 'connected'); reportPhoneStep('stopped'); status('画面已停止，摄像头已释放。'); report('手机已停止展示，点手机上的「开启摄像头」可重新连接。', 'stopped'); };
 $('retryVideo').onclick = () => { if (mediaFailed && !busy) void offer('manual'); };
+$('phoneAudio').onclick = toggleMicrophone;
 async function switchFacing(next) {
   if (next === facing || busy || recoveringBandwidth) return;
   if (stream) await resume(next);

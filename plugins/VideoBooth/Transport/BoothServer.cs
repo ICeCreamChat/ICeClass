@@ -648,7 +648,8 @@ public sealed class BoothServer : IAsyncDisposable
             context.Response.Headers["Referrer-Policy"] = "no-referrer";
             context.Response.Headers["Cache-Control"] = "no-store";
             context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' https: wss: http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
-            context.Response.Headers["Permissions-Policy"] = "camera=(self), microphone=()";
+            context.Response.Headers["Permissions-Policy"] = context.Request.Path == "/phone"
+                ? "camera=(self), microphone=(self)" : "camera=(self), microphone=()";
             await next();
         });
         app.UseWebSockets(new() { KeepAliveInterval = TimeSpan.FromSeconds(20) });

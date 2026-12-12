@@ -104,7 +104,7 @@ export class PublicReceiver {
       try { callbacks.message(JSON.parse(event.data)); } catch (_) { }
     };
     this.peer.ontrack = event => {
-      if (this.disposed) return;
+      if (this.disposed || event.track.kind !== 'video') return;
       tuneVideoReceiver(event.receiver);
       this.stream = event.streams[0] || new MediaStream([event.track]);
       callbacks.stream(this.stream);

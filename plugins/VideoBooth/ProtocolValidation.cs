@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using ICeClass.VideoBooth.Transport;
 
 namespace ICeClass.VideoBooth;
 
@@ -63,17 +64,27 @@ internal static class ProtocolValidation
 
     internal static object Frame(JsonElement frame)
     {
+        var hasProcess = frame.TryGetProperty("process", out var process);
+        WritingProcess.RequireFields(frame, hasProcess
+            ? ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation", "process", "processEpoch"]
+            : ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation"]);
         var data = frame.GetProperty("dataUrl").GetString();
         if (data is null || !data.StartsWith("data:image/png;base64,", StringComparison.Ordinal) || data.Length > 2800000)
             throw new InvalidDataException("固定画面信息无效或过大。");
         var rotation = Integer(frame.GetProperty("rotation"), 0, 270);
         if (rotation % 90 != 0) throw new InvalidDataException("固定画面方向无效。");
-        return new
+        var capturedAt = Integer(frame.GetProperty("capturedAt"), 1);
+        var result = new Dictionary<string, object>
         {
-            dataUrl = data,
-            width = Integer(frame.GetProperty("width"), 1, 1920), height = Integer(frame.GetProperty("height"), 1, 1920),
-            capturedAt = Integer(frame.GetProperty("capturedAt")), rotation,
-            mirrored = frame.GetProperty("mirrored").GetBoolean(), generation = Integer(frame.GetProperty("generation"))
+            ["dataUrl"] = data, ["width"] = Integer(frame.GetProperty("width"), 1, 1920), ["height"] = Integer(frame.GetProperty("height"), 1, 1920),
+            ["capturedAt"] = capturedAt, ["rotation"] = rotation,
+            ["mirrored"] = frame.GetProperty("mirrored").GetBoolean(), ["generation"] = Integer(frame.GetProperty("generation"))
         };
+        if (hasProcess)
+        {
+            result["process"] = WritingProcess.Parse(process, capturedAt);
+            result["processEpoch"] = WritingProcess.ReadInteger(frame, "processEpoch");
+        }
+        return result;
     }
 }

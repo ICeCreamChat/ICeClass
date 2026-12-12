@@ -28,7 +28,7 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; " +
       "img-src 'self'; media-src 'self' blob:; connect-src 'self' " + new URL(signalUrl).origin + '; ' +
       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
-    'Permissions-Policy': 'camera=(self), microphone=()',
+    'Permissions-Policy': 'camera=(self), microphone=(self)',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'Cache-Control': 'no-store'
@@ -69,6 +69,7 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
   const candidate = 'a=candidate:1 1 udp 2122260223 192.168.0.2 12345 typ host\r\n';
   await page.addInitScript(({ candidate, online, legacyTimeout, wakeMode }) => {
     window.captures = []; window.peers = []; window.wire = []; window.constraints = []; window.hardwareChanges = [];
+    window.audioConstraints = []; window.audioCaptures = [];
     window.cspViolations = [];
     document.addEventListener('securitypolicyviolation', event => cspViolations.push([event.violatedDirective, event.blockedURI]));
     if (legacyTimeout) {
@@ -110,7 +111,18 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
     document.addEventListener('click', event => {
       if (event.target.closest('#startPhone')) window.cameraClicked = true;
     }, true);
-    navigator.mediaDevices.getUserMedia = async ({ video }) => {
+    navigator.mediaDevices.getUserMedia = async ({ video, audio }) => {
+      if (audio) {
+        audioConstraints.push({ video, audio });
+        if (window.denyMicrophone) throw new DOMException('', 'NotAllowedError');
+        const source = new AudioContext();
+        const stream = source.createMediaStreamDestination().stream;
+        const track = stream.getAudioTracks()[0], stop = track.stop.bind(track);
+        track.stop = () => { stop(); void source.close().catch(() => {}); };
+        audioCaptures.push(track);
+        if (window.deferMicrophone) await new Promise(resolve => { window.finishMicrophone = resolve; });
+        return stream;
+      }
       window.constraints.push(video);
       if (window.requireCameraClick && !window.cameraClicked) throw new DOMException('', 'NotAllowedError');
       if (window.deferFirstCamera && constraints.length === 1) {
@@ -172,11 +184,15 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
           this.parameters = parameters;
         } };
       }
-      getSenders() { return this.sender ? [this.sender] : []; }
-      getTransceivers() { return []; }
+      getSenders() { return [this.audio?.sender, this.sender].filter(Boolean); }
+      getTransceivers() { return this.audio ? [this.audio] : []; }
       async getStats() { return new Map(typeof window.rtcStats === 'function' ? window.rtcStats(this) : window.rtcStats || []); }
       getConfiguration() { return this.config; }
-      addTransceiver() { return {}; }
+      addTransceiver(kind, options) {
+        if (kind !== 'audio') return {};
+        return this.audio = { direction: options.direction, encodings: options.sendEncodings,
+          receiver: { track: { kind } }, sender: { track: null, async replaceTrack(track) { this.track = track; } } };
+      }
       createDataChannel() { return { readyState: 'connecting' }; }
       async createOffer() { return { type: 'offer', sdp: 'v=0\r\n' + candidate }; }
       async createAnswer() { return { type: 'answer', sdp: 'v=0\r\n' + candidate }; }
@@ -464,7 +480,7 @@ test('direct, TCP relay and unknown routes keep adaptive video buffering', async
     const receivers = [{}, { online: true }, { relayUrl: 'https://relay.example' }, { iceTransportPolicy: 'relay' }].map(config => {
       const receiver = { track: { kind: 'video' }, jitterBufferTarget: null, playoutDelayHint: null };
       const peer = new MediaPeer(config, {}, {}).make('test');
-      peer.ontrack({ receiver });
+      peer.ontrack({ receiver, track: receiver.track, streams: [] });
       return [receiver.jitterBufferTarget, receiver.playoutDelayHint];
     });
     const receiver = { track: { kind: 'video' }, jitterBufferTarget: 180, playoutDelayHint: .18 };
@@ -932,8 +948,8 @@ test('relay bandwidth recovery waits for light, tolerates missing estimates, and
     cycles: [1, 0, 1, 0, 1, 0], capped: 0, renewed: 1, total: 4 });
 });
 
-async function startConstrainedRelay(page) {
-  await page.evaluate(() => {
+async function startConstrainedRelay(page, beforeRecovery) {
+  await page.evaluate(phoneAudio => {
     window.originalSocket = socket;
     window.rtcStats = () => {
       const now = performance.now();
@@ -948,8 +964,8 @@ async function startConstrainedRelay(page) {
         ['local', { candidateType: 'relay', relayProtocol: 'udp' }], ['remote', { candidateType: 'relay' }]
       ];
     };
-    socket.receive({ type: 'ready', payload: { frameAck: true, softRecovery: true } });
-  });
+    socket.receive({ type: 'ready', payload: { frameAck: true, softRecovery: true, phoneAudio } });
+  }, !!beforeRecovery);
   await page.waitForFunction(() => wire.some(message => message.type === 'offer'));
   await page.evaluate(() => {
     const { id } = wire.find(message => message.type === 'offer').payload;
@@ -957,9 +973,59 @@ async function startConstrainedRelay(page) {
     peers[0].connectionState = 'connected'; peers[0].onconnectionstatechange();
     socket.receive({ type: 'state', payload: { stage: 'frame-received', id } });
   });
+  if (beforeRecovery) await beforeRecovery();
   await page.clock.runFor(5200);
   await page.waitForFunction(() => wire.some(message => message.type === 'offer' && message.payload.recovery === true));
 }
+
+test('phone mic toggle preserves video, wake lock and the active track across a relay handoff', async t => {
+  const { page } = await phonePage(t, { online: true });
+  const mic = page.getByRole('button', { name: '手机收音', exact: true });
+  await startConstrainedRelay(page, async () => {
+    await page.getByText('白板展示中 · 仅画面静音').waitFor();
+    assert.deepEqual(await page.evaluate(() => [constraints.length, audioConstraints.length, peers[0].audio.sender.track]), [1, 0, null]);
+    await mic.press('Enter');
+    await page.getByText('白板展示中 · 手机收音中（不外放）').waitFor();
+    assert.equal(await mic.getAttribute('aria-pressed'), 'true');
+    await page.locator('#frontCamera').press('Enter');
+    await page.waitForFunction(() => phoneBooth.diagnostics().facing === 'user' && !phoneBooth.diagnostics().busy);
+    assert.deepEqual(await page.evaluate(() => [peers.length, peers[0].sender.track === captures[1],
+      peers[0].audio.sender.track === audioCaptures[0], peers[0].audio.encodings, wakeFixture.locks.at(-1).released]),
+    [1, true, true, [{ maxBitrate: 24000 }], false]);
+  });
+  assert.deepEqual(await page.evaluate(() => [peers[0].audio.sender.track === audioCaptures[0],
+    peers[1].audio.sender.track === audioCaptures[0], peers[1].sender.track === captures[1],
+    ['offer', 'candidate', 'state'].includes(wire.find(item => item.payload?.stage === 'phone-audio').type)]), [true, true, true, true]);
+  await mic.press('Space');
+  await page.getByText('白板展示中 · 仅画面静音').waitFor();
+  assert.deepEqual(await page.evaluate(() => [peers.map(peer => peer.audio.sender.track), audioCaptures[0].readyState,
+    wire.filter(item => item.payload?.stage === 'phone-audio').map(item => item.payload), wakeFixture.locks.at(-1).released]),
+  [[null, null], 'ended', [{ stage: 'phone-audio', enabled: true }, { stage: 'phone-audio', enabled: false }], false]);
+});
+
+test('an older viewer does not request a mic and a disconnected phone discards a late grant', async t => {
+  const { page } = await phonePage(t, { online: true });
+  const mic = page.getByRole('button', { name: '手机收音', exact: true });
+  await page.evaluate(() => socket.receive({ type: 'ready' }));
+  await page.waitForFunction(() => wire.some(item => item.type === 'offer'));
+  await page.evaluate(() => {
+    const { id } = wire.find(item => item.type === 'offer').payload;
+    socket.receive({ type: 'answer', payload: { id, description: { type: 'answer', sdp: 'v=0\r\n' } } });
+    peers[0].connectionState = 'connected'; peers[0].onconnectionstatechange();
+  });
+  await mic.press('Enter');
+  await page.getByText('当前白板连接仅支持画面。').waitFor();
+  assert.equal(await page.evaluate(() => audioConstraints.length), 0);
+  await page.evaluate(() => {
+    socket.receive({ type: 'ready', payload: { phoneAudio: true } });
+    window.deferMicrophone = true;
+  });
+  await mic.press('Enter');
+  await page.waitForFunction(() => window.finishMicrophone);
+  await page.evaluate(() => { socket.receive({ type: 'peer', present: false }); window.finishMicrophone(); });
+  await page.waitForFunction(() => audioCaptures[0].readyState === 'ended');
+  assert.equal(await page.evaluate(() => wire.some(item => item.payload?.stage === 'phone-audio')), false);
+});
 
 test('relay recovery reuses the camera and socket and manual stop wins over a late answer', async t => {
   const { page } = await phonePage(t, { online: true });

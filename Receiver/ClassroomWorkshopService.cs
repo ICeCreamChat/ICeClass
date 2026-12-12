@@ -59,6 +59,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     }
     private BoothCapture? _localCapture;
     internal CardQuizHost? BoardCameraHost { get; set; }
+    internal ClassroomLessonAudio? LessonAudio { get; init; }
     private string _message = "导入本机插件包，开始课堂展示。", _scope = "";
     private bool _starting, _ready, _waitingForPlacement, _closingChild, _busy, _disposed, _damaged, _blocked, _needsAttention;
     private int _stopRequests;
@@ -505,6 +506,20 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                             if (message.Type != "open_workshop" && _installation?.Enabled != true) return;
                             ActionRequested?.Invoke(message.Type, message.Payload);
                         }); break;
+                    case "lesson_audio_state":
+                        var audio = LessonAudioState.Parse(message.Payload);
+                        Dispatcher.UIThread.Post(() => {
+                            if (ReferenceEquals(_pipe, pipe) && _ready && !_waitingForPlacement && !IsStopping && _installation?.Enabled == true)
+                                LessonAudio?.SetState(audio);
+                        });
+                        break;
+                    case "lesson_audio_pcm":
+                        var block = LessonAudioPcm.Parse(message.Payload);
+                        Dispatcher.UIThread.Post(() => {
+                            if (ReferenceEquals(_pipe, pipe) && _ready && !IsStopping && _installation?.Enabled == true)
+                                LessonAudio?.Receive(block);
+                        });
+                        break;
                     case "list_cameras": case "camera_requested": case "camera_settled": case "camera_stopped":
                         var cameraId = message.Payload.GetProperty("id").GetString();
                         if (!Guid.TryParseExact(cameraId, "N", out _)) throw new InvalidDataException("展台相机操作无效。");
@@ -823,7 +838,11 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         }
     }
 
-    internal void InvalidateReview() => ReviewInvalidated?.Invoke();
+    internal void InvalidateReview()
+    {
+        LessonAudio?.Reset();
+        ReviewInvalidated?.Invoke();
+    }
     internal async Task StopDisplayAsync()
     {
         InvalidateReview();
@@ -922,6 +941,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     {
         if (_disposed) return; _disposed = true;
         SystemEvents.SessionSwitch -= SessionSwitch; SystemEvents.PowerModeChanged -= PowerChanged;
+        LessonAudio?.Dispose();
         await StopAsync();
     }
     [DllImport("kernel32.dll", SetLastError = true)]

@@ -3,4 +3,5 @@
   <ItemGroup><Compile Include="../../Receiver/ClassroomPluginPackage.cs" Link="ClassroomPluginPackage.cs" /><Compile Include="../../Receiver/ClassroomPluginProtocol.cs" Link="ClassroomPluginProtocol.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../../Receiver/ReceiverPaths.cs" Link="ReceiverPaths.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../../Receiver/ClassroomMathReviewInput.cs" Link="ClassroomMathReviewInput.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../plugins/VideoBooth/Transport/WritingProcess.cs" Link="WritingProcess.cs" /></ItemGroup>
 </Project>

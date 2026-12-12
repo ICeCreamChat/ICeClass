@@ -145,7 +145,8 @@ class VideoBoothChecks(IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 200, path)
                 self.assertEqual(response.headers['Cache-Control'], 'no-store')
                 self.assertEqual(response.headers['Referrer-Policy'], 'no-referrer')
-                self.assertEqual(response.headers['Permissions-Policy'], 'camera=(self), microphone=()')
+                microphone = '(self)' if path == '/phone' else '()'
+                self.assertEqual(response.headers['Permissions-Policy'], 'camera=(self), microphone=' + microphone)
                 self.assertNotIn('unsafe-inline', response.headers['Content-Security-Policy'])
                 self.assertTrue(await response.read())
         for path in ('/assets/desktop.js', '/assets/app.py', '/assets/%2e%2e%2fapi%2frooms', '/assets/Site%5Cphone.js'):

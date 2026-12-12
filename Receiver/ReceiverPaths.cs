@@ -5,8 +5,9 @@ internal static class ReceiverPaths
     internal const string PortableEnvironmentVariable = "ICECLASS_PORTABLE_ROOT";
     internal const string PortableOnlyMarker = "portable-only.txt";
     internal static string? PortableRoot { get; private set; }
-    internal static string DataRoot => PortableRoot ??
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass");
+    internal static string DataRoot => PortableRoot ?? (Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") == "1"
+        ? Path.Combine(AppContext.BaseDirectory, "AcceptanceProfile")
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass"));
     internal static string ReceiverDirectory => Path.Combine(DataRoot, "Receiver");
     internal static string BoothData => Path.Combine(ReceiverDirectory, "VideoBooth", "data");
     internal static string PluginDirectory(string installation, bool preview = false) =>

@@ -62,6 +62,40 @@ internal static partial class WorkshopLifecycleChecks
         var previousOverride = Environment.GetEnvironmentVariable(loaderOverride);
         try
         {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var transcript = new ClassroomLessonAudio.Episode();
+            transcript.Add(now - 8000, now - 7000, "先列等式");
+            transcript.Add(now - 4300, now - 2300, "再同时移项");
+            Assert(transcript.Read(now - 5000, now) is [{ OffsetMs: 700, Text: "再同时移项" }],
+                "lesson transcript excludes speech outside the frozen writing window and tolerance");
+            transcript.Add(now - 6200, now - 4400, "刚放下题纸");
+            Assert(transcript.Read(now - 5000, now) is [{ OffsetMs: 0, Text: "刚放下题纸" }, { OffsetMs: 700 }],
+                "lesson transcript includes speech that started 1200 ms before the first stable frame");
+            transcript.Add(now - 320, now + 120, "最后检验");
+            Assert(transcript.Read(now - 5000, now)[^1] is { OffsetMs: 4680, Text: "最后检验" },
+                "lesson transcript includes speech that ended 120 ms after freezing");
+            transcript.Add(now - 580, now - 360, "再代回");
+            transcript.Add(now - 5400, now - 4900, "整理已知条件");
+            transcript.Add(now + 100, now + 450, "尾部片段");
+            transcript.Add(now + 500, now + 900, "尾部重复偏移");
+            var aligned = transcript.Read(now - 5000, now);
+            Assert(aligned.Select(item => item.OffsetMs).SequenceEqual(new[] { 0, 1, 700, 4420, 4680, 5000 }),
+                "clamped transcript offsets stay strictly increasing without exceeding the answer duration");
+            transcript.Clear();
+            transcript.Add(now, now + 500, "换纸前的迟到转写");
+            Assert(transcript.Read(now - 5000, now + 1000).Length == 0, "page reset discards stored and late transcriptions");
+            using (var audio = new ClassroomLessonAudio(() => false, modelsReady: () => false))
+            {
+                audio.SetState(new(now, LessonAudioSource.Local));
+                Assert(audio.RequestedSource == LessonAudioSource.Local && !audio.HasInput, "no model leaves the local mic unopened");
+                audio.SetState(new(now, LessonAudioSource.Phone));
+                Assert(audio.RequestedSource == LessonAudioSource.Phone && !audio.HasInput, "remote audio suppresses local capture without requiring a model");
+                audio.SetState(new(now - 1, LessonAudioSource.Off));
+                Assert(audio.RequestedSource == LessonAudioSource.Phone, "a stale audio state cannot disable the active source");
+                audio.SetState(new(now, LessonAudioSource.Local));
+                Assert(audio.RequestedSource == LessonAudioSource.Local && !audio.HasInput, "closing phone audio returns to the requested local source");
+                Assert((await audio.SnapshotAsync(now, now - 10000, now, default)).Length == 0, "an unavailable model cannot block visual review");
+            }
             const string oldSummary = "VideoBooth phone close route=relay resolution=1920x1080 fpsAvg=25 fpsMin=10 mbps=2.5 freezes=2 freezeSeconds=1.4 limit=bandwidth";
             const string newSummary = "VideoBooth phone close route=relay resolution=1920x1080 fpsAvg=25 fpsMin=10 sourceFps=30 senderFps=28 mbps=2.5 freezes=2 freezeSeconds=1.4 limit=bandwidth";
             Assert(ClassroomWorkshopService.IsPhoneSummary(oldSummary) &&

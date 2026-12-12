@@ -161,6 +161,34 @@ await using (var fixture = new Fixture { SupportsSingleImage = false })
         "an older school server receives no single-image upload and the teacher sees upgrade guidance");
 }
 
+await using (var fixture = new Fixture { SupportsProcess = true })
+{
+    fixture.Workshop.IncludeProcess = true;
+    ClassroomAgentWorker.Windows = [];
+    await fixture.StartAsync();
+    var first = fixture.AnalysisBody!.Value;
+    var result = fixture.Workshop.States.Last();
+    var process = first.GetProperty("process");
+    Check(fixture.UploadedSingle && result.GetProperty("processDurationMs").GetInt32() == 9000 &&
+        result.GetProperty("hasTranscript").GetBoolean() && fixture.TranscriptCalls == 1, "the advertised server receives a full process and its aligned transcript");
+    ClassroomAgentWorker.Windows = [new("A", "课件题图")];
+    await fixture.CompareAsync();
+    var pair = fixture.AnalysisBody!.Value;
+    Check(pair.TryGetProperty("question", out _) && pair.GetProperty("process").GetRawText() == process.GetRawText() &&
+        pair.GetProperty("answer").GetRawText() == first.GetProperty("answer").GetRawText() && fixture.TranscriptCalls == 1 &&
+        fixture.Workshop.Commands.Count(command => command.Type == "freeze_frame") == 1, "PPT comparison reuses the same answer and process without refreezing or merging audio again");
+}
+
+await using (var fixture = new Fixture())
+{
+    fixture.Workshop.IncludeProcess = true;
+    ClassroomAgentWorker.Windows = [];
+    await fixture.StartAsync();
+    Check(fixture.UploadedSingle && !fixture.AnalysisBody!.Value.TryGetProperty("process", out _) && fixture.TranscriptCalls == 0 &&
+        fixture.Workshop.States.Last().GetProperty("state").GetString() == "complete" &&
+        !fixture.Workshop.States.Last().TryGetProperty("processDurationMs", out _), "a server without the process capability receives the legacy image request");
+}
+
 await using (var fixture = new Fixture { HoldAnalysis = true })
 {
     var pending = fixture.StartAsync();
@@ -312,6 +340,8 @@ internal sealed class Fixture : IAsyncDisposable
     }
     internal bool WrongResultId, RequireSelection, HoldAnalysis, RequestedHeldSupport;
     internal bool AcceptsHeldAnswer = true, SupportsSingleImage = true;
+    internal bool SupportsProcess;
+    internal int TranscriptCalls;
     internal string IssuedProof = "synthetic-csrf";
     internal HttpStatusCode StaleProofStatus = HttpStatusCode.Unauthorized;
     internal HttpStatusCode? AnalysisError;
@@ -335,7 +365,12 @@ internal sealed class Fixture : IAsyncDisposable
         var testApplication = Path.Combine(SettingsRoot, "wpp.exe");
         File.Copy(typeof(Fixture).Assembly.Location, testApplication);
         new ClassroomAgentPolicy { Enabled = true, AllowWindowCapture = true, Applications = [testApplication] }.SaveLocal(SettingsRoot, Binding);
-        Review = new(Workshop, () => Binding, SettingsRoot);
+        Review = new(Workshop, () => Binding, SettingsRoot, (epoch, start, end, token) =>
+        {
+            if (end - start != 9000 || epoch != 42) throw new Exception("wrong transcript window");
+            TranscriptCalls++;
+            return Task.FromResult<ClassroomMathTranscript[]>([new(2300, "两边同时移项")]);
+        });
     }
     private async Task HandleAsync(HttpListenerContext context)
     {
@@ -365,8 +400,10 @@ internal sealed class Fixture : IAsyncDisposable
                 {
                     PreparedKeys.Enqueue(body.GetProperty("requestKey").GetString()!); _id = Guid.NewGuid().ToString("N");
                     RequestedHeldSupport = context.Request.QueryString["heldAnswer"] == "1";
-                    response = new { reviewId = _id, expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds(), quota = new { used = 0 },
-                        acceptsHeldAnswer = RequestedHeldSupport && AcceptsHeldAnswer, supportsSingleImage = SupportsSingleImage };
+                    var prepared = JsonSerializer.SerializeToNode(new { reviewId = _id, expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds(), quota = new { used = 0 },
+                        acceptsHeldAnswer = RequestedHeldSupport && AcceptsHeldAnswer, supportsSingleImage = SupportsSingleImage })!.AsObject();
+                    if (SupportsProcess) prepared["supportsProcessReview"] = true;
+                    response = prepared;
                 }
                 else if (path.EndsWith("/cancel")) { Cancellations.Enqueue(body.GetProperty("requestKey").GetString()!); response = new { cancelled = true }; }
                 else
@@ -448,6 +485,7 @@ namespace ICeClass.Receiver
         internal Action<string, JsonElement>? OnCommand;
         internal Func<CancellationToken, Task>? WaitForFreeze;
         internal long? FrameCapturedAt, FrameGeneration;
+        internal bool IncludeProcess;
         internal IEnumerable<JsonElement> States => Commands.Where(command => command.Type == "review_state").Select(command => command.Payload);
         internal bool IsRunning => true;
         internal void Fire(string type, object payload) => ActionRequested?.Invoke(type, JsonSerializer.SerializeToElement(payload));
@@ -461,6 +499,17 @@ namespace ICeClass.Receiver
             var frame = JsonSerializer.SerializeToNode(ClassroomAgentWorker.Image())!.AsObject();
             if (data.TryGetProperty("generation", out var generation)) frame["generation"] = FrameGeneration ?? generation.GetInt64();
             if (FrameCapturedAt is { } capturedAt) frame["capturedAt"] = capturedAt;
+            if (IncludeProcess)
+            {
+                using var bitmap = new SkiaSharp.SKBitmap(10, 8);
+                bitmap.Erase(SkiaSharp.SKColors.White);
+                using var jpeg = bitmap.Encode(SkiaSharp.SKEncodedImageFormat.Jpeg, 80);
+                var time = frame["capturedAt"]!.GetValue<long>();
+                frame["process"] = JsonSerializer.SerializeToNode(new { durationMs = 9000, frames = new[] {
+                    new { dataUrl = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg.ToArray()), width = 10, height = 8, capturedAt = time - 9000 }
+                }, pauses = new[] { new { startMs = 0, endMs = 8000 } } });
+                frame["processEpoch"] = 42L;
+            }
             return new ClassroomPluginMessage(JsonSerializer.SerializeToElement(frame));
         }
         internal void Suspend() => ReviewInvalidated?.Invoke();

@@ -111,6 +111,20 @@ function withVideoBitrateHints(sdp, startKbps, minKbps) {
   }).join('');
 }
 
+function withPhoneOpus(sdp) {
+  return sdp.split(/(?=^m=)/m).map(section => {
+    if (!section.startsWith('m=audio ')) return section;
+    const opus = /^a=rtpmap:(\d+) opus\/48000\/2(\r?\n)/im.exec(section);
+    if (!opus) return section;
+    const prefix = 'a=fmtp:' + opus[1] + ' ';
+    const parameters = 'maxaveragebitrate=24000;usedtx=1;stereo=0';
+    const fmtp = section.split(/\r?\n/).find(line => line.startsWith(prefix));
+    if (!fmtp) return section.replace(opus[0], opus[0] + prefix + parameters + opus[2]);
+    const kept = fmtp.slice(prefix.length).split(';').filter(part => !/^\s*(?:maxaveragebitrate|usedtx|stereo)\s*=/i.test(part));
+    return section.replace(fmtp, prefix + [...kept, parameters].join(';'));
+  }).join('');
+}
+
 function onlyTcpTurn(iceServers) {
   const turnUrls = (iceServers || []).flatMap(server => server.urls || []).filter(url => /^turns?:/i.test(url));
   return turnUrls.length > 0 && turnUrls.every(url => {
@@ -424,8 +438,11 @@ export class MediaPeer {
       this.signal.send('candidate', { id, candidate: candidate.toJSON ? candidate.toJSON() : candidate });
     };
     peer.ontrack = event => {
+      if (this.peer !== peer) return;
+      if (event.track.kind === 'audio') { this.handlers.audio?.(event.track, peer); return; }
+      if (event.track.kind !== 'video') return;
       tuneVideoReceiver(event.receiver);
-      if (this.peer === peer && this.handlers.stream) this.handlers.stream(event.streams[0] || new MediaStream([event.track]), id);
+      this.handlers.stream?.(event.streams[0] || new MediaStream([event.track]), id);
     };
     peer.onconnectionstatechange = () => {
       if (this.peer !== peer) return;
@@ -538,7 +555,8 @@ export class MediaPeer {
       this.arm(attempt, state === 'failed' ? 800 : 3500);
     }
   }
-  async offer(stream, { force = false, automatic = false, waitForFrame = false, recovery = false, watchBandwidth = false } = {}) {
+  async offer(stream, { force = false, automatic = false, waitForFrame = false, recovery = false, watchBandwidth = false,
+    phoneAudio = false } = {}) {
     if (this.attempt?.previous) return;
     const previous = recovery ? { peer: this.peer, id: this.id, attempt: this.attempt } : null;
     if (previous && (!previous.attempt?.live || previous.peer?.connectionState !== 'connected')) {
@@ -562,14 +580,25 @@ export class MediaPeer {
       }
       attempt.maxBitrate = this.localOnly ? LAN_BITRATE : RELAY_BITRATE;
       const peer = attempt.peer = this.make(id, recovery);
-      for (const track of stream.getTracks()) {
-        if (track.kind === 'video') clearCameraContentHint(track);
-        const sender = peer.addTrack(track, stream);
-        if (track.kind === 'video') attempt.sender = sender;
+      for (const track of stream.getVideoTracks()) {
+        clearCameraContentHint(track);
+        attempt.sender = peer.addTrack(track, stream);
       }
       for (const transceiver of peer.getTransceivers?.() || []) {
         if (transceiver.sender === attempt.sender && transceiver.direction === 'sendrecv') transceiver.direction = 'sendonly';
         preferVideoCodecs(transceiver);
+      }
+      if (phoneAudio) {
+        try {
+          // Negotiate an empty slot. Adding or removing the mic never rebuilds video.
+          const audio = peer.addTransceiver('audio', { direction: 'sendonly', sendEncodings: [{ maxBitrate: 24000 }] });
+          attempt.audioSender = audio.sender;
+          const opus = globalThis.RTCRtpSender?.getCapabilities?.('audio')?.codecs.filter(codec => codec.mimeType.toLowerCase() === 'audio/opus');
+          if (opus?.length) audio.setCodecPreferences?.(opus);
+        } catch { /* Video still works on a browser without an audio transceiver. */ }
+        if (this.phoneAudioTrack?.readyState === 'live') {
+          try { await attempt.audioSender?.replaceTrack(this.phoneAudioTrack); } catch { /* Keep the video offer. */ }
+        }
       }
       await this.tuneAttempt(attempt);
       if (operation !== this.operation) return;
@@ -600,6 +629,14 @@ export class MediaPeer {
     try { await sender.replaceTrack(track); } catch (_) { return false; }
     return this.peer === peer;
   }
+  async replacePhoneAudio(track) {
+    this.phoneAudioTrack = track;
+    const attempt = this.attempt;
+    const senders = [attempt?.audioSender, attempt?.previous?.attempt?.audioSender].filter(Boolean);
+    if (!senders.length) return false;
+    const results = await Promise.allSettled(senders.map(sender => sender.replaceTrack(track)));
+    return results[0].status === 'fulfilled';
+  }
   async acceptOffer(payload) {
     if (typeof payload?.id !== 'string' || !payload.description) return;
     const operation = ++this.operation;
@@ -624,15 +661,16 @@ export class MediaPeer {
     const original = payload.description;
     let description = original;
     // Chromium uses the negotiated codec parameters to seed its send bitrate estimate.
-    if (this.attempt?.sender && this.attempt.peer === peer && original?.type === 'answer' &&
-        typeof original.sdp === 'string' && !onlyTcpTurn(this.config.iceServers)) {
-      const stats = this.localOnly || !peer.currentRemoteDescription ? null : await videoStats(peer, true);
-      if (this.peer !== peer || operation !== this.operation) return;
-      if (stats?.route !== 'relay' || !['tcp', 'tls'].includes(stats.relayProtocol)) {
-        const sdp = withVideoBitrateHints(original.sdp, this.localOnly ? LAN_START_KBPS : ONLINE_START_KBPS,
-          this.online ? ONLINE_MIN_KBPS : null);
-        if (sdp !== original.sdp) description = { type: original.type, sdp };
+    if (this.attempt?.sender && this.attempt.peer === peer && original?.type === 'answer' && typeof original.sdp === 'string') {
+      let sdp = original.sdp;
+      if (!onlyTcpTurn(this.config.iceServers)) {
+        const stats = this.localOnly || !peer.currentRemoteDescription ? null : await videoStats(peer, true);
+        if (this.peer !== peer || operation !== this.operation) return;
+        if (stats?.route !== 'relay' || !['tcp', 'tls'].includes(stats.relayProtocol))
+          sdp = withVideoBitrateHints(sdp, this.localOnly ? LAN_START_KBPS : ONLINE_START_KBPS, this.online ? ONLINE_MIN_KBPS : null);
       }
+      if (this.attempt.audioSender) sdp = withPhoneOpus(sdp);
+      if (sdp !== original.sdp) description = { type: original.type, sdp };
     }
     try {
       try { await peer.setRemoteDescription(description); }
@@ -694,8 +732,11 @@ export class MediaPeer {
     const stats = await peer.getStats();
     return { state: peer.connectionState, ice: peer.iceConnectionState, gathering: peer.iceGatheringState, signaling: peer.signalingState,
       candidates: [...stats.values()].filter(s => ['local-candidate', 'remote-candidate', 'candidate-pair'].includes(s.type)),
-      video: [...stats.values()].filter(s => ['inbound-rtp', 'outbound-rtp', 'remote-inbound-rtp', 'media-source', 'codec', 'transport'].includes(s.type)),
-      tracks: peer.getTransceivers().map(t => ({ direction: t.direction, current: t.currentDirection, state: t.receiver.track?.readyState, muted: t.receiver.track?.muted })) };
+      video: [...stats.values()].filter(s => s.type === 'transport' ||
+        s.type === 'codec' && s.mimeType?.startsWith('video/') ||
+        ['inbound-rtp', 'outbound-rtp', 'remote-inbound-rtp', 'media-source'].includes(s.type) && (s.kind ?? s.mediaType) === 'video'),
+      tracks: peer.getTransceivers().filter(t => t.receiver.track?.kind === 'video')
+        .map(t => ({ direction: t.direction, current: t.currentDirection, state: t.receiver.track?.readyState, muted: t.receiver.track?.muted })) };
   }
   close() {
     ++this.operation;

@@ -8,6 +8,7 @@ public static class SiteAssets
     private static readonly HashSet<string> Allowed = new(StringComparer.Ordinal)
     {
         "desktop.html", "desktop.js", "styles.css", "shared.js", "managed-review.js", "orientation.js",
+        "process-recorder.js", "lesson-audio.js", "lesson-audio-worklet.js",
         "phone.html", "phone.js", "phone-camera.js", "banban-portrait.webp", "public-peer.js", "fflate.js", "setup.html", "setup.js", "connect.html", "connect.js",
         "portal.html", "portal.js", "preparation-phone.html", "preparation-phone.js", "preparation-client.js",
         "preparation-loader.js", "preparation-progress.js", "phone-preparation-return.html",

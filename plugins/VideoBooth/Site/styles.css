@@ -337,6 +337,7 @@ a { color: var(--action); text-underline-offset: 3px }
 .more-panel button { justify-content: flex-start }
 .picture-zoom { display: grid; grid-template-columns: 44px minmax(54px, 1fr) 44px; gap: 2px }
 .picture-zoom button { justify-content: center; font-variant-numeric: tabular-nums }
+.picture-actions { display: grid; gap: inherit }
 #openWorkshop { position: relative; margin-block-start: 4px }
 #openWorkshop::before {
   content: "";
@@ -481,6 +482,7 @@ a { color: var(--action); text-underline-offset: 3px }
   pointer-events: none;
 }
 .floating :is(.topbar, .toolbar) button:enabled:is(:hover, :focus-visible)::before { background: #c5def49e }
+.floating .toolbar button[aria-pressed=true]::before { background: #b8d7f6 }
 .floating :is(.topbar, .toolbar) button:focus-visible::before { box-shadow: inset 0 0 0 2px var(--focus-soft) }
 .floating :is(.close-window, .stop-button):enabled:is(:hover, :focus-visible)::before { background: #f4ceda }
 .floating .brand { width: 44px; height: 44px; justify-content: center; border-radius: 22px; pointer-events: auto }
@@ -613,7 +615,14 @@ a { color: var(--action); text-underline-offset: 3px }
 @media (max-height: 320px) {
   .floating { --float-dock-inset: 6px }
   .floating .more-panel { padding-block: 1px; row-gap: 0 }
+  .floating .picture-actions:has(#resetProcess:not([hidden])) { grid-template-columns: auto auto }
+  .floating .picture-actions:has(#resetProcess:not([hidden])) #openWorkshop::before { display: none }
   .floating #openWorkshop { margin-block-start: 0 }
+}
+@media (max-width: 400px) {
+  .floating .toolbar { gap: 4px }
+  .floating .primary-tools > .primary { min-width: 90px; padding-inline: 6px }
+  .floating .primary-tools .stop-button { padding-inline: 6px }
 }
 @media (max-height: 380px) {
   .floating .empty-emblem { width: 43px; height: 43px; border-radius: 14px; margin-bottom: 5px }

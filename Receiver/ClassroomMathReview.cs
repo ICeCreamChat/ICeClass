@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace ICeClass.Receiver;
 
@@ -17,6 +18,7 @@ internal sealed class ClassroomMathReview : IDisposable
     private readonly ClassroomWorkshopService _workshop;
     private readonly Func<ReceiverConfig?> _binding;
     private readonly string _policyRoot;
+    private readonly Func<long, long, long, CancellationToken, Task<ClassroomMathTranscript[]>>? _transcript;
     private readonly ClassroomAgentWorker _windows = new();
     private Review? _current;
     private SessionProof? _session;
@@ -36,15 +38,21 @@ internal sealed class ClassroomMathReview : IDisposable
         internal CancellationTokenSource? QuestionDialog;
         internal Guid? ConsentRevision;
         internal long? SingleFrameCapturedAt;
+        internal ClassroomMathAnswer? FrozenAnswer;
+        internal ClassroomMathTranscript[]? Transcript;
+        internal bool SupportsProcess;
+        internal bool ProcessSent;
         internal SessionProof? Session;
         internal string? ReviewId;
         internal bool PrepareRequested;
         internal int CancelSent;
     }
-    internal ClassroomMathReview(ClassroomWorkshopService workshop, Func<ReceiverConfig?> binding, string? policyRoot = null)
+    internal ClassroomMathReview(ClassroomWorkshopService workshop, Func<ReceiverConfig?> binding, string? policyRoot = null,
+        Func<long, long, long, CancellationToken, Task<ClassroomMathTranscript[]>>? transcript = null)
     {
         _workshop = workshop; _binding = binding;
         _policyRoot = policyRoot ?? ClassroomAgentPolicy.Root;
+        _transcript = transcript;
         workshop.ActionRequested += ActionRequested;
         workshop.ReviewInvalidated += EndSession;
     }
@@ -126,18 +134,40 @@ internal sealed class ClassroomMathReview : IDisposable
     private async Task<ClassroomMathImage> CaptureAnswerAsync(Review review, ClassroomMathHeldAnswer? held, CancellationToken token)
     {
         RequireReviewAuthorization(review, token);
+        if (held is { } cached && review.FrozenAnswer is { } frozen)
+        {
+            if (frozen.Image.CapturedAt != cached.CapturedAt) throw new InvalidDataException("定格作答已变化，请重新定格后点评。");
+            return frozen.Image;
+        }
         object request = held.HasValue ? new { generation = review.PluginGeneration, acceptHeldFrame = true } : new { generation = review.PluginGeneration };
         var captured = await _workshop.CommandAsync("freeze_frame", request, token);
         RequireReviewAuthorization(review, token);
         if (!captured.Payload.TryGetProperty("generation", out var frameGeneration) ||
             !frameGeneration.TryGetInt64(out var sourceGeneration) || sourceGeneration != review.PluginGeneration)
             throw new InvalidDataException("作答画面已变化，请继续展示后重新点评。");
-        var answer = ClassroomMathImage.FromPayload(captured.Payload);
+        var frozenAnswer = ClassroomMathAnswer.FromPayload(captured.Payload);
+        var answer = frozenAnswer.Image;
         if (held is { } selected && answer.CapturedAt != selected.CapturedAt)
             throw new InvalidDataException("定格作答已变化，请重新定格后点评。");
         if (!held.HasValue && Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - answer.CapturedAt) > 2000)
             throw new InvalidOperationException("视频画面不够新鲜，请恢复画面后继续展示再点评。");
+        review.FrozenAnswer = frozenAnswer;
         return answer;
+    }
+
+    private async Task AddProcessAsync(Review review, Dictionary<string, object> images, CancellationToken token)
+    {
+        if (!review.SupportsProcess || review.FrozenAnswer is not { Process: { } process } frozen) return;
+        if (review.Transcript is null)
+        {
+            var answerAt = frozen.Image.CapturedAt;
+            review.Transcript = _transcript is null ? [] :
+                await _transcript(frozen.ProcessEpoch, answerAt - process.DurationMs, answerAt, token);
+        }
+        token.ThrowIfCancellationRequested();
+        images["process"] = new { durationMs = process.DurationMs, frames = process.Frames, pauses = process.Pauses,
+            transcript = review.Transcript.Select(segment => segment.Payload()).ToArray() };
+        review.ProcessSent = true;
     }
 
     private async Task<ClassroomMathImage> CaptureQuestionAsync(Review review, string targetId, IReadOnlyList<AgentApplication> apps,
@@ -214,6 +244,7 @@ internal sealed class ClassroomMathReview : IDisposable
             throw new InvalidOperationException("当前学校服务暂不支持长时间定格点评，请更新学校服务后重试。");
         if (single && (!prepared.TryGetProperty("supportsSingleImage", out var supported) || supported.ValueKind != JsonValueKind.True))
             throw new InvalidOperationException("当前学校服务暂不支持展台单图点评，请更新学校服务后重试。");
+        review.SupportsProcess = prepared.TryGetProperty("supportsProcessReview", out var process) && process.ValueKind == JsonValueKind.True;
         token.ThrowIfCancellationRequested();
         review.Lifetime!.CancelAfter(TimeSpan.FromMinutes(5));
     }
@@ -249,6 +280,8 @@ internal sealed class ClassroomMathReview : IDisposable
     {
         if (_disposed || pluginGeneration is <= 0 or > 9007199254740991 || pluginGeneration < _pluginGeneration) return;
         _pluginGeneration = pluginGeneration;
+        var previousAnswer = compare ? _current?.FrozenAnswer : null;
+        var previousTranscript = compare ? _current?.Transcript : null;
         if (_current is { } current)
         {
             if (current.PluginGeneration == pluginGeneration && !compare) return;
@@ -256,7 +289,8 @@ internal sealed class ClassroomMathReview : IDisposable
         }
         var binding = _binding();
         if (binding is null) return;
-        var review = new Review(++_generation, pluginGeneration, Copy(binding)); _current = review;
+        var review = new Review(++_generation, pluginGeneration, Copy(binding)) { FrozenAnswer = previousAnswer, Transcript = previousTranscript };
+        _current = review;
         var lifetime = review.Lifetime!;
         var token = lifetime.Token;
         try
@@ -312,9 +346,19 @@ internal sealed class ClassroomMathReview : IDisposable
             var nextStep = completed.GetProperty("nextStep").GetString() ?? "";
             var knowledge = completed.GetProperty("knowledgePoints").EnumerateArray().Select(point => point.GetString() ?? "").ToArray();
             if (completed.GetProperty("state").GetString() != "complete" || verdict is not ("correct" or "incorrect" or "incomplete" or "uncertain") ||
-                (strength + nextStep).EnumerateRunes().Count() > 120 || knowledge.Length > 2 || knowledge.Any(point => point.EnumerateRunes().Count() > 24))
+                (strength + nextStep).EnumerateRunes().Count() > (review.ProcessSent ? 160 : 120) ||
+                new[] { strength, nextStep }.Sum(text => Regex.Split(text, @"[。！？!?]+|(?<!\d)\.+|\.+(?!\d)")
+                    .Count(part => !string.IsNullOrWhiteSpace(part))) > (review.ProcessSent ? 3 : 2) ||
+                knowledge.Length > 2 || knowledge.Any(point => point.EnumerateRunes().Count() > 24))
                 throw new InvalidDataException("点评结果格式无效，请重试。");
-            await State(review, new { state = "complete", verdict, strength, nextStep, knowledgePoints = knowledge, hasQuestion });
+            var completedState = new Dictionary<string, object> { ["state"] = "complete", ["verdict"] = verdict,
+                ["strength"] = strength, ["nextStep"] = nextStep, ["knowledgePoints"] = knowledge, ["hasQuestion"] = hasQuestion };
+            if (review.ProcessSent && review.FrozenAnswer?.Process is { } process)
+            {
+                completedState["processDurationMs"] = process.DurationMs;
+                completedState["hasTranscript"] = review.Transcript is { Length: > 0 };
+            }
+            await State(review, completedState);
         }
         catch (Exception error) when (error is not OutOfMemoryException) { await ReportError(review, error); }
         finally
@@ -331,6 +375,7 @@ internal sealed class ClassroomMathReview : IDisposable
         await PrepareAsync(review, requireHeldSupport: false, token, single: true);
         var images = new Dictionary<string, object> { ["mode"] = "single", ["answer"] = answer.Payload() };
         if (held is { } selected) images["heldAnswerSelectedAt"] = selected.SelectedAt;
+        await AddProcessAsync(review, images, token);
         var analysed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/analyse", images, token, 65,
             () => RequireBinding(review, token));
         review.SingleFrameCapturedAt = answer.CapturedAt;
@@ -371,6 +416,7 @@ internal sealed class ClassroomMathReview : IDisposable
             throw new InvalidDataException("本次双图过大，请调整展示范围后重试。");
         var images = new Dictionary<string, object> { ["question"] = question.Payload(), ["answer"] = answer.Payload() };
         if (heldAnswerSelectedAt is { } selectedAt) images["heldAnswerSelectedAt"] = selectedAt;
+        await AddProcessAsync(review, images, token);
         var analysed = await Request(review, "/api/banban/math-reviews/" + review.ReviewId + "/analyse", images, token, 65, () =>
             {
                 RequireWindowSharing(review, token);
@@ -440,6 +486,8 @@ internal sealed class ClassroomMathReview : IDisposable
     {
         var old = _current; _current = null; _question = null; ++_generation;
         if (old is null) return;
+        old.FrozenAnswer = null;
+        old.Transcript = null;
         old.Lifetime?.Cancel();
         old.QuestionDialog?.Cancel();
         _ = CancelRemoteAsync(old);

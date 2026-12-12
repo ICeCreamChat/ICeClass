@@ -26,7 +26,7 @@
         <svg class="phone-camera-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg>
         <h2 id="phoneEmptyTitle">摄像头未开启</h2><p id="phoneEmptyMessage"></p>
       </div>
-      <span id="phoneOnBoard" class="phone-on-board" hidden>白板展示中 · 仅画面静音</span>
+      <span id="phoneOnBoard" class="phone-on-board" role="status" hidden>白板展示中 · 仅画面静音</span>
     </div>
     <div class="phone-controls">
       <div id="phoneHardware" class="phone-hardware" role="group" aria-label="摄像头设置" hidden>
@@ -42,6 +42,8 @@
         <button id="lockOrientation" aria-pressed="false" type="button" disabled>锁定方向</button>
         <button id="rotateVideo" type="button" disabled>旋转 90°</button>
       </div>
+      <button id="phoneAudio" class="secondary wide" type="button" aria-pressed="false" aria-describedby="phoneAudioStatus" hidden>手机收音</button>
+      <p id="phoneAudioStatus" class="phone-status" role="status"></p>
       <p id="phoneStatus" class="phone-status" role="status"></p>
       <button id="retryVideo" class="primary wide" type="button" aria-describedby="phoneStatus" hidden>重试画面</button>
       <button id="startPhone" class="primary wide" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 4 12 8-12 8z"/></svg><span id="startPhoneCaption">开启摄像头</span></button>

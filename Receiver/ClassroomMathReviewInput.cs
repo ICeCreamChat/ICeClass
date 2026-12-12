@@ -2,8 +2,28 @@ using System.Buffers.Binary;
 using System.Buffers.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ICeClass.VideoBooth.Transport;
 
 namespace ICeClass.Receiver;
+
+internal sealed record ClassroomMathTranscript(int OffsetMs, string Text)
+{
+    internal object Payload() => new { offsetMs = OffsetMs, text = Text };
+}
+
+internal sealed record ClassroomMathAnswer(ClassroomMathImage Image, WritingProcess? Process, long ProcessEpoch)
+{
+    internal static ClassroomMathAnswer FromPayload(JsonElement payload)
+    {
+        var image = ClassroomMathImage.FromPayload(payload);
+        if (!payload.TryGetProperty("process", out var process))
+        {
+            if (payload.TryGetProperty("processEpoch", out _)) throw new InvalidDataException("展台写题过程缺少节点。");
+            return new(image, null, 0);
+        }
+        return new(image, WritingProcess.Parse(process, image.CapturedAt), WritingProcess.ReadInteger(payload, "processEpoch"));
+    }
+}
 
 internal readonly record struct ClassroomMathHeldAnswer(long CapturedAt, long SelectedAt)
 {

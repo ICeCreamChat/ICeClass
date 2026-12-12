@@ -23,6 +23,7 @@ internal sealed class SelfStudyMonitor : IDisposable
     private ReceiverConfig? _binding;
     private SelfStudySnapshot? _snapshot;
     private SelfStudyAudio? _audio;
+    internal bool UsesMicrophone => _audio is not null;
     private long _syncedAt, _nextSync, _lastStatus, _lastSpeech, _nextReview, _retryAfter;
     private string _scope = "", _session = "", _paused = "", _event = "";
     private string _eventAttention = "";

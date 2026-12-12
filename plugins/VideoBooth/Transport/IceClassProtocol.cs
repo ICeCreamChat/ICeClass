@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace ICeClass.VideoBooth.Transport;
@@ -7,7 +8,7 @@ namespace ICeClass.VideoBooth.Transport;
 /// <summary>The local ICeClass v1 pipe envelope. Images never use BoothServer routes.</summary>
 public static class IceClassProtocol
 {
-    public const int MaximumMessageBytes = 3 * 1024 * 1024;
+    public const int MaximumMessageBytes = 6 * 1024 * 1024;
 
     public static byte[] Encode(string type, object payload, string requestId)
     {
@@ -15,7 +16,7 @@ public static class IceClassProtocol
             throw new InvalidDataException("展台消息格式无效。");
         var bytes = new ArrayBufferWriter<byte>(256);
         bytes.Advance(sizeof(int));
-        using var writer = new Utf8JsonWriter(bytes, new JsonWriterOptions { MaxDepth = 16 });
+        using var writer = new Utf8JsonWriter(bytes, new JsonWriterOptions { MaxDepth = 16, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
         writer.WriteStartObject();
         writer.WriteNumber("protocolVersion", 1);
         writer.WriteString("requestId", requestId);
