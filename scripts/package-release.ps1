@@ -104,7 +104,7 @@ try {
     New-Item -ItemType Directory -Path $boothSite -Force | Out-Null
     $boothRuntimeFiles = [ordered]@{}
     foreach ($name in @('phone.html', 'phone.js', 'phone-camera.js', 'shared.js', 'orientation.js', 'preparation-client.js',
-                         'process-recorder.js', 'lesson-audio.js', 'lesson-audio-worklet.js', 'styles.css', 'control-focus.css')) {
+                         'booth-media.js', 'process-recorder.js', 'lesson-audio.js', 'lesson-audio-worklet.js', 'styles.css', 'control-focus.css')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot "plugins\VideoBooth\Site\$name") -Destination $boothSite
         $boothRuntimeFiles["plugins/VideoBooth/Site/$name"] = (Get-FileHash -LiteralPath (Join-Path $boothSite $name)).Hash.ToLowerInvariant()
     }

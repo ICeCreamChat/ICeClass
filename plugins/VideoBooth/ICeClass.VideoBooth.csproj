@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ICeClass.VideoBooth</AssemblyName>
     <RootNamespace>ICeClass.VideoBooth</RootNamespace>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
     <Product>视频展台</Product>
     <Title>视频展台</Title>

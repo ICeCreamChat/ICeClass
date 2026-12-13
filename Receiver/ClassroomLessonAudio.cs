@@ -27,42 +27,53 @@ internal sealed class ClassroomLessonAudio : IDisposable
         _timer.Tick += (_, _) => UpdateInput();
     }
 
+    internal Action<long, string, string>? Changed;
+    private string? _notice;
+    private void Report(string state, string message = "")
+    {
+        var key = $"{_requested.Epoch}:{state}:{message}";
+        if (key == _notice) return;
+        _notice = key;
+        Changed?.Invoke(_requested.Epoch, state, message);
+    }
+
     internal LessonAudioSource RequestedSource => _requested.Source;
     internal bool HasInput => _recording is not null;
 
     internal void SetState(LessonAudioState state)
     {
         if (_disposed || state.Epoch < _requested.Epoch || state == _requested) return;
-        if (state.Epoch != _requested.Epoch || state.Source == LessonAudioSource.Off)
-        {
-            Reset();
-            if (state.Source != LessonAudioSource.Off) _episode = new();
-        }
-        else if (_episode is null)
-        {
-            // Turning the opt-in back on during the same sheet starts fresh audio.
-            _episode = new();
-        }
-        StopInput(flush: state.Source == LessonAudioSource.Hold);
+        if (state.Epoch != _requested.Epoch || state.Source is LessonAudioSource.Reset or LessonAudioSource.Off) Reset();
+        if (state.Source is LessonAudioSource.Phone or LessonAudioSource.Local) _episode ??= new();
+        StopInput(flush: true);
         _requested = state;
         _lastPhoneBlock = 0;
         _retryAfter = 0;
         if (state.Source is LessonAudioSource.Local or LessonAudioSource.Phone) _timer.Start();
-        else _timer.Stop();
+        else { _timer.Stop(); Report("paused"); }
         UpdateInput();
     }
 
     private void UpdateInput()
     {
         var episode = _episode;
-        if (_disposed || episode is null || _requested.Source is LessonAudioSource.Off or LessonAudioSource.Hold) return;
-        if (_otherAudioBusy() || !_modelsReady())
+        if (_disposed || episode is null || _requested.Source is not (LessonAudioSource.Local or LessonAudioSource.Phone)) return;
+        if (episode.Full || _otherAudioBusy() || !_modelsReady())
         {
-            StopInput(flush: false);
+            StopInput(flush: true);
+            Report("unavailable", episode.Full ? "本题已收音 5 分钟" : !_modelsReady() ? "本机未准备好语音资源，仅点评画面" : "语音正在使用，已暂停收音");
             return;
         }
-        if (_recording is not null || Environment.TickCount64 < _retryAfter) return;
-        var recording = _recording = new(episode, failed => Dispatcher.UIThread.Post(() => InputFailed(failed)));
+        if (_recording is not null)
+        {
+            if (episode.Truncated) Report("partial", "部分讲解未识别，仍可点评画面");
+            else if (_requested.Source == LessonAudioSource.Phone && (_lastPhoneBlock == 0 || Now() - _lastPhoneBlock > 1500))
+                Report("waiting", "等待手机声音");
+            else Report("recording");
+            return;
+        }
+        if (Environment.TickCount64 < _retryAfter) return;
+        var recording = _recording = new(episode, _requested.Frozen, _finishing?.Finished, failed => Dispatcher.UIThread.Post(() => InputFailed(failed)));
         if (_requested.Source == LessonAudioSource.Phone) return;
         try
         {
@@ -79,6 +90,7 @@ internal sealed class ClassroomLessonAudio : IDisposable
     {
         if (!ReferenceEquals(_recording, recording)) return;
         StopInput(flush: false);
+        Report("unavailable", "本机收音异常，仍可点评画面");
         _retryAfter = Environment.TickCount64 + 8000;
     }
 
@@ -119,11 +131,23 @@ internal sealed class ClassroomLessonAudio : IDisposable
         if (_requested.Source is LessonAudioSource.Local or LessonAudioSource.Phone) SetState(new(epoch, LessonAudioSource.Hold));
         if (_finishing is { } finishing)
         {
-            try { await finishing.Finished.WaitAsync(TimeSpan.FromMilliseconds(900), token); }
+            try { await finishing.Finished.WaitAsync(TimeSpan.FromMilliseconds(2500), token); }
             catch (TimeoutException) { }
         }
         if (!ReferenceEquals(episode, _episode)) return [];
         return episode.Read(startAt, answerAt);
+    }
+
+    internal async Task<ClassroomMathSpeech?> SpeechAsync(long epoch, CancellationToken token)
+    {
+        if (epoch != _requested.Epoch || _episode is not { } episode) return null;
+        if (_requested.Source is LessonAudioSource.Local or LessonAudioSource.Phone) SetState(new(epoch, LessonAudioSource.Hold));
+        if (_finishing is { } finishing)
+        {
+            try { await finishing.Finished.WaitAsync(TimeSpan.FromMilliseconds(2500), token); }
+            catch (TimeoutException) { episode.Truncated = true; }
+        }
+        return ReferenceEquals(_episode, episode) ? episode.Speech() : null;
     }
 
     internal void Reset()
@@ -143,20 +167,41 @@ internal sealed class ClassroomLessonAudio : IDisposable
         private const int EarlyToleranceMs = 2000, LateToleranceMs = 1500;
         private readonly List<(long StartAt, long EndAt, ClassroomMathTranscript Segment)> _segments = [];
         private bool _ended;
-        internal void Add(long start, long end, string text)
+        internal volatile bool Truncated;
+        private int _duration;
+        internal bool Full => Volatile.Read(ref _duration) >= 300000;
+        internal int Advance(int milliseconds) => Interlocked.Add(ref _duration, milliseconds);
+        internal void Add(long start, long end, string text, int offset = 0, bool frozen = false)
         {
             text = text.Trim();
             if (text.Length == 0) return;
             // Collapse whitespace so escaped line breaks cannot inflate the model request.
             text = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-            if (text.Length > 240) text = string.Concat(text.EnumerateRunes().Take(120));
+            if (text.EnumerateRunes().Count() > 240) { text = string.Concat(text.EnumerateRunes().Take(240)); Truncated = true; }
             lock (_segments)
             {
                 if (_ended) return;
-                Trim(Math.Max(Now(), end));
-                _segments.Add((start, end, new(0, text)));
+                _segments.Add((start, end, new(offset, text, frozen)));
                 while (_segments.Count > 24 || _segments.Sum(item => item.Segment.Text.EnumerateRunes().Count()) > 1200)
-                    _segments.RemoveAt(0);
+                    { _segments.RemoveAt(0); Truncated = true; }
+            }
+        }
+        internal ClassroomMathSpeech? Speech()
+        {
+            lock (_segments)
+            {
+                if (_ended || _segments.Count == 0) return null;
+                var duration = Math.Min(_duration, 300000);
+                var previous = -1;
+                var parts = new List<ClassroomMathTranscript>();
+                foreach (var (_, _, segment) in _segments)
+                {
+                    var offset = Math.Max(previous + 1, segment.OffsetMs);
+                    if (offset > duration) break;
+                    parts.Add(segment with { OffsetMs = offset });
+                    previous = offset;
+                }
+                return parts.Count == 0 ? null : new(duration, parts.ToArray(), Truncated);
             }
         }
         internal ClassroomMathTranscript[] Read(long start, long end)
@@ -188,17 +233,30 @@ internal sealed class ClassroomLessonAudio : IDisposable
         private readonly Channel<(float[] Samples, long End)> _frames = Channel.CreateBounded<(float[], long)>(24);
         private int _discard;
         internal Task Finished { get; }
-        internal Recording(Episode episode, Action<Recording> failed) => Finished = Task.Run(() => Run(episode, failed));
-        internal void Add(float[] samples, long end) => _frames.Writer.TryWrite((samples, end));
+        private readonly Episode _episode;
+        internal Recording(Episode episode, bool frozen, Task? previous, Action<Recording> failed)
+        {
+            _episode = episode;
+            Finished = Task.Run(async () =>
+            {
+                if (previous is not null) await previous;
+                if (Volatile.Read(ref _discard) == 0) await Run(episode, frozen, failed);
+            });
+        }
+        internal void Add(float[] samples, long end)
+        {
+            if (!_frames.Writer.TryWrite((samples, end))) _episode.Truncated = true;
+        }
         internal void End(bool flush)
         {
             if (!flush) Volatile.Write(ref _discard, 1);
             _frames.Writer.TryComplete();
         }
 
-        private async Task Run(Episode episode, Action<Recording> failed)
+        private async Task Run(Episode episode, bool frozen, Action<Recording> failed)
         {
             SenseVoiceRecognizer? recognizer = null;
+            var elapsed = 0;
             try
             {
                 using var segmenter = new BanbanSpeechSegmenter(8 * 16000, continuous: true);
@@ -208,6 +266,9 @@ internal sealed class ClassroomLessonAudio : IDisposable
                     if (Volatile.Read(ref _discard) != 0) break;
                     var gap = frame.End - last - frame.Samples.Length / 16;
                     if (last != 0 && gap is > 180 or < -180) segmenter.Reset();
+                    if (episode.Full) break;
+                    elapsed = episode.Advance(frame.Samples.Length / 16);
+                    if (elapsed > 300000) { episode.Truncated = true; break; }
                     last = frame.End;
                     Decode(segmenter.Accept(frame.Samples), last);
                 }
@@ -224,8 +285,8 @@ internal sealed class ClassroomLessonAudio : IDisposable
             {
                 if (audio is not { SpeechSamples: >= 2400 } segment || Volatile.Read(ref _discard) != 0) return;
                 recognizer ??= new SenseVoiceRecognizer(BanbanVoiceModels.Resolve("ICeClass.Voice.Asr.", "sensevoice-small-int8-2365baea"));
-                var text = recognizer.TryRecognize(segment.Samples);
-                if (Volatile.Read(ref _discard) == 0) episode.Add(end - segment.CapturedSamples / 16, end, text);
+                var text = recognizer.Recognize(segment.Samples);
+                if (Volatile.Read(ref _discard) == 0) episode.Add(end - segment.CapturedSamples / 16, end, text, Math.Max(0, elapsed - segment.CapturedSamples / 16), frozen);
             }
         }
     }

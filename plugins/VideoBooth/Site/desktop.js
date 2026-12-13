@@ -1,7 +1,8 @@
 import { readJson, cameraError, stopTracks, requireCamera, Signal, MediaPeer, RECOVERY_FRAME_TIMEOUT_MS, preferVideoCodecs, tuneVideoReceiver, videoStats } from '/assets/shared.js';
 import { PublicReceiver } from '/assets/public-peer.js';
 import { PictureViewport, VideoOrientation, orientationState } from '/assets/orientation.js';
-import { captureFrame, ManagedReview } from '/assets/managed-review.js';
+import { mediaChannel, snapshot } from '/assets/booth-media.js';
+import { captureFrame, drawOrientedFrame, encodeFramePng, ManagedReview } from '/assets/managed-review.js';
 import { ProcessRecorder, processSampleMs } from '/assets/process-recorder.js';
 import { PhoneLessonAudio } from '/assets/lesson-audio.js';
 
@@ -41,15 +42,17 @@ const controlsDelay = 3500;
 const reviewPhases = { preparing: '准备中…', analysing: '分析中…', awaiting_selection: '待框选' };
 const reviewIcons = { correct: '#i-check', incorrect: '#i-alert', incomplete: '#i-alert', uncertain: '#i-question' };
 const phoneFailureStages = new Set(['camera-error', 'transport-error', 'error']);
-const listenKey = 'iceclass.video-booth.listen-lesson';
-let listenLesson = false;
-try { listenLesson = managed && localStorage.getItem(listenKey) === '1'; } catch { /* The preference is optional. */ }
-let processTimer = null, processEpoch = Date.now(), lessonState = processEpoch + ':off';
-let phoneAudioEnabled = false;
+let listenLesson = false, phoneAudioEnabled = false, audioStatus = null;
+let processTimer = null, processEpoch = Date.now(), lessonState = '';
+let controller = false, controlConnected = false, displayRequested = false, pendingResume = null;
+let phoneShare = false, questionPreview = null, sendPicture = null, highQuality = null;
+let revokedRoom = '';
+let stateVersion = Date.now(), lastState = '', pendingPhones = [], commands = new Map();
 const phoneAudioTracks = new WeakMap();
-const recorder = new ProcessRecorder(advanceProcess);
+// A scene change discards only the writing timeline, not this work item's audio.
+const recorder = new ProcessRecorder();
 const phoneAudio = new PhoneLessonAudio(syncLessonAudio, (pcm, endedAt) => {
-  if (lessonState === processEpoch + ':phone') send('lesson_audio_pcm', { epoch: processEpoch, endedAt, pcm });
+  if (lessonState.startsWith(processEpoch + ':phone:')) send('lesson_audio_pcm', { epoch: processEpoch, endedAt, pcm });
 });
 
 function send(type, payload = {}) { window.chrome?.webview?.postMessage({ type, payload }); }
@@ -57,25 +60,36 @@ function phoneLessonEnabled() { return selected === 'phone' && phoneAudioEnabled
 function syncLessonAudio() {
   if (!managed) return;
   const live = hasVideo(), phoneEnabled = phoneLessonEnabled();
-  const recording = !disposed && !document.hidden && !reviewView.active && !pausedFrame && live;
+  const recording = !disposed && !document.hidden && !reviewView.active && !pendingResume && (pausedFrame || live);
   const track = recording && phoneEnabled && remote?.peer?.connectionState === 'connected'
     ? phoneAudioTracks.get(remote.peer) : null;
   phoneAudio.use(track?.readyState === 'live' && !track.muted ? track : null);
   const listen = $('listenLesson');
-  listen.hidden = !live && !listenLesson && !phoneEnabled;
+  listen.hidden = (!live && !pausedFrame) || reviewView.active;
   listen.setAttribute('aria-pressed', String(listenLesson || phoneEnabled));
   listen.setAttribute('aria-disabled', String(phoneEnabled));
-  listen.title = phoneEnabled ? '手机收音已开启，请在手机上关闭' : '听讲题';
-  const source = disposed || (!listenLesson && !phoneEnabled) ? 'off'
-    : !recording ? 'hold' : phoneAudio.active ? 'phone' : listenLesson ? 'local' : 'off';
-  const key = processEpoch + ':' + source;
-  if (key === lessonState) return;
-  const alreadyOff = lessonState.endsWith(':off') && source === 'off';
+  listen.title = phoneEnabled ? '手机收音已开启，请在手机上关闭' : listenLesson ? '结束收音' : '听讲题';
+  listen.setAttribute('aria-label', listen.title);
+  const source = disposed ? 'reset' : reviewView.active ? 'hold' : !recording ? 'paused'
+    : phoneEnabled ? (phoneAudio.active ? 'phone' : 'paused') : listenLesson ? 'local' : 'paused';
+  if (!lessonState && source === 'paused' && !window.booth?.ready) return;
+  const key = `${processEpoch}:${source}:${!!pausedFrame}`;
+  if (key === lessonState) { publishBoard(); return; }
   lessonState = key;
-  if (!alreadyOff) send('lesson_audio_state', { epoch: processEpoch, source });
+  audioStatus = null;
+  send('lesson_audio_state', { epoch: processEpoch, source, frozen: !!pausedFrame });
+  publishBoard();
 }
-function advanceProcess() { processEpoch = Math.max(processEpoch + 1, Date.now()); syncLessonAudio(); }
-function resetProcess() { recorder.reset(); advanceProcess(); }
+function resetProcess() {
+  if (managed) send('frame_released', { generation: review.generation });
+  questionPreview = highQuality = null;
+  recorder.reset();
+  listenLesson = phoneAudioEnabled = false;
+  processEpoch = Math.max(processEpoch + 1, Date.now());
+  audioStatus = null;
+  if (managed) send('lesson_audio_state', { epoch: processEpoch, source: 'reset' });
+  syncLessonAudio();
+}
 function syncProcess() {
   if (managed && !disposed && !document.hidden && hasVideo() && !pausedFrame && !reviewView.active) {
     processTimer ??= setInterval(() => {
@@ -159,6 +173,7 @@ function setReviewCollapsed(collapsed) {
 }
 function renderReview(view) {
   const wasActive = reviewView.active;
+  if (view.state !== 'awaiting_selection') questionPreview = null;
   reviewView = view;
   $('reviewPanel').hidden = !view.active;
   const verdict = $('reviewVerdict'), phase = view.processLabel || reviewPhases[view.state] || '';
@@ -175,12 +190,16 @@ function renderReview(view) {
   $('reviewCopy').scrollTop = 0;
   setReviewCollapsed(wasActive && view.active && $('reviewPanel').classList.contains('is-collapsed'));
   if (view.active) status(view.frame ? '画面已固定' : '正在准备点评…', 'routine');
+  else if (wasActive && pausedFrame) status('画面已定格', 'routine');
   else if (wasActive && hasVideo()) status('正在展示', 'routine');
   render();
 }
 function pictureChanged() { updatePicture(); syncPictureAspect(); }
 let orientation = new VideoOrientation(video, pictureChanged);
-const review = new ManagedReview((type, payload) => { if (managed) send(type, payload); }, renderReview, Date.now());
+const review = new ManagedReview((type, payload) => {
+  if (type === 'review_requested' && controller && phoneShare) payload.allowPhoneQuestion = true;
+  if (managed) send(type, payload);
+}, renderReview, Date.now());
 function render() {
   const live = hasVideo(), picture = live || !!retainsPhonePicture(), frozen = reviewView.frame || pausedFrame;
   const hadPicture = stage.matches('.has-video, .is-frozen');
@@ -191,15 +210,18 @@ function render() {
   else $('frozenFrame').removeAttribute('src');
   $('empty').hidden = picture || !!frozen;
   $('requestReview').hidden = reviewView.active;
-  $('requestReview').disabled = !live && !pausedFrame;
+  $('requestReview').disabled = !!pendingResume || !live && !pausedFrame;
   $('resumeReview').hidden = !reviewView.active;
-  $('pauseVideo').disabled = (!live && !pausedFrame) || reviewView.active;
-  $('pauseVideo').setAttribute('aria-label', pausedFrame ? '取消定格' : '定格画面');
-  $('pauseVideo').title = pausedFrame ? '取消定格' : '定格画面';
-  $('pauseVideo').querySelector('use').setAttribute('href', pausedFrame ? '#i-play' : '#i-pause');
+  $('resumeReview').disabled = !!pendingResume;
+  const dismiss = reviewView.active && !!pausedFrame;
+  const pauseLabel = dismiss ? (reviewView.busy ? '取消点评，保留定格' : '关闭点评，保留定格') : pausedFrame ? '取消定格' : '定格画面';
+  $('pauseVideo').disabled = !!pendingResume || (!live && !pausedFrame) || (reviewView.active && !dismiss);
+  $('pauseVideo').setAttribute('aria-label', pauseLabel);
+  $('pauseVideo').title = pauseLabel;
+  $('pauseVideo').querySelector('use').setAttribute('href', dismiss ? '#i-close' : pausedFrame ? '#i-play' : '#i-pause');
   $('resetProcess').hidden = !managed;
   $('resetProcess').disabled = !live || !!pausedFrame || reviewView.active;
-  for (const id of ['rotateVideo', 'mirrorVideo']) $(id).disabled = !live;
+  for (const id of ['rotateVideo', 'mirrorVideo']) $(id).disabled = !live || !!pausedFrame;
   $('stopVideo').disabled = !stream && !connecting && selected !== 'phone' && !reviewView.active;
   $('startCamera').disabled = connecting;
   $('connectCamera').disabled = connecting;
@@ -218,13 +240,171 @@ function render() {
   else if (!hadPicture && visible) showCleanPicture();
   else scheduleControlsHide();
   syncStageFocus();
+  publishBoard();
 }
-function invalidate(reason) { pausedFrame = null; resetProcess(); review.invalidate(reason); }
+function invalidate(reason) {
+  clearTimeout(pendingResume?.timer); pendingResume = null;
+  pausedFrame = null; resetProcess(); review.invalidate(reason);
+}
+function publishBoard(force = false) {
+  if (!controller || !controlConnected || !signal?.connected || selected !== 'phone' || pendingResume?.committing) return;
+  const phase = pendingResume ? 'resuming' : pausedFrame ? 'frozen' : !displayRequested ? 'preview_ready' : hasVideo() ? 'live' : 'starting';
+  const state = { workItemId: processEpoch, phase, managed, resumeId: pendingResume?.id, hqId: highQuality?.id, generation: review.generation,
+    audio: { enabled: phoneAudioEnabled, status: phoneAudioEnabled ? audioStatus?.state || 'waiting' : 'paused',
+      notice: phoneAudioEnabled ? audioStatus?.message || (phoneAudio.context?.state === 'suspended' ? '请轻点白板展台以启用收音' : phoneAudio.active ? '等待本机识别' : '等待手机声音，请检查麦克风') : '' },
+    review: reviewView.active ? { state: reviewView.state, title: reviewView.title, message: reviewView.message,
+      collapsed: $('reviewPanel').classList.contains('is-collapsed'),
+      points: reviewView.knowledgePoints, label: reviewView.processLabel, reviewId: questionPreview?.reviewId } : null };
+  const encoded = JSON.stringify(state);
+  if (!force && lastState === encoded) return;
+  if (lastState !== encoded) { lastState = encoded; ++stateVersion; }
+  signal.send('board_state', { ...state, stateVersion });
+}
+function pairingList(items) {
+  const dialog = $('approvePhone');
+  pendingPhones = Array.isArray(items) ? items.filter(item => /^\d{4}$/.test(item.code) && /^[\w-]{43}$/.test(item.candidateId)).slice(0, 2) : [];
+  $('pendingPhones').replaceChildren();
+  if (!pendingPhones.length || controller || selected !== 'phone') { dialog.close(); return; }
+  for (const { code, candidateId } of pendingPhones) {
+    const row = document.createElement('div'), number = document.createElement('strong'), allow = document.createElement('button');
+    number.textContent = code; allow.className = 'primary'; allow.type = 'button'; allow.textContent = '允许本次控制';
+    allow.setAttribute('aria-label', `允许 ${code} 本次控制`);
+    allow.onclick = () => {
+      phoneShare = managed && $('shareQuestion').checked;
+      if (signal?.send('auth_approve', { candidateId })) {
+        if (managed) phoneAudio.resume();
+        for (const button of $('pendingPhones').querySelectorAll('button')) button.disabled = true;
+      }
+    };
+    row.append(number, allow); $('pendingPhones').append(row);
+  }
+  $('authorizePpt').hidden = $('questionConsent').hidden = !managed;
+  if (!dialog.open) { dialog.showModal(); $('rejectPhones').focus(); }
+}
+function rejectPhones() {
+  for (const { candidateId } of pendingPhones) signal?.send('auth_reject', { candidateId });
+  $('shareQuestion').checked = phoneShare = false;
+  pairingList([]);
+}
+$('approvePhone').oncancel = rejectPhones;
+$('rejectPhones').onclick = rejectPhones;
+$('authorizePpt').onclick = () => send('ppt_authorize', { generation: review.generation });
+$('sessionShareQuestion').onchange = () => {
+  if (!managed || !controller) return;
+  phoneShare = $('sessionShareQuestion').checked;
+  if (!phoneShare) { questionPreview = null; publishBoard(); }
+  if (reviewView.active) send('phone_question_share', { generation: review.generation, allowed: phoneShare });
+};
+$('revokePhone').onclick = () => {
+  disconnectPhone('source-switch'); invalidate('已撤销手机控制'); clearStream();
+  phoneArmed = false; preparePhone();
+};
+async function sendPreview(kind, value) {
+  const channel = sendPicture, workItemId = processEpoch;
+  if (!channel || !value || !controller || !controlConnected) return;
+  const question = kind === 'question_preview';
+  const valid = () => channel === sendPicture && workItemId === processEpoch && controlConnected &&
+    (question ? phoneShare && questionPreview === value : value === pausedFrame);
+  const header = { kind, workItemId, ...(question ? { reviewId: value.reviewId, width: value.width, height: value.height } : {}) };
+  try { const blob = await snapshot(value.dataUrl, kind); if (valid()) channel(header, blob, valid); } catch { /* Keep board controls. */ }
+}
+async function receiveHQ(header, blob) {
+  const target = pausedFrame, request = highQuality;
+  const valid = () => request && controller && controlConnected && pausedFrame === target && target && !reviewView.active &&
+    header.workItemId === processEpoch && header.cmdId === request.id && highQuality === request && performance.now() <= request.until;
+  if (!valid()) return;
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const { rotation, mirrored } = target;
+    const w = rotation % 180 ? bitmap.height : bitmap.width, h = rotation % 180 ? bitmap.width : bitmap.height;
+    if (!valid() || w > 1920 || h > 1920 || w < target.width || h < target.height || Math.abs(w / h - target.width / target.height) > .04) return;
+    // Reject a moved camera, a different page or a rotated/mirrored shot rather than silently replacing the work.
+    const original = new Image(); original.src = target.dataUrl; await original.decode();
+    const sample = document.createElement('canvas'); sample.width = 48; sample.height = 32;
+    const context = sample.getContext('2d', { willReadFrequently: true });
+    context.drawImage(original, 0, 0, 48, 32);
+    const before = context.getImageData(0, 0, 48, 32).data;
+    drawOrientedFrame(context, sample, bitmap, rotation, mirrored);
+    const after = context.getImageData(0, 0, 48, 32).data;
+    if (before.reduce((sum, n, i) => sum + Math.abs(n - after[i]), 0) / before.length > 12) return;
+    if (!valid()) return;
+    const png = encodeFramePng(bitmap, w, h, rotation, mirrored, document.createElement('canvas'), target);
+    if (!png || !valid()) return;
+    pausedFrame = { ...target, ...png }; highQuality = null;
+    render(); void sendPreview('freeze_thumb', pausedFrame);
+  } finally { bitmap.close(); }
+}
+function freezeDisplay(cmdId) {
+  if (pausedFrame || reviewView.active || !hasVideo()) return false;
+  pausedFrame = captureAnswer();
+  if (managed) send('frame_held', { generation: review.generation, capturedAt: pausedFrame.capturedAt, workItemId: processEpoch });
+  if (controller) {
+    highQuality = { id: cmdId || crypto.randomUUID(), until: performance.now() + 3000 };
+    clearPhoneFrameWait(); void sendPreview('freeze_thumb', pausedFrame);
+  }
+  render(); status('画面已定格');
+  return true;
+}
+function requestReview() {
+  if (!managed || reviewView.active || pendingResume) return false;
+  if (!pausedFrame && !freezeDisplay()) return false;
+  highQuality = null; listenLesson = phoneAudioEnabled = false;
+  review.request({ capturedAt: pausedFrame.capturedAt, selectedAt: Date.now() });
+  return true;
+}
+function control(command) {
+  if (!controller || !controlConnected || typeof command?.cmdId !== 'string' || !/^[\w-]{8,64}$/.test(command.cmdId)) return;
+  const { cmdId, action, workItemId, baseStateVersion, payload } = command;
+  if (commands.has(cmdId)) { signal.send('cmd_ack', commands.get(cmdId)); publishBoard(true); return; }
+  let ok = false;
+  if (workItemId === processEpoch && baseStateVersion === stateVersion) {
+    try {
+      switch (action) {
+        case 'start_display': if (!displayRequested && !pausedFrame) { displayRequested = true; ok = true; } break;
+        case 'freeze': ok = freezeDisplay(cmdId); break;
+        case 'resume_live': if (pausedFrame && !pendingResume) { resume(); ok = true; } break;
+        case 'review_start': ok = requestReview(); break;
+        case 'review_retry': if (reviewView.state === 'error' && pausedFrame) { $('reviewRetry').click(); ok = true; } break;
+        case 'review_cancel': if (reviewView.busy) { review.invalidate('取消点评'); ok = true; } break;
+        case 'review_collapse':
+          if (reviewView.state === 'complete' && typeof payload?.collapsed === 'boolean') {
+            setReviewCollapsed(payload.collapsed); ok = true;
+          } break;
+        case 'audio_start': case 'audio_stop':
+          if (managed && !reviewView.active && !pendingResume && (pausedFrame || hasVideo())) {
+            listenLesson = false; phoneAudioEnabled = action === 'audio_start'; syncLessonAudio(); ok = true;
+          } break;
+        case 'select_question': {
+          const q = questionPreview;
+          if (!q || !phoneShare || payload?.reviewId !== q.reviewId || reviewView.state !== 'awaiting_selection') break;
+          const { x, y, width, height } = payload;
+          if (![x, y, width, height].every(Number.isSafeInteger) || x < 0 || y < 0 || width <= 0 || height <= 0 || width > q.width - x || height > q.height - y) break;
+          send('remote_selection', { generation: review.generation, reviewId: q.reviewId, x, y, width, height });
+          questionPreview = null; ok = true; break;
+        }
+        case 'stop_display': displayRequested = false; invalidate('手机已停止展示'); remote?.close(); clearStream(); ok = true; break;
+      }
+    } catch (error) { status(error.message, 'error'); }
+  }
+  publishBoard(true);
+  const ack = { cmdId, ok, stateVersion };
+  commands.set(cmdId, ack);
+  if (commands.size > 64) commands.delete(commands.keys().next().value);
+  signal.send('cmd_ack', ack);
+}
 function receivedFrame(recovered = false) {
   if (!video.videoWidth || !video.videoHeight) return;
+  if (pendingResume && (!pendingResume.stream || pendingResume.stream !== stream)) return;
   const first = !framesReady;
   lastFrameAt = performance.now();
   framesReady = true;
+  if (pendingResume) {
+    // Publish only the finished swap, never an intermediate old-work/live or starting state.
+    clearTimeout(pendingResume.timer); pendingResume.committing = true;
+    pausedFrame = null;
+    if (reviewView.active) review.invalidate('继续展示');
+    resetProcess(); pendingResume = null;
+  }
   if (managed && selected === 'phone' && !phoneSession &&
       !['disconnected', 'failed', 'closed'].includes(remote?.peer?.connectionState)) {
     phoneSession = {
@@ -284,6 +464,11 @@ function disconnectPhone(reason = 'disconnect', returnPhoneSummary = false) {
   cancelPhoneRecovery();
   clearPhoneFrameWait();
   phoneStatsRequest?.finish(null);
+  if (controller && reason !== 'disconnect') { revokedRoom = config?.room; signal?.send('auth_revoke'); }
+  controller = controlConnected = displayRequested = phoneShare = false;
+  lastState = ''; commands.clear(); sendPicture = questionPreview = highQuality = null;
+  pairingList([]); $('shareQuestion').checked = $('sessionShareQuestion').checked = false;
+  $('sessionConsent').hidden = $('revokePhone').hidden = true;
   signal?.send('pause', { resume: false });
   signal?.stop?.(); remote?.dispose?.(); remote?.close?.();
   signal = remote = null; transportKey = ''; publicStreaming = false;
@@ -301,10 +486,10 @@ function watchTrackEnd(next) {
 async function attach(next, epoch) {
   if (epoch !== operation || disposed) { stopTracks(next); return; }
   if (stream === next) return;
-  if (stream) { invalidate('采集画面已改变'); clearStream(); }
+  if (stream) { if (!pausedFrame) invalidate('采集画面已改变'); clearStream(); }
   stream = next; video.srcObject = next; watchFrames(next); watchTrackEnd(next);
   try { await video.play(); }
-  catch (error) { if (stream === next) { invalidate('画面播放失败'); clearStream(); } throw error; }
+  catch (error) { if (stream === next) { if (!pausedFrame) invalidate('画面播放失败'); clearStream(); } throw error; }
   if (epoch !== operation || stream !== next) { stopTracks(next); return; }
   orientation.refresh(); render();
 }
@@ -412,7 +597,8 @@ function failHostedCamera(capture, message) {
   if (hostedCamera !== capture) return;
   ++operation; connecting = false;
   finishLocalCameraAccess(null); closeHostedCamera();
-  invalidate('摄像头已断开'); clearStream();
+  if (!pausedFrame) invalidate('摄像头已断开');
+  clearStream();
   $('emptyTitle').textContent = '摄像头已断开';
   status(message, 'error');
 }
@@ -582,12 +768,13 @@ function phoneLost(message, reason = 'disconnect') {
   if (selected !== 'phone') return;
   clearPhoneFrameWait();
   phoneAudioEnabled = false;
-  invalidate('手机画面已中断'); clearStream(reason); status(message, 'error');
+  if (!pausedFrame && !reviewView.frame) invalidate('手机画面已中断');
+  clearStream(reason); status(message, 'error');
 }
 function receiveOrientation(payload) {
   const state = orientationState(payload?.state);
   if (!state || selected !== 'phone') return;
-  if (JSON.stringify(state) !== JSON.stringify(orientation.state)) { invalidate('手机画面方向改变'); orientation.set(state); }
+  if (JSON.stringify(state) !== JSON.stringify(orientation.state)) { if (!pausedFrame && !reviewView.frame) invalidate('手机画面方向改变'); orientation.set(state); }
 }
 function clearPhoneRecovery() {
   const recovery = phoneRecovery;
@@ -648,9 +835,10 @@ function connectPhone(next) {
   const online = !!next.relayUrl;
   const receive = (nextStream, id = null) => {
     if (!current()) { stopTracks(nextStream); return; }
+    if (pendingResume && id === pendingResume.offerId) pendingResume.stream = nextStream;
     const attached = attach(nextStream, epoch);
     if (stream === nextStream) phoneFrameId = online ? id : null;
-    if (online) waitForPhoneFrame();
+    if (online && !pausedFrame) waitForPhoneFrame();
     attached.catch(error => {
       if (!current()) return;
       if (online) showPhoneFrameError();
@@ -672,12 +860,14 @@ function connectPhone(next) {
         if (value.requestStart) { signal.send('ready'); return; }
         const phase = value.report?.stage || value.stage;
         const failed = phoneFailureStages.has(phase);
-        if (phase === 'switching') invalidate('手机摄像头已切换');
+        if (phase === 'switching') {
+          if (!pausedFrame && !reviewView.frame) invalidate('手机摄像头已切换');
+        }
         else {
           const wasStreaming = publicStreaming;
           publicStreaming = !failed && !!value.streaming;
           if (failed) phoneLost(value.message || '手机未能展示，请检查摄像头权限。');
-          else if (!publicStreaming && wasStreaming) { invalidate('手机画面已停止'); clearStream('phone-off'); status(value.message || '手机已停止展示。'); }
+          else if (!publicStreaming && wasStreaming) { if (!pausedFrame) invalidate('手机画面已停止'); clearStream('phone-off'); status(value.message || '手机已停止展示。'); }
           else {
             if (publicStreaming && remote.stream) receive(remote.stream);
             if (value.message) phoneProgress(value.message, phase === 'live');
@@ -693,6 +883,14 @@ function connectPhone(next) {
     const makePeer = onStream => {
       const media = new MediaPeer(next, signal, {
         stream: onStream,
+        channel(channel, peer) {
+          const valid = () => current() && controller && peer === remote?.peer;
+          const transfer = mediaChannel(channel, false, valid, receiveHQ, () => {
+            sendPicture = transfer;
+            void sendPreview('freeze_thumb', pausedFrame);
+            if (phoneShare) void sendPreview('question_preview', questionPreview);
+          });
+        },
         audio(track, peer) {
           if (!current() || !managed) return;
           phoneAudioTracks.set(peer, track);
@@ -777,14 +975,31 @@ function connectPhone(next) {
       open() { if (current()) phoneProgress('等待手机扫码连接。'); },
       async message(message) {
         if (!current()) return;
+        if (message.type === 'auth_request') { pairingList(message.payload); return; }
+        if (message.type === 'auth_active') {
+          controller = true; pairingList([]);
+          if (message.payload?.iceServers) next.iceServers = message.payload.iceServers;
+          $('revokePhone').hidden = false; renderPhoneConfig(next); closePanel('source');
+          if (!pausedFrame) status('手机已连接，请在手机上点「开始展示」。');
+          return;
+        }
+        if (message.type === 'control_cmd') { control(message.payload); return; }
         if (message.type === 'peer') {
-          if (message.present) { paired = true; ready(); }
+          controlConnected = controller && !!message.present;
+          if (message.present) { paired = true; ready(); publishBoard(true); }
           else if (paired) { remote.close(); phoneLost('等待手机重新连接。'); }
         }
         else if (message.type === 'offer') {
+          if (next.requireApproval && (!controller || !displayRequested)) return;
+          if (controller) {
+            if (pendingResume) {
+              if (message.payload?.resumeId !== pendingResume.id) return;
+              pendingResume.offerId = message.payload.id;
+            } else if (message.payload?.resumeId || !!pausedFrame !== !!message.payload?.suspended) return;
+          }
           if (online && message.payload?.recovery === true) { await recover(message.payload); return; }
           cancelPhoneRecovery();
-          if (online) {
+          if (online && !pausedFrame) {
             phoneProgress('正在连接手机画面…');
             waitForPhoneFrame();
           }
@@ -801,26 +1016,34 @@ function connectPhone(next) {
         else if (message.type === 'state' && message.payload) {
           const { requestStart, stage: phase, streaming, message: caption, id } = message.payload;
           if (requestStart) ready();
-          else if (phase === 'phone-audio') { phoneAudioEnabled = message.payload.enabled === true; syncLessonAudio(); }
+          else if (phase === 'phone-audio' && !controller) { phoneAudioEnabled = message.payload.enabled === true; syncLessonAudio(); }
           else if (online && (phase === 'recovery-switch' || phase === 'recovery-cancel')) decideRecovery(phase, id);
-          else if (phase === 'switching') { cancelPhoneRecovery(); invalidate('手机摄像头已切换'); }
+          else if (phase === 'switching') { cancelPhoneRecovery(); if (!pausedFrame && !reviewView.frame) invalidate('手机摄像头已切换'); }
           else if (online && phase === 'transport-error') {
             if (phoneRecovery) failPhoneRecovery();
             else if (!hasVideo()) { finishPhoneSession('disconnect'); showPhoneFrameError(); }
           }
           else if (phoneFailureStages.has(phase) || streaming === false) {
+            if (controller && phase === 'stopped') displayRequested = false;
             remote.close(); phoneLost(caption || '手机已停止展示。', phoneFailureStages.has(phase) ? 'disconnect' : 'phone-off');
           }
           else if (!phoneRecovery && !(online && phase === 'connecting' && retainsPhonePicture())) {
-            if (online && streaming === true && phase === 'connecting') waitForPhoneFrame();
-            if (caption && !(online && phase === 'live' && (pausedFrame || reviewView.active))) phoneProgress(caption, phase === 'live');
+            if (online && !pausedFrame && streaming === true && phase === 'connecting') waitForPhoneFrame();
+            if (caption && !(controller && pausedFrame) && !(online && phase === 'live' && (pausedFrame || reviewView.active))) phoneProgress(caption, phase === 'live');
           }
         }
       },
       validate: next.iceRefreshUrl ? () => readJson(next.iceRefreshUrl, { cache: 'no-store', signal: AbortSignal.timeout(5000) }) : undefined,
-      lost() { if (current()) { remote.close(); phoneLost('手机连接中断，正在重连…'); } },
+      lost() { if (current()) { controlConnected = false; pairingList([]); remote.close(); phoneLost('手机连接中断，正在重连…'); } },
       replaced() { if (current()) { remote.close(); phoneLost('连接已被另一工作台接管，请重新打开展台。'); } },
-      error(error) { if (current()) { remote.close(); phoneLost(error.message); } }
+      error(error) {
+        if (!current()) return;
+        remote.close(); phoneLost(error.message);
+        if (error.status === 401) {
+          revokedRoom = next.room; phoneArmed = false; phonePreparationError = '本次配对已失效，请重新扫码。';
+          disconnectPhone(); renderPhoneConfig(next);
+        }
+      }
     });
     remote = makePeer(receive);
   }
@@ -830,6 +1053,10 @@ function configIdentity(value) { return JSON.stringify([value.room, value.key, v
 function applyConfig(next) {
   config = next;
   if (selected !== 'phone') return;
+  if (revokedRoom && next.room === revokedRoom) {
+    if (!phonePreparing && !phonePreparationError) { phoneArmed = false; preparePhone(); }
+    return;
+  }
   if (!phoneArmed && !phonePreparing && !phoneAutoAttempted) {
     phoneArmed = !!(next.relayUrl || (!next.onlineServiceConfigured &&
       (next.equipment?.certificateReady || next.equipment?.phonePreparation || next.publicPhone?.enabled)));
@@ -874,8 +1101,8 @@ function renderPhoneConfig(next) {
   const cameraReady = available && (!next.publicPhone?.enabled || !!next.publicPhone.ready);
   const identity = JSON.stringify([next.joinUrl, next.qrUrl, next.wifiQrUrl, next.publicPhone?.generation, next.equipment?.cameraHost, connection.ssid]);
   if (identity !== qrIdentity) { qrIdentity = identity; qrRevision++; failedQr.clear(); }
-  qr('phoneQr', 'cameraFigure', next.qrUrl, qrRevision, cameraReady && !!next.qrUrl);
-  qr('wifiQr', 'wifiFigure', next.wifiQrUrl, qrRevision, legacy && available && !!connection.ssid && !!connection.ready && !!next.wifiQrUrl);
+  qr('phoneQr', 'cameraFigure', next.qrUrl, qrRevision, !controller && cameraReady && !!next.qrUrl);
+  qr('wifiQr', 'wifiFigure', next.wifiQrUrl, qrRevision, !controller && legacy && available && !!connection.ssid && !!connection.ready && !!next.wifiQrUrl);
   const qrError = failedQr.size && '二维码未能加载，请点重试。';
   const phoneStatus = $('phoneStatus');
   const message = error || qrError || phoneMediaError || (phonePreparing ? '正在生成二维码…' : cameraReady ?
@@ -883,6 +1110,11 @@ function renderPhoneConfig(next) {
   if (phoneStatus.textContent !== message) phoneStatus.textContent = message;
   phoneStatus.classList.toggle('error', !!(error || qrError || phoneMediaError));
   const prepare = $('preparePhone'), readyCode = cameraReady && !!next.qrUrl && !qrError;
+  $('revokePhone').hidden = !controller;
+  $('sessionConsent').hidden = !managed || !controller;
+  $('sessionShareQuestion').checked = phoneShare;
+  prepare.hidden = controller;
+  if (controller) phoneStatus.textContent = controlConnected ? '本次手机已授权' : '等待原手机重新连接';
   prepare.disabled = phonePreparing;
   prepare.classList.toggle('primary', !readyCode);
   prepare.classList.toggle('secondary', readyCode);
@@ -918,7 +1150,7 @@ async function refreshConfig() {
 function captureAnswer() {
   const frame = captureFrame(video, { rotation: orientation.angle, mirrored: orientation.mirror, lastFrameAt });
   const process = managed && recorder.snapshot(video, frame);
-  return process ? { ...frame, process, processEpoch } : frame;
+  return process ? { ...frame, process, processEpoch } : managed ? { ...frame, processEpoch } : frame;
 }
 function freezeFrame(payload) {
   if (!managed) throw new Error('请从创意工坊启动 AI 点评。');
@@ -933,6 +1165,19 @@ function freezeFrame(payload) {
   return review.freeze(captureAnswer(), payload);
 }
 function resume() {
+  if (pausedFrame && (controller || !hasVideo())) {
+    if (pendingResume) return;
+    if (!controller && !stream) { status('还没有新画面，已保留原作业。请检查摄像头。', 'error'); return; }
+    if (controller && !controlConnected) { status('手机已断开，重连后可继续展示。', 'error'); return; }
+    listenLesson = phoneAudioEnabled = false;
+    highQuality = null;
+    pendingResume = { id: crypto.randomUUID(), stream: controller ? null : stream, timer: setTimeout(() => {
+      pendingResume = null; render(); status('未收到新画面，已保留原作业。请重试。', 'error');
+    }, 10000) };
+    if (reviewView.busy) review.invalidate('继续展示');
+    framesReady = false; render(); status('正在切换下一份作业…'); publishBoard(true);
+    return;
+  }
   pausedFrame = null;
   resetProcess();
   if (reviewView.active) review.resume();
@@ -1053,14 +1298,17 @@ $('wifiStep').onclick = () => showQrStep('wifi');
 $('cameraStep').onclick = () => showQrStep('camera');
 $('moreButton').onclick = () => $('morePanel').hidden ? openPanel('more') : closePanel('more', true);
 $('pauseVideo').onclick = () => {
-  try { if (pausedFrame) resume(); else { pausedFrame = captureAnswer(); render(); status('画面已定格'); } }
+  try {
+    if (pausedFrame && reviewView.active) review.invalidate('取消点评');
+    else if (pausedFrame) resume();
+    else freezeDisplay();
+  }
   catch (error) { status(error.message, 'error'); }
 };
 $('resetProcess').onclick = () => { resetProcess(); closePanel('more', true); };
 $('listenLesson').onclick = () => {
   if (phoneLessonEnabled()) return;
   listenLesson = !listenLesson;
-  try { localStorage.setItem(listenKey, listenLesson ? '1' : '0'); } catch { /* The current choice still works. */ }
   render();
 };
 document.addEventListener('click', () => {
@@ -1075,7 +1323,10 @@ $('rotateVideo').onclick = () => {
 $('mirrorVideo').onclick = () => { invalidate('画面镜像改变'); orientation.mirror = !orientation.mirror; orientation.refresh(); $('mirrorVideo').setAttribute('aria-pressed', String(orientation.mirror)); rememberCamera(); closePanel('more', true); };
 $('requestReview').onclick = () => {
   if (!managed) { status('请从创意工坊启动 AI 点评。'); return; }
-  if (pausedFrame) { review.request({ capturedAt: pausedFrame.capturedAt, selectedAt: Date.now() }); return; }
+  if (pausedFrame || controller || config?.requireApproval) {
+    try { if (!requestReview()) status('等待摄像头恢复后再点评。', 'error'); } catch (error) { status(error.message, 'error'); }
+    return;
+  }
   if (!hasVideo()) { status('等待摄像头恢复后再点评。', 'error'); return; }
   review.request();
 };
@@ -1083,7 +1334,10 @@ $('resumeReview').onclick = resume;
 $('reviewQuestion').onclick = () => review.question();
 $('reviewRetry').onclick = () => review.retry(pausedFrame ? { capturedAt: pausedFrame.capturedAt, selectedAt: Date.now() } : undefined);
 $('reviewCompare').onclick = () => review.compare();
-$('toggleReview').onclick = () => setReviewCollapsed(!$('reviewPanel').classList.contains('is-collapsed'));
+$('toggleReview').onclick = () => {
+  setReviewCollapsed(!$('reviewPanel').classList.contains('is-collapsed'));
+  publishBoard();
+};
 $('reviewCopy').addEventListener('scroll', updateReviewScroll);
 const reviewObserver = new ResizeObserver(updateReviewScroll);
 reviewObserver.observe($('reviewCopy'));
@@ -1586,7 +1840,7 @@ const sourceStatsObserver = new ResizeObserver(updateSourceStatsFocus);
 sourceStatsObserver.observe(sourceStats);
 function checkFrames() {
   // A minimized WebView can stop presenting frames while the camera is still live.
-  if (!stream || document.hidden) return;
+  if (!stream || document.hidden || (controller && pausedFrame && !pendingResume)) return;
   if (!video.requestVideoFrameCallback) {
     const count = decodedFrames();
     if (count > previousFrames) receivedFrame();
@@ -1612,8 +1866,21 @@ function syncTimers() {
 }
 window.booth = {
   ready: false, freezeFrame, focusStart, diagnostics,
-  resumeReview(payload) { review.hostResume(payload); pausedFrame = null; resetProcess(); render(); showCleanPicture(); return {}; },
-  setReviewState(payload) { review.update(payload); return {}; }, stop,
+  resumeReview(payload) { review.hostResume(payload); if (!controller || pausedFrame) resume(); return {}; },
+  audioStatus(payload) {
+    if (payload.epoch !== processEpoch) return {};
+    audioStatus = payload;
+    if ((listenLesson || phoneAudioEnabled) && payload.message) status(payload.message, payload.state === 'unavailable' ? 'error' : '');
+    publishBoard(); return {};
+  },
+  setReviewState(payload) {
+    review.update(payload);
+    if (payload.state === 'awaiting_selection' && payload.preview && controller && phoneShare) {
+      questionPreview = { ...payload.preview, reviewId: payload.reviewId };
+      publishBoard(); void sendPreview('question_preview', questionPreview);
+    }
+    return {};
+  }, stop,
   restoreCameraPreference() {
     if (window.nativeBooth?.hostCamera && savedCameras.length && !hostedDeviceList && !hostedDevices.length &&
       !disposed && selected === 'local' && !explicitCameraChoice && !connecting && !stream) void listDevices();

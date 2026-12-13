@@ -91,7 +91,7 @@ if [[ -f "$STAGING_DIR/server/videobooth_connect.py" ]]; then
     booth_site=plugins/VideoBooth/Site
     install -d -m 0755 "$STAGING_DIR/$booth_site"
     for asset in phone.html phone.js phone-camera.js shared.js orientation.js preparation-client.js \
-        process-recorder.js lesson-audio.js lesson-audio-worklet.js styles.css control-focus.css; do
+        booth-media.js process-recorder.js lesson-audio.js lesson-audio-worklet.js styles.css control-focus.css; do
         install -m 0644 "$PACKAGE_ROOT/$booth_site/$asset" "$STAGING_DIR/$booth_site/"
     done
 fi
@@ -245,6 +245,17 @@ server {
         proxy_buffering off;
         proxy_read_timeout 600s;
         proxy_send_timeout 600s;
+    }
+
+    location ^~ /api/banban/math-reviews {
+        proxy_pass http://127.0.0.1:8865;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 75s;
+        proxy_send_timeout 75s;
     }
 
     location / {

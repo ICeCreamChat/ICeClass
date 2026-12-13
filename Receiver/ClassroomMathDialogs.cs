@@ -47,11 +47,35 @@ internal static class ClassroomMathDialogs
         window.Opened += (_, _) => boothOnly.Focus();
         window.Content = new ScrollViewer { Content = new StackPanel { Margin = new Thickness(24), Spacing = 12, Children = {
             ClassroomStyle.SectionTitle("允许展台读取放映页？"),
-            ClassroomStyle.Text("展台可读取 WPS 演示或 PowerPoint 的当前放映页，用题目和展台画面一起点评。截图仅在本次点评中使用。"),
+            ClassroomStyle.Text("展台可读取 WPS 演示或 PowerPoint 的当前放映页，用题目和展台画面一起点评。定格时暂存本页，仅用于本题点评。"),
             ClassroomStyle.Caption("本教室会记住授权，可在「教室设置 → 管理电脑操作」中撤销。"),
             allow, new WrapPanel { Orientation = Orientation.Horizontal, Children = { boothOnly, cancel } }
         } } };
         return await Run(window, result, token) == "allow";
+    }
+
+    internal static Task<string?> ChoosePageAsync(bool currentAvailable, CancellationToken token)
+    {
+        var result = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = Create("选择本题课件页", 480, 360);
+        window.MinHeight = 300;
+        var list = new StackPanel { Margin = new Thickness(24), Spacing = 12 };
+        list.Children.Add(ClassroomStyle.SectionTitle(currentAvailable ? "课件页已变化" : "原放映窗口已关闭"));
+        Button Add(string label, string? choice, bool primary = false)
+        {
+            var button = ClassroomStyle.Button(label, primary);
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            button.Click += (_, _) => { result.TrySetResult(choice); window.Close(); };
+            list.Children.Add(button);
+            return button;
+        }
+        var pinned = Add("用定格时的课件页", "pinned", true);
+        if (currentAvailable) Add("用当前课件页", "current");
+        Add("仅点评作业", "single");
+        Add("取消", null);
+        window.Opened += (_, _) => pinned.Focus();
+        window.Content = new ScrollViewer { Content = list };
+        return Run(window, result, token);
     }
 
     internal static Task<string?> ChooseWindowAsync(IReadOnlyList<ClassroomQuestionWindow> windows, CancellationToken token)
@@ -67,9 +91,11 @@ internal static class ClassroomMathDialogs
             list.Children.Add(button);
         }
         var cancel = ClassroomStyle.Button("取消"); cancel.Click += (_, _) => window.Close();
+        var single = ClassroomStyle.Button("仅点评作业");
+        single.Click += (_, _) => { result.TrySetResult(""); window.Close(); };
         window.Content = new StackPanel { Margin = new Thickness(24), Spacing = 18, Children = {
             ClassroomStyle.SectionTitle("选择正在讲评的课件"), ClassroomStyle.Caption("本次展台会话会记住这个窗口。"),
-            new ScrollViewer { Content = list, MaxHeight = 250 }, cancel } };
+            new ScrollViewer { Content = list, MaxHeight = 250 }, new WrapPanel { Children = { single, cancel } } } };
         return Run(window, result, token);
     }
 

@@ -12,6 +12,22 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace ICeClass.VideoBooth;
 
+internal sealed class BoothBrowserRecovery
+{
+    private readonly Queue<long> _attempts = new();
+    internal enum Decision { Ignore, Reload, Exit }
+    internal Decision OnFailure(CoreWebView2ProcessFailedKind kind, long now)
+    {
+        if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited) return Decision.Exit;
+        if (kind is not (CoreWebView2ProcessFailedKind.RenderProcessExited or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive))
+            return Decision.Ignore;
+        while (_attempts.TryPeek(out var time) && now - time >= 60_000) _attempts.Dequeue();
+        if (_attempts.Count >= 2) return Decision.Exit;
+        _attempts.Enqueue(now);
+        return Decision.Reload;
+    }
+}
+
 internal sealed class WorkbenchForm : Form, IMessageFilter
 {
     private const int WmNcCalcSize = 0x83, WmNcHitTest = 0x84, WmNcLeftButtonDown = 0xa1, WmLeftButtonDown = 0x201,
@@ -205,7 +221,23 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             core.FrameNavigationStarting += (_, e) => e.Cancel = true;
             core.NewWindowRequested += (_, e) => e.Handled = true;
             core.DownloadStarting += (_, e) => e.Cancel = true;
-            core.ProcessFailed += (_, _) => Close();
+            var recovery = new BoothBrowserRecovery();
+            core.ProcessFailed += (_, e) =>
+            {
+                if (closing) return;
+                var decision = recovery.OnFailure(e.ProcessFailedKind, Environment.TickCount64);
+                System.Diagnostics.Trace.TraceWarning("VideoBooth: {0} {1}", e.ProcessFailedKind, decision);
+                if (decision == BoothBrowserRecovery.Decision.Exit) Close();
+                else if (decision == BoothBrowserRecovery.Decision.Reload)
+                {
+                    try
+                    {
+                        if (client is not null) _ = client.Send("page_reset", new { });
+                        core.Reload();
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException) { Close(); }
+                }
+            };
             core.WebMessageReceived += OnWebMessage;
             // Older builds persisted an incorrect camera denial. Reset only this booth's
             // camera origin so the request reaches the application policy again.
@@ -267,7 +299,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
     private static CoreWebView2EnvironmentOptions CreateBrowserOptions(bool useDirectConnection)
     {
         // Both the local host offer and a phone on the same network need numeric ICE candidates.
-        var arguments = "--disable-features=WebRtcHideLocalIpsWithMdns";
+        var arguments = "--disable-features=WebRtcHideLocalIpsWithMdns --autoplay-policy=no-user-gesture-required";
         if (useDirectConnection) arguments += " --no-proxy-server";
         return new CoreWebView2EnvironmentOptions(arguments);
     }
@@ -304,19 +336,25 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
                     }
                     break;
                 case "lesson_audio_pcm":
-                    if (client is not null && !sendingLessonAudio)
+                    if (client is not null)
                     {
                         _ = LessonAudioPcm.Parse(payload);
-                        sendingLessonAudio = true;
+                        if (sendingLessonAudio >= 12)
+                        {
+                            await InvokePage("audioStatus", new { epoch = payload.GetProperty("epoch"), state = "partial", message = "收音繁忙，部分讲解未送达" });
+                            break;
+                        }
+                        sendingLessonAudio++;
                         try { await client.Send(type, payload); }
-                        finally { sendingLessonAudio = false; }
+                        finally { sendingLessonAudio--; }
                     }
                     break;
+                case "frame_held": case "frame_released": case "remote_selection": case "phone_question_share": case "ppt_authorize":
                 case "review_requested": case "resume_requested": case "review_invalidated": case "question_requested": case "compare_review_requested":
                     var values = ProtocolValidation.EventPayload(type, payload);
                     if (client is not null)
                     {
-                        if (type is "review_requested" or "question_requested" or "compare_review_requested") client.AllowHostForeground();
+                        if (type is "review_requested" or "question_requested" or "compare_review_requested" or "ppt_authorize") client.AllowHostForeground();
                         await client.Send(type, values);
                     }
                     break;
@@ -397,7 +435,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         { if (!closing) await ReportStatus(error.Message); }
     }
 
-    private bool sendingLessonAudio;
+    private int sendingLessonAudio;
 
     private async Task PreparePhone()
     {
@@ -423,8 +461,8 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             }
             lifetime.Token.ThrowIfCancellationRequested();
             await Server.RefreshNetworks(lifetime.Token);
-            if (Server.RelayUrl is not null)
-                await Server.Configure(new ConnectionSettings(), persist: false, cancellation: lifetime.Token);
+            await Server.Configure(new ConnectionSettings(Server.Address, IceServers: Server.Registration.IceServers),
+                newPair: true, persist: false, cancellation: lifetime.Token);
             if (host is null && !Server.UsesPublicPhone && Server.PhonePreparation is null &&
                 ManagedPreparation.ReadSettings(AppContext.BaseDirectory) is { CameraDomain: not null } settings)
                 await Server.EnablePhonePreparation(settings, cancellation: lifetime.Token);
@@ -433,6 +471,8 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             await ReportStatus("手机连接已准备，请让手机与电脑连接同一 Wi-Fi 后扫码。", phoneConfiguration: true);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (InvalidOperationException error) when (error.Message.StartsWith("请先更新学校服务", StringComparison.Ordinal))
+        { await ReportStatus("手机连接准备失败：" + error.Message); }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
         { await ReportStatus(onlineOnly ? onlineError : "手机连接准备失败：请检查电脑网络连接后重试，或让手机与电脑连接同一 Wi-Fi。"); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or ArgumentException or CryptographicException)
@@ -790,7 +830,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
 
     internal async Task<JsonElement> InvokePage(string method, object? payload = null)
     {
-        if (method is not ("freezeFrame" or "resumeReview" or "setReviewState" or "stop" or "releaseLocalCamera" or "cameraAccess" or "cameraDevices" or "cameraStats" or "restoreCameraPreference" or "focusStart"))
+        if (method is not ("audioStatus" or "freezeFrame" or "resumeReview" or "setReviewState" or "stop" or "releaseLocalCamera" or "cameraAccess" or "cameraDevices" or "cameraStats" or "restoreCameraPreference" or "focusStart"))
             throw new InvalidOperationException("不支持的页面操作。");
         if (Browser.CoreWebView2 is null || Browser.Source is not { } source || !IsTrustedDesktop(source.AbsoluteUri))
             throw new InvalidOperationException("展台页面尚未准备好。");
@@ -824,6 +864,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
                     await client.Send("frame", ProtocolValidation.Frame(frame), id);
                     return;
                 case "resume": ProtocolValidation.Integer(payload.GetProperty("generation")); await InvokePage("resumeReview", payload); break;
+                case "audio_status": await InvokePage("audioStatus", payload); break;
                 case "review_state": ProtocolValidation.Integer(payload.GetProperty("generation")); await InvokePage("setReviewState", payload); break;
                 case "release_camera":
                     var release = await InvokePage("releaseLocalCamera", new { label = CameraLabel(payload) });

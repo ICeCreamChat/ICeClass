@@ -47,6 +47,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     private readonly SemaphoreSlim _cameraStarts = new(1, 1);
     private readonly Dictionary<(object Owner, string Id), CancellationTokenSource> _cameraOpenings = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ClassroomPluginMessage>> _pending = new();
+    private CancellationTokenSource? _opening;
     private ClassroomPluginProcess? _child;
     private ClassroomPluginLaunchFiles? _builtInFiles;
     private Task<int>? _boothExit;
@@ -193,7 +194,25 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         if (_disposed) throw new InvalidOperationException("创意工坊已关闭。");
         if (operation == "status") return Snapshot();
         // A new selection over a running window must not lock out Stop while the teacher is drawing.
-        if (operation == "open" && IsRunning && placement is { IsCompleted: false }) await placement.WaitAsync(token);
+        using var opening = operation == "open" ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
+        if (opening is not null)
+        {
+            if (_opening is not null || IsStopping) throw new InvalidOperationException("正在处理视频展台，请稍后再试。");
+            _opening = opening;
+            token = opening.Token;
+        }
+        try
+        {
+            if (opening is not null && IsRunning && placement is { IsCompleted: false }) await placement.WaitAsync(token);
+            token.ThrowIfCancellationRequested();
+            return await ExecuteAsync(operation, owner, binding, token, placement);
+        }
+        finally { if (ReferenceEquals(_opening, opening)) _opening = null; }
+    }
+
+    private async Task<object> ExecuteAsync(string operation, Window owner, ReceiverConfig binding, CancellationToken token,
+        Task<PixelRect?>? placement)
+    {
         var stopping = operation is "stop" or "disable" or "uninstall";
         if (stopping)
         {
@@ -500,6 +519,15 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                         var reportsLaunchFailure = text.StartsWith("展台启动失败：", StringComparison.Ordinal);
                         if (reportsLaunchFailure) startupFailure = text;
                         Dispatcher.UIThread.Post(() => { if (ReferenceEquals(_pipe, pipe)) SetMessage(text, needsAttention: reportsLaunchFailure); }); break;
+                    case "page_reset":
+                        Dispatcher.UIThread.Post(() => {
+                            if (!ReferenceEquals(_pipe, pipe) || IsStopping) return;
+                            InvalidateReview();
+                            CancelCameraOpenings(pipe);
+                            if (_localCapture is { Id: not null } capture && capture.Pipe == pipe) CloseBoothCamera(pipe, capture.Id);
+                            SetMessage("展台页面已恢复，请重新选择画面来源。", needsAttention: true);
+                        }); break;
+                    case "frame_held": case "frame_released": case "remote_selection": case "phone_question_share": case "ppt_authorize":
                     case "review_requested": case "resume_requested": case "review_invalidated": case "question_requested": case "compare_review_requested": case "open_workshop":
                         Dispatcher.UIThread.Post(() => {
                             if (!ReferenceEquals(_pipe, pipe) || IsStopping) return;
@@ -679,10 +707,10 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
 
     internal async Task<bool> ReleaseBoothCameraAsync(string label, CancellationToken token)
     {
-        if (_child?.Process is not { HasExited: false } process) return false;
+        if (_boothExit is not { IsCompleted: false } exited) return false;
         if (IsStopping)
         {
-            try { await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(5), token); }
+            try { await exited.WaitAsync(TimeSpan.FromSeconds(5), token); }
             catch (TimeoutException) { throw new InvalidOperationException("视频展台正在关闭摄像头，请稍后恢复收答。"); }
             return false;
         }
@@ -860,6 +888,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     private void BeginStop()
     {
         _stopRequests++;
+        _opening?.Cancel();
         InvalidateReview();
         if (_starting) _run?.Cancel();
         Publish();

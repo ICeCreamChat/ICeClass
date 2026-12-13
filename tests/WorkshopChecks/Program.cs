@@ -156,6 +156,7 @@ var savedState = File.ReadAllText(statePath);
 var newResource = Path.Combine(freshRoot, ClassroomPluginPackage.PluginId, "browser", "synthetic-resource.bin");
 var updated = new ClassroomPluginPackage(freshRoot, "win-x64",
     new("1.0.0", new FileInfo(unapproved).Length, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(unapproved)))), unapproved);
+Check(updated.NeedsBundledProvision(updated.Read()), "same version with a different approved digest must be provisioned");
 transaction = Guid.NewGuid();
 await updated.PrepareBundledInstallAsync(transaction, CancellationToken.None);
 using (await updated.VerifyLaunchAsync(false, CancellationToken.None))
@@ -165,7 +166,7 @@ Check(File.ReadAllText(statePath) == savedState && File.ReadAllText(newResource)
 transaction = Guid.NewGuid();
 await updated.PrepareBundledInstallAsync(transaction, CancellationToken.None);
 updated.FinishBundledInstall(transaction, rollback: false);
-Check(File.ReadAllText(statePath) == savedState && File.ReadAllText(newResource) == "modified bytes", "confirmed upgrade keeps its verified files and previous enabled setting");
+Check(updated.Read() is { Enabled: false } && updated.Read()?.ArchiveSha256 == Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(unapproved))) && File.ReadAllText(newResource) == "modified bytes", "confirmed upgrade keeps its verified files and previous enabled setting");
 await bundled.PrepareBundledInstallAsync(Guid.NewGuid(), CancellationToken.None);
 Check(bundled.Read() is null, "offline installation respects a previous uninstall");
 Reject(()=>package.Inspect(Package("escape",extra:"../outside.txt")),"path traversal");

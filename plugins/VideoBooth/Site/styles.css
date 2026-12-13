@@ -814,3 +814,45 @@ a { color: var(--action); text-underline-offset: 3px }
   .phone .phone-stage :is(.empty-state, .empty-state p, .phone-camera-icon, .sight-marks), .masthead .connection { color: CanvasText }
   button[aria-pressed=true] { outline: 1px solid Highlight }
 }
+
+/* The camera stays visible while the teacher operates the board. */
+.pair-dialog, #pictureDialog {
+  max-width: calc(100% - 20px); max-height: calc(100% - 18px); overflow: auto;
+  margin: auto; padding: 16px; color: #193c59; background: #f5faff; border: 1px solid #bdd7ec; border-radius: 18px;
+}
+.pair-dialog::backdrop, #pictureDialog::backdrop { background: rgb(12 34 55 / 50%) }
+.pair-dialog h2, #pictureDialog h2, #mobileFeedback h2 { font-size: 18px; margin: 0 0 8px }
+.pair-actions, #pendingPhones > div { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap }
+#pendingPhones strong { font-size: 28px; font-variant-numeric: tabular-nums; letter-spacing: .08em }
+#pendingPhones > div + div { margin-top: 8px }
+.question-consent { display: flex; align-items: center; gap: 10px; min-height: 46px; font-size: 14px; cursor: pointer }
+.question-consent input { flex: none; width: 20px; height: 20px; margin: 0; accent-color: #0968d6 }
+#phonePanel:has(#revokePhone:not([hidden])) .qr-pair { display: none }
+.phone-main-actions { display: flex; gap: 8px; position: sticky; bottom: env(safe-area-inset-bottom, 0px); z-index: 2; padding-block: 6px; background: #f6fbff }
+.phone-main-actions button { flex: 1; min-width: 0; min-height: 50px; padding-inline: 6px; font-weight: 600 }
+.phone-main-actions button[aria-busy=true] { cursor: progress }
+.phone-sheet:has(#mobileActions:not([hidden])) .phone-controls { display: flex; flex-direction: column }
+.phone-sheet:has(#mobileActions:not([hidden])) :is(.orientation-controls, #facingControls, #stopPhone) { order: 2 }
+.phone-sheet:has(#mobileActions:not([hidden])) #mobileActions { order: 1 }
+.phone-sheet:has(#mobileActions:not([hidden])) #phoneAudio { order: 0 }
+#frozenThumb { position: absolute; top: 10px; right: 10px; z-index: 2; width: 84px; height: 64px; background: #fff; padding: 2px; border-radius: 10px }
+#frozenThumb img { width: 100%; height: 100%; object-fit: contain }
+#phoneOnBoard[data-held] { background: #075bb2; color: #fff; font-weight: 600 }
+#mobileFeedback { line-height: 1.55; overflow-wrap: anywhere; padding-block: 6px }
+#mobileFeedback p { margin: 0 0 8px }
+#mobileTopics { color: #165b9c; font-size: 14px }
+#questionCanvas { display: block; margin: 0 auto 12px; max-width: 100%; max-height: 63dvh; touch-action: none; cursor: crosshair }
+#pictureDialog { width: min(94vw, 920px) }
+@media (orientation: landscape) and (min-width: 580px) {
+  .phone-sheet:has(#mobileActions:not([hidden])) { grid-template-columns: minmax(0, 1.35fr) minmax(246px, 1fr); align-items: start }
+  .phone-sheet:has(#mobileActions:not([hidden])) .phone-stage { position: sticky; top: 8px; height: 68dvh }
+  .phone-sheet:has(#mobileActions:not([hidden])) #mobileActions { order: -1; top: 0; bottom: auto }
+}
+@media (max-height: 340px) {
+  .pair-dialog { padding: 8px 12px }
+  .pair-dialog h2 { display: none }
+  #questionCanvas { max-height: 52dvh }
+}
+@media (forced-colors: active) {
+  .pair-dialog, #pictureDialog, #mobileTopics, .phone-main-actions, #phoneOnBoard[data-held] { color: CanvasText; background: Canvas }
+}

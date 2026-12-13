@@ -1,11 +1,12 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
 namespace ICeClass.VideoBooth.Transport;
 
-public sealed record RoomRegistration(string Id, string ViewerKey, string JoinKey, JsonElement[]? IceServers = null);
+public sealed record RoomRegistration(string Id, string ViewerKey, string JoinKey, JsonElement[]? IceServers = null, bool RequireApproval = true);
 
 public sealed class RoomStore : IAsyncDisposable
 {
@@ -55,32 +56,143 @@ public sealed class Room : IAsyncDisposable
     private readonly object sync = new();
     private Peer? viewer;
     private Peer? sender;
+    private string? controller;
+    private bool closed;
+    private readonly Dictionary<string, (Peer Peer, string Code)> pending = new();
     private DateTime lastActivity = DateTime.UtcNow;
     internal bool HasPeers { get { lock (sync) return viewer is not null || sender is not null; } }
     public bool IsIdle { get { lock (sync) return viewer is null && sender is null && DateTime.UtcNow - lastActivity > TimeSpan.FromHours(2); } }
     public Room(RoomRegistration registration) => Registration = registration;
-    public bool Authorize(string role, string key) => role switch
+    public bool Authorize(string role, string key)
     {
-        "viewer" => key == Registration.ViewerKey,
-        "sender" => key == Registration.JoinKey,
-        _ => false
-    };
+        lock (sync) return !closed && role switch
+        {
+            "viewer" => key == Registration.ViewerKey,
+            "sender" => key == Registration.JoinKey,
+            _ => false
+        };
+    }
 
-    public async Task Handle(WebSocket socket, string role, CancellationToken cancellation)
+    private static string Token() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('/', '_').Replace('+', '-');
+
+    private async Task Candidates()
     {
-        var peer = new Peer(socket);
-        Peer? replaced;
+        Peer? board;
+        string message;
         lock (sync)
         {
-            // An authenticated reconnect replaces only the previous socket of the same role.
-            replaced = role == "viewer" ? viewer : sender;
-            if (role == "viewer") viewer = peer; else sender = peer;
-            lastActivity = DateTime.UtcNow;
+            board = viewer;
+            message = JsonSerializer.Serialize(new { type = "auth_request", payload = pending.Select(pair =>
+                new { candidateId = pair.Key, code = pair.Value.Code }).ToArray() });
         }
+        if (board is not null) await board.Send(message);
+    }
+
+    private async Task Grant(Peer peer, string token, JsonElement[] servers)
+    {
+        await peer.Send(JsonSerializer.Serialize(new { type = "auth_granted", payload = new { controllerToken = token, iceServers = servers } }));
+        Peer? board;
+        lock (sync) board = viewer;
+        if (board is not null) await board.Send("{\"type\":\"auth_active\"}");
+        await NotifyPeers();
+    }
+
+    private async Task<bool> Request(Peer peer, string? token, JsonElement[] servers)
+    {
+        Peer? previous = null;
+        string? code = null;
+        bool resume;
+        lock (sync)
+        {
+            if (closed) return false;
+            resume = controller is not null && token is { Length: 43 } && CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(controller), Encoding.ASCII.GetBytes(token));
+            if (resume) { previous = sender; sender = peer; }
+            else if (string.IsNullOrEmpty(token) && controller is null && pending.Count < 2)
+            {
+                do code = RandomNumberGenerator.GetInt32(10000).ToString("D4"); while (pending.Values.Any(item => item.Code == code));
+                pending.Add(Token(), (peer, code));
+            }
+        }
+        if (resume)
+        {
+            if (previous is not null) await previous.Replace();
+            await Grant(peer, token!, servers);
+        }
+        else if (code is not null)
+        {
+            await peer.Send(JsonSerializer.Serialize(new { type = "auth_pending", payload = new { code } }));
+            await Candidates();
+        }
+        else { await peer.Send("{\"type\":\"auth_busy\"}"); await peer.Replace(4003); return false; }
+        return true;
+    }
+
+    private async Task ExpireCandidate(Peer peer, CancellationToken token)
+    {
+        try { await Task.Delay(TimeSpan.FromMinutes(1), token); }
+        catch (OperationCanceledException) { return; }
+        lock (sync)
+        {
+            var key = pending.FirstOrDefault(entry => entry.Value.Peer == peer).Key;
+            if (key is null || !pending.Remove(key)) return;
+        }
+        await Candidates();
+        await peer.Replace(4003);
+    }
+
+    private async Task Decide(Peer board, string? id, bool approve, JsonElement[] servers)
+    {
+        List<Peer> reject = [];
+        Peer? grant = null;
+        string? token = null;
+        lock (sync)
+        {
+            if (closed || viewer != board || controller is not null || id is null || !pending.Remove(id, out var item)) return;
+            if (approve && item.Peer.Socket.State == WebSocketState.Open)
+            {
+                grant = sender = item.Peer;
+                token = controller = Token();
+                reject.AddRange(pending.Values.Select(entry => entry.Peer));
+                pending.Clear();
+            }
+            else reject.Add(item.Peer);
+        }
+        if (grant is not null) await Grant(grant, token!, servers);
+        await Candidates();
+        foreach (var candidate in reject) await candidate.Replace(4003);
+    }
+
+    public async Task Handle(WebSocket socket, string role, CancellationToken cancellation, JsonElement[]? iceServers = null)
+    {
+        var peer = new Peer(socket);
+        var servers = iceServers ?? Registration.IceServers ?? [];
+        var authenticating = role == "sender" && Registration.RequireApproval;
+        using var hello = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        using var waiting = new CancellationTokenSource();
+        if (authenticating) hello.CancelAfter(TimeSpan.FromSeconds(8));
         try
         {
-            if (replaced is not null) await replaced.Replace();
-            await NotifyPeers();
+            if (!authenticating)
+            {
+                Peer? replaced;
+                bool active;
+                lock (sync)
+                {
+                    if (closed) return;
+                    replaced = role == "viewer" ? viewer : sender;
+                    if (role == "viewer") viewer = peer; else sender = peer;
+                    lastActivity = DateTime.UtcNow;
+                    active = controller is not null;
+                }
+                if (replaced is not null) await replaced.Replace();
+                if (role == "viewer" && Registration.RequireApproval)
+                {
+                    await Candidates();
+                    if (active) await peer.Send("{\"type\":\"auth_active\"}");
+                }
+                await NotifyPeers();
+            }
             var buffer = new byte[8192];
             while (socket.State == WebSocketState.Open && !cancellation.IsCancellationRequested)
             {
@@ -88,7 +200,7 @@ public sealed class Room : IAsyncDisposable
                 WebSocketReceiveResult result;
                 do
                 {
-                    result = await socket.ReceiveAsync(buffer, cancellation);
+                    result = await socket.ReceiveAsync(buffer, authenticating ? hello.Token : cancellation);
                     if (result.MessageType == WebSocketMessageType.Close) return;
                     if (result.MessageType != WebSocketMessageType.Text || message.Length + result.Count > 65536)
                     {
@@ -102,11 +214,33 @@ public sealed class Room : IAsyncDisposable
                 if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("type", out var typeElement)
                     || typeElement.ValueKind != JsonValueKind.String) continue;
                 var type = typeElement.GetString();
-                if (type is not ("offer" or "answer" or "candidate" or "state" or "ready" or "pause" or "ping" or "orientation" or "media-stats")) continue;
+                var payload = json.RootElement.TryGetProperty("payload", out var obj) && obj.ValueKind == JsonValueKind.Object ? obj : default;
+                string? Field(string name) => payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty(name, out var value) &&
+                    value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+                if (authenticating)
+                {
+                    if (type != "auth_request" || !await Request(peer, Field("controllerToken"), servers)) return;
+                    authenticating = false;
+                    _ = ExpireCandidate(peer, waiting.Token);
+                    continue;
+                }
+                if (role == "viewer" && type is "auth_approve" or "auth_reject")
+                {
+                    await Decide(peer, Field("candidateId"), type == "auth_approve", servers);
+                    continue;
+                }
+                if (role == "viewer" && type == "auth_revoke")
+                {
+                    lock (sync) { if (viewer != peer) return; closed = true; }
+                    await DisposeAsync(); return;
+                }
+                if (type is not ("offer" or "answer" or "candidate" or "state" or "ready" or "pause" or "ping" or "orientation" or "media-stats") &&
+                    !(role == "sender" && type == "control_cmd" || role == "viewer" && type is "board_state" or "cmd_ack")) continue;
                 Peer? target;
                 lock (sync)
                 {
-                    if ((role == "viewer" ? viewer : sender) != peer) return;
+                    if (pending.Values.Any(entry => entry.Peer == peer)) continue;
+                    if (closed || (role == "viewer" ? viewer : sender) != peer) return;
                     lastActivity = DateTime.UtcNow;
                     target = role == "viewer" ? sender : viewer;
                 }
@@ -117,13 +251,17 @@ public sealed class Room : IAsyncDisposable
         catch (Exception e) when (e is WebSocketException or OperationCanceledException or IOException or JsonException) { }
         finally
         {
+            waiting.Cancel();
             var current = false;
+            var removed = false;
             lock (sync)
             {
+                if (pending.FirstOrDefault(entry => entry.Value.Peer == peer).Key is { } key) removed = pending.Remove(key);
                 if (role == "viewer" && viewer == peer) { viewer = null; current = true; }
                 if (role == "sender" && sender == peer) { sender = null; current = true; }
                 lastActivity = DateTime.UtcNow;
             }
+            if (removed) await Candidates();
             if (current) await NotifyPeers();
             socket.Dispose();
         }
@@ -136,16 +274,24 @@ public sealed class Room : IAsyncDisposable
         if (a is not null) await a.Send(JsonSerializer.Serialize(new { type = "peer", present = b is not null }));
         if (b is not null) await b.Send(JsonSerializer.Serialize(new { type = "peer", present = a is not null }));
     }
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
-        lock (sync) { viewer?.Socket.Abort(); sender?.Socket.Abort(); viewer = sender = null; }
-        return ValueTask.CompletedTask;
+        List<Peer> peers;
+        lock (sync)
+        {
+            closed = true; controller = null;
+            peers = pending.Values.Select(item => item.Peer).ToList();
+            if (sender is not null) peers.Add(sender);
+            if (viewer is not null) peers.Add(viewer);
+            pending.Clear(); viewer = sender = null;
+        }
+        await Task.WhenAll(peers.Select(peer => peer.Replace(4004)));
     }
     private sealed class Peer(WebSocket socket)
     {
         public WebSocket Socket { get; } = socket;
         private readonly SemaphoreSlim sending = new(1);
-        public async Task Replace()
+        public async Task Replace(int code = 4001)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var acquired = false;
@@ -153,7 +299,7 @@ public sealed class Room : IAsyncDisposable
             {
                 await sending.WaitAsync(timeout.Token); acquired = true;
                 if (Socket.State == WebSocketState.Open)
-                    await Socket.CloseOutputAsync((WebSocketCloseStatus)4001, "此连接已被另一台设备接管", timeout.Token);
+                    await Socket.CloseOutputAsync((WebSocketCloseStatus)code, "本次连接已结束", timeout.Token);
             }
             catch (Exception e) when (e is WebSocketException or ObjectDisposedException or OperationCanceledException) { Socket.Abort(); }
             finally { if (acquired) sending.Release(); }

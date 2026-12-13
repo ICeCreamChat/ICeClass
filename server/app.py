@@ -668,11 +668,11 @@ def is_classroom_request(request: web.Request) -> bool:
     return "X-ICeClass-Device" in request.headers
 
 
-def classroom_identity(request: web.Request) -> tuple[dict[str, Any] | None, str]:
+def classroom_identity(request: web.Request) -> tuple[dict[str, Any] | None, str, str]:
     """Resolve live device -> class -> teacher; never fall back to a browser cookie."""
     device = authenticate_device(request, request.headers.get("X-ICeClass-Device", ""))
     if not device or device['class_id'] != request.headers.get("X-ICeClass-Class", ""):
-        return None, "教室绑定已失效，请在教室设置中重新绑定班级。"
+        return None, "教室绑定已失效，请在教室设置中重新绑定班级。", "classroom_binding_invalid"
     teachers = store(request).all(
         """SELECT u.id,u.role,u.updated_at,c.name AS class_name
            FROM teacher_classes tc JOIN users u ON u.id=tc.user_id JOIN classes c ON c.id=tc.class_id
@@ -680,9 +680,9 @@ def classroom_identity(request: web.Request) -> tuple[dict[str, Any] | None, str
         (device['class_id'],),
     )
     if not teachers:
-        return None, "此班级尚未分配可用的班主任账号，请联系管理员。"
+        return None, "此班级尚未分配可用的班主任账号，请联系管理员。", "homeroom_teacher_missing"
     if len(teachers) != 1:
-        return None, "此班级关联了多位班主任，请联系管理员保留一位。"
+        return None, "此班级关联了多位班主任，请联系管理员保留一位。", "homeroom_teacher_ambiguous"
     teacher = teachers[0]
     # This proof binds every read and write to the account selected at startup.
     # A reassignment, password/role change or token rotation invalidates old pages.
@@ -693,7 +693,7 @@ def classroom_identity(request: web.Request) -> tuple[dict[str, Any] | None, str
         'role': 'teacher', 'csrfToken': proof, 'grade': None, 'permissions': capabilities(teacher),
         'classroom': {'deviceId': device['id'], 'classId': device['class_id'], 'className': teacher['class_name']},
         'school': request.app[PLATFORM_KEY].school(store(request).school_code),
-    }, ""
+    }, "", ""
 
 
 def current_user(request: web.Request) -> dict[str, Any] | None:
@@ -722,14 +722,14 @@ def current_user(request: web.Request) -> dict[str, Any] | None:
 
 def require_user(request: web.Request) -> dict[str, Any] | web.Response:
     classroom = is_classroom_request(request)
-    user, error = classroom_identity(request) if classroom else (current_user(request), "请先登录。")
+    user, error, code = classroom_identity(request) if classroom else (current_user(request), "请先登录。", "")
     if not user:
-        return json_response({"error": error}, 401)
+        return json_response({"error": error, **({"code": code} if classroom else {})}, 401)
     if classroom or request.method not in {"GET", "HEAD", "OPTIONS"}:
         supplied = request.headers.get("X-CSRF-Token", "")
         if not supplied or not supplied.isascii() or not hmac.compare_digest(supplied, str(user["csrfToken"])):
             return json_response({"error": "班主任账号或教室绑定已变化，正在重新关联。" if classroom
-                                  else "页面凭证已失效，请刷新后重试。"}, 401 if classroom else 403)
+                                  else "页面凭证已失效，请刷新后重试。", **({"code": "classroom_proof_stale"} if classroom else {})}, 401 if classroom else 403)
     return user
 
 
@@ -1090,8 +1090,8 @@ async def login(request: web.Request) -> web.Response:
 
 async def session(request: web.Request) -> web.Response:
     if is_classroom_request(request):
-        user, error = classroom_identity(request)
-        return json_response({"authenticated": bool(user), **({"user": user} if user else {"error": error})},
+        user, error, code = classroom_identity(request)
+        return json_response({"authenticated": bool(user), **({"user": user} if user else {"error": error, "code": code})},
                              200 if user else 401)
     user = current_user(request)
     return json_response({"authenticated": bool(user), **({"user": user} if user else {})})

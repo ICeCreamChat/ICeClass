@@ -48,7 +48,7 @@ public sealed class BoothServer : IAsyncDisposable
     public PhoneConnection Connection { get; } = new();
     public ConnectionAssessment? ConnectionAssessment { get; set; }
     public PublicPhonePairing PublicPhone { get; }
-    public bool UsesPublicPhone => RelayUrl is null && !OnlineServiceConfigured && PublicPhone.Portal is not null;
+    public bool UsesPublicPhone => !Registration.RequireApproval && RelayUrl is null && !OnlineServiceConfigured && PublicPhone.Portal is not null;
     private bool publicPhoneIsComputer;
     public string DesktopKey { get; } = Secret();
     public RoomRegistration Registration { get; private set; } = NewRegistration();
@@ -144,6 +144,7 @@ public sealed class BoothServer : IAsyncDisposable
         {
             if (!AuthorizedDesktop(context)) return Results.Unauthorized();
             try { return Results.Json(new { iceServers = await RefreshDesktopIce(context.RequestAborted) }); }
+            catch (UnauthorizedAccessException) { return Results.Unauthorized(); }
             catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException
                 or JsonException or ArgumentException or NotSupportedException)
             { return Results.StatusCode(503); }
@@ -408,7 +409,7 @@ public sealed class BoothServer : IAsyncDisposable
         var joinUrl = JoinUrl(endpoint);
         return new
         {
-        room = Registration.Id, key = Registration.ViewerKey,
+        room = Registration.Id, key = Registration.ViewerKey, requireApproval = Registration.RequireApproval,
         signalUrl = RelayUrl is null ? $"wss://127.0.0.1:{HttpsPort}/signal" : WebSocketUrl(RelayUrl),
         iceRefreshUrl = RelayUrl is null ? null : $"/api/desktop-ice?key={DesktopKey}",
         connectionAssessment = ConnectionAssessment,
@@ -544,6 +545,8 @@ public sealed class BoothServer : IAsyncDisposable
                 using var response = await OnlineHttp(relay).PostAsJsonAsync(relay + "/api/rooms", next, timeout.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode) throw new InvalidOperationException("远程服务无法创建连接，请检查服务地址和服务器状态。");
                 var reply = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token).ConfigureAwait(false);
+                if (!reply.TryGetProperty("requireApproval", out var approval) || approval.ValueKind != JsonValueKind.True)
+                    throw new InvalidOperationException("请先更新学校服务，再连接手机。本机摄像头仍可使用。");
                 if (reply.TryGetProperty("iceServers", out var supplied) && supplied.ValueKind == JsonValueKind.Array)
                 {
                     var servers = supplied.EnumerateArray().ToArray(); ValidateIceServers(servers);
@@ -597,12 +600,8 @@ public sealed class BoothServer : IAsyncDisposable
             var viewerUrl = RelayUrl + "/api/viewer?room=" + Registration.Id + "&key=" + Registration.ViewerKey;
             using var check = await online.GetAsync(viewerUrl, cancellation).ConfigureAwait(false);
             if (check.StatusCode != HttpStatusCode.Unauthorized) return await ReadIceServers(check, cancellation).ConfigureAwait(false);
-            // Recover the same pairing after a relay restart, preserving the QR and
-            // both independent authorization keys. An occupied ID must match both keys.
-            using var response = await online.PostAsJsonAsync(RelayUrl + "/api/rooms", Registration, cancellation).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) throw new InvalidOperationException("暂时无法恢复手机连接，请在电脑端点「刷新二维码」。");
-            using var recovered = await online.GetAsync(viewerUrl, cancellation).ConfigureAwait(false);
-            return await ReadIceServers(recovered, cancellation).ConfigureAwait(false);
+            // A revoked or expired room must not be recreated with its old QR and a lost controller lock.
+            throw new UnauthorizedAccessException("本次配对已经失效，请刷新二维码后重连。");
         }
         finally { configuring.Release(); }
     }
@@ -647,7 +646,9 @@ public sealed class BoothServer : IAsyncDisposable
             context.Response.Headers["X-Content-Type-Options"] = "nosniff";
             context.Response.Headers["Referrer-Policy"] = "no-referrer";
             context.Response.Headers["Cache-Control"] = "no-store";
-            context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' https: wss: http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+            context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https: wss: http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+            if (context.Request.Path == "/phone") context.Response.Headers["Content-Security-Policy"] =
+                context.Response.Headers.ContentSecurityPolicy.ToString().Replace("blob: data:", "blob:");
             context.Response.Headers["Permissions-Policy"] = context.Request.Path == "/phone"
                 ? "camera=(self), microphone=(self)" : "camera=(self), microphone=()";
             await next();
@@ -662,8 +663,8 @@ public sealed class BoothServer : IAsyncDisposable
             var room = rooms.Find(context.Request.Query["room"].ToString());
             if (room is null && online) return Results.StatusCode(503);
             if (room is null || !room.Authorize("sender", context.Request.Query["join"].ToString())) return Results.Unauthorized();
-            return Results.Json(new { room = room.Registration.Id, key = room.Registration.JoinKey, signalUrl = $"{(context.Request.IsHttps ? "wss" : "ws")}://{context.Request.Host}{context.Request.PathBase}/signal", iceServers = iceServers?.Invoke(room) ?? room.Registration.IceServers ?? [], online,
-                iceRefreshUrl = online ? "api/phone?room=" + room.Registration.Id + "&join=" + room.Registration.JoinKey : null });
+            return Results.Json(new { room = room.Registration.Id, key = room.Registration.JoinKey, signalUrl = $"{(context.Request.IsHttps ? "wss" : "ws")}://{context.Request.Host}{context.Request.PathBase}/signal", requireApproval = room.Registration.RequireApproval, iceServers = room.Registration.RequireApproval ? Array.Empty<JsonElement>() : iceServers?.Invoke(room) ?? room.Registration.IceServers ?? [], online,
+                iceRefreshUrl = online && !room.Registration.RequireApproval ? "api/phone?room=" + room.Registration.Id + "&join=" + room.Registration.JoinKey : null });
         });
         app.Map("/signal", async context =>
         {
@@ -672,7 +673,7 @@ public sealed class BoothServer : IAsyncDisposable
             if (room is null || !room.Authorize(role, context.Request.Query["key"].ToString())) { context.Response.StatusCode = 401; return; }
             if (!context.WebSockets.IsWebSocketRequest) { context.Response.StatusCode = 400; return; }
             using var socket = await context.WebSockets.AcceptWebSocketAsync();
-            await room.Handle(socket, role, context.RequestAborted);
+            await room.Handle(socket, role, context.RequestAborted, iceServers?.Invoke(room));
         });
     }
 

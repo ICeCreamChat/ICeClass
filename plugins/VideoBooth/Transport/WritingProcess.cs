@@ -99,31 +99,36 @@ internal sealed record WritingProcess(
 
     internal static long ReadInteger(JsonElement value, string field, long min = 1, long max = MaxTimestamp)
     {
+        // WebView2 ExecuteScriptAsync serializes large integer timestamps in exponent notation.
         if (!value.TryGetProperty(field, out var number) || number.ValueKind != JsonValueKind.Number ||
-            !number.TryGetInt64(out var result) || result < min || result > max) throw Invalid();
-        return result;
+            !number.TryGetDecimal(out var result) || decimal.Truncate(result) != result || result < min || result > max) throw Invalid();
+        return checked((long)result);
     }
 
     private static InvalidDataException Invalid() => new("写题过程格式无效，请继续展示后重试。");
 }
 
-internal enum LessonAudioSource { Off, Hold, Local, Phone }
+internal enum LessonAudioSource { Off, Hold, Local, Phone, Paused, Reset }
 
-internal readonly record struct LessonAudioState(long Epoch, LessonAudioSource Source)
+internal readonly record struct LessonAudioState(long Epoch, LessonAudioSource Source, bool Frozen = false)
 {
     internal static LessonAudioState Parse(JsonElement payload)
     {
-        WritingProcess.RequireFields(payload, "epoch", "source");
+        var phase = payload.TryGetProperty("frozen", out var frozen);
+        WritingProcess.RequireFields(payload, phase ? ["epoch", "source", "frozen"] : ["epoch", "source"]);
+        if (phase && frozen.ValueKind is not (JsonValueKind.False or JsonValueKind.True)) throw new InvalidDataException("收音阶段无效。");
         var epoch = WritingProcess.ReadInteger(payload, "epoch");
         var source = payload.GetProperty("source");
         return new(epoch, (source.ValueKind == JsonValueKind.String ? source.GetString() : null) switch
         {
             "off" => LessonAudioSource.Off,
             "hold" => LessonAudioSource.Hold,
+            "paused" => LessonAudioSource.Paused,
+            "reset" => LessonAudioSource.Reset,
             "local" => LessonAudioSource.Local,
             "phone" => LessonAudioSource.Phone,
             _ => throw new InvalidDataException("展台收音状态无效。")
-        });
+        }, phase && frozen.GetBoolean());
     }
 }
 

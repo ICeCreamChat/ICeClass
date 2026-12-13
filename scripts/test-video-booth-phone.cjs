@@ -11,7 +11,7 @@ const portrait = path.resolve(__dirname, '../web_controller/assets/banban/portra
 const origin = 'http://127.0.0.1';
 const prefix = '/videobooth-connect';
 const onlineAssets = [
-  'banban-portrait.webp', 'control-focus.css', 'orientation.js', 'phone-camera.js',
+  'banban-portrait.webp', 'booth-media.js', 'control-focus.css', 'orientation.js', 'phone-camera.js',
   'phone.js', 'shared.js', 'styles.css'
 ];
 let browser;
@@ -26,7 +26,7 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
   // Match the online response policy in server/videobooth_connect.py.
   const headers = online ? {
     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; " +
-      "img-src 'self'; media-src 'self' blob:; connect-src 'self' " + new URL(signalUrl).origin + '; ' +
+      "img-src 'self' blob:; media-src 'self' blob:; connect-src 'self' " + new URL(signalUrl).origin + '; ' +
       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
     'Permissions-Policy': 'camera=(self), microphone=(self)',
     'X-Content-Type-Options': 'nosniff',

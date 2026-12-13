@@ -92,7 +92,8 @@ foreach ($exe in @($receiverExe, $teacherExe)) {
 $boothArchive = Join-Path $dist 'receiver/VoiceResources/VideoBooth.zip'
 $boothReceipt = Join-Path $dist 'receiver/VideoBooth.json'
 $booth = Read-VideoBoothBuildManifest $boothArchive $boothReceipt $Dotnet
-if ($booth.version -ne '1.1.0') { throw '便携包要求 VideoBooth 1.1.0。' }
+$boothVersion = ([xml](Get-Content -LiteralPath (Join-Path $repo 'plugins/VideoBooth/ICeClass.VideoBooth.csproj') -Raw)).Project.PropertyGroup.Version
+if (!$boothVersion -or $booth.version -ne $boothVersion) { throw "便携包要求 VideoBooth $boothVersion。" }
 $plugin = [IO.Compression.ZipFile]::OpenRead($boothArchive)
 try {
     $settings = [IO.StreamReader]::new($plugin.GetEntry('online-service.json').Open())

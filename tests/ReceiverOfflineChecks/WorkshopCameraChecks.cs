@@ -85,7 +85,7 @@ internal static partial class WorkshopLifecycleChecks
                 await Task.Delay(1000, deadline.Token);
                 final = await Evaluate("readCameraTest()");
                 if (final.GetProperty("width").GetInt32() != 1920 || final.GetProperty("height").GetInt32() != 1080)
-                    throw new InvalidOperationException("The decoded loopback resolution fell below 1920x1080.");
+                    throw new InvalidOperationException($"The decoded loopback resolution fell below 1920x1080 after {i + 1}s: {final}; sender: {await camera.SampleAsync(deadline.Token)}");
             }
             double Delta(string key) => final.GetProperty(key).GetDouble() - before.GetProperty(key).GetDouble();
             var seconds = Delta("time") / 1000;
@@ -95,9 +95,11 @@ internal static partial class WorkshopLifecycleChecks
                 freezes = Delta("freezes"), dropped = Delta("dropped"), receiver = final, sender }));
             if (disconnected is not null || seconds < 20 || fps < 28 || Delta("freezes") != 0 || Delta("dropped") > 2 ||
                 final.GetProperty("codec").GetString() != "video/H264" || sender.GetProperty("codec").GetString() != "video/H264" ||
-                sender.GetProperty("contentHint").GetString() != "detail" ||
-                sender.GetProperty("degradationPreference").GetString() != "maintain-resolution" ||
-                sender.GetProperty("scaleResolutionDownBy").GetDouble() != 1 || sender.GetProperty("maxBitrate").GetInt32() != 10_000_000 ||
+                sender.GetProperty("contentHint").GetString() != "" ||
+                sender.GetProperty("degradationPreference").GetString() != "balanced" ||
+                sender.GetProperty("frameWidth").GetInt32() != 1920 || sender.GetProperty("frameHeight").GetInt32() != 1080 ||
+                (sender.TryGetProperty("scaleResolutionDownBy", out var scale) && scale.GetDouble() != 1) ||
+                sender.GetProperty("maxBitrate").GetInt32() != 10_000_000 ||
                 sender.GetProperty("maxFramerate").GetInt32() != 30)
                 throw new InvalidOperationException("The WebView2 host loopback did not meet the HD configuration or playback targets.");
             await camera.StopAsync(deadline.Token);

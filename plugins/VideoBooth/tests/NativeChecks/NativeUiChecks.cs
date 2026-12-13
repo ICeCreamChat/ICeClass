@@ -386,12 +386,19 @@ internal static class NativeUiChecks
         await Wait(() => Task.FromResult(MatchesAspect(window.Size, 16d / 9)));
         await Script("document.getElementById('toggleControls').click()");
         await Script("document.getElementById('requestReview').click()");
-        await Event("review_requested");
-        var frame = await Command("freeze_frame");
+        var held = await Event("frame_held");
+        var reviewRequest = await Event("review_requested");
+        Program.Expect(held.GetProperty("payload").GetProperty("capturedAt").GetInt64() ==
+            reviewRequest.GetProperty("payload").GetProperty("heldAnswer").GetProperty("capturedAt").GetInt64(),
+            "direct review binds the held frame before contacting the host");
+        var frame = await Command("freeze_frame", new { acceptHeldFrame = true });
+        if (Is(frame, "error") && frame.GetProperty("payload").TryGetProperty("message", out var errorMessage))
+            throw new InvalidOperationException("Native freeze failed: " + errorMessage.GetString());
         Program.Expect(Is(frame,"frame"), "real synchronous WebView2 freeze returns frame instead of Promise empty object");
         var payload = frame.GetProperty("payload"); var firstGeneration = payload.GetProperty("generation").GetInt64();
         Program.Expect(payload.GetProperty("width").GetInt64() == 320 && payload.GetProperty("height").GetInt64() == 180
             && payload.GetProperty("capturedAt").GetInt64() > 0 && firstGeneration == generation
+            && payload.GetProperty("processEpoch").GetInt64() == held.GetProperty("payload").GetProperty("workItemId").GetInt64()
             && payload.GetProperty("rotation").GetInt64() == 0 && !payload.GetProperty("mirrored").GetBoolean(), "frame fields and normalized integer timestamps/generation traverse native pipe");
         using (var bytes = new MemoryStream(Convert.FromBase64String(payload.GetProperty("dataUrl").GetString()!.Split(',')[1])))
         using (var image = new Bitmap(bytes))
@@ -475,7 +482,7 @@ internal static class NativeUiChecks
         Program.Expect(Is(await Command("freeze_frame",new { generation=firstGeneration }),"error")
             && Is(await Command("review_state",new { generation=firstGeneration,state="complete",verdict="correct",strength="旧结论",knowledgePoints=new[]{"定义域"} }),"error")
             && Is(await Command("resume",new { generation=firstGeneration }),"error"), "native commands reject old generation freeze/result/resume against actual page");
-        Program.Expect(Is(await Command("freeze_frame"),"frame"), "current generation still freezes after stale commands rejected");
+        Program.Expect(Is(await Command("freeze_frame", new { acceptHeldFrame = true }),"frame"), "current generation still freezes after stale commands rejected");
         await Script("window.__realFreeze=window.booth.freezeFrame;window.booth.freezeFrame=async()=>({});");
         Program.Expect(Is(await Command("freeze_frame"),"error"), "native bridge explicitly rejects Promise methods");
         await Script("window.booth.freezeFrame=window.__realFreeze;");

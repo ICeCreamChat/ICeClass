@@ -94,7 +94,7 @@ export function filterIceDescription({ type, sdp }) {
     (line, candidate) => usableIceCandidate(candidate) ? line : '') };
 }
 
-function withVideoBitrateHints(sdp, startKbps, minKbps) {
+export function withVideoBitrateHints(sdp, startKbps = LAN_START_KBPS, minKbps) {
   return sdp.split(/(?=^m=)/m).map(section => {
     if (!section.startsWith('m=video ')) return section;
     const payloads = new Set([...section.matchAll(/^a=rtpmap:(\d+)[ \t]+(?:H264|VP8|VP9|AV1)\/90000\r?$/gim)]
@@ -360,9 +360,9 @@ export class Signal {
       const probing = !!this.pendingProbe;
       this.socket = null;
       this.finishProbe(false);
-      if (event.code === 4001) {
+      if ([4001, 4003, 4004].includes(event.code)) {
         this.stop();
-        if (this.callbacks.replaced) this.callbacks.replaced();
+        if (this.callbacks.replaced) this.callbacks.replaced(event.code);
         return;
       }
       if (this.callbacks.lost) this.callbacks.lost();
@@ -437,6 +437,10 @@ export class MediaPeer {
       if (this.attempt?.peer === peer && (candidate.type === 'relay' || /\btyp relay\b/.test(candidate.candidate))) this.attempt.relay = true;
       this.signal.send('candidate', { id, candidate: candidate.toJSON ? candidate.toJSON() : candidate });
     };
+    if (this.handlers.channel) peer.ondatachannel = event => {
+      if (this.peer === peer && event.channel.label === 'booth-media') this.handlers.channel(event.channel, peer);
+      else event.channel.close();
+    };
     peer.ontrack = event => {
       if (this.peer !== peer) return;
       if (event.track.kind === 'audio') { this.handlers.audio?.(event.track, peer); return; }
@@ -492,7 +496,7 @@ export class MediaPeer {
     this.handlers.live?.();
   }
   watchRoute(attempt) {
-    if (!attempt.sender || attempt.routeTimer != null) return;
+    if (attempt.suspended || !attempt.sender || attempt.routeTimer != null) return;
     attempt.routeTimer = setInterval(() => void this.updateRoute(attempt), attempt.watchBandwidth ? 1250 : 3000);
     void this.updateRoute(attempt);
   }
@@ -556,7 +560,7 @@ export class MediaPeer {
     }
   }
   async offer(stream, { force = false, automatic = false, waitForFrame = false, recovery = false, watchBandwidth = false,
-    phoneAudio = false } = {}) {
+    phoneAudio = false, suspended = false, resumeId } = {}) {
     if (this.attempt?.previous) return;
     const previous = recovery ? { peer: this.peer, id: this.id, attempt: this.attempt } : null;
     if (previous && (!previous.attempt?.live || previous.peer?.connectionState !== 'connected')) {
@@ -569,7 +573,7 @@ export class MediaPeer {
     if (this.attempt) this.attempt.routeTimer = null;
     if (!automatic) this.retryUsed = false;
     const id = Date.now().toString(36) + '-' + (++this.sequence);
-    const attempt = this.attempt = { id, previous, frame: !recovery && !waitForFrame, relay: false,
+    const attempt = this.attempt = { id, previous, suspended, frame: suspended || (!recovery && !waitForFrame), relay: false,
       watchBandwidth: watchBandwidth && !onlyTcpTurn(this.config.iceServers) };
     try {
       if (!recovery || Date.now() - this.iceRefreshedAt >= TURN_REISSUE_MS) await this.refreshIce(force);
@@ -580,9 +584,13 @@ export class MediaPeer {
       }
       attempt.maxBitrate = this.localOnly ? LAN_BITRATE : RELAY_BITRATE;
       const peer = attempt.peer = this.make(id, recovery);
+      if (this.handlers.channel && peer.createDataChannel) {
+        try { this.handlers.channel(peer.createDataChannel('booth-media'), peer); } catch { /* Optional snapshots only. */ }
+      }
       for (const track of stream.getVideoTracks()) {
         clearCameraContentHint(track);
         attempt.sender = peer.addTrack(track, stream);
+        if (suspended) await attempt.sender.replaceTrack(null);
       }
       for (const transceiver of peer.getTransceivers?.() || []) {
         if (transceiver.sender === attempt.sender && transceiver.direction === 'sendrecv') transceiver.direction = 'sendonly';
@@ -612,13 +620,30 @@ export class MediaPeer {
       attempt.deadline = Date.now() + timeout;
       this.arm(attempt, timeout);
       attempt.announced = this.signal.send('offer', { id, description: filterIceDescription(peer.localDescription), ...(force ? { retry: true } : {}),
-        ...(recovery ? { recovery: true } : {}) });
+        ...(recovery ? { recovery: true } : {}), ...(suspended ? { suspended: true } : {}), ...(resumeId ? { resumeId } : {}) });
       if (recovery && !attempt.announced) this.rejectRecovery(id);
     } catch (_) {
       if (operation !== this.operation) return;
       if (recovery) this.recover(attempt);
       else this.arm(attempt, 800);
     }
+  }
+  async suspendVideo() {
+    const attempt = this.attempt, sender = attempt?.sender;
+    if (!sender) return;
+    attempt.suspended = attempt.frame = true;
+    clearTimeout(attempt.timer);
+    clearInterval(attempt.routeTimer);
+    try {
+      const parameters = sender.getParameters();
+      if (parameters.encodings?.length) {
+        for (const encoding of parameters.encodings) encoding.active = false;
+        await sender.setParameters(parameters);
+        return;
+      }
+    } catch { /* Older mobile engines can still detach only the video track. */ }
+    try { await sender.replaceTrack(null); }
+    catch { if (this.attempt === attempt) this.close(); }
   }
   async replaceVideoTrack(track) {
     const peer = this.peer;

@@ -21,6 +21,7 @@ PREFIX = '/videobooth-connect'
 ROOM_LIMIT = 256
 ROOM_IDLE = TURN_LIFETIME = 7200
 TURN_REFRESH = 3600
+APPROVAL_TIMEOUT = 60
 BODY_LIMIT = 64 * 1024
 RATE_LIMIT = 30
 RATE_WINDOW = 60
@@ -35,7 +36,7 @@ ASSETS = {
     'orientation.js': 'text/javascript', 'phone-camera.js': 'text/javascript',
     'preparation-client.js': 'text/javascript', 'banban-portrait.webp': 'image/webp',
     'process-recorder.js': 'text/javascript', 'lesson-audio.js': 'text/javascript',
-    'lesson-audio-worklet.js': 'text/javascript',
+    'lesson-audio-worklet.js': 'text/javascript', 'booth-media.js': 'text/javascript',
 }
 PRIVATE = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff'}
 
@@ -87,6 +88,9 @@ class Room:
     viewer_key: str
     join_key: str
     last_activity: float
+    approval: bool = False
+    controller: str | None = None
+    pending: dict = field(default_factory=dict)
     peers: dict = field(default_factory=dict)
     turn: dict = field(default_factory=dict)
     notify_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -108,10 +112,25 @@ class Room:
             message = '{"type":"peer","present":' + ('true}' if len(sockets) == 2 else 'false}')
             await asyncio.gather(*(send(socket, message) for socket in sockets))
 
+    async def candidates(self):
+        await send(self.peers.get('viewer'), json.dumps({'type': 'auth_request', 'payload': [
+            {'candidateId': key, 'code': item[1]} for key, item in self.pending.items()]}))
+
+    async def expire_candidate(self, socket):
+        await asyncio.sleep(APPROVAL_TIMEOUT)
+        for ident, item in list(self.pending.items()):
+            if item[0] is socket:
+                del self.pending[ident]
+                await self.candidates()
+                await socket.close(code=4003, message=b'Approval expired')
+                break
+
     async def close(self):
-        sockets = tuple(self.peers.values())
+        sockets = (*self.peers.values(), *(item[0] for item in self.pending.values()))
+        self.pending.clear()
+        self.controller = None
         self.peers.clear()
-        await asyncio.gather(*(socket.close(code=1001, message=b'Room closed') for socket in sockets))
+        await asyncio.gather(*(socket.close(code=4004 if self.approval else 1001, message=b'Room closed') for socket in sockets))
 
 
 class VideoBoothConnect:
@@ -194,9 +213,10 @@ class VideoBoothConnect:
         elif len(self.rooms) >= ROOM_LIMIT:
             return failure(503)
         else:
-            room = self.rooms[room_id] = Room(viewer, join, now)
+            room = self.rooms[room_id] = Room(viewer, join, now, approval=data.get("requireApproval") is True)
         room.last_activity = now
-        return reply({'iceServers': room.servers('viewer', self.turn, now)})
+        return reply({'requireApproval': True, 'iceServers': []} if room.approval else
+                     {'iceServers': room.servers('viewer', self.turn, now)})
 
     async def remove(self, request):
         room_id = request.match_info['room_id']
@@ -213,20 +233,24 @@ class VideoBoothConnect:
         if room is None or not room.authorize('viewer', request.query.get('key')):
             return failure(401)
         room.last_activity = self.clock()
-        return reply({'iceServers': room.servers('viewer', self.turn, room.last_activity)})
+        return reply({'iceServers': [] if room.approval and not room.controller else
+                      room.servers('viewer', self.turn, room.last_activity)})
 
     async def phone(self, request):
         room_id = request.query.get('room', '')
         room = self.lookup(room_id)
         join = request.query.get('join')
         if room is None:
-            return failure(503)
+            return failure(401 if request.query.get('resume') == '1' else 503)
         if not room.authorize('sender', join):
             return failure(401)
         origin = signal_origin(request)
         if origin is None:
             return failure(400)
         room.last_activity = self.clock()
+        if room.approval:
+            return reply({'room': room_id, 'key': join, 'signalUrl': origin + PREFIX + '/signal',
+                          'iceServers': [], 'online': True, 'requireApproval': True})
         return reply({'room': room_id, 'key': join, 'signalUrl': origin + PREFIX + '/signal',
                       'iceServers': room.servers('sender', self.turn, room.last_activity), 'online': True,
                       'iceRefreshUrl': 'api/phone?' + urlencode({'room': room_id, 'join': join})})
@@ -237,6 +261,63 @@ class VideoBoothConnect:
             return failure(401)
         room.last_activity = self.clock()
         return failure(204)
+
+    async def grant(self, room, socket):
+        previous = room.peers.get('sender')
+        room.peers['sender'] = socket
+        now = self.clock()
+        await send(socket, json.dumps({'type': 'auth_granted', 'payload': {
+            'controllerToken': room.controller, 'iceServers': room.servers('sender', self.turn, now)}}))
+        if previous is not None and previous is not socket:
+            await previous.close(code=4001, message=b'Session resumed')
+        await send(room.peers.get('viewer'), json.dumps({'type': 'auth_active', 'payload': {
+            'iceServers': room.servers('viewer', self.turn, now)}}))
+        await room.notify()
+
+    async def request_control(self, room, socket):
+        # No token in URL, access logs, QR or messages forwarded to the other peer.
+        try:
+            packet = await asyncio.wait_for(socket.receive_json(), 8)
+            if packet.get('type') != 'auth_request':
+                return False
+            token = packet['payload'].get('controllerToken')
+        except (asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return False
+        if socket.closed or self.closed:
+            return False
+        if room.controller:
+            if valid_token(token, 43, 43) and hmac.compare_digest(token, room.controller):
+                await self.grant(room, socket)
+                return True
+            await send(socket, '{"type":"auth_busy"}')
+            return False
+        if token or len(room.pending) >= 2:
+            await send(socket, '{"type":"auth_busy"}')
+            return False
+        ident = secrets.token_urlsafe(32)
+        code = f'{secrets.randbelow(10000):04}'
+        while any(item[1] == code for item in room.pending.values()):
+            code = f'{secrets.randbelow(10000):04}'
+        room.pending[ident] = socket, code
+        await send(socket, json.dumps({'type': 'auth_pending', 'payload': {'code': code}}))
+        await room.candidates()
+        return True
+
+    async def decide(self, room, action, payload):
+        ident = payload.get('candidateId') if isinstance(payload, dict) else None
+        if not isinstance(ident, str) or ident not in room.pending or room.controller:
+            return
+        socket, _ = room.pending.pop(ident)
+        if action == 'auth_approve' and not socket.closed:
+            room.controller = secrets.token_urlsafe(32)
+            rejected = [item[0] for item in room.pending.values()]
+            room.pending.clear()
+            await self.grant(room, socket)
+        else:
+            rejected = [socket]
+        await room.candidates()
+        for waiting in rejected:
+            await waiting.close(code=4003, message=b'Not authorized')
 
     async def signal(self, request):
         room_id, role, key = (request.query.get(name, '') for name in ('room', 'role', 'key'))
@@ -251,16 +332,33 @@ class VideoBoothConnect:
             await socket.close(code=1001, message=b'Room closed')
             return socket
 
-        previous = room.peers.get(role)
-        room.peers[role] = socket
-        room.last_activity = self.clock()
+        expiry = None
         other = 'sender' if role == 'viewer' else 'viewer'
         try:
-            if previous is not None:
-                await previous.close(code=4001, message=b'Connection replaced')
-            await room.notify()
+            if room.approval and role == 'sender':
+                if not await self.request_control(room, socket) or self.lookup(room_id) is not room:
+                    await socket.close(code=4003, message=b'Not authorized')
+                    return socket
+            else:
+                previous = room.peers.get(role)
+                room.peers[role] = socket
+                room.last_activity = self.clock()
+                if previous is not None:
+                    await previous.close(code=4001, message=b'Connection replaced')
+                if room.approval:
+                    await room.candidates()
+                    if room.controller:
+                        await send(socket, json.dumps({'type': 'auth_active', 'payload': {
+                            'iceServers': room.servers('viewer', self.turn, self.clock())}}))
+                await room.notify()
+            if room.approval and role == 'sender' and room.peers.get(role) is not socket:
+                expiry = asyncio.create_task(room.expire_candidate(socket))
             async for packet in socket:
-                if room.peers.get(role) is not socket or packet.type == WSMsgType.ERROR:
+                if room.peers.get(role) is not socket:
+                    if any(item[0] is socket for item in room.pending.values()):
+                        continue
+                    break
+                if packet.type == WSMsgType.ERROR:
                     break
                 if packet.type == WSMsgType.BINARY:
                     await socket.close(code=1003, message=b'Text signalling only')
@@ -277,10 +375,29 @@ class VideoBoothConnect:
                 if message == 'ping':
                     room.last_activity = self.clock()
                     await send(socket, '{"type":"pong"}')
-                elif message in MESSAGES:
+                elif room.approval and role == 'viewer' and message in ('auth_approve', 'auth_reject'):
+                    await self.decide(room, message, value.get('payload'))
+                elif room.approval and role == 'viewer' and message == 'auth_revoke':
+                    if self.rooms.get(room_id) is room:
+                        del self.rooms[room_id]
+                    await room.close()
+                    break
+                elif room.approval and role == 'sender' and message == 'ice_refresh':
+                    await send(socket, json.dumps({'type': 'ice_update', 'payload': room.servers('sender', self.turn, self.clock())}))
+                elif message in MESSAGES or (room.approval and (
+                        role == 'viewer' and message in ('board_state', 'cmd_ack') or
+                        role == 'sender' and message == 'control_cmd')):
                     room.last_activity = self.clock()
                     await send(room.peers.get(other), packet.data)
         finally:
+            if expiry is not None and not expiry.done():
+                expiry.cancel()
+                with suppress(asyncio.CancelledError):
+                    await expiry
+            for ident, item in list(room.pending.items()):
+                if item[0] is socket:
+                    del room.pending[ident]
+                    await room.candidates()
             if room.peers.get(role) is socket:
                 del room.peers[role]
                 room.last_activity = self.clock()
@@ -296,12 +413,13 @@ class VideoBoothConnect:
 
 def static_headers(request, *, phone=False):
     origin = signal_origin(request)
+    images = "'self' blob:" if phone else "'self'"
     connect = "'self'" if origin is None else "'self' " + origin
     return {
         **PRIVATE,
         'Permissions-Policy': 'camera=(self), microphone=(self)' if phone else 'camera=(self), microphone=()',
         'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; "
-        f"img-src 'self'; media-src 'self' blob:; connect-src {connect}; "
+        f"img-src {images}; media-src 'self' blob:; connect-src {connect}; "
         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
     }
 

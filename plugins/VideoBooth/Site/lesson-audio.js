@@ -57,7 +57,7 @@ export class PhoneLessonAudio {
       };
       this.changed();
     } catch {
-      // An unavailable Web Audio graph leaves the host on the local microphone.
+      // Do not fall back to the classroom microphone without an explicit action.
       this.source?.disconnect(); this.node?.disconnect();
       this.source = this.node = null;
       if (this.element) this.element.srcObject = null;

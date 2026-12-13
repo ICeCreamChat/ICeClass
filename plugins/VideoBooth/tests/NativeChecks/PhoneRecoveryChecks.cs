@@ -53,7 +53,7 @@ internal static class PhoneRecoveryChecks
             {
                 if (!Volatile.Read(ref roomReady)) return Results.StatusCode(503);
                 registeredRooms.Enqueue(room.Id);
-                return Results.Json(new { iceServers = Array.Empty<object>() });
+                return Results.Json(new { requireApproval = true, iceServers = Array.Empty<object>() });
             });
             relay.MapDelete("/api/rooms/{id}", (string id) =>
             {

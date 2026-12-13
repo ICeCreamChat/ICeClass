@@ -6,7 +6,9 @@ using ICeClass.VideoBooth.Transport;
 
 namespace ICeClass.Receiver;
 
-internal sealed record ClassroomMathTranscript(int OffsetMs, string Text)
+internal sealed record ClassroomMathSpeech(int DurationMs, ClassroomMathTranscript[] Segments, bool Truncated);
+
+internal sealed record ClassroomMathTranscript(int OffsetMs, string Text, bool Frozen = false)
 {
     internal object Payload() => new { offsetMs = OffsetMs, text = Text };
 }
@@ -18,8 +20,7 @@ internal sealed record ClassroomMathAnswer(ClassroomMathImage Image, WritingProc
         var image = ClassroomMathImage.FromPayload(payload);
         if (!payload.TryGetProperty("process", out var process))
         {
-            if (payload.TryGetProperty("processEpoch", out _)) throw new InvalidDataException("展台写题过程缺少节点。");
-            return new(image, null, 0);
+            return new(image, null, payload.TryGetProperty("processEpoch", out _) ? WritingProcess.ReadInteger(payload, "processEpoch") : 0);
         }
         return new(image, WritingProcess.Parse(process, image.CapturedAt), WritingProcess.ReadInteger(payload, "processEpoch"));
     }

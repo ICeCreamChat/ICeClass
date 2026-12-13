@@ -192,7 +192,21 @@ internal sealed class VideoBoothCamera(Action<string> disconnected, CoreWebView2
         core.FrameNavigationStarting += (_, e) => e.Cancel = true;
         core.NewWindowRequested += (_, e) => e.Handled = true;
         core.DownloadStarting += (_, e) => e.Cancel = true;
-        core.ProcessFailed += (_, _) => ReportDisconnected();
+        var recovery = new ICeClass.VideoBooth.BoothBrowserRecovery();
+        core.ProcessFailed += (_, e) =>
+        {
+            if (_closed) return;
+            var decision = recovery.OnFailure(e.ProcessFailedKind, Environment.TickCount64);
+            System.Diagnostics.Trace.TraceWarning("Booth camera: {0} {1}", e.ProcessFailedKind, decision);
+            if (decision == ICeClass.VideoBooth.BoothBrowserRecovery.Decision.Ignore) return;
+            if (decision == ICeClass.VideoBooth.BoothBrowserRecovery.Decision.Reload)
+            {
+                try { core.Reload(); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException) { }
+            }
+            // A reloaded capture document has lost its camera grant and peer connection.
+            ReportDisconnected();
+        };
         core.PermissionRequested += (_, e) =>
         {
             if (ClassroomWebViewRuntime.PermissionForThisRequest(e, message => _arming?.Answer.TrySetException(new InvalidOperationException(message))) &&
@@ -343,7 +357,7 @@ internal sealed class VideoBoothCamera(Action<string> disconnected, CoreWebView2
 
     private const string Html = """
         <!doctype html><meta charset="utf-8"><script type="module">
-        import { clearCameraContentHint, preferVideoCodecs, tuneVideoSender, videoStats } from './shared.js';
+        import { clearCameraContentHint, preferVideoCodecs, tuneVideoSender, videoStats, withVideoBitrateHints } from './shared.js';
         let started = false, peer, stream;
         // Initialize WebRTC without requesting media or contacting a signaling server.
         try { peer = new RTCPeerConnection(); } catch {}
@@ -386,7 +400,13 @@ internal sealed class VideoBoothCamera(Action<string> disconnected, CoreWebView2
           started = true;
           try {
             peer ??= new RTCPeerConnection();
-            await peer.setRemoteDescription({type:'offer', sdp:data.offer});
+            // A quiet worksheet can leave the local encoder at its low-bandwidth startup size.
+            const sdp = withVideoBitrateHints(data.offer);
+            try { await peer.setRemoteDescription({type:'offer', sdp}); }
+            catch (error) {
+              if (sdp === data.offer) throw error;
+              await peer.setRemoteDescription({type:'offer', sdp:data.offer});
+            }
             const deviceId = data.deviceId ? {exact:data.deviceId} : undefined;
             try {
               stream = await navigator.mediaDevices.getUserMedia({audio:false, video:{

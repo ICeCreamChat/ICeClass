@@ -90,7 +90,12 @@ public sealed partial class App : Application
         _workshop = new ClassroomWorkshopService(ReceiverPaths.PluginDirectory(AppContext.BaseDirectory, workshopPreview),
             workshopPreview ? Path.Combine(AppContext.BaseDirectory, "PluginData", "VideoBooth", "data") : null) { LessonAudio = lessonAudio };
         _mathReview = new ClassroomMathReview(_workshop, () => ReceiverConfig.TryLoad(out var current) ? current : null,
-            transcript: lessonAudio.SnapshotAsync);
+            transcript: lessonAudio.SnapshotAsync, speech: lessonAudio.SpeechAsync);
+        lessonAudio.Changed = async (epoch, state, message) =>
+        {
+            try { await _workshop.CommandAsync("audio_status", new { epoch, state, message }, CancellationToken.None); }
+            catch (Exception error) when (error is not OutOfMemoryException) { /* The booth can close while reporting. */ }
+        };
         _workshop.Changed += () => Dispatcher.UIThread.Post(() => _studentVoiceWindow?.SetWorkshopState(_workshop.Snapshot()));
         _workshop.ActionRequested += (action, _) => { if (action == "open_workshop") { PresentStudentVoice(); _studentVoiceWindow?.OpenWorkshop(); } };
         _readingReminders = new ReadingReminderService();

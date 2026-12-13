@@ -5,6 +5,7 @@ using System.Text.Json;
 using ICeClass.VideoBooth;
 using ICeClass.VideoBooth.Transport;
 using ICeClass.WebViews;
+using Microsoft.Web.WebView2.Core;
 
 internal static class Program
 {
@@ -21,7 +22,11 @@ internal static class Program
             var cameraPermission = args.Contains("--camera-permission");
             var windowGestures = args.Contains("--window-gestures");
             var phoneExitSummary = args.Contains("--phone-exit-summary");
-            if (!fix1 && !cameraPermission && !windowGestures && !phoneExitSummary) ProtocolChecks();
+            if (!fix1 && !cameraPermission && !windowGestures && !phoneExitSummary)
+            {
+                ProtocolChecks();
+                RoomChecks.Run(Expect).GetAwaiter().GetResult();
+            }
             if (args.Contains("--ui") || fix1 || cameraPermission || windowGestures || phoneExitSummary)
             {
                 Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -117,6 +122,11 @@ internal static class Program
             Expect(ProtocolValidation.Integer(JsonSerializer.Deserialize<JsonElement>(value)) >= 0, "safe integer " + value);
         foreach (var value in new[] { "-1", "0.1", "9007199254740991.1", "9007199254740992", "\"1\"", "null", "1e100" })
             Reject(() => ProtocolValidation.Integer(JsonSerializer.Deserialize<JsonElement>(value)), "unsafe integer " + value);
+        Expect(WritingProcess.ReadInteger(JsonSerializer.Deserialize<JsonElement>("""{"processEpoch":1.79714161949e+12}"""), "processEpoch") == 1797141619490L,
+            "WebView2 exponent timestamps preserve the exact work item");
+        foreach (var invalid in new[] { "1.7971416194905e+12", "0", "9007199254740992", "1e100" })
+            Reject(() => WritingProcess.ReadInteger(JsonSerializer.Deserialize<JsonElement>("{\"epoch\":" + invalid + "}"), "epoch"),
+                "reject fractional or out-of-range work item: " + invalid);
         var normalized = ProtocolValidation.EventPayload("review_requested", JsonSerializer.Deserialize<JsonElement>("{\"generation\":4e0,\"capturedAt\":1.72e12}"));
         Expect(normalized["generation"] is long && normalized["capturedAt"] is long, "event numeric fields normalized to long");
         Reject(() => ProtocolValidation.EventPayload("review_requested", JsonSerializer.Deserialize<JsonElement>("{}")), "review generation required");
@@ -166,7 +176,17 @@ internal static class Program
             "remote proxies and system bypass rules remain available");
         var onlineSettings = Path.Combine(directory, ConnectionChoice.SettingsFileName);
         Expect(!ConnectionChoice.OnlineServiceUsesLoopbackProxy(directory, localProxy), "without a configured service the browser keeps the system proxy");
-        const string numericIce = "--disable-features=WebRtcHideLocalIpsWithMdns";
+        var recovery = new BoothBrowserRecovery();
+        Expect(recovery.OnFailure(CoreWebView2ProcessFailedKind.GpuProcessExited, 0) == BoothBrowserRecovery.Decision.Ignore &&
+            recovery.OnFailure(CoreWebView2ProcessFailedKind.UtilityProcessExited, 1) == BoothBrowserRecovery.Decision.Ignore,
+            "auxiliary process failures do not interrupt the lesson");
+        Expect(recovery.OnFailure(CoreWebView2ProcessFailedKind.RenderProcessExited, 100) == BoothBrowserRecovery.Decision.Reload &&
+            recovery.OnFailure(CoreWebView2ProcessFailedKind.RenderProcessUnresponsive, 200) == BoothBrowserRecovery.Decision.Reload &&
+            recovery.OnFailure(CoreWebView2ProcessFailedKind.RenderProcessExited, 60099) == BoothBrowserRecovery.Decision.Exit &&
+            recovery.OnFailure(CoreWebView2ProcessFailedKind.RenderProcessExited, 60100) == BoothBrowserRecovery.Decision.Reload &&
+            recovery.OnFailure(CoreWebView2ProcessFailedKind.BrowserProcessExited, 120200) == BoothBrowserRecovery.Decision.Exit,
+            "renderer reloads are bounded and browser process exit is fatal");
+        const string numericIce = "--disable-features=WebRtcHideLocalIpsWithMdns --autoplay-policy=no-user-gesture-required";
         Expect(WorkbenchForm.CreateBrowserOptions(directory, localProxy).AdditionalBrowserArguments == numericIce,
             "workbench options always enable numeric ICE candidates");
         File.WriteAllText(onlineSettings, """{"url":"broken"}""");

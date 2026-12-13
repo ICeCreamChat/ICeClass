@@ -84,6 +84,26 @@ internal static partial class WorkshopLifecycleChecks
             transcript.Clear();
             transcript.Add(now, now + 500, "换纸前的迟到转写");
             Assert(transcript.Read(now - 5000, now + 1000).Length == 0, "page reset discards stored and late transcriptions");
+            var explanation = new ClassroomLessonAudio.Episode();
+            explanation.Advance(12000);
+            explanation.Add(now, now + 1000, new string('题', 241), 0);
+            explanation.Add(now + 5000, now + 7200, "定格后口述", 5000, frozen: true);
+            Assert(explanation.Speech() is { Truncated: true, DurationMs: 12000,
+                Segments: [{ Text.Length: 240, Frozen: false }, { OffsetMs: 5000, Frozen: true }] },
+                "standalone speech retains 240 characters and marks the frozen phase");
+            explanation.Advance(288000);
+            Assert(explanation.Full, "five minutes of cumulative lesson audio stops further capture");
+            explanation.Clear();
+            explanation.Add(now, now + 5, "旧题");
+            Assert(explanation.Speech() is null, "a late transcript cannot enter a new work item");
+            var longLesson = new ClassroomLessonAudio.Episode();
+            longLesson.Advance(30000);
+            for (var n = 0; n < 25; n++) longLesson.Add(now + n, now + n + 1, "题", n, frozen: true);
+            Assert(longLesson.Speech() is { Truncated: true, Segments: { Length: 24 } parts } && parts[0].OffsetMs == 1,
+                "standalone explanation keeps the latest 24 segments");
+            for (var n = 25; n < 31; n++) longLesson.Add(now + n, now + n + 1, new string('题', 240), n, frozen: true);
+            Assert(longLesson.Speech() is { Segments: { Length: 5 } recent } && recent[0].OffsetMs == 26,
+                "the 1200-character limit retains the most recent complete speech segments");
             using (var audio = new ClassroomLessonAudio(() => false, modelsReady: () => false))
             {
                 audio.SetState(new(now, LessonAudioSource.Local));
@@ -421,7 +441,12 @@ internal static partial class WorkshopLifecycleChecks
             attempts++;
             throw ClassroomPluginProcess.ProcessCreationError(policyError);
         }
-        await using var service = new ClassroomWorkshopService(package, data) { LaunchPlugin = RejectLaunch };
+        await using var service = new ClassroomWorkshopService(package, data)
+        {
+            LaunchPlugin = RejectLaunch,
+            CameraEnvironmentOptions = new CoreWebView2EnvironmentOptions(
+                "--disable-features=WebRtcHideLocalIpsWithMdns --use-fake-device-for-media-stream")
+        };
         using var opening = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var bounds = Task.FromResult<PixelRect?>(new PixelRect(80, 80, 480, 270));
         var exitCode = Environment.ExitCode;
@@ -476,6 +501,24 @@ internal static partial class WorkshopLifecycleChecks
             var portFile = JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(Path.Combine(data, "ports.json")));
             if (code == 4551)
             {
+                // The fallback has no child process. Exercise the real host camera and the release command over its pipe.
+                var video = (Task<bool>)form.Invoke((Func<Task<bool>>)(async () =>
+                {
+                    var core = form.Browser.CoreWebView2;
+                    await core.ExecuteScriptAsync("document.getElementById('startCamera').click()");
+                    for (var attempt = 0; attempt < 200; attempt++)
+                    {
+                        if (await core.ExecuteScriptAsync("!!document.querySelector('#stage.has-video video')?.videoWidth") == "true")
+                            return true;
+                        await Task.Delay(100, opening.Token);
+                    }
+                    return false;
+                }));
+                assert(await video.WaitAsync(opening.Token), "4551 fallback displays synthetic camera frames before handoff");
+                assert(await service.ReleaseBoothCameraAsync("", opening.Token),
+                    "paper collection reclaims the live camera from the 4551 fallback");
+                assert(!await service.ReleaseBoothCameraAsync("", opening.Token) && service.IsRunning,
+                    "the built-in window stays ready and cannot release the same camera twice");
                 form.BeginInvoke((Action)form.Close);
                 await wait(() => Released() && JsonSerializer.SerializeToElement(service.Snapshot()).GetProperty("message").GetString()!
                     .Contains("可以重新打开", StringComparison.Ordinal));

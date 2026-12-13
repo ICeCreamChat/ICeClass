@@ -60,9 +60,26 @@ async function environment(t, { width = 580, height = 440, managed = true, force
       const payload = JSON.parse(message);
       if (observeMedia) signalMessages.push(payload);
       if (payload.type === 'ping') return socket.send(JSON.stringify({ type: 'pong' }));
+      if (config.requireApproval && payload.type === 'auth_request') {
+        if (payload.payload.controllerToken === 'a'.repeat(43)) {
+          socket.send(JSON.stringify({ type: 'auth_granted', payload: { controllerToken: 'a'.repeat(43), iceServers: [] } }));
+          other()?.send(JSON.stringify({ type: 'auth_active' }));
+          for (const peer of sockets.values()) peer.send(JSON.stringify({ type: 'peer', present: true }));
+          return;
+        }
+        const candidate = { candidateId: 'v'.repeat(43), code: '1085' };
+        socket.send(JSON.stringify({ type: 'auth_pending', payload: candidate }));
+        other()?.send(JSON.stringify({ type: 'auth_request', payload: [candidate] })); return;
+      }
+      if (config.requireApproval && payload.type === 'auth_approve') {
+        socket.send(JSON.stringify({ type: 'auth_active' }));
+        other()?.send(JSON.stringify({ type: 'auth_granted', payload: { controllerToken: 'a'.repeat(43), iceServers: [] } }));
+        for (const peer of sockets.values()) peer.send(JSON.stringify({ type: 'peer', present: true }));
+        return;
+      }
       other()?.send(message);
     });
-    if (other()) { socket.send(JSON.stringify({ type: 'peer', present: true })); other().send(JSON.stringify({ type: 'peer', present: true })); }
+    if (!config.requireApproval && other()) { socket.send(JSON.stringify({ type: 'peer', present: true })); other().send(JSON.stringify({ type: 'peer', present: true })); }
     socket.onClose(() => { if (sockets.get(role) === socket) { sockets.delete(role); other()?.send(JSON.stringify({ type: 'peer', present: false })); } });
   });
   await context.addInitScript(({ preparedFloat, observeMedia }) => {
@@ -246,6 +263,47 @@ test('an immediate snapshot counts new ink in the final answer and clears a repl
   assert.equal(result.resets, 1);
 });
 
+async function observeWritingScene(page) {
+  await page.evaluate(async () => {
+    const { WritingTimeline } = await import('/assets/process-recorder.js');
+    const { sample, reset } = WritingTimeline.prototype;
+    window.__writingSamples = window.__sceneResets = 0;
+    WritingTimeline.prototype.sample = function (...args) {
+      sample.apply(this, args);
+      if (this.reference) window.__writingSamples++;
+    };
+    WritingTimeline.prototype.reset = function () {
+      if (this.reference) window.__sceneResets++;
+      reset.call(this);
+    };
+  });
+}
+
+test('a scene change at the instant of freeze keeps the live lesson and its transcript epoch', async t => {
+  const { page } = await environment(t);
+  await observeWritingScene(page);
+  await page.evaluate(() => { window.__writingSheet = 0; });
+  await start(page);
+  await page.locator('#listenLesson').press('Space');
+  const audio = () => page.evaluate(() => window.__messages.filter(m => m.type === 'lesson_audio_state').map(m => m.payload));
+  const before = await audio();
+  assert.equal(before.at(-1).source, 'local');
+  await page.waitForFunction(() => window.__writingSamples > 0, null, { timeout: 6000 });
+  await page.evaluate(() => { window.__writingSheet = 3; });
+  await page.waitForFunction(() => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(document.querySelector('#video'), 100, 25, 1, 1, 0, 0, 1, 1);
+    return ctx.getImageData(0, 0, 1, 1).data[0] < 100;
+  }, null, { timeout: 1200 });
+  await page.locator('#pauseVideo').press('Enter');
+  assert.equal(await page.evaluate(() => window.__sceneResets), 1, 'terminal.scene actually reset the timeline');
+  assert.equal(await page.locator('#listenLesson').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual((await audio()).slice(before.length), [{ epoch: before.at(-1).epoch, source: 'local', frozen: true }]);
+  const frame = await freeze(page, await request(page), true);
+  assert.equal(frame.processEpoch, before.at(-1).epoch);
+  assert.equal(frame.process, undefined);
+});
+
 test('writing on live video attaches valid historical JPEGs after 定格 and AI 点评', async t => {
   const { page } = await environment(t);
   const showSheet = phase => page.evaluate(value => { window.__writingSheet = value; }, phase);
@@ -278,7 +336,7 @@ test('writing on live video attaches valid historical JPEGs after 定格 and AI 
 for (const deviceScaleFactor of [1, 1.5]) test(`lesson controls and compact process verdict at DPR ${deviceScaleFactor}`, async t => {
   const { page } = await environment(t, { width: 360, height: 280, deviceScaleFactor });
   await start(page, { clean: true });
-  const listen = page.getByRole('button', { name: '听讲题', exact: true });
+  const listen = page.locator('#listenLesson');
   assert.equal(await listen.isVisible(), false);
   await showTools(page);
   const box = await listen.boundingBox();
@@ -309,7 +367,7 @@ for (const deviceScaleFactor of [1, 1.5]) test(`lesson controls and compact proc
   await page.locator('#resumeReview').press('Enter');
   assert.equal(await page.locator('#reviewPanel').isVisible(), false);
   await showTools(page);
-  assert.equal(await listen.getAttribute('aria-pressed'), 'true');
+  assert.equal(await listen.getAttribute('aria-pressed'), 'false', 'a new sheet must not silently restart audio');
   if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, `lesson-tools-${deviceScaleFactor}.png`) });
 });
 
@@ -341,7 +399,7 @@ for (const localMic of [false, true]) test(`phone microphone sends muted WebRTC 
     await showTools(page);
     await listen.click();
   }
-  assert.equal(await readPreference(), localMic ? '1' : null);
+  assert.equal(await readPreference(), null);
   const lastSource = source => page.waitForFunction(value => window.__messages.findLast(item =>
     item.type === 'lesson_audio_state')?.payload.source === value, source, { timeout: 7000 });
   if (localMic) await lastSource('local');
@@ -376,14 +434,14 @@ for (const localMic of [false, true]) test(`phone microphone sends muted WebRTC 
   assert.equal(await listen.getAttribute('aria-pressed'), 'true');
   assert.equal(await listen.getAttribute('aria-disabled'), 'true');
   assert.match(await listen.getAttribute('title'), /在手机上关闭/);
-  assert.equal(await readPreference(), localMic ? '1' : null);
+  assert.equal(await readPreference(), null);
   await phone.bringToFront();
   await phone.locator('#phoneAudio').click();
   await page.bringToFront();
-  await lastSource(localMic ? 'local' : 'off');
+  await lastSource(localMic ? 'local' : 'paused');
   assert.equal(await listen.getAttribute('aria-pressed'), String(localMic));
   assert.equal(await listen.getAttribute('aria-disabled'), 'false');
-  assert.equal(await readPreference(), localMic ? '1' : null);
+  assert.equal(await readPreference(), null);
   if (!localMic) assert.equal(await page.evaluate(() => window.__messages.some(item =>
     item.type === 'lesson_audio_state' && item.payload.source === 'local')), false);
   assert.equal(await page.locator('#stage.has-video').count(), 1);
@@ -450,8 +508,13 @@ test('pause and review use identical transformed pixels, no transformed frozen i
   assert.ok(heldAnswer.selectedAt - heldAnswer.capturedAt > 2000);
   assert.equal(frame.dataUrl, paused); assert.equal(frame.width, 480); assert.equal(frame.height, 640); assert.equal(frame.rotation, 90); assert.equal(frame.mirrored, true);
   assert.equal(await page.locator('#frozenFrame').evaluate(node => getComputedStyle(node).transform), 'none');
+  assert.equal(await page.locator('#rotateVideo').isDisabled(), true);
+  await page.locator('#resumeReview').click(); await rejectOld(page, generation);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), paused, 'a stalled local camera retains the last work');
   await page.evaluate(() => { window.__synthRunning = true; });
-  await page.locator('#moreButton').click(); await page.locator('#rotateVideo').click(); await rejectOld(page, generation);
+  await page.waitForFunction(() => !document.getElementById('rotateVideo').disabled);
+  assert.equal(await page.locator('#frozenFrame').isVisible(), false, 'a single tap resumes when the local camera recovers');
+  await showTools(page); await page.locator('#moreButton').click(); await page.locator('#rotateVideo').click();
 });
 test('managed camera handoff ignores a cancelled grant and releases only the shared camera', async t => {
   const { page } = await environment(t);
@@ -923,7 +986,11 @@ test('LAN WebRTC camera replacement keeps live status off the picture and report
   await phone.waitForFunction(() => document.querySelector('video').style.getPropertyValue('--video-angle') === '90deg');
   await page.waitForFunction(() => document.getElementById('video').style.getPropertyValue('--video-angle') === '90deg');
   const generation = await request(page); await freeze(page, generation);
-  await phone.locator('#frontCamera').click(); await page.waitForFunction(() => document.getElementById('reviewPanel').hidden);
+  await phone.locator('#frontCamera').click();
+  await phone.waitForFunction(() => window.__cameraCalls >= 2);
+  await page.waitForFunction(() => document.getElementById('status').textContent === '手机正在展示。');
+  assert.equal(await page.locator('#reviewPanel').isVisible(), true);
+  await page.locator('#resumeReview').click();
   await rejectOld(page, generation);
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
   assert.equal(await video.evaluate(node => node.srcObject.id), streamId);
@@ -931,7 +998,7 @@ test('LAN WebRTC camera replacement keeps live status off the picture and report
     await page.waitForFunction(message => document.getElementById('status').textContent === message, message);
     assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'inset(50%)');
   };
-  await routine('手机正在展示。');
+  await routine('正在展示');
   const report = payload => env.sockets.get('viewer').send(JSON.stringify({ type: 'state', payload }));
   report({ streaming: true, message: '手机画面连接已建立。' });
   await routine('手机画面连接已建立。');
@@ -1380,7 +1447,7 @@ test('independent preview explains managed AI rather than fabricating results', 
   assert.match(await page.locator('#status').textContent(), /创意工坊/); assert.equal(await page.locator('#reviewPanel').isVisible(), false);
   assert.equal(await page.evaluate(() => window.__messages.some(message => message.type === 'review_requested')), false);
 });
-test('public receiver keeps same stream across replaceTrack and invalidates frozen review', async t => {
+test('public receiver keeps same stream and frozen review across replaceTrack', async t => {
   const env = await environment(t), { page } = env;
   await page.locator('#choosePhone').click();
   assert.equal(await preparationAttempts(page), 1);
@@ -1410,11 +1477,11 @@ test('public receiver keeps same stream across replaceTrack and invalidates froz
     await window.__publicVideoSender.replaceTrack(next.getVideoTracks()[0]);
     window.__publicControl.send(JSON.stringify({ type: 'state', payload: { stage: 'live', streaming: true, message: '手机摄像头已打开。' } }));
   });
-  await page.waitForFunction(() => document.getElementById('reviewPanel').hidden);
-  await rejectOld(page, generation);
-  await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
   assert.equal(await page.locator('#video').evaluate(video => video.srcObject.id), streamId);
   await page.waitForFunction(() => document.getElementById('status').textContent === '手机摄像头已打开。');
+  assert.equal(await page.locator('#reviewPanel').isVisible(), true);
+  await page.locator('#resumeReview').click(); await rejectOld(page, generation);
+  await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
   assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'inset(50%)');
   await page.evaluate(() => window.__publicControl.send(JSON.stringify({ type: 'state', payload: {
     stage: 'camera-error', streaming: false, message: '手机摄像头权限未获允许。'
@@ -2468,4 +2535,271 @@ test('phone entry pages and module graph load locally with new brand and no came
     const source = fs.readFileSync(path.join(root, file), 'utf8');
     for (const match of source.matchAll(/(?:from\s*|import\s*)['"](?:\.\/|\/assets\/)([^'"]+)['"]/g)) assert.ok(fs.existsSync(path.join(root, match[1])), `${file}: ${match[1]}`);
   }
+});
+
+async function approvedPhone(t, { share = false } = {}) {
+  const server = createServer((req, res) => {
+    if (req.url !== '/assets/lesson-audio-worklet.js') return res.writeHead(404).end();
+    res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(fs.readFileSync(path.join(root, 'lesson-audio-worklet.js')));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => server.close());
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const config = { ...initialConfig(), online: true, relayUrl: 'https://videobooth.example.test/videobooth-connect',
+    requireApproval: true, onlineServiceConfigured: true, iceRefreshUrl: '/api/desktop-ice' };
+  const { context, page, signalMessages, sockets } = await environment(t, { desktopConfig: config, observeMedia: true, origin });
+  await page.evaluate(() => Object.defineProperty(document, 'hidden', { get: () => false }));
+  await page.locator('#choosePhone').click();
+  const phone = await context.newPage();
+  phone.setDefaultTimeout(8000); page.setDefaultTimeout(8000);
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await phone.addInitScript(() => Object.defineProperty(document, 'hidden', { get: () => false }));
+  const errors = []; phone.on('pageerror', e => errors.push(e.message));
+  await phone.goto(`${origin}/phone?room=synthetic-room&join=synthetic-join`);
+  await phone.getByText(/核对码 1085/).waitFor();
+  assert.equal(await phone.evaluate(() => window.__cameraCalls), 0);
+  assert.equal(await page.locator('#shareQuestion').isChecked(), false);
+  if (share) await page.locator('#shareQuestion').check();
+  await page.getByRole('button', { name: '允许 1085 本次控制' }).press('Enter');
+  await phone.getByText('仅自己可见').waitFor();
+  assert.equal(signalMessages.some(msg => msg.type === 'offer'), false);
+  assert.equal(await page.locator('#stage.has-video').count(), 0);
+  t.after(() => assert.deepEqual(errors, []));
+  return { page, phone, sockets, signalMessages };
+}
+
+test('a stable live scene change resets only the writing history, not the phone microphone', async t => {
+  const { page, phone, signalMessages } = await approvedPhone(t);
+  await observeWritingScene(page);
+  await phone.evaluate(() => { window.__writingSheet = 0; });
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await phone.locator('#phoneAudio').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'lesson_audio_pcm') && window.__writingSamples);
+  const epoch = signalMessages.findLast(m => m.type === 'board_state').payload.workItemId;
+  const from = await page.evaluate(() => window.__messages.length);
+  await phone.evaluate(() => { window.__writingSheet = 3; });
+  await page.waitForFunction(() => window.__sceneResets === 1);
+  assert.equal(await phone.locator('#phoneAudio').getAttribute('aria-pressed'), 'true');
+  const board = signalMessages.findLast(m => m.type === 'board_state').payload;
+  assert.equal(board.workItemId, epoch); assert.equal(board.audio.enabled, true);
+  assert.equal(await page.evaluate(from => window.__messages.slice(from).some(m => m.type === 'lesson_audio_state' && m.payload.source === 'reset'), from), false);
+  const after = await page.evaluate(() => window.__messages.length);
+  await page.waitForFunction(({ after, epoch }) => window.__messages.slice(after).some(m => m.type === 'lesson_audio_pcm' && m.payload.epoch === epoch), { after, epoch });
+  await showTools(page); await page.locator('#moreButton').press('Enter'); await page.locator('#resetProcess').press('Enter');
+  await phone.locator('#phoneAudio[aria-pressed="false"]').waitFor();
+  assert.ok(signalMessages.findLast(m => m.type === 'board_state').payload.workItemId > epoch);
+});
+
+test('a detailed 1080p phone still upgrades a downscaled live freeze within the PNG limit', async t => {
+  const { page, phone, signalMessages } = await approvedPhone(t);
+  const sizes = await phone.evaluate(async () => {
+    // A 660p video stream and the corresponding full-resolution still use the real ordered channel.
+    window.__synthRunning = false;
+    const camera = window.__cameraCanvas;
+    camera.width = 1174; camera.height = 660;
+    const ctx = camera.getContext('2d');
+    const draw = () => {
+      ctx.fillStyle = '#ddd'; ctx.fillRect(0, 0, camera.width, camera.height);
+      ctx.fillStyle = '#282828'; ctx.font = '56px sans-serif'; ctx.fillText('x² - 5x + 6 = 0', 120, 200);
+    };
+    draw(); setInterval(draw, 40);
+    const detail = document.createElement('canvas'); detail.width = 1920; detail.height = 1080;
+    const paper = detail.getContext('2d'); paper.drawImage(camera, 0, 0, 1920, 1080);
+    const pixels = paper.getImageData(0, 0, 1920, 1080);
+    let seed = 42;
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const tone = pixels.data[i] + (seed >>> 27) - 16;
+      pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = tone;
+    }
+    paper.putImageData(pixels, 0, 0);
+    const jpeg = await new Promise(done => detail.toBlob(done, 'image/jpeg', .9));
+    const decoded = await createImageBitmap(jpeg);
+    paper.drawImage(decoded, 0, 0); decoded.close();
+    const png = await new Promise(done => detail.toBlob(done, 'image/png'));
+    const toBlob = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (done, type, ...rest) {
+      if (type === 'image/jpeg') return setTimeout(() => done(jpeg), 1600);
+      return toBlob.call(this, done, type, ...rest);
+    };
+    return { jpeg: jpeg.size, png: png.size };
+  });
+  assert.ok(sizes.jpeg <= 1536 * 1024 && sizes.png > 2 * 1024 * 1024, JSON.stringify(sizes));
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('#video').videoWidth === 1174);
+  await phone.locator('#displayAction').click();
+  await phone.getByText('大屏已定格原作业').waitFor();
+  const image = page.locator('#frozenFrame');
+  await image.evaluate(img => img.decode());
+  const liveWidth = await image.evaluate(img => img.naturalWidth);
+  assert.equal(liveWidth, 1174);
+  const held = await page.evaluate(() => window.__messages.findLast(m => m.type === 'frame_held').payload);
+  await page.waitForFunction(w => document.querySelector('#frozenFrame').naturalWidth > w, liveWidth, { timeout: 4500 });
+  await phone.locator('#mobileReview').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
+  const frame = await freeze(page, signalMessages.findLast(m => m.type === 'board_state').payload.generation, true);
+  const pngBytes = Buffer.from(frame.dataUrl.split(',')[1], 'base64').length;
+  assert.ok([1600, 1280].includes(frame.width) && pngBytes <= 2 * 1024 * 1024);
+  assert.equal(frame.capturedAt, held.capturedAt); assert.equal(frame.processEpoch, held.workItemId);
+  assert.equal(frame.dataUrl, await image.getAttribute('src'));
+  t.diagnostic(`Phone still: ${sizes.png} byte PNG at 1920 → ${pngBytes} at ${frame.width}, replacing ${liveWidth}`);
+});
+
+test('session question sharing can be granted after approval, withdrawn during selection and cleared on revoke', async t => {
+  const { page, phone, signalMessages } = await approvedPhone(t);
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await showTools(page); await page.locator('#sourceButton').press('Enter');
+  const share = page.locator('#phonePanel').getByRole('checkbox', { name: '本次允许手机查看并框选课件题图' });
+  await share.waitFor(); assert.equal(await share.isChecked(), false);
+  if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, 'session-share-580.png') });
+  await page.setViewportSize({ width: 360, height: 280 });
+  await share.press('Space'); assert.equal(await share.isChecked(), true);
+  if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, 'session-share-360.png') });
+  assert.ok(await share.evaluate(input => input.parentElement.scrollWidth <= input.parentElement.clientWidth && input.parentElement.clientHeight >= 44));
+  await page.keyboard.press('Escape');
+  await phone.locator('#mobileReview').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
+  const request = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload);
+  assert.equal(request.allowPhoneQuestion, true);
+  const { generation } = request;
+  await freeze(page, generation, true);
+  const preview = () => page.evaluate(generation => window.booth.setReviewState({ generation, state: 'awaiting_selection', reviewId: 'sample',
+    preview: { width: 640, height: 480, dataUrl: document.querySelector('#frozenFrame').src } }), generation);
+  await preview(); await phone.locator('#selectQuestion').click(); await phone.locator('#pictureDialog[open]').waitFor();
+  await page.locator('#sourceButton').press('Enter'); await share.uncheck();
+  await phone.locator('#pictureDialog[open]').waitFor({ state: 'detached' });
+  await phone.getByText('请在白板上框选本题。').waitFor();
+  await preview();
+  assert.equal(await phone.locator('#selectQuestion').isVisible(), false);
+  assert.equal(signalMessages.findLast(m => m.type === 'board_state').payload.review.reviewId, undefined);
+  await share.check();
+  assert.deepEqual(await page.evaluate(() => window.__messages.filter(m => m.type === 'phone_question_share').map(m => m.payload)),
+    [{ generation, allowed: false }, { generation, allowed: true }]);
+  await preview(); await phone.locator('#selectQuestion').waitFor();
+  await phone.getByRole('button', { name: '取消点评' }).click();
+  await page.locator('#reviewPanel').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#frozenFrame').isVisible(), true);
+  assert.equal(signalMessages.filter(m => m.type === 'auth_approve').length, 1);
+  await page.locator('#revokePhone').click();
+  assert.equal(await page.locator('#sessionShareQuestion').isChecked(), false); assert.equal(await share.isVisible(), false);
+  assert.equal(await page.locator('#shareQuestion').isChecked(), false);
+});
+
+test('approved teacher previews privately, freezes, explains, selects a PPT question and resumes only on a fresh frame', async t => {
+  const { page, phone, signalMessages, sockets } = await approvedPhone(t, { share: true });
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await phone.waitForFunction(() => window.__mediaPeers.at(-1)?.sctp?.state === 'connected');
+  await page.evaluate(() => {
+    const img = document.querySelector('#frozenFrame');
+    window.__freezeSizes = [];
+    img.addEventListener('load', () => window.__freezeSizes.push([img.naturalWidth, img.naturalHeight]));
+  });
+  await phone.locator('#displayAction').click();
+  await phone.getByText('大屏已定格原作业').waitFor();
+  await page.waitForFunction(() => window.__freezeSizes.length === 2);
+  const [liveSize, stillSize] = await page.evaluate(() => window.__freezeSizes);
+  assert.deepEqual(stillSize, liveSize, 'a matching same-size still also replaces the compressed live frame');
+  const held = await page.locator('#frozenFrame').getAttribute('src');
+  assert.ok(held.startsWith('data:image/png'));
+  await phone.locator('#frozenThumb').waitFor();
+  await phone.locator('#frozenThumb').click(); await phone.locator('#closePicture').click();
+  const freezeCmd = signalMessages.find(msg => msg.type === 'control_cmd' && msg.payload.action === 'freeze');
+  sockets.get('viewer').send(JSON.stringify(freezeCmd));
+  await phone.locator('#rotateVideo').click();
+  await phone.locator('#frontCamera').click();
+  await phone.waitForFunction(() => window.__cameraCalls >= 2);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), held);
+  await sockets.get('sender').close({ code: 1001 });
+  await phone.waitForFunction(() => window.__mediaPeers.length > 1 && window.__mediaPeers.at(-1).connectionState === 'connected');
+  await phone.getByText('大屏已定格原作业').waitFor();
+  assert.equal(await phone.evaluate(() => window.__mediaPeers.at(-1).getSenders().some(s => s.track?.kind === 'video')), false);
+  assert.equal(signalMessages.filter(m => m.type === 'auth_approve').length, 1);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), held);
+  await phone.setViewportSize({ width: 740, height: 360 });
+  assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await phone.locator('#phoneAudio').click();
+  await page.waitForFunction(() => window.__messages.some(msg => msg.type === 'lesson_audio_pcm'));
+  await phone.locator('#phoneAudio').click();
+  await page.waitForFunction(() => window.__messages.findLast(m => m.type === 'lesson_audio_state')?.payload.source === 'paused');
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), held);
+  await phone.locator('#mobileReview').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
+  const request = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload);
+  assert.equal(request.allowPhoneQuestion, true);
+  const generation = request.generation;
+  const frozen = await freeze(page, generation, true);
+  assert.equal(frozen.processEpoch, freezeCmd.payload.workItemId);
+  assert.equal(frozen.process, undefined);
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'awaiting_selection', reviewId: 'synthetic-review',
+    preview: { width: 640, height: 480, dataUrl: document.querySelector('#frozenFrame').src } }), generation);
+  await phone.locator('#selectQuestion').click();
+  await phone.locator('#pictureDialog[open]').waitFor();
+  await phone.waitForFunction(() => {
+    const canvas = document.querySelector('#questionCanvas');
+    return canvas === document.activeElement && canvas.width === 640 && canvas.height === 480;
+  });
+  await phone.locator('#questionCanvas').press('Shift+ArrowLeft');
+  await phone.locator('#submitQuestion').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'remote_selection'));
+  const choice = await page.evaluate(() => window.__messages.findLast(m => m.type === 'remote_selection').payload);
+  assert.deepEqual(choice, { generation, reviewId: 'synthetic-review', x: 0, y: 0, width: 632, height: 480 });
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete', verdict: 'correct',
+    strength: '讲解清楚。', nextStep: '', knowledgePoints: ['等价变形'], hasTranscript: true }), generation);
+  await phone.getByText('讲解清楚。').waitFor();
+  const beforeFold = await page.evaluate(() => window.__messages.length);
+  const toggle = phone.locator('#dismissReview');
+  await toggle.press('Enter');
+  await page.locator('#reviewDetails').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#reviewMessage').textContent(), '讲解清楚。');
+  await phone.getByRole('button', { name: '展开点评' }).waitFor();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await phone.locator('#mobileText').isVisible(), false);
+  assert.equal(await phone.locator('#mobileText').textContent(), '讲解清楚。');
+  assert.equal(await phone.locator('#mobileTopics').isVisible(), false);
+  if (process.env.BOOTH_SCREENSHOTS === '1') await phone.screenshot({ path: path.join(shots, 'phone-review-folded.png') });
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), held);
+  const folded = signalMessages.findLast(m => m.type === 'board_state').payload;
+  assert.equal(folded.review.collapsed, true);
+  const again = { action: 'review_collapse', cmdId: 'repeat-fold', payload: { collapsed: true },
+    baseStateVersion: folded.stateVersion, workItemId: frozen.processEpoch };
+  sockets.get('viewer').send(JSON.stringify({ type: 'control_cmd', payload: again }));
+  sockets.get('viewer').send(JSON.stringify({ type: 'control_cmd', payload: { ...again, cmdId: 'wrong-cancel', action: 'review_cancel' } }));
+  await toggle.press('Space');
+  await phone.getByText('讲解清楚。').waitFor(); await page.locator('#reviewDetails').waitFor();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  assert.match(await phone.locator('#mobileTopics').textContent(), /含讲题.*等价变形/);
+  if (process.env.BOOTH_SCREENSHOTS === '1') await phone.screenshot({ path: path.join(shots, 'phone-review-open.png') });
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), held);
+  assert.equal(signalMessages.find(m => m.type === 'cmd_ack' && m.payload.cmdId === 'repeat-fold').payload.ok, true);
+  assert.equal(signalMessages.find(m => m.type === 'cmd_ack' && m.payload.cmdId === 'wrong-cancel').payload.ok, false);
+  await page.locator('#toggleReview').press('Enter'); await phone.getByRole('button', { name: '展开点评' }).waitFor();
+  await page.locator('#toggleReview').press('Enter'); await phone.getByText('讲解清楚。').waitFor();
+  assert.equal(await page.evaluate(index => window.__messages.slice(index).some(m => ['review_invalidated', 'review_requested'].includes(m.type)), beforeFold), false);
+  // Drop one resume request at the media boundary; the board must not clear the last pupil's work.
+  await phone.evaluate(() => {
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (value) {
+      const packet = JSON.parse(value);
+      if (packet.type === 'offer' && packet.payload.resumeId) { window.__lostOffer = value; return; }
+      return send.call(this, value);
+    };
+    window.__restoreOffers = () => { WebSocket.prototype.send = send; };
+  });
+  await phone.locator('#displayAction').click();
+  await phone.waitForFunction(() => !!window.__lostOffer);
+  await page.getByText(/未收到新画面，已保留原作业/).waitFor({ timeout: 14000 });
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), held);
+  assert.equal(await page.locator('#reviewMessage').textContent(), '讲解清楚。');
+  assert.equal(signalMessages.findLast(m => m.type === 'board_state').payload.workItemId, frozen.processEpoch);
+  await phone.evaluate(() => window.__restoreOffers());
+  sockets.get('viewer').send(await phone.evaluate(() => window.__lostOffer));
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  assert.equal(await page.locator('#frozenFrame').isVisible(), false);
+  assert.notEqual(signalMessages.findLast(m => m.type === 'board_state').payload.workItemId, frozen.processEpoch);
+  assert.ok(!signalMessages.some(msg => JSON.stringify(msg).includes('data:image/')));
 });

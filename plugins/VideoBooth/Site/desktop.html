@@ -59,6 +59,12 @@
       </div>
       <button id="chooseCamera" class="choose-camera" type="button" title="选择摄像头" aria-label="选择摄像头" aria-expanded="false" aria-controls="sourcePanel"><svg aria-hidden="true"><use href="#i-device"/></svg>选择摄像头</button>
     </div>
+    <dialog id="approvePhone" class="pair-dialog" aria-labelledby="pairHeading">
+      <h2 id="pairHeading">核对手机上的数字</h2>
+      <div id="pendingPhones"></div>
+      <label id="questionConsent" class="question-consent"><input id="shareQuestion" type="checkbox" autocomplete="off">本次允许手机查看并框选课件题图</label>
+      <div class="pair-actions"><button type="button" id="authorizePpt" class="secondary">允许对照 PPT</button><button type="button" id="rejectPhones" class="secondary">拒绝</button></div>
+    </dialog>
     <section id="reviewPanel" class="review-panel" aria-label="AI 点评" hidden>
       <div id="reviewDetails" class="review-details">
         <div id="reviewCopy" class="review-copy" role="region" aria-label="点评内容" aria-live="polite" tabindex="-1">
@@ -101,6 +107,8 @@
           <button id="wifiStep" type="button" class="secondary" title="第 1 步：连接展台 Wi-Fi" aria-label="第 1 步：连接展台 Wi-Fi" aria-controls="wifiFigure" aria-pressed="true"><span class="qr-order" aria-hidden="true">1</span><svg aria-hidden="true"><use href="#i-wifi"/></svg>连 Wi-Fi</button>
           <button id="cameraStep" type="button" class="secondary" title="第 2 步：扫码打开展台摄像头" aria-label="第 2 步：扫码打开展台摄像头" aria-controls="cameraFigure" aria-pressed="false"><span class="qr-order" aria-hidden="true">2</span><svg aria-hidden="true"><use href="#i-scan"/></svg>扫码</button>
         </div>
+        <label id="sessionConsent" class="question-consent" hidden><input id="sessionShareQuestion" type="checkbox" autocomplete="off">本次允许手机查看并框选课件题图</label>
+        <button id="revokePhone" class="secondary wide" type="button" hidden>撤销并更换手机</button>
         <p id="phoneStatus" class="panel-status" role="status"></p><button id="preparePhone" class="primary wide" type="button">获取二维码</button>
       </div>
     </div>

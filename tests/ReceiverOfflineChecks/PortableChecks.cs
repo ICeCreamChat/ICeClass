@@ -106,8 +106,8 @@ internal static class PortableChecks
                     var owner = new Window();
                     var binding = Fixture();
                     var snapshot = JsonSerializer.SerializeToElement(workshop.Snapshot());
-                    Check(snapshot.GetProperty("enabled").GetBoolean() && snapshot.GetProperty("version").GetString() == "1.1.0",
-                        "portable launch prepared and enabled signed VideoBooth 1.1.0");
+                    Check(snapshot.GetProperty("enabled").GetBoolean() && snapshot.GetProperty("version").GetString() == ClassroomPluginTrust.ReadEmbedded()?.Version,
+                        "portable launch prepared and enabled signed VideoBooth matching the embedded receipt");
                     await workshop.HandleAsync("open", owner, binding, timeout.Token);
                     while (!JsonSerializer.SerializeToElement(workshop.Snapshot()).GetProperty("ready").GetBoolean())
                         await Task.Delay(100, timeout.Token);

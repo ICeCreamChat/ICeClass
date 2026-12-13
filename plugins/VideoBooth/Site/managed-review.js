@@ -22,22 +22,30 @@ export function captureFrame(video, { rotation = 0, mirrored = false, lastFrameA
   if (![0, 90, 180, 270].includes(rotation)) throw new Error('画面方向无效。');
   const rawWidth = video.videoWidth, rawHeight = video.videoHeight;
   const width = rotation % 180 ? rawHeight : rawWidth, height = rotation % 180 ? rawWidth : rawHeight;
-  const longest = Math.min(1920, Math.max(width, height));
   const capturedAt = Date.now();
-  const canvas = createCanvas();
+  const png = encodeFramePng(video, width, height, rotation, mirrored, createCanvas());
+  if (!png) throw new Error('画面未能保存为 2 MiB 以内的 PNG，请调整镜头后重试。');
+  return { ...png, capturedAt, rotation, mirrored };
+}
+
+// Width and height are already oriented. A supplemental still must never shrink the held work.
+export function encodeFramePng(source, width, height, rotation, mirrored, canvas, held = null) {
+  const longest = Math.min(1920, Math.max(width, height));
   const prefix = 'data:image/png;base64,';
-  for (const limit of [longest, ...[1600, 1280, 960, 720].filter(edge => edge < longest)]) {
+  const steps = held ? [1600, 1280, 960] : [1600, 1280, 960, 720];
+  for (const limit of [longest, ...steps.filter(edge => edge < longest)]) {
     const scale = limit / Math.max(width, height);
     canvas.width = Math.max(1, Math.floor(width * scale));
     canvas.height = Math.max(1, Math.floor(height * scale));
+    if (held && (canvas.width < held.width || canvas.height < held.height)) break;
     const context = canvas.getContext('2d', { alpha: false });
     // Match the live picture's orientation. Presentation zoom leaves the full answer available.
-    drawOrientedFrame(context, canvas, video, rotation, mirrored);
+    drawOrientedFrame(context, canvas, source, rotation, mirrored);
     const dataUrl = canvas.toDataURL('image/png');
     if (!dataUrl.startsWith(prefix)) break;
-    if (imageBytes(dataUrl, prefix) <= 2 * 1024 * 1024) return { dataUrl, width: canvas.width, height: canvas.height, capturedAt, rotation, mirrored };
+    if (imageBytes(dataUrl, prefix) <= 2 * 1024 * 1024) return { dataUrl, width: canvas.width, height: canvas.height };
   }
-  throw new Error('画面未能保存为 2 MiB 以内的 PNG，请调整镜头后重试。');
+  return null;
 }
 
 export class ManagedReview {
@@ -75,6 +83,7 @@ export class ManagedReview {
       this.send('compare_review_requested', { generation: this.generation });
   }
   update(payload) {
+    if (payload?.state === 'cancelled') { this.requireCurrent(payload); this.clear(); return; }
     if (!payload || !['preparing', 'analysing', 'awaiting_selection', 'complete', 'error'].includes(payload.state)) throw new Error('点评状态无效。');
     this.requireCurrent(payload);
     let title = '', message = payload.message || states[payload.state] || '', knowledgePoints = [];
@@ -87,6 +96,7 @@ export class ManagedReview {
       title = verdicts[payload.verdict];
       if (![payload.strength, payload.nextStep].every(value => value == null || typeof value === 'string')) throw new Error('点评正文无效。');
       message = [payload.strength, payload.nextStep].filter(Boolean).join('');
+      if (payload.hasTranscript === true) processLabel = '含讲题';
       if (payload.processDurationMs !== undefined) {
         if (!Number.isInteger(payload.processDurationMs) || payload.processDurationMs < 8000 || payload.processDurationMs > 300000 ||
             typeof payload.hasTranscript !== 'boolean') throw new Error('点评过程标记无效。');

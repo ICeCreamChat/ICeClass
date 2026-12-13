@@ -13,7 +13,7 @@ namespace ICeClass.Receiver;
 
 internal sealed record ClassroomPluginManifest(int SchemaVersion, string Id, string Name, string Version,
     int HostApiVersion, string Runtime, string EntryPoint, string? WebView2 = null);
-internal sealed record ClassroomPluginInstallation(ClassroomPluginManifest Manifest, bool Enabled);
+internal sealed record ClassroomPluginInstallation(ClassroomPluginManifest Manifest, bool Enabled, string? ArchiveSha256 = null);
 
 // The app obtains its ZIP pin from the signed build resources. Local tests can supply a fixture pin.
 internal sealed record ClassroomPluginTrust(string Version, long Size, string Sha256)
@@ -182,7 +182,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
 
     internal bool NeedsBundledProvision(ClassroomPluginInstallation? installation) => HasApprovedBuild &&
         bundledArchive is not null && File.Exists(bundledArchive) &&
-        (installation is null || installation.Manifest.Version != trust!.Version || installation.Manifest.WebView2 is null);
+        (installation is null || installation.Manifest.Version != trust!.Version || installation.Manifest.WebView2 is null ||
+         !string.Equals(installation.ArchiveSha256, trust.Sha256, StringComparison.OrdinalIgnoreCase));
 
     internal ClassroomPluginInstallation? Read()
     {
@@ -196,7 +197,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         if (state.RootElement.ValueKind != JsonValueKind.Object || !state.RootElement.TryGetProperty("enabled", out var enabled) ||
             enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             throw new InvalidDataException("插件安装登记无效。");
-        return new(manifest, enabled.GetBoolean());
+        return new(manifest, enabled.GetBoolean(), state.RootElement.TryGetProperty("archiveSha256", out var hash) &&
+            hash.ValueKind == JsonValueKind.String ? hash.GetString() : null);
     }
 
     internal async Task<ClassroomPluginLaunchFiles> VerifyLaunchAsync(bool requireEnabled, CancellationToken token, string? installedBrowserFolder = null)
@@ -355,6 +357,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             try
             {
                 using var existing = await VerifyLaunchAsync(requireEnabled: false, token);
+                if (Read() is { } installed && NeedsBundledProvision(installed)) SaveState(installed.Enabled);
                 return false;
             }
             catch (Exception error) when (error is InvalidDataException or IOException or JsonException or KeyNotFoundException)
@@ -376,7 +379,12 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             File.WriteAllText(Path.Combine(transaction, "prepared"), "");
             if (Directory.Exists(InstalledDirectory)) Directory.Move(InstalledDirectory, Path.Combine(transaction, "previous"));
             Directory.Move(staged.InstalledDirectory, InstalledDirectory);
-            if (state is null) File.Move(staged.StatePath, StatePath);
+            if (state is not null)
+            {
+                staged.SaveState(state.RootElement.GetProperty("enabled").GetBoolean());
+                File.Move(StatePath, Path.Combine(transaction, "previous-state"));
+            }
+            File.Move(staged.StatePath, StatePath);
             _approvedFiles = staged._approvedFiles;
             return true;
         }
@@ -400,6 +408,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             var previous = Path.Combine(transaction, "previous");
             ReceiverPaths.AssertNoLinks(StatePath);
             if (!File.Exists(incomingState) && File.Exists(StatePath)) File.Move(StatePath, incomingState);
+            var previousState = Path.Combine(transaction, "previous-state");
+            if (File.Exists(previousState)) File.Move(previousState, StatePath);
             if (!Directory.Exists(incoming) && Directory.Exists(InstalledDirectory))
             {
                 AssertTree(InstalledDirectory);
@@ -464,8 +474,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
 
     internal void SetEnabled(bool enabled)
     {
-        if (Read() is null) throw new InvalidOperationException("视频展台尚未安装。");
-        SaveState(enabled);
+        var installed = Read() ?? throw new InvalidOperationException("视频展台尚未安装。");
+        SaveState(enabled, archive: installed.ArchiveSha256 ?? "");
     }
 
     internal void Uninstall()
@@ -486,11 +496,11 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         return JsonDocument.Parse(ReadManifestBytes(file));
     }
 
-    private void SaveState(bool enabled, bool uninstalled = false)
+    private void SaveState(bool enabled, bool uninstalled = false, string? archive = null)
     {
         ReceiverPaths.AssertNoLinks(StatePath);
         var temporary = StatePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try { File.WriteAllText(temporary, JsonSerializer.Serialize(new { enabled, uninstalled }, Json)); File.Move(temporary, StatePath, true); }
+        try { File.WriteAllText(temporary, JsonSerializer.Serialize(new { enabled, uninstalled, archiveSha256 = uninstalled ? null : archive ?? trust?.Sha256 }, Json)); File.Move(temporary, StatePath, true); }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 

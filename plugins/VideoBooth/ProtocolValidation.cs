@@ -53,7 +53,7 @@ internal static class ProtocolValidation
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var property in payload.EnumerateObject())
         {
-            if (!values.TryAdd(property.Name, property.Name is "generation" or "capturedAt" ? Integer(property.Value) : property.Value.Clone()))
+            if (!values.TryAdd(property.Name, property.Name is "generation" or "capturedAt" or "workItemId" ? Integer(property.Value) : property.Value.Clone()))
                 throw new InvalidDataException("展台事件字段重复。");
         }
         if (type != "open_workshop" && !values.ContainsKey("generation")) throw new InvalidDataException("展台事件缺少代次。");
@@ -67,7 +67,9 @@ internal static class ProtocolValidation
         var hasProcess = frame.TryGetProperty("process", out var process);
         WritingProcess.RequireFields(frame, hasProcess
             ? ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation", "process", "processEpoch"]
-            : ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation"]);
+            : frame.TryGetProperty("processEpoch", out _)
+                ? ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation", "processEpoch"]
+                : ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation"]);
         var data = frame.GetProperty("dataUrl").GetString();
         if (data is null || !data.StartsWith("data:image/png;base64,", StringComparison.Ordinal) || data.Length > 2800000)
             throw new InvalidDataException("固定画面信息无效或过大。");
@@ -83,8 +85,9 @@ internal static class ProtocolValidation
         if (hasProcess)
         {
             result["process"] = WritingProcess.Parse(process, capturedAt);
-            result["processEpoch"] = WritingProcess.ReadInteger(frame, "processEpoch");
         }
+        if (hasProcess || frame.TryGetProperty("processEpoch", out _))
+            result["processEpoch"] = WritingProcess.ReadInteger(frame, "processEpoch");
         return result;
     }
 }

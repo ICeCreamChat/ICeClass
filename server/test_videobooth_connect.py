@@ -28,10 +28,11 @@ class VideoBoothChecks(IsolatedAsyncioTestCase):
         self.viewer = 'v' * 24
         self.join = 's' * 24
 
-    async def register(self, *, room=None, viewer=None, join=None, source='192.0.2.1'):
+    async def register(self, *, room=None, viewer=None, join=None, source='192.0.2.1', approval=None):
         return await self.client.post(PREFIX + '/api/rooms', headers={'X-Real-IP': source}, json={
             'id': self.room if room is None else room, 'viewerKey': self.viewer if viewer is None else viewer,
             'joinKey': self.join if join is None else join,
+            **({'requireApproval': approval} if approval is not None else {}),
         })
 
     async def api(self, path, status=200, *, method='GET', **kwargs):
@@ -138,8 +139,89 @@ class VideoBoothChecks(IsolatedAsyncioTestCase):
         await self.api('/api/rooms/' + self.room, 204, method='DELETE', headers={'Authorization': 'Bearer ' + self.viewer})
         self.assertEqual((await board.receive(timeout=2)).type, WSMsgType.CLOSE)
 
+    async def approved_room(self):
+        self.assertEqual(await (await self.register(approval=True)).json(), {'requireApproval': True, 'iceServers': []})
+        phone = await self.api('/api/phone', params=self.params('sender'))
+        self.assertTrue(phone['requireApproval'])
+        self.assertEqual(phone['iceServers'], [])
+        self.assertEqual((await self.api('/api/viewer', params=self.params('viewer')))['iceServers'], [])
+        board = await self.websocket('viewer')
+        self.assertEqual(await board.receive_json(timeout=2), {'type': 'auth_request', 'payload': []})
+        self.assertFalse((await board.receive_json(timeout=2))['present'])
+        return board
+
+    async def candidate(self, token=''):
+        socket = await self.websocket('sender')
+        await socket.send_json({'type': 'auth_request', 'payload': {'controllerToken': token}})
+        return socket, await socket.receive_json(timeout=2)
+
+    async def test_approval_locked_controller_reconnect_revoke_and_delayed_turn(self):
+        board = await self.approved_room()
+        stranger = await self.websocket('sender')
+        await stranger.send_json({'type': 'offer', 'payload': {}})
+        self.assertEqual((await stranger.receive(timeout=2)).data, 4003)
+        teacher, pending = await self.candidate()
+        self.assertRegex(pending['payload']['code'], r'^\d{4}$')
+        entry, = (await board.receive_json(timeout=2))['payload']
+        self.assertEqual(entry['code'], pending['payload']['code'])
+        await teacher.send_json({'type': 'control_cmd', 'payload': {'action': 'stop_display'}})
+        await teacher.send_json({'type': 'offer'})
+        second, waiting = await self.candidate()
+        self.assertNotEqual(waiting['payload']['code'], entry['code'])
+        self.assertEqual(len((await board.receive_json(timeout=2))['payload']), 2)
+        self.assertFalse(self.service.rooms[self.room].turn)
+        _, busy = await self.candidate()
+        self.assertEqual(busy['type'], 'auth_busy')
+        await board.send_json({'type': 'auth_approve', 'payload': {'candidateId': entry['candidateId']}})
+        grant = (await teacher.receive_json(timeout=2))['payload']
+        token = grant['controllerToken']
+        self.assertRegex(token, r'^[a-zA-Z0-9_-]{43}$')
+        turn = self.verify_turn(grant['iceServers'])
+        self.verify_turn((await board.receive_json(timeout=2))['payload']['iceServers'])
+        for peer in (teacher, board):
+            self.assertTrue((await peer.receive_json(timeout=2))['present'])
+        self.assertEqual((await board.receive_json(timeout=2))['payload'], [])
+        self.assertEqual((await second.receive(timeout=2)).data, 4003)
+        for wrong in ('', 'x' * 43):
+            guest, busy = await self.candidate(wrong)
+            self.assertEqual(busy['type'], 'auth_busy')
+            self.assertEqual((await guest.receive(timeout=2)).data, 4003)
+        self.now += 3601
+        await teacher.send_json({'type': 'ice_refresh'})
+        self.assertNotEqual(self.verify_turn((await teacher.receive_json(timeout=2))['payload']), turn)
+        command = {'type': 'control_cmd', 'payload': {'action': 'freeze'}}
+        await teacher.send_json({'type': 'board_state'})
+        await teacher.send_json(command)
+        self.assertEqual(await board.receive_json(timeout=2), command)
+        await teacher.close()
+        self.assertFalse((await board.receive_json(timeout=2))['present'])
+        recovered, grant = await self.candidate(token)
+        self.assertEqual(grant['payload']['controllerToken'], token)
+        self.assertEqual((await board.receive_json(timeout=2))['type'], 'auth_active')
+        for peer in (recovered, board):
+            self.assertTrue((await peer.receive_json(timeout=2))['present'])
+        await board.send_json({'type': 'auth_revoke'})
+        self.assertEqual((await recovered.receive(timeout=2)).data, 4004)
+        self.assertNotIn(self.room, self.service.rooms)
+        await self.api('/api/phone', 503, params=self.params('sender'))
+
+    async def test_expired_or_rejected_approval_cannot_grant_late(self):
+        board = await self.approved_room()
+        with patch('videobooth_connect.APPROVAL_TIMEOUT', .1):
+            teacher, _ = await self.candidate()
+            entry, = (await board.receive_json(timeout=2))['payload']
+            self.assertEqual((await board.receive_json(timeout=2))['payload'], [])
+            self.assertEqual((await teacher.receive(timeout=2)).data, 4003)
+        await board.send_json({'type': 'auth_approve', 'payload': entry})
+        other, _ = await self.candidate()
+        new_entry, = (await board.receive_json(timeout=2))['payload']
+        await board.send_json({'type': 'auth_reject', 'payload': new_entry})
+        self.assertEqual((await board.receive_json(timeout=2))['payload'], [])
+        self.assertEqual((await other.receive(timeout=2)).data, 4003)
+        self.assertIsNone(self.service.rooms[self.room].controller)
+
     async def test_public_asset_allowlist_and_camera_policy(self):
-        self.assertTrue({'process-recorder.js', 'lesson-audio.js', 'lesson-audio-worklet.js'} <= ASSETS.keys())
+        self.assertTrue({'booth-media.js', 'process-recorder.js', 'lesson-audio.js', 'lesson-audio-worklet.js'} <= ASSETS.keys())
         paths = ['/phone', *('/assets/' + name for name in ASSETS)]
         for path in paths:
             async with self.client.get(PREFIX + path) as response:
@@ -149,6 +231,8 @@ class VideoBoothChecks(IsolatedAsyncioTestCase):
                 microphone = '(self)' if path == '/phone' else '()'
                 self.assertEqual(response.headers['Permissions-Policy'], 'camera=(self), microphone=' + microphone)
                 self.assertNotIn('unsafe-inline', response.headers['Content-Security-Policy'])
+                if path == '/phone':
+                    self.assertIn("img-src 'self' blob:;", response.headers['Content-Security-Policy'])
                 self.assertTrue(await response.read())
         for path in ('/assets/desktop.js', '/assets/app.py', '/assets/%2e%2e%2fapi%2frooms', '/assets/Site%5Cphone.js'):
             await self.api(path, 404)
