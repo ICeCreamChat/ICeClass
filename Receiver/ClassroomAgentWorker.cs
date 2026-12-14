@@ -25,8 +25,6 @@ internal sealed class ClassroomAgentWorker
     internal Task<JsonObject> MathCaptureAsync(string targetId, IReadOnlyList<AgentApplication> apps, CancellationToken token, Action? onAuthorized = null)
         => Exchange("math_capture", JsonSerializer.SerializeToElement(new { targetId }), apps, token, onAuthorized);
 
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("SingleFile", "IL3000",
-        Justification = "An empty assembly location intentionally selects the current executable in a single-file build.")]
     private async Task<JsonObject> Exchange(string action, JsonElement? args, IReadOnlyList<AgentApplication> apps, CancellationToken token,
         Action? onAuthorized = null)
     {
@@ -90,6 +88,8 @@ internal sealed class ClassroomAgentWorker
 
     private sealed class AdapterRejectedException(string message) : InvalidOperationException(message);
 
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("SingleFile", "IL3000",
+        Justification = "An empty assembly location intentionally selects the current executable in a single-file build.")]
     private static Process Start()
     {
         var assembly = typeof(Program).Assembly.Location;

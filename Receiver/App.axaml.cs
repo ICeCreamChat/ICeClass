@@ -62,9 +62,8 @@ public sealed partial class App : Application
             catch (Exception error) { AppLog.Error("Receiver shutdown failed", error); }
         };
         var args = desktop.Args ?? [];
-        var confirmingUpdate = !ReceiverConfig.UsesPortableMode && args.Any(Program.IsUpdateArgument);
+        var confirmingUpdate = args.Any(Program.IsUpdateArgument);
         void OpenPaperClassroom() => Dispatcher.UIThread.Post(() => ShowCardQuiz());
-        void RequestExit() => Dispatcher.UIThread.Post(async () => await ExitSafelyAsync());
         if (Program.PaperBinding is { } paperBinding)
         {
             var menu = new NativeMenu();
@@ -72,7 +71,7 @@ public sealed partial class App : Application
             open.Click += (_, _) => OpenPaperClassroom();
             menu.Items.Add(open);
             InstallTray(menu, paperBinding.ClassName + " · 纸卡课堂", OpenPaperClassroom);
-            InstanceActivation.Listen(OpenPaperClassroom, openPaperClassroom: OpenPaperClassroom, requestExit: RequestExit);
+            InstanceActivation.Listen(OpenPaperClassroom, openPaperClassroom: OpenPaperClassroom);
             OpenPaperClassroom();
             if (confirmingUpdate) QueueUpdateConfirmation(WaitForPaperStartupAsync);
             base.OnFrameworkInitializationCompleted();
@@ -83,7 +82,7 @@ public sealed partial class App : Application
         _receiver = new CloudReceiverService(_speech, new ClassroomAgentService(paperOperation: OperatePaperAsync,
             captureApproval: ClassroomAgentCapturePrompt.ConfirmAsync));
         ReceiverConfig.TryLoad(out var workshopBinding);
-        var workshopPreview = workshopBinding is not null && ReceiverConfig.IsPreview(workshopBinding);
+        var workshopPreview = ReceiverConfig.UsesAcceptanceProfile || workshopBinding is not null && ReceiverConfig.IsPreview(workshopBinding);
         var lessonAudio = new ClassroomLessonAudio(() => ReadingExperience.IsOpen || _selfStudy?.UsesMicrophone == true ||
             _banbanVoiceWindow?.IsBusy == true || _studentVoiceWindow?.IsBusy == true || _creativeIdeasWindow?.IsVisible == true ||
             _speech?.IsBusy == true);
@@ -119,7 +118,7 @@ public sealed partial class App : Application
         _receiver.BindingInvalidated += () => _workshop?.Suspend();
         _receiver.ComputerStopRequested += () => Dispatcher.UIThread.Post(async () => { if (_workshop is not null) await _workshop.StopDisplayAsync(); });
         _receiver.BindingChanged += (_, binding) => Dispatcher.UIThread.Post(() => {
-            if (_exitRequested) return;
+            if (_exitRequested || !ReceiverConfig.IsCurrentIdentity(binding)) return;
             _workshop?.SetBinding(binding);
             ResetClientDiagnosticBinding();
             if (_creativeIdeasWindow is not null && !_creativeIdeasWindow.Matches(binding)) { _creativeIdeasWindow.CloseWithoutPrompt(); _creativeIdeasWindow = null; }
@@ -133,7 +132,7 @@ public sealed partial class App : Application
         InitializeVoiceResources();
         if (ReceiverConfig.AllowsInstallIntegration) DesktopShortcut.EnsureCreated();
         InstanceActivation.Listen(() => Dispatcher.UIThread.Post(ShowStudentVoice),
-            () => Dispatcher.UIThread.Post(() => _island?.PlayDemo()), () => Dispatcher.UIThread.Post(PreviewShout), OpenPaperClassroom, RequestExit);
+            () => Dispatcher.UIThread.Post(() => _island?.PlayDemo()), () => Dispatcher.UIThread.Post(PreviewShout), OpenPaperClassroom);
 
         Func<CancellationToken, Task<bool>>? waitForSurface = null;
         if (ReceiverConfig.TryLoad(out var config))
@@ -256,13 +255,10 @@ public sealed partial class App : Application
         var voiceResources = new NativeMenuItem { Header = "语音资源与下载" };
         voiceResources.Click += (_, _) => { ShowEnrollment(); _enrollmentWindow?.RevealVoiceResources(); };
         menu.Items.Add(voiceResources);
-        if (!ReceiverConfig.UsesPortableMode)
-        {
-            _updateMenuItem = new NativeMenuItem { Header = "检查更新" };
-            _updateMenuItem.Click += async (_, _) => await CheckForUpdateAsync(true);
-            menu.Items.Add(_updateMenuItem);
-        }
-        InstallTray(menu, ReceiverConfig.UsesPortableMode ? "ICeClass 班伴 · 便携教室端" : "ICeClass 班伴", ShowStudentVoice);
+        _updateMenuItem = new NativeMenuItem { Header = "检查更新" };
+        _updateMenuItem.Click += async (_, _) => await CheckForUpdateAsync(true);
+        menu.Items.Add(_updateMenuItem);
+        InstallTray(menu, "ICeClass 班伴", ShowStudentVoice);
     }
 
     private void InstallTray(NativeMenu menu, string name, Action open)
@@ -431,7 +427,7 @@ public sealed partial class App : Application
             ShowEnrollment();
             return;
         }
-        _studentVoiceWindow = new StudentVoiceWindow(config, audio => _receiver?.SendStudentVoiceAsync(config, audio) ?? Task.FromException(new InvalidOperationException("教室端尚未启动。")), () => ClassroomControlService.OpenReadingAsync(config), ShowEnrollment, ShowAbout, () => _island?.ShowControls(), CallBanban, ShowCreativeIdeas, acknowledge: sequence => _island?.AcknowledgeHomeNotice(sequence),
+        _studentVoiceWindow = new StudentVoiceWindow(config, (origin, audio) => _receiver?.SendStudentVoiceAsync(origin, audio) ?? Task.FromException(new InvalidOperationException("教室端尚未启动。")), () => ClassroomControlService.OpenReadingAsync(config), ShowEnrollment, ShowAbout, () => _island?.ShowControls(), CallBanban, ShowCreativeIdeas, acknowledge: sequence => _island?.AcknowledgeHomeNotice(sequence),
             selfStudy: action => action == "pause" ? _selfStudy?.Pause() : _selfStudy?.View(),
             workshop: _workshop,
             openCardQuiz: ShowCardQuiz);
@@ -615,7 +611,6 @@ public sealed partial class App : Application
 
     private async Task CheckForUpdateAsync(bool userInitiated, ReceiverConfig? knownConfig = null, CancellationToken token = default)
     {
-        if (ReceiverConfig.UsesPortableMode) return;
         if (Interlocked.Exchange(ref _updateInProgress, 1) != 0) return;
         try
         {
@@ -681,7 +676,7 @@ public sealed partial class App : Application
 
     private async Task InstallReadyUpdateAsync()
     {
-        if (_exitRequested || ReceiverConfig.UsesPortableMode) return;
+        if (_exitRequested) return;
         if (!CanUpdate(true)) { ApplyUpdateState(ManualUpdateBlockedText, false, _updateProgress); return; }
         ApplyUpdateState($"正在更新至 {_readyUpdateVersion}，完成后自动重新打开…", true, _updateProgress);
         var ready = new ReceiverUpdateResult(true, _readyUpdateVersion!, null);

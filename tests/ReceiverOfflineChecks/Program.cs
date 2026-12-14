@@ -4,9 +4,6 @@ using ICeClass.Receiver;
 
 if (args.Length == 4 && args[0] == "--iceclass-pipe" && args[2] == "--data") { await WorkshopLifecycleChecks.FakePluginAsync(args[1]); return; }
 if (args is ["--workshop-checks"]) { WorkshopLifecycleChecks.Run(); return; }
-if (args is ["--portable-checks", var portableRoot]) { await PortableChecks.RunAsync(portableRoot); return; }
-if (args is ["--portable-asset-checks", var portableAssetRoot, var portableClassroom])
-{ PortableChecks.CheckAssets(portableAssetRoot, portableClassroom); return; }
 if (args is ["--workshop-camera-checks", var worksheet]) { WorkshopLifecycleChecks.RunCamera(worksheet); return; }
 if (args is ["--workshop-package-checks", var workshopPackage]) { WorkshopLifecycleChecks.Run(workshopPackage); return; }
 if (args is ["--workshop-package-checks", var bundledWorkshopPackage, var boothRuntimeCandidate])
@@ -286,6 +283,7 @@ if (args is ["--crash-write", var folder])
 Directory.CreateDirectory(root);
 try
 {
+    await EnrollmentChecks.RunAsync(root, Check);
     var installDir = Directory.CreateDirectory(Path.Combine(root, "install")).FullName;
     var userDir = Path.Combine(root, "user");
     var bindings = new ReceiverConfigStore(installDir, userDir);

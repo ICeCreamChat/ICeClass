@@ -9,17 +9,24 @@ public sealed class ReceiverConfig
     public string Endpoint { get; set; } = "";
     public string DeviceId { get; set; } = "";
     public string DeviceToken { get; set; } = "";
+    public long BindingVersion { get; set; }
+    internal ReceiverConfig Snapshot() => (ReceiverConfig)MemberwiseClone();
+    internal string VersionHeader => BindingVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    internal void ScopeRequest(System.Net.Http.HttpRequestMessage request)
+    {
+        request.Headers.Add("X-ICeClass-Class", ClassId);
+        request.Headers.Add("X-ICeClass-Binding", VersionHeader);
+    }
     public string ClassId { get; set; } = "";
     public string ClassName { get; set; } = "";
     public string DeviceName { get; set; } = "教室电脑";
-    public bool StartWithWindows { get; set; } = !UsesPortableMode;
+    public bool StartWithWindows { get; set; } = true;
 
-    internal static bool UsesPortableMode => ReceiverPaths.PortableRoot is not null;
-    internal static bool UsesAcceptanceProfile => !UsesPortableMode && Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") == "1";
-    internal static bool AllowsInstallIntegration => !UsesPortableMode && !UsesAcceptanceProfile;
+    internal static bool UsesAcceptanceProfile => Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") == "1";
+    internal static bool AllowsInstallIntegration => !UsesAcceptanceProfile;
     internal static string InstallationProfileDirectory(string installation) => UsesAcceptanceProfile
         ? Path.Combine(installation, "AcceptanceProfile") : installation;
-    private static ReceiverConfigStore Store => new(UsesPortableMode ? null : InstallationProfileDirectory(AppContext.BaseDirectory),
+    private static ReceiverConfigStore Store => new(InstallationProfileDirectory(AppContext.BaseDirectory),
         UsesAcceptanceProfile ? InstallationProfileDirectory(AppContext.BaseDirectory) : ReceiverPaths.ReceiverDirectory);
 
     public static string? TryLoadDefaultEndpoint()
@@ -54,13 +61,22 @@ public sealed class ReceiverConfig
     public static bool TryLoad(out ReceiverConfig config)
     {
         if (!Store.TryLoad(out config)) return false;
-        if (UsesPortableMode) config.StartWithWindows = false;
         return true;
+    }
+
+    internal static ReceiverConfig SavePreferences(ReceiverConfig expected, string deviceName, bool startup)
+    {
+        var saved = Store.SavePreferences(expected, deviceName, startup);
+        if (AllowsInstallIntegration) StartupManager.SetEnabled(saved);
+        return saved;
     }
 
     internal static bool CanUseDefaultBinding(ReceiverConfig requested) => Store.CanUseDefaultBinding(requested);
 
     internal static bool HasBindingFile() => Store.HasBindingFile();
+
+    internal static bool IsCurrentIdentity(ReceiverConfig config) => Store.IsCurrentIdentity(config);
+    internal static bool TrySaveBindingUpdate(ReceiverConfig config) => Store.TrySaveBindingUpdate(config);
 
     public static void Save(ReceiverConfig config, bool updateStartup = true)
     {
@@ -75,14 +91,15 @@ public sealed class ReceiverConfig
         Endpoint = NormalizeEndpoint(config.Endpoint),
         DeviceId = config.DeviceId,
         DeviceToken = ProtectToken(config.DeviceToken),
+        BindingVersion = config.BindingVersion,
         ClassId = config.ClassId,
         ClassName = config.ClassName,
         DeviceName = config.DeviceName,
-        StartWithWindows = !UsesPortableMode && config.StartWithWindows,
+        StartWithWindows = config.StartWithWindows,
     };
 
-    internal static bool IsPreview(ReceiverConfig config) => !UsesPortableMode && (UsesAcceptanceProfile ||
-        Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback);
+    internal static bool IsPreview(ReceiverConfig config) => UsesAcceptanceProfile ||
+        Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var uri) && uri.IsLoopback;
 
     internal static bool TryRead(string path, out ReceiverConfig config)
     {
@@ -102,14 +119,14 @@ public sealed class ReceiverConfig
         catch { return false; }
     }
 
-    private static string ProtectToken(string token)
+    internal static string ProtectToken(string token)
     {
         if (!OperatingSystem.IsWindows() || token.StartsWith("dpapi:", StringComparison.Ordinal)) return token;
         var protectedBytes = ProtectedData.Protect(System.Text.Encoding.UTF8.GetBytes(token), null, DataProtectionScope.CurrentUser);
         return "dpapi:" + Convert.ToBase64String(protectedBytes);
     }
 
-    private static string UnprotectToken(string token)
+    internal static string UnprotectToken(string token)
     {
         if (string.IsNullOrWhiteSpace(token)) return "";
         if (!token.StartsWith("dpapi:", StringComparison.Ordinal)) return token;
@@ -189,6 +206,54 @@ internal sealed class ReceiverConfigStore(string? installationDirectory, string 
     {
         lock (Sync)
             Write(ReceiverConfig.IsPreview(config) && LegacyPath is { } legacyPath ? legacyPath : UserPath, config);
+    }
+
+    // A notification from the old socket can arrive while the settings window is switching schools.
+    // Compare the credential too: same-school re-enrollment keeps the device id but rotates its token.
+    private bool ReadCurrent(ReceiverConfig expected, out ReceiverConfig current)
+    {
+        if (LegacyPath is not { } legacy || !ReceiverConfig.TryRead(legacy, out current))
+        {
+            if (!ReceiverConfig.TryRead(UserPath, out current) || ReceiverConfig.IsPreview(current)) return false;
+        }
+        return ReceiverConfig.NormalizeEndpoint(current.Endpoint) == ReceiverConfig.NormalizeEndpoint(expected.Endpoint) &&
+            current.DeviceId == expected.DeviceId && current.DeviceToken == expected.DeviceToken;
+    }
+
+    public bool IsCurrentIdentity(ReceiverConfig config)
+    {
+        lock (Sync) return ReadCurrent(config, out var current) && current.ClassId == config.ClassId &&
+            current.BindingVersion == config.BindingVersion;
+    }
+
+    public ReceiverConfig SavePreferences(ReceiverConfig expected, string deviceName, bool startup)
+    {
+        lock (Sync)
+        {
+            if (!ReadCurrent(expected, out var current) || current.ClassId != expected.ClassId ||
+                current.BindingVersion != expected.BindingVersion)
+                throw new InvalidOperationException("班级绑定已更新，请关闭并重新打开教室设置，核对班级后再保存。");
+            if (deviceName != expected.DeviceName) current.DeviceName = deviceName;
+            current.StartWithWindows = startup;
+            Save(current);
+            return current;
+        }
+    }
+
+    public bool TrySaveBindingUpdate(ReceiverConfig config)
+    {
+        lock (Sync)
+        {
+            if (!ReadCurrent(config, out var current) || config.BindingVersion < current.BindingVersion ||
+                (current.BindingVersion != 0 && current.BindingVersion == config.BindingVersion && current.ClassId != config.ClassId))
+                return false;
+            current.BindingVersion = config.BindingVersion;
+            current.ClassId = config.ClassId;
+            current.ClassName = config.ClassName;
+            current.DeviceName = config.DeviceName;
+            Save(current);
+            return true;
+        }
     }
 
     private static void Write(string path, ReceiverConfig config)

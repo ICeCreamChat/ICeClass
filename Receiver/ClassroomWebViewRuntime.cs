@@ -66,9 +66,7 @@ internal static class ClassroomWebViewRuntime
     internal static Task<string> EnsureBundledAsync(CancellationToken token, ClassroomPluginLaunchFiles? files = null,
         Architecture architecture = Architecture.X64)
     {
-        var portable = ReceiverPaths.PortableRoot;
-        var cab = portable is null ? null : Path.Combine(AppContext.BaseDirectory, "WebView2-x64.cab");
-        return ClassroomWebViewPackage.EnsureAsync(portable ?? AppContext.BaseDirectory, null, token, files, architecture, bundledCab: cab);
+        return ClassroomWebViewPackage.EnsureAsync(AppContext.BaseDirectory, null, token, files, architecture);
     }
 
     internal static async Task<string> SelectForPluginAsync(ClassroomPluginLaunchFiles files, Architecture architecture,
@@ -77,7 +75,7 @@ internal static class ClassroomWebViewRuntime
         try
         {
             token.ThrowIfCancellationRequested();
-            if (!ReceiverConfig.UsesPortableMode && InstalledCandidate(architecture, installedBrowserFolder) is { } system) return system;
+            if (InstalledCandidate(architecture, installedBrowserFolder) is { } system) return system;
             return await EnsureBundledAsync(token, files, architecture);
         }
         catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
@@ -92,9 +90,6 @@ internal static class ClassroomWebViewRuntime
         {
             var environment = await CoreWebView2Environment.CreateAsync(folder, profile, environmentOptions);
             token.ThrowIfCancellationRequested();
-            if (ReceiverConfig.UsesPortableMode &&
-                !string.Equals(Path.GetFullPath(environment.UserDataFolder), Path.GetFullPath(profile), StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("WebView2 未使用便携版运行区。");
             // The loader can replace even an explicit folder through machine policy.
             if (!ClassroomWebViewBrowser.IsSuitableVersion(environment.BrowserVersionString))
                 throw new NotSupportedException("WebView2 " + environment.BrowserVersionString);
@@ -124,17 +119,14 @@ internal static class ClassroomWebViewRuntime
         try
         {
             token.ThrowIfCancellationRequested();
-            if (!ReceiverConfig.UsesPortableMode)
+            try
             {
-                try
-                {
-                    var requested = installedBrowserFolder ?? Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable);
-                    if (InstalledCandidate(RuntimeInformation.ProcessArchitecture, requested) is { } installed)
-                        return await OpenAsync(installed);
-                }
-                catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
-                { AppLog.Error("Installed WebView2 initialization failed", error); }
+                var requested = installedBrowserFolder ?? Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable);
+                if (InstalledCandidate(RuntimeInformation.ProcessArchitecture, requested) is { } installed)
+                    return await OpenAsync(installed);
             }
+            catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
+            { AppLog.Error("Installed WebView2 initialization failed", error); }
 
             token.ThrowIfCancellationRequested();
             var bundled = await Task.Run(() => EnsureBundledAsync(token), token);

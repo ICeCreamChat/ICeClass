@@ -7,7 +7,6 @@ internal static class VoiceResourceFiles
     internal static ICeClass.Updates.VoiceResources Resources => CurrentResources.Value;
     internal static ICeClass.Updates.VoiceResources CreateResources() =>
         ICeClass.Updates.VoiceResources.ForClient(typeof(VoiceResourceFiles).Assembly, teacher: false,
-            readOnlyDirectory: ReceiverConfig.UsesPortableMode ? AppContext.BaseDirectory : null,
             useSharedCache: !ReceiverConfig.UsesAcceptanceProfile);
     internal static Stream? Open(string logicalName)
     {

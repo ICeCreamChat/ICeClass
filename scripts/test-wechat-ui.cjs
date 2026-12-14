@@ -353,6 +353,48 @@ test('leaving during publication or deletion confirmation cannot dispatch those 
   }
 });
 
+test('voice: changing to an available class clears old messages before a failed read', async () => {
+  let selected = 'A', fail = false;
+  const { page } = loadPage('voice', {
+    api: {
+      getUser: () => ({ id: 'teacher', permissions: { receiveClassroomVoice: true } }),
+      request: async () => {
+        if (fail) throw new Error('班级加载失败');
+        return { messages: [{ id: selected, audio_duration_ms: 1000 }] };
+      }
+    },
+    ui: { loadClasses: async p => p.setData({ classes: [{ id: selected, name: selected, canReceiveVoice: true }] }) }
+  });
+  await page.load();
+  assert.equal(page.data.messages[0].id, 'A');
+  selected = 'B'; fail = true;
+  await page.load();
+  assert.equal(page.data.classId, 'B');
+  assert.equal(page.data.messages.length, 0);
+  assert.match(page.data.error, /失败/);
+  fail = false; await page.load();
+  assert.equal(page.data.messages[0].id, 'B');
+});
+
+test('voice: downloading alone and a late callback after leaving never send played receipts', async () => {
+  const receipts = [];
+  let onPlay;
+  const { page } = loadPage('voice', {
+    api: { download: async () => 'fixture', request: async (url, options) => receipts.push([url, options.method]) },
+    wx: { createInnerAudioContext: () => ({
+      onPlay(fn) { onPlay = fn; }, onEnded() {}, onError() {}, play() {}, stop() {}, destroy() {}
+    }) }
+  });
+  page.setData({ messages: [{ id: 'msg' }] });
+  await page.play(tap({ id: 'msg' }));
+  assert.equal(receipts.length, 0);
+  page.onHide(); await onPlay();
+  assert.equal(receipts.length, 0);
+  await page.play(tap({ id: 'msg' })); await onPlay();
+  assert.deepEqual(receipts, [['/api/classroom-voice/msg/played', 'POST']]);
+  assert.equal(page.data.messages[0].played_by_me, true);
+});
+
 test('a classroom voice confirmation is locked and cancelled when the page is hidden', async () => {
   let finish; let count = 0;
   const { page } = loadPage('voice', { api: { request: async () => { count++; } }, ui: { confirm: () => new Promise(resolve => { finish = resolve; }) } });

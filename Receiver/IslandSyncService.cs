@@ -23,7 +23,7 @@ internal sealed class IslandSyncService : IDisposable
 
     public IslandSyncService(ReceiverConfig binding, string? root = null, bool start = true)
     {
-        _binding = new() { Endpoint = binding.Endpoint, DeviceId = binding.DeviceId, DeviceToken = binding.DeviceToken, ClassId = binding.ClassId };
+        _binding = binding.Snapshot();
         _store = new(root ?? IslandLocalStore.RootFor(binding));
         try
         {
@@ -39,6 +39,7 @@ internal sealed class IslandSyncService : IDisposable
     private async Task<JsonObject> Send(HttpMethod method, string path, CancellationToken token, JsonNode? body = null)
     {
         using var request = new HttpRequestMessage(method, _binding.Endpoint.TrimEnd('/') + "/api/island/" + path + "?deviceId=" + Uri.EscapeDataString(_binding.DeviceId));
+        _binding.ScopeRequest(request);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _binding.DeviceToken);
         if (body is not null) request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
         using var response = await Http.SendAsync(request, token);

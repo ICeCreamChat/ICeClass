@@ -9,6 +9,8 @@ using ICeClass.VideoBooth.Transport;
 if (args is ["--inspect-package", var runtime, var archivePath] && runtime is "win-x64" or "win-x86")
 {
     var inspector = new ClassroomPluginPackage(Path.Combine(Path.GetTempPath(), "ICeClass-package-inspection", Guid.NewGuid().ToString("N")), runtime);
+    using var lease = new ClassroomPluginLaunchFiles(archivePath);
+    lease.LockDirectory(Path.GetDirectoryName(Path.GetFullPath(archivePath))!);
     var manifest = inspector.Inspect(archivePath);
     Console.WriteLine($"PASS {manifest.Name} {manifest.Version}: {manifest.Runtime}, {manifest.EntryPoint}");
     return;
@@ -27,6 +29,11 @@ ClassroomPluginLaunchFiles.AssertSingleLink(deepFile);
 using (var file = ClassroomPluginLaunchFiles.OpenSingleFile(deepFile))
     Check(file.Length == 7, "verified runtime resources can be opened through a long install path");
 void Reject(Action action, string text) { try { action(); } catch (InvalidDataException) { count++; return; } throw new Exception("Accepted " + text); }
+using (var lease = new ClassroomPluginLaunchFiles(deepFile))
+{
+    lease.LockDirectory(deepDirectory);
+    Reject(() => lease.LockDirectory(deepFile), "a file in place of a runtime directory");
+}
 async Task RejectAsync(Func<Task> action, string text)
 {
     try { await action(); }
@@ -139,6 +146,7 @@ Check(await bundled.ProvisionBundledAsync(CancellationToken.None), "approved bun
 Check(bundled.Read() is { Enabled: true }, "preinstalled bundle retains its enabled default");
 using (await bundled.VerifyLaunchAsync(true, CancellationToken.None)) { count++; }
 bundled.Uninstall();
+Check(!bundled.NeedsBundledProvision(null), "a removed booth is not advertised as preparing");
 Check(!await bundled.ProvisionBundledAsync(CancellationToken.None) && bundled.Read() is null, "explicit uninstall persists through provisioning");
 var rejectedBundle = new ClassroomPluginPackage(Path.Combine(root, "rejected-bundle"), "win-x64", receipt, unapproved);
 await RejectAsync(() => rejectedBundle.ProvisionBundledAsync(CancellationToken.None), "bundled location with unapproved bytes");

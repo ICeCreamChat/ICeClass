@@ -40,6 +40,52 @@ internal static partial class WorkshopLifecycleChecks
         ui.Join();
     }
 
+    internal static async Task CheckOpeningAsync(Action<bool, string> check)
+    {
+        var binding = new ReceiverConfig { Endpoint = "https://school.invalid", ClassId = "class", DeviceId = "board" };
+        var scope = ClassroomWorkshopService.Scope(binding);
+        binding.BindingVersion++;
+        check(scope != ClassroomWorkshopService.Scope(binding), "a new binding version invalidates the workshop even on the same device");
+
+        var minimized = 0;
+        object state = new { busy = true };
+        var opening = new StudentVoiceWindow.WorkshopOpening(() => state, () => minimized++);
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempt = opening.OpenAsync(1, CancellationToken.None, _ => failed.Task);
+        var cancel = opening.CancelAsync(1);
+        check(!cancel.IsCompleted, "cancel waits for the real opening outcome");
+        state = new { busy = false, needsAttention = true };
+        var failure = new InvalidOperationException("synthetic launch failure");
+        failed.SetException(failure);
+        try { await attempt; throw new Exception("original opening error lost"); }
+        catch (InvalidOperationException error) when (ReferenceEquals(error, failure)) { }
+        check(ReferenceEquals(await cancel, state) && minimized == 0, "only open reports failure; cancel returns the latest snapshot");
+
+        static bool Placed(object result) => JsonSerializer.SerializeToElement(result).GetProperty("placed").GetBoolean();
+        var early = opening.OpenAsync(2, CancellationToken.None, token => Task.Delay(TimeSpan.FromSeconds(5), token));
+        await opening.CancelAsync(1);
+        check(!early.IsCompleted, "a stale cancellation cannot interrupt a new opening");
+        await opening.CancelAsync(2);
+        check(!Placed(await early) && minimized == 0, "cancel before placement keeps the classroom visible");
+
+        var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken issued = default;
+        var late = opening.OpenAsync(3, CancellationToken.None, token => { issued = token; return committed.Task; });
+        var finishing = opening.CancelAsync(3);
+        check(issued.IsCancellationRequested, "the matching request cancels preparation");
+        state = new { busy = false, running = true };
+        committed.SetResult(); // The native window was placed and the service succeeds despite the late cancellation.
+        check(Placed(await late) && ReferenceEquals(await finishing, state) && minimized == 1,
+            "a committed placement always minimizes exactly once and reports success");
+
+        using var page = new CancellationTokenSource();
+        var leaving = opening.OpenAsync(4, page.Token, token => Task.Delay(TimeSpan.FromSeconds(5), token));
+        page.Cancel();
+        try { await leaving; throw new Exception("page cancellation was ignored"); }
+        catch (OperationCanceledException) { }
+        check(minimized == 1, "leaving the page during preparation does not minimize a new classroom");
+    }
+
     private static async Task CheckAsync()
     {
         var root = Path.Combine(Path.GetTempPath(), "ICeClass-workshop-lifecycle-" + Guid.NewGuid().ToString("N"));
@@ -62,6 +108,7 @@ internal static partial class WorkshopLifecycleChecks
         var previousOverride = Environment.GetEnvironmentVariable(loaderOverride);
         try
         {
+            await CheckOpeningAsync(Assert);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var transcript = new ClassroomLessonAudio.Episode();
             transcript.Add(now - 8000, now - 7000, "先列等式");
@@ -152,6 +199,44 @@ internal static partial class WorkshopLifecycleChecks
             package.SetEnabled(true);
             var binding = new ReceiverConfig { Endpoint = "http://127.0.0.1:1", DeviceId = "synthetic-device", ClassId = "synthetic-class", DeviceToken = "synthetic-token" };
             var owner = new Window();
+            var bundled = new ClassroomPluginPackage(Path.Combine(root, "BundledPlugins"), "win-x64", trust, archivePath);
+            var bundledData = Directory.CreateDirectory(Path.Combine(root, "BundledData")).FullName;
+            File.WriteAllText(Path.Combine(bundledData, "scenario.txt"), "quick");
+            await using (var initial = new ClassroomWorkshopService(bundled, bundledData))
+            {
+                initial.SetBinding(binding);
+                bool Flag(string key) => JsonSerializer.SerializeToElement(initial.Snapshot()).GetProperty(key).GetBoolean();
+                Task<object> Open(CancellationToken token = default) => initial.HandleAsync("open", owner, binding, token);
+                Assert(Flag("preparing"), "a new bundled installation reports pending preparation");
+                using var leave = new CancellationTokenSource();
+                var pending = Open(leave.Token);
+                try { await Open(); throw new Exception("accepted a second pending open"); }
+                catch (InvalidOperationException) { }
+                leave.Cancel();
+                try { await pending; throw new Exception("ignored cancelled open"); }
+                catch (OperationCanceledException) { }
+                await Wait(() => !Flag("preparing"), 20);
+                Assert(bundled.Read() is not null && !initial.IsRunning, "leaving the workshop cancels only the open, not installation");
+                await Open();
+                await Wait(() => Flag("ready"));
+                Assert(initial.IsRunning && Flag("enabled"), "one open starts the newly prepared booth");
+                await initial.StopAsync();
+            }
+            var retryPackage = new ClassroomPluginPackage(Path.Combine(root, "RetryPlugins"), "win-x64", trust, archivePath);
+            await using (var retry = new ClassroomWorkshopService(retryPackage, bundledData))
+            {
+                retry.SetBinding(binding);
+                using (File.Open(archivePath, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    try { await retry.HandleAsync("open", owner, binding, default); throw new Exception("opened locked archive"); }
+                    catch (InvalidOperationException) { }
+                    Assert(JsonSerializer.SerializeToElement(retry.Snapshot()).GetProperty("retryPreparation").GetBoolean() &&
+                        !retry.IsRunning, "a locked bundled ZIP reports retry, not a manual import");
+                }
+                await retry.HandleAsync("open", owner, binding, default);
+                await Wait(() => JsonSerializer.SerializeToElement(retry.Snapshot()).GetProperty("ready").GetBoolean());
+                Assert(retry.IsRunning, "one retry finishes provisioning and opens without another click");
+            }
             await using (var denied = new ClassroomWorkshopService(new ClassroomPluginPackage(Path.Combine(root, "Plugins"), "win-x64"), Path.Combine(root, "BoothData")))
             {
                 try { await denied.HandleAsync("open", owner, binding, CancellationToken.None); throw new Exception("opened without an embedded receipt"); }
@@ -375,10 +460,10 @@ internal static partial class WorkshopLifecycleChecks
             Assert(Ready(), "ready may arrive after the 15 second handshake deadline");
             await Operation("disable");
             Assert(!service.IsRunning && package.Read() is { Enabled: false }, "disable persists and closes the process");
-            await Operation("enable");
 
             File.WriteAllText(scenarioPath, "cancel-float");
             await Operation("open");
+            Assert(package.Read() is { Enabled: true }, "opening a disabled booth verifies and enables it without a separate action");
             await Wait(() => Message().Contains("启动超时", StringComparison.Ordinal), 50);
             using (File.Open(manifestPath, FileMode.Open, FileAccess.Read, FileShare.None))
                 Assert(!service.IsRunning && !Ready() && !Status().GetProperty("starting").GetBoolean() &&
@@ -564,11 +649,14 @@ internal static partial class WorkshopLifecycleChecks
             // Supply synthetic devices explicitly in both hosts, including when the CI runner is elevated.
             const string fakeCamera = "--use-fake-device-for-media-stream";
             var trust = ClassroomPluginTrust.ReadEmbedded() ?? throw new InvalidOperationException("A signed VideoBooth receipt must be embedded.");
-            var package = new ClassroomPluginPackage(Path.Combine(root, "Plugins"), trust.Runtime ?? "win-x64", trust);
-            using (var candidate = ClassroomPluginPackage.Open(archivePath)) await package.InstallAsync(candidate, CancellationToken.None);
-            if (package.Read() is not { Enabled: false }) throw new Exception("fresh package was enabled");
-            Console.WriteLine("PASS real package validates and starts disabled");
-            package.SetEnabled(true);
+            ClassroomPluginPackage Bundled() => new(Path.Combine(root, "Plugins"), trust.Runtime ?? "win-x64", trust, archivePath);
+            var installed = Bundled();
+            if (!await installed.ProvisionBundledAsync(CancellationToken.None)) throw new Exception("bundled installation failed");
+            installed.SetEnabled(false);
+            // Reopen as on a fresh host launch: no manual-import ZIP copy or in-memory hash index.
+            var package = Bundled();
+            if (package.Read() is not { Enabled: false }) throw new Exception("disabled state did not survive restart");
+            Console.WriteLine("PASS signed bundle installs and preserves disabled state until opened");
             var data = Path.Combine(root, "BoothData");
             service = new ClassroomWorkshopService(package, data, installedBrowserFolder: installedBrowserFolder)
             {
@@ -618,32 +706,33 @@ internal static partial class WorkshopLifecycleChecks
                     await Task.Delay(40);
                 }
             }
-            home = new StudentVoiceWindow(binding, _ => Task.CompletedTask, workshop: service) { ShowInTaskbar = false };
+            home = new StudentVoiceWindow(binding, (_, _) => Task.CompletedTask, workshop: service) { ShowInTaskbar = false };
             var homeBrowser = ((Control)home.Content!).GetVisualDescendants().OfType<ClassroomBrowser>().Single();
             homeBrowser.InstalledBrowserFolder = installedBrowserFolder;
             service.Changed += () => Dispatcher.UIThread.Post(() => home.SetWorkshopState(service.Snapshot()));
             async Task<bool> HomePage(string condition) => homeBrowser.Core is { } core && await core.ExecuteScriptAsync(condition) == "true";
             const string cardReady = "document.getElementById('detail-dialog')?.open && document.getElementById('workshop-primary')?.getAttribute('aria-disabled') === 'false'";
-            async Task<VideoBoothPlacementWindow> OpenFromWorkshop()
+            async Task<PixelRect> OpenFromWorkshop()
             {
+                var capturing = paper.CameraRunning;
                 home.OpenWorkshop();
                 await WaitForAsync(() => HomePage(cardReady), "The video booth card did not become available.");
+                var display = home.Screens.ScreenFromWindow(home) ?? home.Screens.Primary!;
+                var bounds = VideoBoothPlacementWindow.DefaultBounds(display.WorkingArea, display.Scaling);
                 await homeBrowser.Core!.ExecuteScriptAsync("document.getElementById('workshop-primary').click()");
-                await WaitForAsync(() => Task.FromResult(desktop.Windows.OfType<VideoBoothPlacementWindow>().Any()), "Workshop click did not open the selection mask.");
-                if (home.IsVisible || !await HomePage("!document.getElementById('detail-dialog').open"))
-                    throw new InvalidOperationException("The workshop and home must both yield to selection.");
-                return desktop.Windows.OfType<VideoBoothPlacementWindow>().Single();
+                await WaitForAsync(async () =>
+                {
+                    if (desktop.Windows.OfType<VideoBoothPlacementWindow>().Any()) throw new Exception("Workshop still requires a selection mask.");
+                    return Status().GetProperty("ready").GetBoolean() && !home.IsVisible && await HomePage("!document.getElementById('detail-dialog').open");
+                }, "One workshop click did not complete launch and hide the home window.", 80);
+                if (package.Read() is not { Enabled: true } || paper.CameraRunning != capturing || paper.Lesson?.Number != question)
+                    throw new InvalidOperationException("Workshop did not enable the booth or disrupted paper capture.");
+                return bounds;
             }
 
-            var fromWorkshop = await OpenFromWorkshop();
-            await WaitForAsync(() => Task.FromResult(service.IsRunning), "The booth was not preloaded during placement.");
-            if (Status().GetProperty("ready").GetBoolean()) throw new InvalidOperationException("The prepared booth became active before placement.");
-            fromWorkshop.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
-            await WaitForAsync(async () => home.IsVisible && !service.IsRunning && await HomePage(cardReady +
-                " && document.activeElement?.id === 'workshop-primary' && !document.getElementById('workshop-status').textContent"),
-                "Cancelling workshop placement did not restore the same card quietly and stop the prepared process.");
-            Console.WriteLine("PASS workshop click hides home, opens the shared mask and restores the focused card on cancellation");
-            home.MinimizeToTray();
+            await OpenFromWorkshop();
+            Console.WriteLine("PASS one workshop click enables and opens the signed booth without selection or interrupting paper capture");
+            await service.StopAsync();
 
             pet = new BanbanPetWindow(() => { }, () => { }, () => { }, _ => { }, Path.Combine(root, "pet.json"), binding, service);
             pet.ShowPet(false);
@@ -816,17 +905,9 @@ internal static partial class WorkshopLifecycleChecks
             }
             var portsPath = Path.Combine(data, "ports.json");
             var ports = File.ReadAllText(portsPath);
-            var workshopPlacement = await OpenFromWorkshop();
-            await Task.Delay(750);
-            if (Status().GetProperty("ready").GetBoolean()) throw new Exception("the booth accepted input before the new selection");
             var reopening = Stopwatch.StartNew();
-            var standard = workshopPlacement.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "默认大小"));
-            standard.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            expected = await workshopPlacement.Result ?? throw new Exception("default placement did not select a rectangle");
-            await WaitForAsync(() => Task.FromResult(Status().GetProperty("ready").GetBoolean() && !workshopPlacement.IsVisible),
-                "The workshop default-size float did not report ready.");
-            if (home.IsVisible) throw new InvalidOperationException("The workshop reopened over the new exhibit.");
-            Console.WriteLine("PASS workshop default-size action opens the same frameless float and keeps home hidden");
+            expected = await OpenFromWorkshop();
+            Console.WriteLine("PASS workshop reopens at default size in one step and keeps home hidden");
             reopening.Stop();
             if (File.ReadAllText(portsPath) != ports) throw new Exception("the isolated plugin did not reuse existing offline ports");
             var reopenedHandle = await WaitForPlacedBooth(window => window.FindAll(TreeScope.Descendants,

@@ -104,6 +104,216 @@ class ServerTestCase(unittest.IsolatedAsyncioTestCase):
         return device
 
 class ICeClassServerTest(ServerTestCase):
+    async def test_aliases_keep_query_and_load_relative_assets(self):
+        for route, asset in [('/ideas', 'ideas.js'), ('/homework/classroom', 'home.js')]:
+            response = await self.client.get(route + '?view=one&view=two', allow_redirects=False)
+            self.assertEqual(response.status, 302)
+            self.assertEqual(response.headers['Location'], route + '/?view=one&view=two')
+            self.assertEqual((await self.client.get(route + '/' + asset)).status, 200)
+
+    async def test_device_move_invalidates_all_late_writes_even_after_return(self):
+        device = await self.enroll_test_device()
+        db = self.app[service.STORE_KEY]
+        did, cid = device['deviceId'], device['classId']
+        _, other = await self.json_request('POST', '/api/classes', {'name': '高一（2）班'}, csrf=True)
+        suffix = '?deviceId=' + did
+        auth = {'Authorization': 'Bearer ' + device['deviceToken']}
+        before = {**auth, 'X-ICeClass-Class': cid, 'X-ICeClass-Binding': '0'}
+        sync = '/api/reading/offline/sync' + suffix
+        self.assertEqual((await self.client.post(sync, headers=before, json={'batches': []})).status, 200)
+        self.assertIsNotNone(db.one('SELECT * FROM reading_sync_state WHERE device_id=?', (did,)))
+        for version, target in enumerate([other['id'], cid], 1):
+            response, _ = await self.json_request('PATCH', '/api/devices/' + did, {'classId': target}, csrf=True)
+            self.assertEqual(response.status, 200)
+            for headers in (auth, before):
+                form = FormData()
+                form.add_field('audio', self.wav_bytes(), filename='voice.wav', content_type='audio/wav')
+                self.assertEqual((await self.client.post('/api/classroom-voice' + suffix, headers=headers, data=form)).status, 401)
+                for path, extra in [('/api/ideas/student', {'X-ICeClass-Device-Id': did}),
+                                    ('/api/island/device/ack' + suffix, {}),
+                                    ('/api/self-study/device/observe', {'X-ICeClass-Device': did}),
+                                    (sync, {})]:
+                    response = await self.client.post(path, headers={**headers, **extra}, json={'revision': 1})
+                    self.assertEqual(response.status, 401, path)
+            for table in ('reading_sync_state', 'island_delivery', 'classroom_voice_messages', 'self_study_usage'):
+                self.assertIsNone(db.one('SELECT 1 FROM ' + table))
+            async with self.client.ws_connect('/ws/device' + suffix, headers=auth) as socket:
+                binding = await socket.receive_json()
+                self.assertEqual((binding['classId'], binding['bindingVersion']), (target, version))
+            fresh = {**auth, 'X-ICeClass-Class': target, 'X-ICeClass-Binding': str(version)}
+            self.assertEqual((await self.client.get('/api/island/device' + suffix, headers=fresh)).status, 200)
+            context = await self.client.get('/api/ideas/student/context', headers={**fresh, 'X-ICeClass-Device-Id': did})
+            self.assertEqual((await context.json())['classId'], target)
+            self.assertEqual((await self.client.post(sync, headers=fresh, json={'batches': []})).status, 200)
+        form = FormData()
+        form.add_field('audio', self.wav_bytes(), filename='voice.wav', content_type='audio/wav')
+        response = await self.client.post('/api/classroom-voice' + suffix, headers=fresh, data=form)
+        self.assertEqual(response.status, 202)
+        self.assertEqual(db.one('SELECT class_id FROM classroom_voice_messages')['class_id'], cid)
+
+    async def test_lost_enrollment_reply_recovers_without_reusing_invite(self):
+        device = await self.enroll_test_device()
+        auth = {'Authorization': 'Bearer ' + device['deviceToken']}
+        _, other = await self.json_request('POST', '/api/classes', {'name': '高一（2）班'}, csrf=True)
+        _, invite = await self.json_request('POST', '/api/classes/' + other['id'] + '/enrollment-code', {}, csrf=True)
+        path, proof = '/api/device/enroll', 'ab' * 32
+        body = {'code': invite['code'], 'replaceDeviceId': device['deviceId'], 'enrollmentProof': proof}
+        first = await self.client.post(path, headers=auth, json=body)
+        self.assertEqual(first.status, 200)
+        result = await first.json()
+        self.assertEqual(result['bindingVersion'], 1)
+        for response in [await self.client.post(path, headers=auth, json=body),
+                         await self.client.post(path, json={'recoverOnly': True, 'enrollmentProof': proof})]:
+            self.assertEqual(response.status, 200)
+            self.assertTrue(await response.json() == result)
+        self.assertEqual((await self.client.post(path, json={'recoverOnly': True, 'enrollmentProof': 'cd'*32})).status, 404)
+        self.assertEqual(result['deviceId'], device['deviceId'])
+        self.assertEqual(result['classId'], other['id'])
+        self.assertEqual(self.app[service.STORE_KEY].one('SELECT count(*) n FROM devices')['n'], 1)
+        await self.json_request('PATCH', '/api/devices/' + device['deviceId'], {'enabled': False}, csrf=True)
+        self.assertEqual((await self.client.post(path, json={'recoverOnly': True, 'enrollmentProof': proof})).status, 409)
+
+    async def test_text_notice_retries_only_the_same_confirmed_intent(self):
+        device = await self.enroll_test_device()
+        body = {'classId': device['classId'], 'text': '同文通知', 'alertLevel': 'info',
+                'quietAcknowledged': True, 'operationId': 'first-notice-intent'}
+
+        async def send(payload, status=202):
+            response, data = await self.json_request('POST', '/api/shouts', payload, csrf=True)
+            self.assertEqual(response.status, status)
+            return data
+
+        first = await send(body)
+        self.assertEqual(first['status'], 'offline')
+        await send({**body, 'text': '另一条通知'}, 409)
+        async with self.client.ws_connect('/ws/device?deviceId=' + device['deviceId'],
+                                          headers={'Authorization': 'Bearer ' + device['deviceToken']}) as ws:
+            await ws.receive_json()
+            replay = await send(body)
+            self.assertEqual((replay['id'], replay['status']), (first['id'], 'offline'))
+            second = await send({**body, 'operationId': 'second-notice-intent'})
+            self.assertNotEqual(first['id'], second['id'])
+            self.assertEqual((await ws.receive_json(timeout=2))['message_id'], second['id'])
+            self.assertEqual(self.app[service.STORE_KEY].one('SELECT count(*) n FROM shouts')['n'], 2)
+
+    async def test_voice_two_screens_and_ambiguous_retry(self):
+        first = await self.enroll_test_device()
+        cid = first['classId']
+        _, invite = await self.json_request('POST', '/api/classes/' + cid + '/enrollment-code', {}, csrf=True)
+        _, second = await self.json_request('POST', '/api/device/enroll', {'code': invite['code']})
+        db = self.app[service.STORE_KEY]
+        def auth(device):
+            return {'Authorization': 'Bearer ' + device['deviceToken']}
+
+        async def send():
+            form = FormData()
+            form.add_field('classId', cid)
+            form.add_field('operationId', 'synthetic-intent-123')
+            form.add_field('quietAcknowledged', 'true')
+            form.add_field('audio', self.wav_bytes(), filename='voice.wav', content_type='audio/wav')
+            response = await self.client.post('/api/shouts', data=form, headers=self.headers(csrf=True))
+            self.assertEqual(response.status, 202)
+            return await response.json()
+
+        async with self.client.ws_connect('/ws/device?deviceId=' + first['deviceId'], headers=auth(first)) as a, \
+                self.client.ws_connect('/ws/device?deviceId=' + second['deviceId'], headers=auth(second)) as b:
+            await a.receive_json()
+            await b.receive_json()
+            original, retry = await asyncio.gather(send(), send())
+            mid = original['id']
+            self.assertEqual(mid, retry['id'])
+            self.assertEqual(db.one('SELECT count(*) n FROM shouts')['n'], 1)
+            for screen in (a, b):
+                self.assertEqual((await screen.receive_json(timeout=2))['message_id'], mid)
+            for screen, device in [(a, first), (b, second)]:
+                response = await self.client.get('/api/shouts/' + mid + '/audio?deviceId=' + device['deviceId'], headers=auth(device))
+                self.assertEqual(await response.read(), self.wav_bytes())
+                if screen is a:
+                    await screen.send_json({'type': 'ack', 'message_id': mid, 'status': 'failed'})
+                    await screen.send_json({'type': 'heartbeat'})
+                    await screen.receive_json(timeout=2)
+                    partial = db.one('SELECT status,status_detail FROM shouts WHERE id=?', (mid,))
+                    self.assertEqual(partial['status'], 'received')
+                    self.assertIn('1/2', partial['status_detail'])
+                await screen.send_json({'type': 'ack', 'message_id': mid, 'status': 'displayed'})
+                if screen is a:
+                    await screen.send_json({'type': 'ack', 'message_id': mid, 'status': 'failed'})
+                await screen.send_json({'type': 'heartbeat'})
+                self.assertEqual((await screen.receive_json(timeout=2))['type'], 'heartbeat_ack')
+                service.cleanup_records(db, service.now_ms())
+                self.assertEqual(bool(db.one('SELECT audio_path FROM shouts WHERE id=?', (mid,))['audio_path']), screen is a)
+            final = await send()
+            self.assertEqual((final['id'], final['status'], final['replayed']), (mid, 'displayed', True))
+            self.assertIn('2/2，失败 0 台', final['detail'])
+
+    async def test_voice_partial_delivery_settles_per_screen_even_with_early_ack(self):
+        first = await self.enroll_test_device()
+        cid = first['classId']
+        _, invite = await self.json_request('POST', '/api/classes/' + cid + '/enrollment-code', {}, csrf=True)
+        _, second = await self.json_request('POST', '/api/device/enroll', {'code': invite['code']})
+        db, room = self.app[service.STORE_KEY], self.app[service.ROOMS_KEY]
+        audio = self.wav_bytes()
+
+        class Screen:
+            closed = False
+
+            def __init__(self, *, broken=False, early=None):
+                self.broken, self.early = broken, early
+
+            async def close(self, **kwargs):
+                self.closed = True
+
+            async def send_str(self, data):
+                if self.broken:
+                    raise ConnectionResetError()
+                if self.early:
+                    room._record_ack(cid, {'message_id': json.loads(data)['message_id'],
+                                           'status': self.early}, first['deviceId'])
+
+        async def send(screens):
+            room.sockets[cid] = screens
+            form = FormData()
+            form.add_field('classId', cid)
+            form.add_field('quietAcknowledged', 'true')
+            form.add_field('audio', audio, filename='voice.wav', content_type='audio/wav')
+            response = await self.client.post('/api/shouts', data=form, headers=self.headers(csrf=True))
+            self.assertEqual(response.status, 202)
+            return (await response.json())['id']
+
+        def result(mid):
+            return db.one('SELECT status,status_detail,audio_path FROM shouts WHERE id=?', (mid,))
+
+        # One broken connection for the reachable device must not count as a second failure.
+        mid = await send({Screen(broken=True): first['deviceId'], Screen(): first['deviceId'],
+                          Screen(broken=True): second['deviceId']})
+        terminals = {t['device_id']: t['terminal'] for t in db.all(
+            'SELECT device_id, terminal FROM shout_targets WHERE message_id=?', (mid,))}
+        self.assertEqual(terminals, {first['deviceId']: None, second['deviceId']: 'failed'})
+        self.assertEqual(result(mid)['status'], 'sent')  # A transport failure is not a device receipt.
+        self.assertIn('1/2，失败 1 台', result(mid)['status_detail'])
+        room._record_ack(cid, {'message_id': mid, 'status': 'received'}, first['deviceId'])
+        self.assertEqual(result(mid)['status'], 'received')
+        self.assertIn('1/2，失败 1 台', result(mid)['status_detail'])
+        service.cleanup_records(db, service.now_ms())
+        response = await self.client.get('/api/shouts/' + mid + '/audio?deviceId=' + first['deviceId'],
+                                         headers={'Authorization': 'Bearer ' + first['deviceToken']})
+        self.assertEqual(await response.read(), audio)
+        room._record_ack(cid, {'message_id': mid, 'status': 'displayed'}, first['deviceId'])
+        self.assertIn('2/2，失败 1 台', result(mid)['status_detail'])
+        self.assertIsNone(result(mid)['audio_path'])
+
+        for ack, status, failed in [('acknowledged', 'displayed', 1), ('failed', 'failed', 2)]:
+            mid = await send({Screen(early=ack): first['deviceId'], Screen(broken=True): second['deviceId']})
+            row = result(mid)
+            self.assertEqual(row['status'], status)
+            self.assertIn(f'2/2，失败 {failed} 台', row['status_detail'])
+            self.assertIsNone(row['audio_path'])
+            self.assertFalse((self.app[service.AUDIO_ROOT_KEY] / f'{mid}.wav').exists())
+
+        mid = await send({Screen(broken=True): first['deviceId'], Screen(broken=True): second['deviceId']})
+        self.assertEqual(result(mid)['status'], 'offline')
+        self.assertIsNone(result(mid)['audio_path'])
+
     async def test_shout_acknowledgment_is_explicit_scoped_and_monotonic(self) -> None:
         device = await self.enroll_test_device()
         class_id = device["classId"]
@@ -793,10 +1003,17 @@ class ICeClassServerTest(ServerTestCase):
         self.assertEqual(len(inbox["messages"]), 1)
         message = inbox["messages"][0]
         self.assertFalse(message["played_by_me"])
+        async with self.client.head(message["audio_url"], headers=self.headers()) as probe:
+            self.assertEqual(probe.status, 200)
         response = await self.client.get(message["audio_url"], headers=self.headers())
         self.assertEqual(response.status, 200)
         self.assertEqual(await response.read(), voice)
         response, inbox = await self.json_request("GET", f"/api/classroom-voice?classId={class_id}")
+        self.assertFalse(inbox["messages"][0]["played_by_me"])
+        for _ in range(2):
+            response, _ = await self.json_request("POST", f"/api/classroom-voice/{message['id']}/played", {}, csrf=True)
+            self.assertEqual(response.status, 200)
+        _, inbox = await self.json_request("GET", f"/api/classroom-voice?classId={class_id}")
         self.assertTrue(inbox["messages"][0]["played_by_me"])
 
         response, denied = await self.json_request("DELETE", f"/api/classroom-voice/{message['id']}")

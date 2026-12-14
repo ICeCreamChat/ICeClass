@@ -11,6 +11,7 @@ internal static class ClassroomVoiceChecks
         string? session = null;
         var calls = 0;
         var audioCalls = 0;
+        var receipts = 0;
         var status = HttpStatusCode.OK;
         var audio = new byte[] { 1, 2, 3, 4 };
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -25,6 +26,16 @@ internal static class ClassroomVoiceChecks
             calls++;
             Assert(request.RequestUri!.GetLeftPart(UriPartial.Authority) == "https://school.example", "Session stays on the configured school origin");
             Assert(request.Headers.GetValues("Cookie").Single() == "iceclass_session=" + session, "Each request uses the current login session");
+            if (request.RequestUri.AbsolutePath == "/api/session")
+                return new HttpResponseMessage(status) { Content = JsonContent.Create(new { authenticated = true,
+                    user = new { csrfToken = "synthetic", username = "teacher", displayName = "test" } }) };
+            if (request.RequestUri.AbsolutePath == "/api/classroom-voice/second/played")
+            {
+                Assert(request.Method == HttpMethod.Post && request.Headers.GetValues("X-CSRF-Token").Single() == "synthetic",
+                    "playback receipt requires the current session");
+                receipts++;
+                return new HttpResponseMessage(status);
+            }
             if (request.RequestUri.AbsolutePath.EndsWith("/audio"))
             {
                 audioCalls++;
@@ -63,6 +74,9 @@ internal static class ClassroomVoiceChecks
         var second = inbox.Pending[0];
         Assert((await inbox.ReadAudioAsync(second, default)).SequenceEqual(audio), "Listening explicitly loads the selected authorized recording");
         Assert(audioCalls == 1, "Audio is fetched only after the listen action");
+        Assert(receipts == 0, "downloading a recording is not a playback receipt");
+        await inbox.ConfirmPlayedAsync(second.Id, inbox.AccountVersion, default);
+        Assert(receipts == 1, "a successful player can confirm the selected recording");
         inbox.Dismiss(second.Id);
         messages = [Message("first"), Message("second", played: true)];
         await inbox.RefreshAsync(default);
@@ -105,7 +119,25 @@ internal static class ClassroomVoiceChecks
         finish.SetResult();
         await refresh;
         Assert(delayed.Pending.Count == 0, "A response arriving after an account switch cannot reveal the previous account's messages");
+        using var stalled = new HttpClient(new Handler(request => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = request.RequestUri!.AbsolutePath.EndsWith("/audio") ? new StreamContent(new SilentBody())
+                : JsonContent.Create(new { messages = new[] { Message("stalled") } })
+        })) { Timeout = TimeSpan.FromMilliseconds(250) };
+        using var slow = new ClassroomVoiceInbox("https://school.example", () => Task.FromResult<string?>(session), stalled);
+        await slow.RefreshAsync(default);
+        try { await slow.ReadAudioAsync(slow.Pending.Single(), default).WaitAsync(TimeSpan.FromSeconds(3)); throw new Exception("no deadline"); }
+        catch (InvalidOperationException error) when (error.Message.Contains("超时")) { checks++; }
         return checks;
+    }
+
+    private sealed class SilentBody : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        }
     }
 
     private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> send) : HttpMessageHandler

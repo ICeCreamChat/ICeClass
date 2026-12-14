@@ -71,7 +71,7 @@ class OfflineReading:
                     (device['id'], self.f.clock(), pending, review))
 
     async def bootstrap(self, request):
-        device = self.f.authenticate(request)
+        device = self.f.bound_device(request)
         if not device:
             return self.f.reply({'error': '教室设备未绑定或已停用。'}, 401)
         with self.db.transaction():
@@ -116,13 +116,15 @@ class OfflineReading:
 
     async def sync(self, request):
         from reading import inside_period, local_day
-        device = self.f.authenticate(request)
+        device = self.f.bound_device(request)
         if not device:
             return self.f.reply({'error': '教室设备未绑定或已停用。'}, 401)
         try:
             body = await request.json()
         except ValueError:
             body = None
+        if self.f.bound_device(request) != device:
+            return self.f.reply({'error': '班级绑定已变更，请重连后重新同步。'}, 409)
         batches = body.get('batches') if isinstance(body, dict) else None
         if not isinstance(batches, list) or len(batches) > 60:
             return self.f.reply({'error': '每次最多补传 60 组记录。'}, 400)

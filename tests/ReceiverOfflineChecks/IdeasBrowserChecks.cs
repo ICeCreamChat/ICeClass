@@ -351,7 +351,7 @@ internal static class IdeasBrowserChecks
             Record("local preview digest is disabled before submitting test data", !summary.GetProperty("digest").GetProperty("enabled").GetBoolean());
 
             Step("open CreativeIdeasWindow with product resources and the real WebView2 controller");
-            classroom = new StudentVoiceWindow(binding, _ => Task.CompletedTask,
+            classroom = new StudentVoiceWindow(binding, (_, _) => Task.CompletedTask,
                 openReading: () => { ++readingRequests; return Task.CompletedTask; });
             classroom.Show();
             window = new CreativeIdeasWindow(binding);

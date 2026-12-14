@@ -12,7 +12,6 @@ internal sealed class VoicePreparation(VoiceResources resources, Func<Uri> origi
     private DateTimeOffset _retryAfter;
     private UpdateProgress? _lastProgress;
     private Task? _runner;
-    private const string PortableResourcesMissing = "U 盘语音资源不完整，请重新复制便携包。";
     internal VoicePreparationState Current { get; private set; } = new("正在检查语音资源…");
     internal bool IsDownloading => _active is not null;
     internal event Action<VoicePreparationState>? Changed;
@@ -28,8 +27,7 @@ internal sealed class VoicePreparation(VoiceResources resources, Func<Uri> origi
         {
             var ready = await Task.Run(() => resources.IsReadyAsync(_lifetime.Token));
             if (!IsDownloading) Publish(ready ? "语音资源已就绪" :
-                resources.ReadOnly ? PortableResourcesMissing : "语音资源待准备，课间空闲时自动下载", ready: ready);
-            if (resources.ReadOnly) return;
+                "语音资源待准备，课间空闲时自动下载", ready: ready);
             await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(15, 91)), _lifetime.Token);
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
             do
@@ -42,14 +40,13 @@ internal sealed class VoicePreparation(VoiceResources resources, Func<Uri> origi
         catch (Exception error)
         {
             Failed?.Invoke(error);
-            Publish(resources.ReadOnly ? PortableResourcesMissing : "语音资源检查未完成，请点击下载重试");
+            Publish("语音资源检查未完成，请点击下载重试");
         }
     }
 
     internal Task DownloadAsync()
     {
         if (resources.Ready) { Publish("语音资源已就绪", ready: true); return Task.CompletedTask; }
-        if (resources.ReadOnly) { Publish(PortableResourcesMissing); return Task.CompletedTask; }
         if (IsDownloading)
         {
             _pausedByUser = true; _active?.Cancel();

@@ -217,6 +217,15 @@ class SchoolPlatform:
             body = await self.service.read_json(forwarded) or {}
             code = self.binding_school(self.service.normalize_code(body.get('code')),
                                        path == BIND_CLASSES or body.get('classId') is not None)
+            # A single-use invitation may already have been consumed. Route a retry
+            # by the hash of the independent device proof, never by device name.
+            proof = body.get('enrollmentProof')
+            if path == BIND_DEVICE and isinstance(proof, str) and re.fullmatch('[0-9a-f]{64}', proof):
+                digest = self.service.sha256(proof)
+                for school, db in self.school_stores():
+                    if db.one('SELECT 1 FROM enrollment_receipts WHERE proof_hash=?', (digest,)):
+                        code = school
+                        break
         elif path == READING_CONNECT and request.method == 'POST':
             body = await self.service.read_json(forwarded) or {}
             token = body.get('launchToken')

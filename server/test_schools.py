@@ -382,6 +382,68 @@ class SchoolPlatformTest(ServerTestCase):
         response = await self.client.get('/student?school=maslg', headers={'Cookie': 'iceclass_student_session='}, allow_redirects=False)
         self.assertEqual(parse_qs(urlsplit(response.headers['Location']).query), {'login': ['student'], 'school': ['maslg']})
 
+    async def test_cross_school_reenrollment_registers_new_board_and_preserves_original(self):
+        original = await self.enroll_test_device()
+        old_headers = {'Authorization': 'Bearer ' + original['deviceToken']}
+        await self.create_school()
+        await self.switch('maslg')
+        room = await self.create_class('职普融通2班', '2026 级')
+        response, invitation = await self.json_request('POST', f"/api/classes/{room['id']}/enrollment-code", {}, csrf=True)
+        self.assertEqual(response.status, 200)
+        enroll = '/api/device/enroll'
+        body = {'code': invitation['code'], 'deviceName': '跨校测试白板'}
+        response = await self.client.post(enroll, headers=old_headers, json={**body, 'replaceDeviceId': original['deviceId']})
+        self.assertEqual(response.status, 403)
+        self.assertEqual((await response.json())['error'], '原设备与绑定码属于不同学校，请核对学校。')
+        # The school mismatch must be reported before consuming the single-use code.
+        response = await self.client.post(enroll, json=body)
+        self.assertEqual(response.status, 200)
+        current = await response.json()
+        self.assertNotEqual(current['deviceId'], original['deviceId'])
+        self.assertEqual(current['classId'], room['id'])
+        self.assertTrue(current['deviceToken'].startswith('maslg.'))
+        self.assertEqual((await self.client.post(enroll, json=body)).status, 404)
+        for board in (original, current):
+            async with self.client.ws_connect('/ws/device?deviceId=' + board['deviceId'],
+                                              headers={'Authorization': 'Bearer ' + board['deviceToken']}) as socket:
+                self.assertEqual((await socket.receive_json())['classId'], board['classId'])
+
+    async def test_recover_consumed_secondary_school_invite_then_return_to_original_board(self):
+        original = await self.enroll_test_device()
+        await self.create_school()
+        await self.switch('maslg')
+        room = await self.create_class('演练二班', '2026 级')
+        path = '/api/device/enroll'
+
+        async def invite(cid):
+            response, data = await self.json_request('POST', f'/api/classes/{cid}/enrollment-code', {}, csrf=True)
+            self.assertEqual(response.status, 200)
+            return data['code']
+
+        body = {'code': await invite(room['id']), 'enrollmentProof': '1a' * 32}
+        response = await self.client.post(path, json=body)
+        self.assertEqual(response.status, 200)
+        secondary = await response.json()
+        self.assertEqual(secondary['classId'], room['id'])
+        await self.switch('mas22')
+        # The old invite is gone and the admin is no longer in that school.
+        for request in [body, {'recoverOnly': True, 'enrollmentProof': body['enrollmentProof']}]:
+            recovered = await self.client.post(path, json=request)
+            self.assertEqual(recovered.status, 200)
+            self.assertTrue(await recovered.json() == secondary)
+
+        back = {'code': await invite(original['classId']), 'replaceDeviceId': original['deviceId'],
+                'enrollmentProof': '2b' * 32}
+        response = await self.client.post(path, json=back, headers={'Authorization': 'Bearer ' + original['deviceToken']})
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual((result['deviceId'], result['classId'], result['bindingVersion']),
+                         (original['deviceId'], original['classId'], 1))
+        self.assertEqual(self.app[service.STORE_KEY].one('SELECT count(*) n FROM devices')['n'], 1)
+        with patch.object(service, 'now_ms', return_value=service.now_ms() + 86_400_001):
+            expired = await self.client.post(path, json={'recoverOnly': True, 'enrollmentProof': back['enrollmentProof']})
+            self.assertEqual(expired.status, 409)
+
     async def test_binding_is_scoped_with_custom_grades_and_survives_restart(self):
         old_board = await self.enroll_test_device()
         original_code = 'OLD-BOARD-123'

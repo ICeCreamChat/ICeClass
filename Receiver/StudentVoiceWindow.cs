@@ -20,7 +20,7 @@ public sealed class StudentVoiceWindow : Window
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly HttpClient Http = new(new HttpClientHandler {AllowAutoRedirect = false}) {Timeout = TimeSpan.FromSeconds(25)};
     private readonly ClassroomHomeApi _api = new(Http);
-    private readonly Func<byte[], Task> _send;
+    private readonly Func<ReceiverConfig, byte[], Task> _send;
     private readonly Func<Task>? _openReading;
     private readonly Action? _openSettings, _openAbout, _showIsland, _showBanban;
     private readonly Func<bool>? _openCardQuiz;
@@ -36,6 +36,7 @@ public sealed class StudentVoiceWindow : Window
     private readonly CancellationTokenSource _lifetime = new();
     private readonly TaskCompletionSource<bool> _localStartup = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenSource _pageLifetime = new();
+    private readonly WorkshopOpening _workshopOpening;
     private ReadingBrowser _browser;
     private Task? _loadTask;
     private TaskCompletionSource<bool>? _ready, _leaveResponse;
@@ -92,7 +93,7 @@ public sealed class StudentVoiceWindow : Window
     internal bool IsBusy => _recording || _sending || _homeworkBusy;
     internal bool HasHomeworkActivity => _homeworkBusy;
 
-    internal StudentVoiceWindow(ReceiverConfig config, Func<byte[], Task> send, Func<Task>? openReading = null,
+    internal StudentVoiceWindow(ReceiverConfig config, Func<ReceiverConfig, byte[], Task> send, Func<Task>? openReading = null,
         Action? openSettings = null, Action? openAbout = null, Action? showIsland = null, Action? showBanban = null,
         Action<string>? openIdeas = null, Action<long>? acknowledge = null, Func<string, object?>? selfStudy = null,
         ClassroomWorkshopService? workshop = null, Func<bool>? openCardQuiz = null)
@@ -103,6 +104,7 @@ public sealed class StudentVoiceWindow : Window
         _showBanban = showBanban; _openIdeas = openIdeas; _acknowledge = acknowledge;
         _openCardQuiz = openCardQuiz;
         _selfStudy = selfStudy; _workshop = workshop;
+        _workshopOpening = new WorkshopOpening(() => Workshop.Snapshot(), MinimizeToTray);
         Title = $"ICeClass 班伴 · {config.ClassName}";
         Icon = new WindowIcon(AppIconFactory.CreateStream());
         Width = 1280; Height = 850; MinWidth = 720; MinHeight = 520;
@@ -137,7 +139,7 @@ public sealed class StudentVoiceWindow : Window
         };
     }
     private static string BindingScope(ReceiverConfig config) =>
-        ReceiverConfig.NormalizeEndpoint(config.Endpoint) + "\n" + config.DeviceId + "\n" + config.ClassId + "\n" + config.DeviceToken;
+        ReceiverConfig.NormalizeEndpoint(config.Endpoint) + "\n" + config.DeviceId + "\n" + config.ClassId + "\n" + config.DeviceToken + "\n" + config.VersionHeader;
     private static bool AllowedPage(string source) => Uri.TryCreate(source, UriKind.Absolute, out var uri)
         && uri.Scheme == "https" && uri.Host == Host && uri.IsDefaultPort && uri.AbsolutePath == "/homework/classroom/index.html";
     private ReadingBrowser CreateBrowser()
@@ -274,8 +276,12 @@ public sealed class StudentVoiceWindow : Window
                     break;
                 case "workshop":
                     var workshopOperation = message.TryGetProperty("operation", out var wop) ? wop.GetString() ?? "status" : "status";
-                    value = workshopOperation == "open" ? await PlaceWorkshopBoothAsync(_pageLifetime.Token)
-                        : await Workshop.HandleAsync(workshopOperation, this, _config, _pageLifetime.Token);
+                    if (workshopOperation == "cancel-open")
+                        value = await _workshopOpening.CancelAsync(message.TryGetProperty("openingId", out var key) &&
+                            key.TryGetInt32(out var requested) ? requested : null);
+                    else if (workshopOperation == "open")
+                        value = await _workshopOpening.OpenAsync(id, _pageLifetime.Token, OpenWorkshopBoothAsync);
+                    else value = await Workshop.HandleAsync(workshopOperation, this, _config, _pageLifetime.Token);
                     break;
                 case "reading": if (_openReading is not null) await _openReading(); break;
                 case "voice": if (!_sending) {if (_recording) FinishRecording();else StartRecording();} break;
@@ -306,6 +312,7 @@ public sealed class StudentVoiceWindow : Window
     {
         var scope = BindingScope(binding); var changed = _scope != scope; _scope = scope;
         _config.Endpoint = binding.Endpoint; _config.DeviceId = binding.DeviceId; _config.DeviceToken = binding.DeviceToken;
+        _config.BindingVersion = binding.BindingVersion;
         _config.ClassId = binding.ClassId; _config.ClassName = binding.ClassName; _config.DeviceName = binding.DeviceName;
         Title = $"ICeClass 班伴 · {binding.ClassName}";
         if (!changed) {PublishHome(); return;}
@@ -325,28 +332,51 @@ public sealed class StudentVoiceWindow : Window
     internal void SetWorkshopState(object state) => Post(new {type="workshop-state",state});
     private ClassroomWorkshopService Workshop => _workshop ?? throw new InvalidOperationException("请从最新版教室端打开创意工坊。");
 
-    private async Task<object> PlaceWorkshopBoothAsync(CancellationToken token)
+    private Task OpenWorkshopBoothAsync(CancellationToken token)
     {
-        var workshop = Workshop;
         var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary ?? throw new InvalidOperationException("当前屏幕不可用。");
-        var previousState = WindowState;
-        var hiddenForPlacement = false;
-        var placed = false;
-        try
+        var bounds = VideoBoothPlacementWindow.DefaultBounds(screen.WorkingArea, screen.Scaling);
+        return Workshop.HandleAsync("open", this, _config, token, Task.FromResult<PixelRect?>(bounds));
+    }
+
+    internal sealed class WorkshopOpening(Func<object> snapshot, Action minimize)
+    {
+        private CancellationTokenSource? _opening;
+        private int _id;
+        private Task<object>? _active;
+
+        internal async Task<object> OpenAsync(int id, CancellationToken page, Func<CancellationToken, Task> open)
         {
-            placed = await workshop.PlaceVideoBoothAsync(this, screen, _config, token, beforeShow: () =>
+            if (_active is not null || _opening is not null) throw new InvalidOperationException("正在打开视频展台。");
+            _id = id;
+            try { return await (_active = RunAsync()); }
+            finally { _active = null; _id = 0; }
+
+            async Task<object> RunAsync()
             {
-                MinimizeToTray();
-                hiddenForPlacement = true;
-            }) is not null;
-            return new { state = workshop.Snapshot(), placed };
-        }
-        finally
-        {
-            if (hiddenForPlacement && !placed && !_closed && !token.IsCancellationRequested && !IsVisible)
-            {
-                Show(); WindowState = previousState; Activate(); _browser.FocusPage();
+                using var opening = _opening = CancellationTokenSource.CreateLinkedTokenSource(page);
+                try { await open(opening.Token); }
+                catch (OperationCanceledException) when (!page.IsCancellationRequested)
+                { return new { state = snapshot(), placed = false }; }
+                finally { _opening = null; }
+                // A successful native open has already placed the booth. A late cancel cannot undo it.
+                if (!page.IsCancellationRequested) minimize();
+                return new { state = snapshot(), placed = true };
             }
+        }
+
+        internal void Cancel() => _opening?.Cancel();
+
+        internal async Task<object> CancelAsync(int? id)
+        {
+            if (id == _id && _active is { } active)
+            {
+                Cancel();
+                try { await active; }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                { /* The original open request owns its error. */ }
+            }
+            return snapshot();
         }
     }
 
@@ -378,6 +408,7 @@ public sealed class StudentVoiceWindow : Window
     }
     public void MinimizeToTray()
     {
+        _workshopOpening.Cancel();
         if (_recording) {StopRecorder();ResetVoice("录音已取消。需要留言时，请重新点击开始。");}
         _browser.SetPageVisible(false); WindowState = WindowState.Minimized; Hide();
     }
@@ -428,8 +459,9 @@ public sealed class StudentVoiceWindow : Window
             if (WaveInEvent.DeviceCount <= 0) throw new InvalidOperationException("没有检测到可用麦克风，请检查 Windows 麦克风连接和权限。");
             _buffer = new MemoryStream(); _writer = new WaveFileWriter(_buffer, new WaveFormat(16_000,16,1));
             _waveIn = new WaveInEvent {WaveFormat=new WaveFormat(16_000,16,1),BufferMilliseconds=50};
-            _waveIn.DataAvailable += (_,args)=>{lock(_audioGate)_writer?.Write(args.Buffer,0,args.BytesRecorded);};
-            _waveIn.RecordingStopped += (source,args)=>Dispatcher.UIThread.Post(()=>{if(ReferenceEquals(source,_waveIn))RecordingStopped(args.Exception);});
+            _waveIn.DataAvailable += (source,args)=>{lock(_audioGate)if(ReferenceEquals(source,_waveIn))_writer?.Write(args.Buffer,0,args.BytesRecorded);};
+            var origin = _config.Snapshot();
+            _waveIn.RecordingStopped += (source,args)=>Dispatcher.UIThread.Post(()=>{if(ReferenceEquals(source,_waveIn))RecordingStopped(args.Exception, origin);});
             _waveIn.StartRecording(); _recording=true; _startedAt=DateTimeOffset.Now; _timer.Start();
             _voiceSuccess=false;_voiceStatus="正在录音…再次点击按钮结束并发送。";PublishVoice();
         }
@@ -441,7 +473,7 @@ public sealed class StudentVoiceWindow : Window
         _recording=false;_sending=true;_timer.Stop();_voiceStatus="正在发送给本班教师，请稍候…";PublishVoice();
         try {_waveIn?.StopRecording();}catch(Exception error){StopRecorder();ResetVoice($"录音结束失败：{error.Message}");}
     }
-    private async void RecordingStopped(Exception? recordingError)
+    private async void RecordingStopped(Exception? recordingError, ReceiverConfig origin)
     {
         if (_closed) return;
         var version=_bindingVersion;
@@ -454,7 +486,13 @@ public sealed class StudentVoiceWindow : Window
         if(recordingError is not null){ResetVoice($"录音失败：{recordingError.Message}");return;}
         if(bytes.Length<16_044){ResetVoice("录音太短，请至少录音 0.5 秒。");return;}
         _sending=true;PublishVoice();
-        try {await _send(bytes);if(version==_bindingVersion)ResetVoice("已发送给本班教师。可以再次点击开始录音。",true);}
+        try
+        {
+            if (BindingScope(origin) != _scope || !ReceiverConfig.IsCurrentIdentity(origin))
+                throw new InvalidOperationException("班级已变更，请核对后重新录音。");
+            await _send(origin, bytes);
+            if (version == _bindingVersion) ResetVoice("已发送给本班教师。可以再次点击开始录音。", true);
+        }
         catch(Exception error){AppLog.Error("Student voice upload failed",error);if(version==_bindingVersion)ResetVoice($"发送失败：{error.Message}");}
         finally{if(version==_bindingVersion){_sending=false;if(!_closed)PublishVoice();}}
     }

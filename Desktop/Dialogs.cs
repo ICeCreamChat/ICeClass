@@ -57,7 +57,7 @@ internal sealed class SettingsWindow : Window
     private readonly Control _voiceResources;
     internal void RevealVoiceResources() => Dispatcher.UIThread.Post(() => _voiceResources.BringIntoView(), DispatcherPriority.Loaded);
 
-    internal SettingsWindow(DesktopSettings current, VoicePreparation preparation, bool portable = false)
+    internal SettingsWindow(DesktopSettings current, VoicePreparation preparation)
     {
         Title = "桌面设置"; Width = 520; Height = 480; MinWidth = 380; MinHeight = 400; CanResize = true;
         WindowStartupLocation = WindowStartupLocation.CenterOwner; Background = DesktopStyle.Brush("#F5F8FC"); Icon = new WindowIcon(AppIconFactory.CreateStream());
@@ -84,20 +84,10 @@ internal sealed class SettingsWindow : Window
         var behavior = new StackPanel { Spacing = 6, Children = { DesktopStyle.Text("窗口行为", 14, true), tray,
             DesktopStyle.Text("收起后，可从桌面图标或托盘重新打开。需要结束程序时，请在托盘菜单选择“退出 ICeClass 班伴 · 教师端”。", 13, muted: true) } };
         Action<VoicePreparationState> updateVoiceStatus;
-        if (portable)
-        {
-            var status = DesktopStyle.Text("", 14, muted: true);
-            AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
-            _voiceResources = status;
-            updateVoiceStatus = state => status.Text = state.Message;
-        }
-        else
-        {
-            var resources = new VoiceResourcesView();
-            resources.DownloadRequested += async () => await preparation.DownloadAsync();
-            _voiceResources = resources;
-            updateVoiceStatus = resources.SetState;
-        }
+        var resources = new VoiceResourcesView();
+        resources.DownloadRequested += async () => await preparation.DownloadAsync();
+        _voiceResources = resources;
+        updateVoiceStatus = resources.SetState;
         updateVoiceStatus(preparation.Current);
         preparation.Changed += updateVoiceStatus;
         Closed += (_, _) => preparation.Changed -= updateVoiceStatus;

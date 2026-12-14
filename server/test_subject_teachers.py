@@ -103,6 +103,9 @@ class SubjectTeachersTest(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get('/api/classroom-voice/voice-0/audio', headers=self.headers())
         self.assertEqual(response.status, 200)
         await response.read()
+        self.assertIsNone(db.one("SELECT * FROM classroom_voice_receipts WHERE message_id='voice-0'"))
+        response, _ = await self.json_request('POST', '/api/classroom-voice/voice-0/played', {}, csrf=True)
+        self.assertEqual(response.status, 200)
         self.assertIsNotNone(db.one("SELECT * FROM classroom_voice_receipts WHERE message_id='voice-0'"))
 
     async def test_subject_notifications_and_control_remain_scoped(self):

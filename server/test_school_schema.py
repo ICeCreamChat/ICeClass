@@ -37,7 +37,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(env.stop)
 
     def check_schema(self, db, *, platform):
-        self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 5)
+        self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 6)
         self.assertEqual(db.db.execute('PRAGMA foreign_keys').fetchone()[0], 1)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.db.execute('PRAGMA integrity_check(1)').fetchone()[0], 'ok')
@@ -114,7 +114,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         copy_database(path, backup / path.name)
         for _ in range(2):
             with closing(service.Store(path)) as db:
-                self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 5)
+                self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 6)
                 self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
                 self.assertEqual(db.all('''SELECT id,attendance_mode,question_count,student_count,public_state,value
                     FROM card_quiz_sessions ORDER BY id'''), [
@@ -272,7 +272,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(service, 'CORE_SCHEMA_VERSION', 2):
             for filename in (path, child):
-                with self.assertRaisesRegex(RuntimeError, '数据库的结构版本为 5'), closing(service.Store(filename)):
+                with self.assertRaisesRegex(RuntimeError, '数据库的结构版本为 6'), closing(service.Store(filename)):
                     pass
 
     def drifted_shouts(self, path, value):

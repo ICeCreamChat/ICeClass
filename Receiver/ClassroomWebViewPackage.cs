@@ -27,7 +27,7 @@ internal static class ClassroomWebViewPackage
     }
 
     internal static async Task<string> EnsureAsync(string installDirectory, string? installerCab, CancellationToken token,
-        ClassroomPluginLaunchFiles? pluginFiles = null, Architecture pluginArchitecture = Architecture.X64, string? bundledCab = null)
+        ClassroomPluginLaunchFiles? pluginFiles = null, Architecture pluginArchitecture = Architecture.X64)
     {
         var target = IncrementalUpdates.SafePath(installDirectory, "WebView2/" + Package.Version);
         bool TryUsePreparedRuntime()
@@ -44,7 +44,7 @@ internal static class ClassroomWebViewPackage
         try
         {
             if (installerCab is null && TryUsePreparedRuntime()) return target;
-            var cab = installerCab ?? bundledCab ?? IncrementalUpdates.SafePath(installDirectory, UpdatePath);
+            var cab = installerCab ?? IncrementalUpdates.SafePath(installDirectory, UpdatePath);
             cab = Path.GetFullPath(cab);
             if (!File.Exists(cab))
                 throw new FileNotFoundException("找不到白板网页组件。", cab);

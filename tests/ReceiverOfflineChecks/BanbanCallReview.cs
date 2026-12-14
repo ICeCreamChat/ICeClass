@@ -62,7 +62,7 @@ internal static class BanbanCallReview
             assistant = new BanbanVoiceWindow(binding, () => { }, enabled: true, petPreferencePath: petPreference);
             var voice = Field<BanbanVoiceService>(assistant, "_voice");
             voice.Changed += events.Enqueue;
-            home = new StudentVoiceWindow(binding, _ => Task.CompletedTask,
+            home = new StudentVoiceWindow(binding, (_, _) => Task.CompletedTask,
                 showIsland: () => { }, showBanban: () => Invoke(assistant, "StartConversation"));
             home.ShowActivated = false;
             home.Show();

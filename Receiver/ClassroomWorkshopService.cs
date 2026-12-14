@@ -48,6 +48,9 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     private readonly Dictionary<(object Owner, string Id), CancellationTokenSource> _cameraOpenings = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<ClassroomPluginMessage>> _pending = new();
     private CancellationTokenSource? _opening;
+    private Task _preparation = Task.CompletedTask;
+    private bool _preparing, _prepareFailed;
+    private const string PrepareFailed = "官方视频展台准备未完成，请重试或用教室端安装包修复。";
     private ClassroomPluginProcess? _child;
     private ClassroomPluginLaunchFiles? _builtInFiles;
     private Task<int>? _boothExit;
@@ -75,10 +78,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             RuntimeInformation.OSArchitecture == Architecture.X86 ? "win-x86" : "win-x64",
             ClassroomPluginTrust.ReadEmbedded(), Path.Combine(AppContext.BaseDirectory, ClassroomPluginPackage.BundledArchivePath)),
             boothData ?? ReceiverPaths.BoothData)
-    {
-        if (!_damaged && _package.NeedsBundledProvision(_installation))
-            Dispatcher.UIThread.Post(async () => await PrepareBundledAsync(), DispatcherPriority.Background);
-    }
+    { }
 
     internal ClassroomWorkshopService(ClassroomPluginPackage package, string boothData, string? installedBrowserFolder = null)
     {
@@ -90,7 +90,8 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             _installation = _package.Read();
             _blocked = !_package.HasApprovedBuild;
             if (_blocked) _message = ClassroomPluginPackage.Unapproved;
-            else if (_installation is not null) _message = _installation.Enabled ? "已启用，可以打开视频展台。" : "已安装，启用后即可使用。";
+            else if (_package.NeedsBundledProvision(_installation)) SchedulePreparation();
+            else if (_installation is not null) _message = _installation.Enabled ? "已启用，可以打开视频展台。" : "已安装，从创意工坊打开时自动启用。";
         }
         catch (Exception error) when (error is IOException or InvalidDataException or JsonException or UnauthorizedAccessException or KeyNotFoundException or InvalidOperationException)
         { _damaged = true; _message = "展台安装无法读取，请在教室设置中卸载后重新安装。展台设置已保留。"; }
@@ -99,7 +100,8 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     }
 
     internal object Snapshot() => new { installed = _installation is not null || _damaged, enabled = !_blocked && _installation?.Enabled == true,
-        running = IsRunning, starting = _starting, busy = _busy, ready = _ready && !_waitingForPlacement, message = _message,
+        running = IsRunning, starting = _starting, busy = _busy || _preparing, preparing = _preparing, retryPreparation = _prepareFailed,
+        ready = _ready && !_waitingForPlacement, message = _preparing ? "正在准备视频展台…" : _message,
         needsAttention = _needsAttention || _blocked || _damaged,
         name = "视频展台", version = _installation?.Manifest.Version };
 
@@ -109,14 +111,14 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     {
         if (_disposed) return "创意工坊已关闭。";
         if (!_package.HasApprovedBuild) return ClassroomPluginPackage.Unapproved;
-        if (_placement is not null || _busy || _starting || IsStopping) return "正在处理视频展台，请稍后再试。";
+        if (_placement is not null || _opening is not null || (_busy && !_preparing) || _starting || IsStopping) return "正在处理视频展台，请稍后再试。";
         if (_damaged) return "展台安装无法读取，请在教室设置中卸载后重新安装。";
-        if (_installation?.Enabled != true) return "请在教室端的创意工坊安装并启用视频展台。";
+        if (_installation is null && !_preparing && !_prepareFailed) return "请先在创意工坊安装视频展台。";
         return null;
     }
 
     internal async Task<PixelRect?> PlaceVideoBoothAsync(Window owner, Screen screen, ReceiverConfig binding,
-        CancellationToken token, Action? beforeShow = null, Action? selectionConfirmed = null)
+        CancellationToken token, Action? selectionConfirmed = null)
     {
         token.ThrowIfCancellationRequested();
         if (GetVideoBoothPlacementError() is { } reason) throw new InvalidOperationException(reason);
@@ -140,8 +142,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
 
         try
         {
-            if (beforeShow is null) overlay.Show(owner);
-            else { beforeShow(); overlay.Show(); }
+            overlay.Show(owner);
             overlay.Activate();
 
             var selection = SelectAsync();
@@ -158,33 +159,41 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         }
     }
 
+    private void SchedulePreparation()
+    {
+        _preparing = true;
+        _prepareFailed = false;
+        _preparation = Dispatcher.UIThread.InvokeAsync(PrepareBundledAsync, DispatcherPriority.Background);
+    }
+
     private async Task PrepareBundledAsync()
     {
-        // Wait out the executable's rollback window before taking the workshop operation lock.
-        if (UpdateInstaller.IsUpdateLaunch)
-        {
-            var applying = IncrementalUpdates.SafePath(AppContext.BaseDirectory, ".updates/applying.json");
-            while (!_disposed && File.Exists(applying)) await Task.Delay(250);
-        }
-        await _operations.WaitAsync();
         try
         {
-            if (_disposed || _damaged || !_package.NeedsBundledProvision(_installation)) return;
-            _busy = true;
-            Publish();
-            if (await Task.Run(() => _package.ProvisionBundledAsync(CancellationToken.None)))
+            // Wait out the executable's rollback window before taking the workshop operation lock.
+            if (UpdateInstaller.IsUpdateLaunch)
             {
+                var applying = IncrementalUpdates.SafePath(AppContext.BaseDirectory, ".updates/applying.json");
+                while (!_disposed && File.Exists(applying)) await Task.Delay(250);
+            }
+            await _operations.WaitAsync();
+            try
+            {
+                if (_disposed || _damaged) return;
+                await Task.Run(() => _package.ProvisionBundledAsync(CancellationToken.None));
                 _installation = _package.Read();
                 _blocked = !_package.HasApprovedBuild;
-                SetMessage(_installation?.Enabled == true ? "已启用，可以打开视频展台。" : "已安装，启用后即可使用。");
+                if (_installation is not null) SetMessage(_installation.Enabled ? "已启用，可以打开视频展台。" : "已安装，从创意工坊打开时自动启用。");
             }
+            finally { _operations.Release(); }
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             AppLog.Error("Could not prepare approved VideoBooth package", error);
-            SetMessage("官方视频展台准备未完成，请用教室端安装包修复。", needsAttention: true);
+            _prepareFailed = true;
+            SetMessage(PrepareFailed, needsAttention: true);
         }
-        finally { _busy = false; _operations.Release(); Publish(); }
+        finally { _preparing = false; Publish(); }
     }
 
     internal async Task<object> HandleAsync(string operation, Window owner, ReceiverConfig binding, CancellationToken token,
@@ -193,6 +202,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         if (operation is not ("status" or "install" or "enable" or "disable" or "open" or "stop" or "uninstall")) throw new ArgumentException("工坊操作无效。");
         if (_disposed) throw new InvalidOperationException("创意工坊已关闭。");
         if (operation == "status") return Snapshot();
+        if (_preparing && operation is "install" or "enable") throw new InvalidOperationException("正在准备视频展台…");
         // A new selection over a running window must not lock out Stop while the teacher is drawing.
         using var opening = operation == "open" ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
         if (opening is not null)
@@ -203,6 +213,14 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         }
         try
         {
+            if (opening is not null)
+            {
+                token.ThrowIfCancellationRequested();
+                if (_prepareFailed && !_busy) SchedulePreparation();
+                // The caller can leave without cancelling the shared official package installation.
+                await _preparation.WaitAsync(token);
+                if (_prepareFailed) throw new InvalidOperationException(PrepareFailed);
+            }
             if (opening is not null && IsRunning && placement is { IsCompleted: false }) await placement.WaitAsync(token);
             token.ThrowIfCancellationRequested();
             return await ExecuteAsync(operation, owner, binding, token, placement);
@@ -241,11 +259,12 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                     SetMessage("正在安装视频展台…");
                     await Task.Run(() => _package.InstallAsync(candidate, token), token);
                     _installation = _package.Read(); _blocked = !_package.HasApprovedBuild;
-                    SetMessage("已安装，启用后即可使用。"); break;
+                    _prepareFailed = false;
+                    SetMessage("已安装，从创意工坊打开时自动启用。"); break;
                 }
                 case "enable":
                 {
-                    using var verified = await VerifyLaunchAsync(requireEnabled: false, token);
+                    using var verified = await VerifyLaunchAsync(launch: false, token);
                     _package.SetEnabled(true); _installation = _package.Read();
                     SetMessage("已启用，可以打开视频展台。"); break;
                 }
@@ -255,7 +274,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                     SetMessage("已禁用，展示已停止。"); break;
                 case "uninstall":
                     await StopCoreAsync();
-                    await Task.Run(_package.Uninstall, token); _installation = null; _damaged = false;
+                    await Task.Run(_package.Uninstall, token); _installation = null; _damaged = _prepareFailed = false;
                     _blocked = !_package.HasApprovedBuild;
                     SetMessage("已卸载，展台配对和连接资料已保留。"); break;
                 case "open":
@@ -280,13 +299,15 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         if (_scope.Length > 0 && _scope != scope) { InvalidateReview(); Suspend(); }
         _scope = scope;
     }
-    private static string Scope(ReceiverConfig binding) => ReceiverConfig.NormalizeEndpoint(binding.Endpoint) + "\n" + binding.DeviceId + "\n" + binding.ClassId + "\n" + binding.DeviceToken;
+    internal static string Scope(ReceiverConfig binding) => ReceiverConfig.NormalizeEndpoint(binding.Endpoint) + "\n" +
+        binding.DeviceId + "\n" + binding.ClassId + "\n" + binding.DeviceToken + "\n" + binding.VersionHeader;
 
-    private async Task<ClassroomPluginLaunchFiles> VerifyLaunchAsync(bool requireEnabled, CancellationToken token)
+    private async Task<ClassroomPluginLaunchFiles> VerifyLaunchAsync(bool launch, CancellationToken token)
     {
         try
         {
-            var verified = await Task.Run(() => _package.VerifyLaunchAsync(requireEnabled, token, _installedBrowserFolder), token);
+            var requireEnabled = launch && _installation?.Enabled == true;
+            var verified = await Task.Run(() => _package.VerifyLaunchAsync(requireEnabled, token, _installedBrowserFolder, prepareBrowser: launch), token);
             _blocked = false;
             return verified;
         }
@@ -300,8 +321,8 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     private async Task StartCoreAsync(ReceiverConfig binding, CancellationToken token, Task<PixelRect?>? placement)
     {
         if (!_package.HasApprovedBuild) throw new InvalidDataException(ClassroomPluginPackage.Unapproved);
-        if (_installation?.Enabled != true) throw new InvalidOperationException(placement is not null
-            ? "请在教室端的创意工坊安装并启用视频展台。" : "请先启用视频展台插件。");
+        if (_damaged) throw new InvalidOperationException("展台安装无法读取，请在教室设置中卸载后重新安装。");
+        if (_installation is null) throw new InvalidOperationException("请先在创意工坊安装视频展台。");
         if (string.IsNullOrWhiteSpace(binding.ClassId) || string.IsNullOrWhiteSpace(binding.DeviceToken)) throw new InvalidOperationException("请先完成教室绑定。");
         if (_scope.Length > 0 && _scope != Scope(binding)) throw new InvalidOperationException("教室绑定已变化，请重新打开工坊。");
         _scope = Scope(binding);
@@ -319,9 +340,15 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         ClassroomPluginLaunchFiles? files = null;
         try
         {
-            files = await VerifyLaunchAsync(requireEnabled: true, opening.Token);
+            files = await VerifyLaunchAsync(launch: true, opening.Token);
             opening.Token.ThrowIfCancellationRequested();
             if (_scope != Scope(binding)) throw new InvalidOperationException("教室绑定已变化，请重新打开工坊。");
+            if (!_installation.Enabled)
+            {
+                // Only a deliberate open may reactivate a disabled installation, after full verification.
+                _package.SetEnabled(true);
+                _installation = _package.Read();
+            }
             var name = "ICeClass.VideoBooth." + Guid.NewGuid().ToString("N");
             var prepare = _waitingForPlacement;
             NamedPipeServerStream pipe;
@@ -961,7 +988,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
         install.Click += (_, _) => dialog.Close(true); cancel.Click += (_, _) => dialog.Close(false);
         dialog.Content = new StackPanel { Margin = new Thickness(24), Spacing = 18, Children = {
             ClassroomStyle.SectionTitle("视频展台 " + manifest.Version),
-            ClassroomStyle.Caption("已通过本版教室端的官方组件校验。安装后需手动启用，摄像头由你开启。"),
+            ClassroomStyle.Caption("已通过本版教室端的官方组件校验。打开时自动启用，摄像头由你开启。"),
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { cancel, install } } } };
         using var cancelled = token.Register(() => Dispatcher.UIThread.Post(() => dialog.Close(false)));
         return await dialog.ShowDialog<bool>(owner);

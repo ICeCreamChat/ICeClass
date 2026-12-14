@@ -141,6 +141,9 @@ class OfflineReadingTest(ServerTestCase):
             clock[0] += 30_000
             response, _ = await self.json_request('PATCH', '/api/devices/' + self.device['deviceId'], {'classId': new['id']}, csrf=True)
             self.assertEqual(response.status, 200)
+            stale = await self.client.post('/api/reading/offline/sync' + self.path, headers=self.auth, json={'batches': []})
+            self.assertEqual(stale.status, 401)
+            self.auth.update({'X-ICeClass-Class': new['id'], 'X-ICeClass-Binding': '1'})
             self.context = await self.context_for_device()
             self.assertNotEqual(self.context['contextId'], old['contextId'])
             data = await self.sync([old])

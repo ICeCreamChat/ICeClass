@@ -193,7 +193,7 @@ def restore_databases(database: Path, backup: Path, *, with_media=False):
 
 
 def restore_snapshot(database: Path, backup: Path, *, with_media):
-    verify_snapshot(database, backup)
+    verify_snapshot(database, backup, verify_media=with_media)
     data_root = database.parent
     # Restore the catalog last, after the databases and files it references are in place.
     relatives = [*school_databases(backup / database.name), Path(database.name)]
@@ -226,6 +226,9 @@ def restore_snapshot(database: Path, backup: Path, *, with_media):
                         changes.extend(path for path in entry.rglob('*') if path.is_file())
             changes.append(staged)
 
+        if with_media:
+            # Validate the copies too, before publishing even the first school.
+            verify_snapshot(database, stage, verify_media=True)
         targets = [(path, checked_path(data_root / path.relative_to(stage))) for path in changes]
         live_databases = {data_root / relative for relative in relatives}
         old_sqlite = {}

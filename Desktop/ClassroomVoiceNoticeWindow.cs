@@ -194,6 +194,17 @@ internal sealed class ClassroomVoiceNoticeWindow : Window
             Math.Max(work.Y, work.Bottom - height - 8));
     }
 
+    private async Task ReportPlayedAsync(ClassroomVoiceMessage message)
+    {
+        try { await _inbox.ConfirmPlayedAsync(message.Id, _accountVersion, _lifetime.Token); }
+        catch (Exception error)
+        {
+            if (_closed || _current?.Id != message.Id) return;
+            DesktopLog.Write(error);
+            SetStatus("已听状态未同步，可以重新收听。");
+        }
+    }
+
     private async Task ListenAsync()
     {
         if (_busy) { _inbox.Diagnostics?.Record("voice", "停止播放"); _output?.Stop(); return; }
@@ -227,6 +238,7 @@ internal sealed class ClassroomVoiceNoticeWindow : Window
             _listen.Content = "停止播放"; _listen.IsEnabled = true;
             SetStatus("正在播放…");
             _progress.Start(); _output.Play();
+            _ = ReportPlayedAsync(message);
         }
         catch (OperationCanceledException) when (_closed) { }
         catch (Exception error)
@@ -273,7 +285,7 @@ internal sealed class ClassroomVoiceNoticeWindow : Window
             }
             if (!await ClassroomVoiceTranscriber.ModelsReadyAsync(cancellation.Token))
             {
-                _transcriptionStatus.Text = _prepareVoice is null ? "U 盘语音资源不完整，仍可收听原音。"
+                _transcriptionStatus.Text = _prepareVoice is null ? "语音资源不完整，仍可收听原音。"
                     : "转文字模型尚未就绪，课间空闲时自动准备，也可手动下载。仍可收听原音。";
                 _download.IsVisible = _prepareVoice is not null;
                 return;
@@ -287,9 +299,14 @@ internal sealed class ClassroomVoiceNoticeWindow : Window
             if (_closed) return;
             await _inbox.EnsureCurrentAccountAsync(_accountVersion);
             if (_closed) return;
+            cancellation.Token.ThrowIfCancellationRequested();
             _transcript.Text = text;
             _transcript.IsVisible = !string.IsNullOrWhiteSpace(text);
-            if (_transcript.IsVisible) _transcripts[message.Id] = text;
+            if (_transcript.IsVisible)
+            {
+                _transcripts[message.Id] = text;
+                _ = ReportPlayedAsync(message);
+            }
             _transcriptionStatus.Text = string.IsNullOrWhiteSpace(text) ? "没有识别到清晰语音，可以收听原音或重试。" : "识别结果，请以原音为准";
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)

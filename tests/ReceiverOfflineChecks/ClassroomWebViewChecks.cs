@@ -184,7 +184,7 @@ internal static class ClassroomWebViewChecks
         catch (WebView2RuntimeNotFoundException) { Console.WriteLine("Installed candidate missing."); }
         var config = new ReceiverConfig { Endpoint = "http://127.0.0.1:9", ClassId = Guid.NewGuid().ToString(),
             DeviceId = Guid.NewGuid().ToString(), DeviceToken = "isolated", ClassName = "兼容性测试" };
-        var home = new StudentVoiceWindow(config, _ => Task.CompletedTask) { Opacity = 0, ShowActivated = false, ShowInTaskbar = false };
+        var home = new StudentVoiceWindow(config, (_, _) => Task.CompletedTask) { Opacity = 0, ShowActivated = false, ShowInTaskbar = false };
         var homeBrowser = ((Control)home.Content!).GetVisualDescendants().OfType<ClassroomBrowser>().Single();
         homeBrowser.InstalledBrowserFolder = installed;
         var quizWindow = new Window { Opacity = 0, ShowActivated = false, ShowInTaskbar = false };

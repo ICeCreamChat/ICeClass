@@ -125,6 +125,7 @@ async function phonePage(t, { portal = false, blank = false, online = false, que
       }
       window.constraints.push(video);
       if (window.requireCameraClick && !window.cameraClicked) throw new DOMException('', 'NotAllowedError');
+      if (window.pendingGrants) await new Promise(resolve => window.pendingGrants.push(resolve));
       if (window.deferFirstCamera && constraints.length === 1) {
         await new Promise(resolve => { window.allowCamera = resolve; });
       }
@@ -1229,6 +1230,21 @@ test('after manual stop, repeated ready, reconnect and returning to the tab leav
   });
   assert.deepEqual(await page.evaluate(() => [constraints.length, captures[0].readyState, phoneBooth.diagnostics().wanted]), [1, 'ended', false]);
   await page.getByRole('button', { name: '开启摄像头' }).waitFor();
+});
+
+test('stopping a pending manual start releases the controls and every late track', async t => {
+  const { page } = await phonePage(t, { online: true });
+  await page.locator('#phoneConnection[data-state=waiting]').waitFor();
+  await page.evaluate(() => { window.pendingGrants = []; socket.receive({ type: 'ready' }); });
+  for (let i = 1; i <= 3; i++) {
+    await page.waitForFunction(count => window.pendingGrants.length === count, i);
+    await page.locator('#stopPhone').click();
+    assert.equal(await page.evaluate(() => phoneBooth.diagnostics().busy), false);
+    if (i < 3) await page.locator('#startPhone').click();
+  }
+  await page.evaluate(() => window.pendingGrants.forEach(resolve => resolve()));
+  await page.waitForFunction(() => captures.length === 3 && captures.every(t => t.readyState === 'ended'));
+  assert.equal(await page.locator('#startPhone').isEnabled(), true);
 });
 
 test('manual start can replace a silent request and a late automatic grant releases its own track', async t => {

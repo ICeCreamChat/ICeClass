@@ -706,17 +706,19 @@ class IslandFeature:
         return self.s.json_response({'updated': len(pending), 'unchanged': len(ids) - len(pending), 'classes': results})
 
     async def device(self, request):
-        device = self.s.authenticate_device(request)
+        device = self.s.bound_device(request)
         if not device:
             return self.s.json_response({'error': '教室设备未绑定或已停用。'}, 401)
         p = self.profile(device['class_id'])
         return self.s.json_response({**p, 'serverTime': self.s.now_ms()})
 
     async def ack(self, request):
-        device = self.s.authenticate_device(request)
+        device = self.s.bound_device(request)
         if not device:
             return self.s.json_response({'error': '教室设备未绑定或已停用。'}, 401)
         body = await self.s.read_json(request)
+        if self.s.bound_device(request) != device:
+            return self.s.json_response({'error': '班级绑定已变更，请重连后重新同步。'}, 409)
         current = self.profile(device['class_id'])
         if not body or type(body.get('revision')) is not int or body['revision'] != current['revision']:
             return self.s.json_response({'error': '配置版本已变化，请重新同步。'}, 409)

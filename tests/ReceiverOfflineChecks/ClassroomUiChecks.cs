@@ -58,7 +58,7 @@ internal static class ClassroomUiChecks
                 + IslandHoldingArmChecks.Run() + IslandDemoChecks.Run();
             var binding = new ReceiverConfig {Endpoint="http://127.0.0.1:1",DeviceId="isolated-ui-test",DeviceToken="fixture",ClassId="test",ClassName="高一（1）班",DeviceName="隔离界面检查"};
             assistant = new BanbanVoiceWindow(binding, () => { }, enabled: false, petPreferencePath: Path.Combine(output, "pet-preferences.json"));
-            var home = new StudentVoiceWindow(binding, _ => Task.CompletedTask, openCardQuiz: assistant.TryOpenClassroom);
+            var home = new StudentVoiceWindow(binding, (_, _) => Task.CompletedTask, openCardQuiz: assistant.TryOpenClassroom);
             Assert(!((Control)home.Content!).GetVisualDescendants().OfType<ReadingBrowser>().Single().IsVisible, "Home browser stays hidden until the ready handshake");
             await Render(home,"home-loading",1280,850);
             var homeBrowser = home.GetVisualDescendants().OfType<ReadingBrowser>().Single();

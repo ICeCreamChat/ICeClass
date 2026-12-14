@@ -66,8 +66,16 @@ internal sealed class ClassroomVoiceInbox : IDisposable
 
     internal async Task<byte[]> ReadAudioAsync(ClassroomVoiceMessage message, CancellationToken token)
     {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(_http.Timeout == Timeout.InfiniteTimeSpan ? TimeSpan.FromSeconds(12) : _http.Timeout);
+        try { return await DownloadAsync(message, deadline.Token); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { throw new InvalidOperationException("语音加载超时，请检查网络后重试。"); }
+    }
+
+    private async Task<byte[]> DownloadAsync(ClassroomVoiceMessage message, CancellationToken token)
+    {
         var session = _session;
-        // Fetching audio records a server receipt, so a retained popup may need to retry after the next poll.
         if (string.IsNullOrEmpty(session) || !_announced.Contains(message.Id) || !await SessionIsCurrent(session))
             throw new InvalidOperationException("登录或留言已变化，请回工作台查看教室来音。");
         // Never accept an audio URL from the payload or export the login cookie.
@@ -90,7 +98,22 @@ internal sealed class ClassroomVoiceInbox : IDisposable
             result.Write(buffer, 0, count);
         }
         if (!await SessionIsCurrent(session)) throw new InvalidOperationException("登录已变化，请回工作台重新收听。");
+        if (result.Length == 0 || response.Content.Headers.ContentLength is long size && result.Length != size)
+            throw new InvalidDataException("语音内容不完整，请重试。");
         return result.ToArray();
+    }
+
+    internal async Task ConfirmPlayedAsync(string id, int version, CancellationToken token)
+    {
+        await EnsureCurrentAccountAsync(version);
+        using var client = new TeacherFeedbackClient(_endpoint, _readSession, _http);
+        var account = await client.AccountAsync(token);
+        if (account.Session != _session || version != AccountVersion) return;
+        using var request = Request("/api/classroom-voice/" + Uri.EscapeDataString(id) + "/played", account.Session);
+        request.Method = HttpMethod.Post;
+        request.Headers.Add("X-CSRF-Token", account.Csrf);
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, token);
+        response.EnsureSuccessStatusCode();
     }
 
     internal void Dismiss(string id) => SetPending(Pending.Where(item => item.Id != id).ToArray());
@@ -119,7 +142,7 @@ internal sealed class ClassroomVoiceInbox : IDisposable
             var poll = request.RequestUri!.AbsolutePath == "/api/classroom-voice";
             if (!poll || !response.IsSuccessStatusCode || watch.ElapsedMilliseconds >= 1000 || DateTimeOffset.UtcNow - _lastPoll >= TimeSpan.FromSeconds(30))
             {
-                Diagnostics?.Record("request", "GET", request.RequestUri.ToString(), "教室来音",
+                Diagnostics?.Record("request", request.Method.Method, request.RequestUri.ToString(), "教室来音",
                     watch.Elapsed.TotalMilliseconds, (int)response.StatusCode);
                 if (poll) _lastPoll = DateTimeOffset.UtcNow;
             }
@@ -127,7 +150,7 @@ internal sealed class ClassroomVoiceInbox : IDisposable
         }
         catch (Exception error)
         {
-            Diagnostics?.Record("request", "GET", request.RequestUri!.ToString(), error.GetType().Name, watch.Elapsed.TotalMilliseconds, 0);
+            Diagnostics?.Record("request", request.Method.Method, request.RequestUri!.ToString(), error.GetType().Name, watch.Elapsed.TotalMilliseconds, 0);
             throw;
         }
     }

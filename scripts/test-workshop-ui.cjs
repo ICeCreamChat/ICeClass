@@ -30,16 +30,17 @@ async function open(t,{native=true,width=1280,height=780,forcedColors='none',ins
       if(message.action==='workshop'){
         const op=message.operation;window.__workshopCalls.push(op);
         if(window.__workshopError)return queueMicrotask(()=>window.__emit({type:'response',id:message.id,error:window.__workshopError}));
-        if(op==='install')Object.assign(window.__plugin,{installed:true,version:'1.0.0',message:'已安装，启用后即可使用。'});
+        if(op==='install'&&!window.__cancelInstall)Object.assign(window.__plugin,{installed:true,version:'1.0.0',message:'已安装，打开时自动启用。'});
         if(op==='enable')Object.assign(window.__plugin,{enabled:true,message:'已启用，可以打开视频展台。'});
         if(op==='open'){
           const finish=placed=>{
-            if(placed)Object.assign(window.__plugin,{running:true,ready:true,message:'视频展台已打开。'});
+            if(placed)Object.assign(window.__plugin,{installed:true,enabled:true,preparing:false,busy:false,running:true,ready:true,message:'视频展台已打开。'});
             window.__emit({type:'response',id:message.id,value:{state:window.__plugin,placed}});
           };
-          if(window.__deferBoothPlacement){window.__finishBoothPlacement=finish;return;}
+          if(window.__deferOpen){window.__finishOpen=finish;return;}
           return queueMicrotask(()=>finish(true));
         }
+        if(op==='cancel-open'&&!window.__dropOpenResult)window.__finishOpen(false);
         if(op==='stop')Object.assign(window.__plugin,{running:false,ready:false,message:'展示已停止。'});
         if(op==='disable')Object.assign(window.__plugin,{enabled:false,running:false,ready:false,message:'已禁用，展示已停止。'});
         if(op==='uninstall')Object.assign(window.__plugin,{installed:false,enabled:false,version:null,running:false,ready:false,message:'已卸载，展台配对和连接资料已保留。'});
@@ -122,11 +123,12 @@ for(const width of [1280,720,523,390,320])test(`Illustrated workshop entries and
   await page.getByRole('button',{name:'关闭弹窗'}).focus();
   await page.keyboard.press('Tab');
   assert.equal(await booth.evaluate(button=>document.activeElement===button&&getComputedStyle(button).outlineStyle==='solid'),true);
-  await page.evaluate(()=>window.__deferBoothPlacement=true);
+  await page.evaluate(()=>window.__deferOpen=true);
   await page.keyboard.press('Enter');
   assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open']);
-  assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false);
-  await page.evaluate(()=>{window.__finishBoothPlacement(false);window.__deferBoothPlacement=false;});
+  assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),true);
+  assert.equal(await page.locator('#workshop-entry-hint').textContent(),'打开中…');
+  await page.evaluate(()=>{window.__finishOpen(false);window.__deferOpen=false;});
   assert.equal(await booth.evaluate(button=>document.activeElement===button),true);
   await page.keyboard.press('Tab');
   await page.keyboard.press('Enter');
@@ -139,37 +141,84 @@ for(const width of [1280,720,523,390,320])test(`Illustrated workshop entries and
   assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open','open']);
   assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false);
 });
-test('A slow screen selection can be cancelled without a timeout and the card opens again',async t=>{
+test('A lost opening reply does not lock the next opening or close its dialog',async t=>{
   const page=await open(t,{installed:true});
+  const button=page.locator('#workshop-primary');
+  await page.evaluate(()=>{window.__deferOpen=true;window.__dropOpenResult=true;});
+  await button.click();
+  await page.waitForFunction(()=>window.__finishOpen);
+  await page.evaluate(()=>{window.__late=window.__finishOpen;});
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(()=>window.__workshopCalls.includes('cancel-open'));
+  await page.locator('[data-action="workshop"]').click();
+  await button.click();
+  await page.waitForFunction(()=>window.__workshopCalls.filter(x=>x==='open').length===2);
+  await page.evaluate(()=>window.__late(true));
+  assert.equal(await page.locator('#detail-dialog').evaluate(node=>node.open),true);
+  await page.evaluate(()=>window.__finishOpen(true));
+  await page.locator('#detail-dialog').waitFor({state:'hidden'});
+});
+
+test('A single open waits for bundled preparation, ignores repeat taps and cancels on Escape',async t=>{
+  const page=await open(t);
   const dialog=page.locator('#detail-dialog'),booth=page.locator('#workshop-primary');
   await booth.getByText('视频展台').waitFor();
   await page.clock.install();
-  await page.evaluate(()=>window.__deferBoothPlacement=true);
-  await booth.click();
-  await dialog.waitFor({state:'hidden'});
+  await page.evaluate(()=>{
+    window.__deferOpen=true;
+    window.__emit({type:'workshop-state',state:{...window.__plugin,preparing:true,busy:true}});
+  });
+  assert.equal(await booth.getAttribute('aria-label'),'打开视频展台');
+  await booth.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter');
   await page.clock.runFor(31000);
-  assert.equal(await dialog.isVisible(),false);
-  await page.evaluate(()=>window.__finishBoothPlacement(false));
-  await booth.waitFor();
-  assert.equal(await booth.isEnabled(),true);
-  assert.equal(await booth.evaluate(button=>document.activeElement===button),true);
-  assert.equal(await page.locator('#workshop-status').textContent(),'');
+  assert.equal(await dialog.isVisible(),true);
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open']);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(()=>window.__workshopCalls.includes('cancel-open'));
+  await page.evaluate(()=>window.__emit({type:'open-workshop'}));
+  await page.evaluate(()=>window.__emit({type:'workshop-state',state:{...window.__plugin,preparing:true,busy:true}}));
   await booth.click();
-  await page.evaluate(()=>window.__finishBoothPlacement(true));
+  await page.evaluate(()=>window.__finishOpen(true));
   assert.equal(await dialog.isVisible(),false);
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open','cancel-open','status','open']);
 });
-test('Manual install, enable, stop, disable and uninstall keep their existing operations',async t=>{
+test('A disabled booth opens directly and an unsuccessful open remains focused for retry',async t=>{
+  const page=await open(t,{installed:true});
+  const booth=page.locator('#workshop-primary');
+  await page.evaluate(()=>{
+    window.__plugin.enabled=false;
+    window.__emit({type:'workshop-state',state:window.__plugin});
+    window.__workshopError='文件被占用，请重试。';
+  });
+  assert.equal(await booth.getAttribute('aria-label'),'打开视频展台');
+  await booth.click();
+  await page.locator('#workshop-status').filter({hasText:'文件被占用'}).waitFor();
+  assert.equal(await booth.evaluate(button=>document.activeElement===button),true);
+  await page.evaluate(()=>window.__workshopError='');
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('#detail-dialog').isVisible(),false);
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open','open']);
+});
+test('Bundled preparation failures retry without requesting a file',async t=>{
+  const page=await open(t);
+  await page.evaluate(()=>window.__emit({type:'workshop-state',state:{...window.__plugin,retryPreparation:true,needsAttention:true,message:'请重试'}}));
+  await page.locator('#workshop-primary').click();
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','open']);
+});
+test('Only successful workshop imports open automatically; management retains separate actions',async t=>{
   const page=await open(t,{width:390});
   const install=page.getByRole('button',{name:'安装视频展台',exact:true});
   const hint=page.locator('#workshop-entry-hint');
   await hint.filter({hasText:'安装'}).waitFor();
+  await page.evaluate(()=>window.__cancelInstall=true);
+  await install.click();
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','install']);
+  await page.evaluate(()=>window.__cancelInstall=false);
   await install.focus();
   await page.keyboard.press('Enter');
-  await hint.filter({hasText:'启用'}).waitFor();
-  await page.getByRole('button',{name:'启用视频展台',exact:true}).click();
-  await page.getByRole('button',{name:'打开视频展台',exact:true}).click();
-  assert.equal(await page.getByRole('button',{name:'停止并关闭展台',exact:true}).count(),0);
-  await page.keyboard.press('Escape');
+  await page.locator('#detail-dialog').waitFor({state:'hidden'});
   await page.locator('[data-action="settings"]').click();
   const management=page.locator('summary').filter({hasText:'视频展台管理'});
   assert.equal(await page.locator('#workshop-panel').evaluate(details=>details.open),false);
@@ -181,7 +230,9 @@ test('Manual install, enable, stop, disable and uninstall keep their existing op
   await page.getByRole('button',{name:'卸载并停止',exact:true}).click();
   await install.waitFor();
   assert.match(await page.locator('#workshop-status').textContent(),/资料已保留/);
-  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','install','enable','open','status','stop','disable','uninstall']);
+  await install.click();
+  await page.getByRole('button',{name:'启用视频展台',exact:true}).click();
+  assert.deepEqual(await page.evaluate(()=>window.__workshopCalls),['status','install','install','open','status','stop','disable','uninstall','install','enable']);
 });
 test('Browser clearly explains native installation in a narrow window',async t=>{
   const page=await open(t,{native:false,width:320});

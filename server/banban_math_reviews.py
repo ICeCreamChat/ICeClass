@@ -70,6 +70,7 @@ class ResultResponse(web.Response):
             await self.service.cancel_receiving(self.record)
             raise
         async with self.service.lock:
+            self.service.settle(self.record.id, refund=False)
             self.record.undelivered_month = None
             self.record.delivered = True
 
@@ -461,7 +462,19 @@ class MathReviews:
         app.on_startup.append(self.start)
         app.on_shutdown.append(self.shutdown)
 
-    async def start(self, _):
+    def settle(self, review_id, *, refund):
+        with self.db.transaction():
+            row = self.db.one('SELECT device_id,month FROM math_review_reservations WHERE review_id=?', (review_id,))
+            if row:
+                if refund:
+                    self.f.quotas.refund_in_transaction(('device', row['device_id']), row['month'])
+                self.db.run('DELETE FROM math_review_reservations WHERE review_id=?', (review_id,))
+
+    async def start(self, app):
+        # A school has a single service. Neither images nor results survive its restart.
+        if not app.get(self.s.UPGRADE_PROBE_KEY):
+            for row in self.db.all('SELECT review_id FROM math_review_reservations'):
+                self.settle(row['review_id'], refund=True)
         self.cleaner = asyncio.create_task(self.cleanup_loop())
 
     async def shutdown(self, _):
@@ -544,14 +557,14 @@ class MathReviews:
     def finish(self, record, state):
         interrupted = state in {'cancelled', 'expired'}
         if interrupted and record.undelivered_month is not None:
-            self.f.quotas.refund(('device', record.owner[0]), record.undelivered_month)
+            self.settle(record.id, refund=True)
             record.undelivered_month = None
         if record.state not in ACTIVE:
             return
         task = record.task
         refund = (state == 'failed' or interrupted) and not record.delivered
         if refund and record.quota_month is not None:
-            self.f.quotas.refund(('device', record.owner[0]), record.quota_month)
+            self.settle(record.id, refund=True)
         if state == 'completed' and not record.delivered:
             record.undelivered_month = record.quota_month
         record.state = state
@@ -747,7 +760,10 @@ class MathReviews:
                 if not freshness and question is None and held_selected_at is None and abs(received_at - answer.captured_at) > SINGLE_CAPTURE_WINDOW_MS:
                     raise ReviewError(400, '展台画面已过时，请重新拍摄后点评。')
                 cfg = self.config(user)
-                record.quota_month = self.f.quotas.consume(request, user)['month']
+                with self.f.quotas.admission(request, user) as quota:
+                    self.db.run('INSERT INTO math_review_reservations VALUES(?,?,?)',
+                                (record.id, record.owner[0], quota['month']))
+                record.quota_month = quota['month']
                 record.question, record.answer, record.fingerprint = question, answer, fingerprint
                 record.process, record.speech = process, speech
                 record.state = 'analysing'

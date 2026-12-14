@@ -18,13 +18,12 @@ internal sealed class VoiceResources
     internal bool Ready => _ready;
     internal bool SpeechReady => _speechReady;
     internal bool RecognitionReady => _recognitionReady;
-    internal bool ReadOnly { get; }
     internal event Action? Changed;
     internal static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { Timeout = Timeout.InfiniteTimeSpan };
 
     internal VoiceResources(IReadOnlyList<VoiceResourceFile> files, string directory, Func<string, Stream?>? bundled = null,
-        string? asrCache = null, bool readOnly = false)
+        string? asrCache = null)
     {
         if (files.Count is < 1 or > 64 || files.Any(f => !f.Path.StartsWith("VoiceResources/", StringComparison.Ordinal)
             || !IncrementalUpdates.ValidTarget(f.Path, "ICeClass.exe") || !IncrementalUpdates.ValidHash(f.Sha256)
@@ -32,13 +31,12 @@ internal sealed class VoiceResources
             || files.Select(f => f.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != files.Count)
             throw new InvalidDataException("语音资源清单无效。");
         Files = files; _directory = Path.GetFullPath(directory); _bundled = bundled;
-        ReadOnly = readOnly;
-        _asrCache = readOnly ? null : asrCache;
+        _asrCache = asrCache;
         foreach (var file in files) { using var source = bundled?.Invoke(file.Path); if (source is not null) _available.Add(file.Path); }
         RefreshState();
     }
 
-    internal static VoiceResources ForClient(Assembly assembly, bool teacher, string? readOnlyDirectory = null,
+    internal static VoiceResources ForClient(Assembly assembly, bool teacher,
         bool useSharedCache = true)
     {
         var files = new List<VoiceResourceFile>();
@@ -50,7 +48,7 @@ internal sealed class VoiceResources
             using var source = assembly.GetManifestResourceStream(prefix + "manifest.json")
                 ?? throw new InvalidDataException("缺少语音资源清单。");
             using var manifest = JsonDocument.Parse(source);
-            if (group == "Asr" && useSharedCache && readOnlyDirectory is null) cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            if (group == "Asr" && useSharedCache) cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "ICeClass", "Voice", manifest.RootElement.GetProperty("version").GetString()!);
             var entries = manifest.RootElement.TryGetProperty("parts", out var parts) ? parts : manifest.RootElement.GetProperty("files");
             foreach (var entry in entries.EnumerateArray())
@@ -61,8 +59,8 @@ internal sealed class VoiceResources
                     entry.GetProperty("size").GetInt64(), entry.GetProperty("sha256").GetString()!));
             }
         }
-        return new(files, readOnlyDirectory ?? AppContext.BaseDirectory,
-            path => assembly.GetManifestResourceStream(LogicalName(path)), cache, readOnly: readOnlyDirectory is not null);
+        return new(files, AppContext.BaseDirectory,
+            path => assembly.GetManifestResourceStream(LogicalName(path)), cache);
     }
     internal static string LogicalName(string path) => "ICeClass.Voice." + path["VoiceResources/".Length..].Replace('/', '.');
 
@@ -124,11 +122,6 @@ internal sealed class VoiceResources
         {
             progress?.Report(new(UpdateStage.Preparing));
             await InspectAsync(token);
-            if (ReadOnly)
-            {
-                if (!Ready) throw new InvalidDataException("U 盘语音资源不完整，请重新复制便携包。");
-                return;
-            }
             var missing = Files.Where(f => !_available.Contains(f.Path)).ToArray();
             var total = missing.Sum(f => f.Size);
             var stage = IncrementalUpdates.SafePath(_directory, ".updates/voice-resources");

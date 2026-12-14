@@ -32,8 +32,16 @@
     if(!native)return Promise.reject(new Error('请从教室客户端打开此功能。'));
     const id=++sequence;
     return new Promise((resolve,reject)=>{
-      const timeout=action==='workshop'&&value.operation==='open'?null:
-        setTimeout(()=>{pending.delete(id);reject(new Error('操作超时，请检查连接后重试。'));},action==='workshop'&&value.operation==='install'?300000:30000);
+      const opening=action==='workshop'&&value.operation==='open';
+      if(opening)openRequest={id,cancelling:false};
+      const timeout=setTimeout(()=>{
+        pending.delete(id);
+        if(opening&&openRequest?.id===id){
+          openRequest.timedOut=true;
+          void cancelOpening();
+        }
+        reject(new Error('操作超时，请检查连接后重试。'));
+      },opening||action==='workshop'&&value.operation==='install'?300000:30000);
       pending.set(id,{resolve,reject,timeout});
       window.chrome.webview.postMessage({id,action,...value});
     });
@@ -71,9 +79,25 @@
     return true;
   }
   const workshopAvailable=()=>native&&home?.capabilities?.workshop;
-  const boothActionLabels={open:'打开',enable:'启用',install:'安装'};
   const workshopRequests=new Set();
-  let workshopState;
+  let workshopState,openRequest;
+  function finishCancelled(requestId,state){
+    if(!state||state.starting||(state.busy&&!state.preparing)||openRequest?.id!==requestId||!openRequest.cancelling)return;
+    const task=pending.get(requestId);
+    if(!task)return;
+    clearTimeout(task.timeout);
+    pending.delete(requestId);
+    task.resolve({state,placed:false});
+  }
+  async function cancelOpening(){
+    const opening=openRequest;
+    if(!opening||opening.cancelling)return;
+    opening.cancelling=true;
+    try{
+      const state=await request('workshop',{operation:'cancel-open',openingId:opening.id});
+      finishCancelled(opening.id,state);
+    }catch(error){if(openRequest===opening)notify(error.message);}
+  }
   function renderWorkshop(state,feedback=''){
     workshopState=state;
     const status=$('workshop-status');
@@ -82,11 +106,13 @@
     const busy=workshopRequests.size>0||state.busy;
     const primary=$('workshop-primary');
     if(primary){
-      const operation=!state.installed?'install':state.enabled?'open':'enable';
-      const action=state.starting?'正在打开':boothActionLabels[operation];
-      const hintText=state.starting?'打开中…':busy?'处理中…':damaged?'需重新安装':operation==='open'?'':action;
+      const operation=state.installed||state.preparing||state.retryPreparation?'open':'install';
+      const opening=state.starting||workshopRequests.has('open');
+      const disabled=opening||damaged||workshopRequests.size>0||(state.busy&&!state.preparing);
+      const action=opening?'正在打开':operation==='open'?'打开':'安装';
+      const hintText=opening?'打开中…':damaged?'需重新安装':disabled?'处理中…':state.preparing?'准备中…':operation==='install'?action:'';
       primary.dataset.workshop=operation;
-      primary.setAttribute('aria-disabled',String(Boolean(busy||state.starting||damaged)));
+      primary.setAttribute('aria-disabled',String(Boolean(disabled)));
       primary.setAttribute('aria-label',`${action}视频展台`);
       const hint=$('workshop-entry-hint');
       setText(hint,hintText);
@@ -120,7 +146,13 @@
     const status=$('workshop-status');
     const hint=$('workshop-entry-hint');
     if(workshopState)renderWorkshop(workshopState);
-    try{renderWorkshop(await request('workshop',{operation:'status'}));}
+    const opening=openRequest;
+    try{
+      const state=await request('workshop',{operation:'status'});
+      if(opening!==openRequest)return;
+      if(opening?.cancelling)finishCancelled(opening.id,state);
+      renderWorkshop(state);
+    }
     catch(error){
       if(hint&&!workshopState)hint.hidden=true;
       if(status?.isConnected)setText(status,error.message);
@@ -272,23 +304,32 @@
     const workshopButton=event.target.closest('button[data-workshop]');
     if(workshopButton){
       if(!workshopState||workshopButton.getAttribute('aria-disabled')==='true')return;
-      const operation=workshopButton.dataset.workshop;
+      let operation=workshopButton.dataset.workshop;
       workshopRequests.add(operation);
       renderWorkshop(workshopState);
       const dialog=$('detail-dialog');
-      let restoreCard=operation==='open';
-      if(restoreCard)dialog.close();
       let feedback='';
       try{
+        if(operation!=='open'){
+          workshopState=await request('workshop',{operation});
+          if(operation!=='install'||!workshopState.installed||workshopButton!==$('workshop-primary')||!dialog.open)return;
+          workshopRequests.delete(operation);
+          operation='open';
+          workshopRequests.add(operation);
+          renderWorkshop(workshopState);
+        }
         const result=await request('workshop',{operation});
-        if(operation==='open'){workshopState=result.state;restoreCard=!result.placed;}
-        else workshopState=result;
+        workshopState=result.state;
+        if(result.placed&&!openRequest?.cancelling&&workshopButton.isConnected)dialog.close();
       }
       catch(error){feedback=error.message;}
       finally{
+        const refresh=operation==='open'&&openRequest?.timedOut;
+        if(operation==='open')openRequest=null;
         workshopRequests.delete(operation);
-        if(restoreCard&&!dialog.open&&workshopButton.isConnected){dialog.showModal();workshopButton.focus({preventScroll:true});}
-        renderWorkshop(workshopState,feedback);
+        renderWorkshop(workshopState,workshopButton.isConnected||operation!=='open'?feedback:'');
+        if(operation==='open'&&dialog.open&&workshopButton.isConnected)workshopButton.focus({preventScroll:true});
+        if(refresh&&dialog.open)void refreshWorkshop();
       }
       return;
     }
@@ -325,6 +366,7 @@
   document.addEventListener('change',event=>{if(event.target.id==='clear-setting'){preference.reduceTransparency=event.target.checked;saveAppearance();}});
   $('detail-dialog').addEventListener('close',()=>{
     if($('detail-dialog').open)return;
+    if(workshopRequests.has('open'))void cancelOpening();
     ++detailRevision;
     cancelDetailVoice()?.catch(error=>notify(error.message));
     voicePanel=false;

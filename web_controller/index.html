@@ -428,6 +428,7 @@
           <button id="controlOpenReading" class="btn" type="button"><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-book"/></svg>在教室打开早读</button>
         </div>
         <div class="wb-inline-note"><svg class="wb-icon" aria-hidden="true"><use href="#settings-i-info"/></svg><p id="controlMessage" role="status">音量在联网后同步，打开早读需在线。</p></div>
+        <button id="controlRetry" class="btn" type="button" hidden>仅重试失败班级</button>
         <div id="controlDevices"></div>
       </section>
 
@@ -1068,7 +1069,7 @@
         // These modules also handle background notifications, the initial reading view and settings links.
         const scripts = [
           "/teacher-header.js?v=5", "/self-study-admin.js?v=12",
-          "/reading-calendar.js?v=4", "/reading-ranking.js?v=6", "/reading-admin.js?v=18",
+          "/reading-calendar.js?v=4", "/reading-ranking.js?v=6", "/reading-admin.js?v=19",
           "/management.js?v=6", "/account-settings.js?v=5"
         ];
         return Promise.all([styles("workbench"), ...scripts.map(script)]);
@@ -1627,8 +1628,20 @@
           status.setAttribute("role", "status");
           const audio = document.createElement("audio");
           audio.controls = true; audio.preload = "none"; audio.className = "hidden";
+          const voiceOwner = state.user;
+          let confirmingPlay = false;
+          audio.addEventListener("playing", async () => {
+            if (item.played_by_me || confirmingPlay || !node.isConnected || sessionEnding || state.user !== voiceOwner) return;
+            confirmingPlay = true;
+            try {
+              await api("/api/classroom-voice/" + encodeURIComponent(item.id) + "/played", {method: "POST"});
+              item.played_by_me = true;
+            } catch {
+              if (node.isConnected) status.textContent = "声音已播放，已听状态未同步，可重新播放。";
+            } finally { confirmingPlay = false; }
+          });
           play.addEventListener("click", async () => {
-            if (pendingVoiceAudio.has(audio) || sessionEnding) return;
+            if (pendingVoiceAudio.has(audio) || sessionEnding || state.user !== voiceOwner) return;
             const controller = new AbortController();
             pendingVoiceAudio.set(audio, controller);
             play.setAttribute("aria-busy", "true"); play.setAttribute("aria-disabled", "true");
@@ -1637,7 +1650,7 @@
             try {
               if (!audio.hasAttribute("src")) {
                 const blob = await api(item.audio_url, {cache:"no-store", signal:controller.signal, read:response => response.blob()});
-                if (!node.isConnected || controller.signal.aborted) return;
+                if (!node.isConnected || controller.signal.aborted || state.user !== voiceOwner) return;
                 audio.src = URL.createObjectURL(blob);
                 audio.classList.remove("hidden");
               } else audio.currentTime = 0;
@@ -1984,7 +1997,8 @@
           return;
         }
         const notice = {
-          values: {classId: target.value, alertLevel, displayDurationSec: Number($("displayDuration").value),
+          values: {operationId: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join(""),
+            classId: target.value, alertLevel, displayDurationSec: Number($("displayDuration").value),
             ttsSpeed: !voice && meta.sound ? Number($("ttsSpeed").value) : 0, ttsVolume: 1},
           className: target.selectedOptions[0].textContent,
           text: voice ? "" : text.value,
@@ -2039,7 +2053,7 @@
           state.selectedShoutClassId = values.classId;
           const sameDraft = notice.audio ? state.voiceBlob === notice.audio : $("shoutText").value === notice.text;
           setDelivery(result.status, result.detail, result.status === "offline" && sameDraft);
-          if (result.status === "sent") {
+          if (["sent", "received", "displayed"].includes(result.status)) {
             if (sameDraft && notice.audio) setVoiceBlob(null);
             if (sameDraft && !notice.audio) {
               $("shoutText").value = "";
@@ -2052,20 +2066,22 @@
           }
           void loadHistory();
           const recent = values.classId === $("targetClass").value ? loadRecent({refresh: true}) : Promise.resolve();
-          if (result.status === "sent") void recent.then(() => {
+          if (["sent", "received", "displayed"].includes(result.status)) void recent.then(() => {
             if (result.id === state.selectedShoutId) void pollDelivery(0);
           });
         } catch (error) {
           if (sessionEnding) return;
           const period = error.data?.code === "quiet_confirmation_required" && error.data.quietPeriod;
           if (period && confirming()) {
+            notice.unconfirmed = false;
             notice.quietPeriod = period;
             showSendConfirmation(notice);
             $("cancelNoticeSend").focus();
           } else {
             const inDialog = confirming(), feedback = $(inDialog ? "confirmSendError" : "noticeComposeError");
-            feedback.textContent = error instanceof TypeError || error.name === "TimeoutError"
-              ? "未能确认发送结果，请先查看通知记录。"
+            notice.unconfirmed = error instanceof TypeError || ["TimeoutError", "AbortError"].includes(error.name) || error.status >= 500;
+            feedback.textContent = notice.unconfirmed
+              ? "未能确认发送结果。可重试本次发送或取消后查看通知记录；重新编辑并确认会另发一条。"
               : error.message;
             if (inDialog) feedback.focus();
           }
@@ -2078,6 +2094,7 @@
       }
 
       function noticeConfirmLabel(notice) {
+        if (notice.unconfirmed) return "重试本次发送";
         return notice.quietPeriod ? "仍然发送" : "确认发送";
       }
 

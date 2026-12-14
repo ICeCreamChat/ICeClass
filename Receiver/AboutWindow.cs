@@ -20,7 +20,6 @@ internal sealed class AboutWindow : Window
         Content = AboutContent.Build("教室端", ReceiverUpdateService.CurrentVersionText,
             () => Close(),
             collectDiagnostics: collectDiagnostics ?? (token => ReceiverDiagnostics.CollectAsync("", token)), submitDiagnostics: submitDiagnostics,
-            acknowledgementsEndpoint: acknowledgementsEndpoint,
-            acknowledgementsCacheDirectory: ReceiverConfig.UsesPortableMode ? Path.Combine(ReceiverPaths.DataRoot, "About") : null);
+            acknowledgementsEndpoint: acknowledgementsEndpoint);
     }
 }

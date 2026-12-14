@@ -21,13 +21,18 @@ internal sealed class ReadingOfflineService : IDisposable
     private string _error = "";
     private readonly Dictionary<string, (string ContextId, string ClassId)> _sessions = new();
 
-    private ReadingOfflineService(ReceiverConfig config)
+    internal static ReadingOutbox OpenOutbox(ReceiverConfig config)
     {
-        _config = new ReceiverConfig { Endpoint = config.Endpoint, DeviceId = config.DeviceId, DeviceToken = config.DeviceToken, ClassId = config.ClassId, ClassName = config.ClassName };
         var dataRoot = ReceiverConfig.UsesAcceptanceProfile ? AppContext.BaseDirectory : ReceiverPaths.DataRoot;
         var root = Path.Combine(dataRoot, "ReadingData",
             Uri.EscapeDataString(config.Endpoint.TrimEnd('/').ToLowerInvariant()), Uri.EscapeDataString(config.DeviceId));
-        _outbox = ReadingOutbox.Open(root);
+        return ReadingOutbox.Open(root);
+    }
+
+    private ReadingOfflineService(ReceiverConfig config)
+    {
+        _config = config.Snapshot();
+        _outbox = OpenOutbox(config);
         _anchor = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         try
         {
@@ -52,7 +57,8 @@ internal sealed class ReadingOfflineService : IDisposable
         lock (Registry)
         {
             if (_current is not null && _current._config.Endpoint == config.Endpoint && _current._config.DeviceId == config.DeviceId &&
-                _current._config.DeviceToken == config.DeviceToken && _current._config.ClassId == config.ClassId) return _current;
+                _current._config.DeviceToken == config.DeviceToken && _current._config.ClassId == config.ClassId &&
+                _current._config.BindingVersion == config.BindingVersion) return _current;
             _current?.Dispose();
             return _current = new ReadingOfflineService(config);
         }
@@ -100,6 +106,7 @@ internal sealed class ReadingOfflineService : IDisposable
     private HttpRequestMessage Request(HttpMethod method, string path, JsonNode? body = null)
     {
         var request = new HttpRequestMessage(method, _config.Endpoint.TrimEnd('/') + "/api/reading/offline/" + path + "?deviceId=" + Uri.EscapeDataString(_config.DeviceId));
+        _config.ScopeRequest(request);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.DeviceToken);
         if (body is not null) request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
         return request;

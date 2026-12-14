@@ -54,7 +54,6 @@ while (!preparation.IsCompleted)
 }
 var folder = await preparation;
 var coldMs = elapsed.Elapsed.TotalMilliseconds;
-var files = Directory.GetFiles(folder, "*", SearchOption.AllDirectories);
 var published = File.Exists(Path.Combine(folder, ".complete")) && File.Exists(Path.Combine(folder, "reading", "index.html"));
 Console.WriteLine((published ? "PASS " : "FAIL ") + "all resources are published with a complete reading homepage");
 var warm = Stopwatch.StartNew();
@@ -85,11 +84,20 @@ while (Directory.Exists(busy) && cleanupWait.Elapsed < TimeSpan.FromSeconds(5))
 }
 var released = !Directory.Exists(busy);
 Console.WriteLine((released ? "PASS " : "FAIL ") + "an obsolete cache can be retired after its file is closed");
-var metrics = new { independent, published, same, respectedCancellation, pruned, retained, released, initialCallMs, coldMs, warmMs,
+var icon = Path.Combine(folder, "favicon.ico");
+var original = File.ReadAllBytes(icon);
+File.WriteAllBytes(icon, []);
+var repaired = await ReadingLocalAssets.EnsureAsync(cacheParent, lifetime.Token);
+var restoredIcon = repaired != folder && new FileInfo(icon).Length == 0 &&
+    File.ReadAllBytes(Path.Combine(repaired, "favicon.ico")).SequenceEqual(original);
+Console.WriteLine((restoredIcon ? "PASS " : "FAIL ") + "a truncated binary resource triggers repair without replacing a live cache");
+folder = repaired;
+var files = Directory.GetFiles(folder, "*", SearchOption.AllDirectories);
+var metrics = new { independent, published, same, respectedCancellation, pruned, retained, released, restoredIcon, initialCallMs, coldMs, warmMs,
     queuedUiContinuations, resourceFiles = files.Length, bytes = files.Sum(file => new FileInfo(file).Length), folder };
 Console.WriteLine(JsonSerializer.Serialize(metrics));
 File.WriteAllText(Path.Combine(output, "metrics.json"), JsonSerializer.Serialize(metrics, new JsonSerializerOptions { WriteIndented = true }));
-Environment.ExitCode = independent && published && same && respectedCancellation && pruned && retained && released ? 0 : 1;
+Environment.ExitCode = independent && published && same && respectedCancellation && pruned && retained && released && restoredIcon ? 0 : 1;
 
 internal sealed class HeldUiContext : SynchronizationContext
 {

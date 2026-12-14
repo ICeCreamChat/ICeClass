@@ -48,13 +48,18 @@ internal sealed class CardQuizService : IDisposable
     {
         _config = new ReceiverConfig { Endpoint = ReceiverConfig.NormalizeEndpoint(config.Endpoint), DeviceId = config.DeviceId,
             DeviceToken = config.DeviceToken, ClassId = config.ClassId, ClassName = config.ClassName };
-        var key = BindingKey(_config);
-        var root = ReceiverConfig.IsPreview(config) ? Path.Combine(AppContext.BaseDirectory, "CardQuizData", key) :
-            Path.Combine(ReceiverPaths.DataRoot, "CardQuiz", key);
-        Store = new CardQuizStore(root, _config.ClassId, _config.DeviceId);
+        Store = OpenStore(_config);
         _revoked = Store.LoadCache("context")?["revoked"]?.GetValue<bool>() == true;
         _worker = Task.Run(() => RunAsync(_lifetime.Token));
     }
+    internal static CardQuizStore OpenStore(ReceiverConfig config)
+    {
+        var key = BindingKey(config);
+        var root = ReceiverConfig.IsPreview(config) ? Path.Combine(AppContext.BaseDirectory, "CardQuizData", key) :
+            Path.Combine(ReceiverPaths.DataRoot, "CardQuiz", key);
+        return new CardQuizStore(root, config.ClassId, config.DeviceId);
+    }
+
     internal static string BindingKey(ReceiverConfig config) => Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes(ReceiverConfig.NormalizeEndpoint(config.Endpoint) + "\n" + config.DeviceId + "\n" + config.ClassId)))[..24];
 

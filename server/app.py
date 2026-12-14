@@ -64,7 +64,7 @@ WEB_ROOT = ROOT / "web_controller"
 RECEIVER_RELEASE_ROOT = ROOT / "receiver_release"
 RECEIVER_EXECUTABLE_NAME = "ICeClass.exe"
 SCHEMA_PATH = ROOT / "cloud" / "migrations" / "0001_initial.sql"
-CORE_SCHEMA_VERSION = 5
+CORE_SCHEMA_VERSION = 6
 DATABASE_PATH = Path(os.environ.get("ICECLASS_DATABASE_PATH", ROOT / "data" / "iceclass.db"))
 BOOTSTRAP_TOKEN = os.environ.get("ICECLASS_BOOTSTRAP_TOKEN", "").strip()
 SESSION_DAYS = max(1, min(30, int(os.environ.get("ICECLASS_SESSION_DAYS", "14"))))
@@ -218,7 +218,7 @@ class Store:
     def _migrate_core_schema(self) -> None:
         migrations = {1: self._upgrade_legacy_schema, 2: self._upgrade_module_schema,
                       3: self._upgrade_review_indexes, 4: self._upgrade_card_quiz_schema,
-                      5: self._upgrade_school_settings}
+                      5: self._upgrade_school_settings, 6: self._upgrade_delivery_schema}
         # SQLite must suspend foreign keys before opening a transaction that can rebuild a parent table.
         self.db.execute('PRAGMA foreign_keys=OFF')
         try:
@@ -237,6 +237,24 @@ class Store:
                 self.db.execute(f'PRAGMA user_version={CORE_SCHEMA_VERSION}')
         finally:
             self.db.execute('PRAGMA foreign_keys=ON')
+
+    def _upgrade_delivery_schema(self):
+        if 'binding_version' not in {row['name'] for row in self.all('PRAGMA table_info(devices)')}:
+            self.run('ALTER TABLE devices ADD COLUMN binding_version INTEGER NOT NULL DEFAULT 0')
+        self.run_schema_script("""
+            CREATE TABLE IF NOT EXISTS enrollment_receipts (
+                proof_hash TEXT PRIMARY KEY, intent_hash TEXT NOT NULL, device_id TEXT NOT NULL UNIQUE
+                REFERENCES devices(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS shout_targets (
+                message_id TEXT NOT NULL REFERENCES shouts(id) ON DELETE CASCADE,
+                device_id TEXT NOT NULL, terminal TEXT, PRIMARY KEY(message_id,device_id));
+            CREATE TABLE IF NOT EXISTS shout_operations (
+                sender_id TEXT NOT NULL, class_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+                digest TEXT NOT NULL, message_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+                PRIMARY KEY(sender_id,class_id,operation_id));
+            CREATE TABLE IF NOT EXISTS math_review_reservations (
+                review_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, month TEXT NOT NULL);
+        """)
 
     def run_schema_script(self, sql: str) -> None:
         # sqlite3.executescript commits the migration transaction before it runs the script.
@@ -507,17 +525,19 @@ class Rooms:
     def online(self, class_id: str) -> bool:
         return any(not ws.closed for ws in self.sockets.get(class_id, {}))
 
-    async def broadcast(self, class_id: str, payload: dict[str, Any]) -> int:
+    async def broadcast(self, class_id: str, payload: dict[str, Any], *, unreached: set[str] | None = None) -> int:
         delivered = 0
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        for socket in list(self.sockets.get(class_id, {})):
+        for socket, device_id in list(self.sockets.get(class_id, {}).items()):
             if socket.closed:
                 self.sockets[class_id].pop(socket, None)
                 continue
             try:
                 await socket.send_str(encoded)
                 delivered += 1
-            except (ConnectionError, RuntimeError):
+                if unreached is not None:
+                    unreached.discard(device_id)  # Any live socket reaches this screen.
+            except (OSError, RuntimeError):
                 self.sockets[class_id].pop(socket, None)
         return delivered
 
@@ -540,14 +560,20 @@ class Rooms:
         await socket.prepare(request)
         class_id = str(device["class_id"])
         device_id = str(device["id"])
+        if authenticate_device(request) != device:
+            await socket.close(code=4001, message=b"Binding changed")
+            return socket
         self.sockets[class_id][socket] = device_id
         binding = self.store.one('SELECT d.name,c.name class_name FROM devices d JOIN classes c ON c.id=d.class_id WHERE d.id=?', (device_id,))
         await socket.send_json({"type": "connected", "timestamp": now_ms(), "deviceId": device_id,
-                                "classId": class_id, "className": binding['class_name'], "deviceName": binding['name']})
+                                "bindingVersion": device['binding_version'], "classId": class_id, "className": binding['class_name'], "deviceName": binding['name']})
         try:
             if self.reading:
                 await self.reading.on_connect(socket, class_id)
             async for message in socket:
+                if authenticate_device(request) != device:
+                    await socket.close(code=4001, message=b"Binding changed")
+                    break
                 if message.type != WSMsgType.TEXT or len(message.data) > 768 * 1024:
                     continue
                 try:
@@ -569,7 +595,7 @@ class Rooms:
                     )
                     await socket.send_json({"type": "heartbeat_ack", "timestamp": timestamp})
                 elif parsed.get("type") == "ack":
-                    self._record_ack(class_id, parsed)
+                    self._record_ack(class_id, parsed, device_id)
                 elif self.reading and parsed.get("type") in {"device_status", "device_command_ack"}:
                     if parsed.get('type') == 'device_status':
                         record_computer_info(self.store, device_id, parsed.get('computer'), now_ms())
@@ -582,7 +608,7 @@ class Rooms:
                 self.sockets.pop(class_id, None)
         return socket
 
-    def _record_ack(self, class_id: str, message: dict[str, Any]) -> None:
+    def _record_ack(self, class_id: str, message: dict[str, Any], device_id=None) -> None:
         message_id = message.get("message_id")
         status = message.get("status")
         if not isinstance(message_id, str) or status not in {"received", "displayed", "acknowledged", "failed"}:
@@ -590,11 +616,20 @@ class Rooms:
         timestamp = now_ms()
         detail = message.get("detail")
         detail = detail[:300] if isinstance(detail, str) else None
+        if device_id and status != "received":
+            # Late failure of interrupted playback must not undo a screen's acknowledgement.
+            self.store.run("""UPDATE shout_targets SET terminal=CASE
+                           WHEN terminal='acknowledged' OR (terminal='displayed' AND ?='failed') THEN terminal
+                           ELSE ? END WHERE message_id=? AND device_id=?
+                           AND EXISTS(SELECT 1 FROM shouts WHERE id=? AND class_id=?)""",
+                           (status, status, message_id, device_id, message_id, class_id))
         if status == "received":
             self.store.run(
                 """UPDATE shouts SET status=CASE WHEN status='sent' THEN 'received' ELSE status END,
                    received_at=COALESCE(received_at, ?),
-                   status_detail=CASE WHEN status='sent' THEN ? ELSE status_detail END WHERE id=? AND class_id=?""",
+                   status_detail=CASE WHEN status='sent' AND NOT EXISTS (
+                       SELECT 1 FROM shout_targets WHERE message_id=shouts.id AND terminal='failed'
+                   ) THEN ? ELSE status_detail END WHERE id=? AND class_id=?""",
                 (timestamp, detail, message_id, class_id),
             )
         elif status == "acknowledged":
@@ -645,10 +680,33 @@ def authenticate_device(request: web.Request, device_id: str | None = None) -> d
     if not token or not device_id:
         return None
     return store(request).one(
-        """SELECT d.id, d.class_id FROM devices d JOIN classes c ON c.id=d.class_id
+        """SELECT d.id, d.class_id, d.binding_version FROM devices d JOIN classes c ON c.id=d.class_id
            WHERE d.id=? AND d.token_hash=? AND d.enabled=1 AND d.deleted_at IS NULL AND c.enabled=1""",
         (device_id, sha256(token)),
     )
+
+
+def bound_device(request, device_id=None):
+    """Allow legacy clients only before the first binding transition."""
+    device = authenticate_device(request, device_id)
+    if not device:
+        return None
+    cid = request.headers.get('X-ICeClass-Class')
+    version = request.headers.get('X-ICeClass-Binding')
+    if device['binding_version'] == 0 and version is None and cid is None:
+        return device
+    if cid == device['class_id'] and version == str(device['binding_version']):
+        return device
+    return None
+
+
+def rotate_binding(db, device_id, timestamp):
+    db.run('UPDATE devices SET binding_version=binding_version+1 WHERE id=?', (device_id,))
+    db.run('UPDATE reading_offline_contexts SET closed_at=? WHERE device_id=? AND closed_at IS NULL',
+           (timestamp, device_id))
+    for table in ('reading_launches', 'reading_browser_sessions', 'reading_sync_state', 'island_delivery',
+                  'enrollment_receipts'):
+        db.run(f'DELETE FROM {table} WHERE device_id=?', (device_id,))
 
 
 def parse_release_version(value: Any) -> tuple[int, int, int, int] | None:
@@ -911,9 +969,22 @@ def unlink_audio_files(db: Store, root: Path, paths: Iterable[str | None]) -> No
 
 
 def clear_shout_audio(db: Store, audio_root: Path, message_id: str, class_id: str) -> None:
-    row = db.one("SELECT audio_path FROM shouts WHERE id=? AND class_id=? AND audio_path IS NOT NULL",
+    row = db.one("SELECT audio_path,status,expires_at FROM shouts WHERE id=? AND class_id=? AND content_type='audio'",
                  (message_id, class_id))
-    if row is None:
+    if row and row['status'] != 'offline' and row['expires_at'] > now_ms():
+        counts = db.one("""SELECT count(*) total,count(terminal) done,
+                         sum(CASE WHEN terminal='failed' THEN 1 ELSE 0 END) failed
+                         FROM shout_targets WHERE message_id=?""", (message_id,))
+        if counts['total'] > 1:
+            # A failed screen is not a final failure while another target is still playing.
+            partial = counts['done'] < counts['total']
+            db.run("""UPDATE shouts SET status=CASE WHEN ? AND status!='displayed' THEN 'failed'
+                      WHEN status='failed' AND ? THEN 'received' ELSE status END, status_detail=? WHERE id=?""",
+                   (counts['failed'] == counts['total'], partial,
+                    f"教室屏幕已反馈 {counts['done']}/{counts['total']}，失败 {counts['failed']} 台", message_id))
+        if counts['done'] < counts['total']:
+            return
+    if row is None or not row["audio_path"]:
         return
     relative = row["audio_path"]
     if db.run("UPDATE shouts SET audio_path=NULL WHERE id=? AND class_id=? AND audio_path=?",
@@ -1305,9 +1376,37 @@ async def enrollment_code(request: web.Request) -> web.Response:
     return json_response({"code": shown, "className": target["name"], "expiresAt": timestamp + 900_000})
 
 
+def enrollment_token(db, proof, device_id):
+    # Derive a repeatable credential without persisting either secret in plaintext.
+    value = sha256(f'ICeClass/enrollment/{db.school_code}/{device_id}/{proof}')
+    return value if db.school_code == DEFAULT_SCHOOL else f'{db.school_code}.{value}'
+
+
 async def enroll_device(request: web.Request) -> web.Response:
     body = await read_json(request) or {}
     code = normalize_code(body.get("code"))
+    db = store(request)
+    proof = body.get('enrollmentProof')
+    if proof is not None and (not isinstance(proof, str) or not re.fullmatch('[0-9a-f]{64}', proof)):
+        return json_response({'error': '请使用本机保存的绑定核对信息。'}, 400)
+    if proof:
+        intent = sha256(json.dumps([code, body.get('classId'), body.get('replaceDeviceId'),
+                                    request.headers.get('Authorization', '')]))
+        receipt = db.one("""SELECT r.*,d.token_hash,d.enabled,d.deleted_at,d.class_id,d.binding_version,
+                            c.name class_name,c.enabled class_enabled FROM enrollment_receipts r
+                            JOIN devices d ON d.id=r.device_id JOIN classes c ON c.id=d.class_id
+                            WHERE r.proof_hash=?""", (sha256(proof),))
+        if receipt:
+            token = enrollment_token(db, proof, receipt['device_id'])
+            if (receipt['expires_at'] <= now_ms() or not receipt['enabled'] or receipt['deleted_at'] is not None
+                    or not receipt['class_enabled'] or receipt['token_hash'] != sha256(token)
+                    or (body.get('recoverOnly') is not True and receipt['intent_hash'] != intent)):
+                return json_response({'error': '绑定结果已变化，请联系管理员核对设备。'}, 409)
+            return json_response({'deviceId': receipt['device_id'], 'deviceToken': token,
+                                  'bindingVersion': receipt['binding_version'], 'classId': receipt['class_id'],
+                                  'className': receipt['class_name']})
+    if body.get('recoverOnly') is True:
+        return json_response({'error': '未找到有效绑定结果，请核对设备后再使用绑定码。'}, 404)
     device_name = str(body.get("deviceName", "")).strip()[:80] or "教室电脑"
     if not code:
         return json_response({"error": "请输入绑定码。"}, 400)
@@ -1317,7 +1416,6 @@ async def enroll_device(request: web.Request) -> web.Response:
               else check_enrollment_limit(request, service))
     if denied is not None:
         return denied
-    db = store(request)
     timestamp = now_ms()
     code_hash = sha256(code)
     token = db.issue_token()
@@ -1331,7 +1429,8 @@ async def enroll_device(request: web.Request) -> web.Response:
             previous_token = authorization[7:] if authorization.startswith('Bearer ') else ''
             if previous_token and token_school(previous_token) != db.school_code:
                 db.run('ROLLBACK')
-                return json_response({'error': '原设备与绑定码属于不同学校，请核对学校。'}, 403)
+                return json_response({'error': '原设备与绑定码属于不同学校，请核对学校。',
+                                      'schoolCode': db.school_code}, 403)
             previous = db.one('SELECT id,class_id,enabled FROM devices WHERE id=? AND token_hash=? AND deleted_at IS NULL',
                               (str(replacement), sha256(previous_token) if previous_token else ''))
             if not previous or not previous['enabled']:
@@ -1352,16 +1451,21 @@ async def enroll_device(request: web.Request) -> web.Response:
         if deleted is not None and deleted.rowcount != 1:
             db.run("ROLLBACK")
             return json_response({"error": "绑定码已被使用，请重新生成。"}, 409)
+        if proof:
+            token = enrollment_token(db, proof, device_id)
         if previous:
             db.run('UPDATE devices SET class_id=?,name=?,token_hash=?,verified_at=NULL,updated_at=? WHERE id=?',
                    (row['class_id'], device_name, sha256(token), timestamp, device_id))
-            for table in ('reading_launches', 'reading_browser_sessions'):
-                db.run(f'DELETE FROM {table} WHERE device_id=?', (device_id,))
+            rotate_binding(db, device_id, now_ms())
         else:
             db.run(
                 "INSERT INTO devices(id, class_id, name, token_hash, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
                 (device_id, row["class_id"], device_name, sha256(token), timestamp, timestamp),
             )
+        if proof:
+            db.run('INSERT INTO enrollment_receipts VALUES(?,?,?,?)',
+                   (sha256(proof), intent, device_id, timestamp + 86_400_000))
+        version = db.one('SELECT binding_version FROM devices WHERE id=?', (device_id,))['binding_version']
         record_computer_info(db, device_id, body.get('computer'), timestamp)
         db.run("COMMIT")
     except Exception:
@@ -1370,7 +1474,7 @@ async def enroll_device(request: web.Request) -> web.Response:
         raise
     if previous:
         await rooms(request).disconnect_device(previous['class_id'], device_id)
-    return json_response({"deviceId": device_id, "deviceToken": token, "classId": row["class_id"], "className": row["class_name"]})
+    return json_response({"deviceId": device_id, "deviceToken": token, "bindingVersion": version, "classId": row["class_id"], "className": row["class_name"]})
 
 
 @teacher_read('users', '查看账号与授权', roles=tuple(sorted(MANAGER_ROLES)))
@@ -1621,8 +1725,7 @@ async def update_device(request: web.Request) -> web.Response:
         db.run('UPDATE devices SET class_id=?,name=?,binding_note=?,verified_at=?,enabled=?,updated_at=? WHERE id=?',
                (cid, name.strip(), note.strip(), verified, enabled, now_ms(), device_id))
         if cid != device['class_id']:
-            for table in ('reading_launches', 'reading_browser_sessions'):
-                db.run(f'DELETE FROM {table} WHERE device_id=?', (device_id,))
+            rotate_binding(db, device_id, now_ms())
         audit(db, user['id'], 'device.update', 'device', device_id,
               json.dumps({'previousClassId': device['class_id'], 'classId': cid, 'name': name.strip(), 'enabled': bool(enabled), 'verified': bool(verified)}, ensure_ascii=False))
     if not enabled or cid != device['class_id']:
@@ -1665,6 +1768,21 @@ async def send_shout(request: web.Request) -> web.Response:
         text = "语音喊话"
     elif not 1 <= len(text) <= 500:
         return json_response({"error": "喊话内容应为 1 至 500 个字符。"}, 400)
+    operation = body.get("operationId")
+    if operation is not None:
+        if not isinstance(operation, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{16,80}', operation):
+            return json_response({"error": "发送请求编号无效，请重新确认。"}, 400)
+        key = (user['id'], class_id, operation)
+        digest = sha256(json.dumps([text, alert_level, body.get('ttsVolume'), body.get('ttsSpeed'),
+                                    body.get('displayDurationSec'), hashlib.sha256(audio_bytes or b'').hexdigest()]))
+        prior = db.one("""SELECT o.digest,o.message_id,s.status,s.status_detail FROM shout_operations o
+                        LEFT JOIN shouts s ON s.id=o.message_id
+                        WHERE o.sender_id=? AND o.class_id=? AND o.operation_id=?""", key)
+        if prior:
+            if prior['digest'] != digest or not prior['status']:
+                return json_response({'error': '本次发送已处理或内容已变更，请核对通知记录。'}, 409)
+            return json_response({'id': prior['message_id'], 'status': prior['status'],
+                                  'detail': prior['status_detail'], 'replayed': True}, 202)
     timestamp = now_ms()
     quiet_period = active_quiet_period(db, timestamp)
     quiet_acknowledged = body.get("quietAcknowledged") is True or str(body.get("quietAcknowledged", "")).lower() == "true"
@@ -1680,7 +1798,9 @@ async def send_shout(request: web.Request) -> web.Response:
     duration = round(clamp(body.get("displayDurationSec", 10), 5, 60, 10))
     message_id = str(uuid.uuid4())
     expires_at = timestamp + 30_000
-    online = rooms(request).online(class_id)
+    room = rooms(request)
+    online = room.online(class_id)
+    unreached = None
     status = "sent" if online else "offline"
     content_type = "audio" if is_audio else "text"
     audio_path: str | None = None
@@ -1695,14 +1815,22 @@ async def send_shout(request: web.Request) -> web.Response:
         except OSError:
             return json_response({"error": "语音暂存失败，请稍后重试。"}, 503)
     try:
-        db.run(
-            """INSERT INTO shouts(id, class_id, sender_id, sender_name, text, alert_level, tts_volume, tts_speed,
-               display_duration_sec, status, status_detail, created_at, expires_at, content_type, audio_path, audio_size,
-               audio_duration_ms, quiet_override) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (message_id, class_id, user["id"], user["displayName"], text, alert_level, volume, speed, duration, status,
-             "已发送到教室实时通道" if online else "教室电脑当前离线", timestamp, expires_at, content_type, audio_path,
-             audio_size, audio_duration_ms, quiet_override),
-        )
+        with db.transaction():
+            db.run(
+                """INSERT INTO shouts(id, class_id, sender_id, sender_name, text, alert_level, tts_volume, tts_speed,
+                   display_duration_sec, status, status_detail, created_at, expires_at, content_type, audio_path, audio_size,
+                   audio_duration_ms, quiet_override) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (message_id, class_id, user["id"], user["displayName"], text, alert_level, volume, speed, duration, status,
+                 "已发送到教室实时通道" if online else "教室电脑当前离线", timestamp, expires_at, content_type, audio_path,
+                 audio_size, audio_duration_ms, quiet_override),
+            )
+            if operation:
+                db.run('INSERT INTO shout_operations VALUES(?,?,?,?,?,?)', (*key, digest, message_id, timestamp))
+            if is_audio and online:
+                # Freeze the fan-out before the first await. A fast screen can reply while sending to the next.
+                unreached = {did for ws, did in room.sockets.get(class_id, {}).items() if not ws.closed}
+                for did in unreached:
+                    db.run('INSERT INTO shout_targets(message_id,device_id) VALUES(?,?)', (message_id, did))
     except sqlite3.Error:
         unlink_audio_files(db, audio_root, (audio_path,))
         raise
@@ -1720,12 +1848,19 @@ async def send_shout(request: web.Request) -> web.Response:
             "audio_duration_ms": audio_duration_ms,
         },
     }
-    delivered = await rooms(request).broadcast(class_id, payload)
+    delivered = await room.broadcast(class_id, payload, unreached=unreached)
     if delivered < 1:
         db.run("UPDATE shouts SET status='offline', status_detail='教室连接已断开' WHERE id=?", (message_id,))
         if is_audio:
             clear_shout_audio(db, audio_root, message_id, class_id)
         return json_response({"id": message_id, "status": "offline", "detail": "教室连接刚刚断开。"}, 202)
+    if unreached:
+        # A transport failure is not a receipt. Preserve early feedback and settle the fan-out once.
+        with db.transaction():
+            for device_id in unreached:
+                db.run("""UPDATE shout_targets SET terminal='failed'
+                          WHERE message_id=? AND device_id=? AND terminal IS NULL""", (message_id, device_id))
+        clear_shout_audio(db, audio_root, message_id, class_id)
     return json_response({"id": message_id, "status": "sent"}, 202)
 
 
@@ -1736,8 +1871,9 @@ async def shout_audio(request: web.Request) -> web.StreamResponse:
         return json_response({"error": "教室身份验证失败。"}, 401)
     message_id = request.match_info["message_id"]
     row = store(request).one(
-        "SELECT audio_path, content_type FROM shouts WHERE id=? AND class_id=?",
-        (message_id, device["class_id"]),
+        """SELECT audio_path, content_type FROM shouts WHERE id=? AND class_id=? AND expires_at>?
+           AND EXISTS (SELECT 1 FROM shout_targets t WHERE t.message_id=shouts.id AND t.device_id=?)""",
+        (message_id, device["class_id"], now_ms(), device["id"]),
     )
     if not row or row["content_type"] != "audio" or not row["audio_path"]:
         return json_response({"error": "语音不存在或已经清理。"}, 404)
@@ -1750,9 +1886,9 @@ async def shout_audio(request: web.Request) -> web.StreamResponse:
 
 @teacher_manual('教室来音需要设备凭证和现场录制的 WAV 音频，由教室端录音界面上传。')
 async def upload_classroom_voice(request: web.Request) -> web.Response:
-    device = authenticate_device(request)
+    device = bound_device(request)
     if not device:
-        return json_response({"error": "教室身份验证失败。"}, 401)
+        return json_response({"error": "班级绑定已变更或失效，请更新教室端、重连并核对班级后重新录音。"}, 401)
     if not request.headers.get("Content-Type", "").lower().startswith("multipart/form-data"):
         return json_response({"error": "请上传录音文件。"}, 400)
     try:
@@ -1825,7 +1961,7 @@ async def list_classroom_voice(request: web.Request) -> web.Response:
     return json_response({"messages": rows})
 
 
-@teacher_manual('播放来音会返回原始音频并登记已听状态，需要有本班管理权限的本人在来音界面收听。')
+@teacher_manual('来音包含原始音频，需要有本班管理权限的本人在来音界面收听。')
 async def classroom_voice_audio(request: web.Request) -> web.StreamResponse:
     user = require_user(request)
     if isinstance(user, web.Response):
@@ -1841,11 +1977,23 @@ async def classroom_voice_audio(request: web.Request) -> web.StreamResponse:
     target = (request.app[AUDIO_ROOT_KEY] / str(row["audio_path"])).resolve()
     if request.app[AUDIO_ROOT_KEY].resolve() not in target.parents or not target.is_file():
         return json_response({"error": "语音文件不存在或已经清理。"}, 404)
-    db.run(
-        "INSERT OR IGNORE INTO classroom_voice_receipts(message_id, user_id, played_at) VALUES (?, ?, ?)",
-        (message_id, user["id"], now_ms()),
-    )
     return web.FileResponse(target, headers={"Content-Type": "audio/wav", "Cache-Control": "no-store"})
+
+
+@teacher_manual('来音播放或转写成功后由收听端本人确认，不代为标记已听。')
+async def classroom_voice_played(request):
+    user = require_user(request)
+    if isinstance(user, web.Response):
+        return user
+    db = store(request)
+    message_id = request.match_info["message_id"]
+    row = db.one("SELECT class_id FROM classroom_voice_messages WHERE id=? AND expires_at>?",
+                 (message_id, now_ms()))
+    if not row or not can_access_class(db, user, row['class_id'], include_disabled=True, include_teaching=False):
+        return json_response({"error": "来音已过期或无权确认。"}, 404)
+    db.run("INSERT OR IGNORE INTO classroom_voice_receipts(message_id, user_id, played_at) VALUES (?, ?, ?)",
+           (message_id, user["id"], now_ms()))
+    return json_response({"ok": True})
 
 
 @teacher_action('voice.delete', '删除来音', target='voice', head_only=True,
@@ -2055,11 +2203,13 @@ async def static_file(request: web.Request) -> web.Response:
     relative = request.match_info.get("path", "") or "index.html"
     if relative in {"reading", "reading/"}:
         relative = "reading/index.html"
-    if relative in {"ideas", "ideas/"}:
+    if relative in {"ideas", "homework/classroom"}:
+        raise web.HTTPFound(location=request.rel_url.with_path("/" + relative + "/").with_query(request.rel_url.query))
+    if relative == "ideas/":
         relative = "ideas/index.html"
     if relative.rstrip("/") == "student":
         raise web.HTTPFound(location=request.rel_url.with_path("/card-quiz/student.html").with_query(request.rel_url.query))
-    if relative in {"homework/classroom", "homework/classroom/"}:
+    if relative == "homework/classroom/":
         relative = "homework/classroom/index.html"
     if relative.rstrip("/") == "card-quiz":
         relative = "card-quiz/index.html"
@@ -2146,6 +2296,8 @@ def cleanup_records(db: Store, timestamp: int) -> None:
         db.run("DELETE FROM sessions WHERE expires_at<=?", (timestamp,))
         db.run("DELETE FROM student_sessions WHERE expires_at<=?", (timestamp,))
         db.run("DELETE FROM enrollment_codes WHERE expires_at<=?", (timestamp,))
+        db.run("DELETE FROM enrollment_receipts WHERE expires_at<=?", (timestamp,))
+        db.run("DELETE FROM shout_operations WHERE created_at<=?", (timestamp - 86_400_000,))
         db.run("DELETE FROM login_failures WHERE window_started_at<?", (timestamp - 86_400_000,))
         db.run("DELETE FROM login_scope_failures WHERE window_started_at<?", (timestamp - 86_400_000,))
         db.run(
@@ -2154,8 +2306,10 @@ def cleanup_records(db: Store, timestamp: int) -> None:
         )
         db.run(
             """UPDATE shouts SET audio_path=NULL WHERE content_type='audio' AND audio_path IS NOT NULL
-               AND (status IN ('failed', 'offline', 'displayed') OR created_at<=?)""",
-            (timestamp - AUDIO_TTL_MS,),
+               AND (status='offline' OR expires_at<=? OR created_at<=? OR
+                    (status IN ('failed','displayed') AND NOT EXISTS
+                     (SELECT 1 FROM shout_targets t WHERE t.message_id=shouts.id AND t.terminal IS NULL)))""",
+            (timestamp, timestamp - AUDIO_TTL_MS),
         )
         if HISTORY_DAYS >= 30:
             db.run("DELETE FROM shouts WHERE created_at<?", (timestamp - HISTORY_DAYS * 86_400_000,))
@@ -2305,6 +2459,7 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     app.router.add_post("/api/classroom-voice", upload_classroom_voice)
     app.router.add_get("/api/classroom-voice", list_classroom_voice)
     app.router.add_get("/api/classroom-voice/{message_id}/audio", classroom_voice_audio)
+    app.router.add_post("/api/classroom-voice/{message_id}/played", classroom_voice_played)
     app.router.add_delete("/api/classroom-voice/{message_id}", delete_classroom_voice)
     app.router.add_get("/api/history", list_history)
     app.router.add_get("/api/history/export", export_history)
@@ -2312,7 +2467,7 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     app.router.add_get("/ws/device", device_socket)
     app.router.add_get(VOICE_SOCKET_PATH, web_voice.listen, allow_head=False)
     install_reading(app, app[STORE_KEY], app[ROOMS_KEY], user=require_user, admin=require_admin,
-                    authenticate=authenticate_device, access=can_access_class, reply=json_response,
+                    authenticate=authenticate_device, bound_device=bound_device, access=can_access_class, reply=json_response,
                     clock=lambda: now_ms(), digest=sha256, audit=audit, class_sort=class_sort_key)
     install_management(app, sys.modules[__name__])
     install_island(app, sys.modules[__name__])

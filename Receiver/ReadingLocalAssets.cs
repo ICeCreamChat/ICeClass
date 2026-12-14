@@ -7,9 +7,32 @@ internal static class ReadingLocalAssets
     internal const string Host = "reading.iceclass.local";
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static readonly Regex CacheDirectoryName = new(
-        @"\A[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?-[a-f0-9]{32}(?<staged>\.(?:extract|incomplete)-[a-f0-9]{32})?\z",
+        @"\A[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?-[a-f0-9]{32}(?:\.repair-[a-f0-9]{32})?(?<staged>\.(?:extract|incomplete)-[a-f0-9]{32})?\z",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
-    private static FileStream? _activeCache;
+    private static readonly List<FileStream> Leases = [];
+    private static readonly Lazy<(string Path, long Size)[]> Required = new(() =>
+    {
+        const string prefix = "ICeClass.Local/";
+        var assembly = typeof(ReadingLocalAssets).Assembly;
+        return assembly.GetManifestResourceNames().Where(name => name.StartsWith(prefix, StringComparison.Ordinal)).Select(name =>
+        {
+            using var stream = assembly.GetManifestResourceStream(name)!;
+            return (name[prefix.Length..].Replace('\\', '/'), stream.Length);
+        }).ToArray();
+    });
+
+    private static bool Ready(string directory)
+    {
+        var marker = Path.Combine(directory, ".complete");
+        RequireUnlinkedPath(marker);
+        if (!File.Exists(marker)) return false;
+        foreach (var (relative, size) in Required.Value)
+        {
+            var file = new FileInfo(Path.Combine(directory, relative));
+            if (!file.Exists || file.Length != size || file.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+        }
+        return true;
+    }
     private static string? _ready;
 
     // File/directory creation and cache publication are synchronous disk work.
@@ -25,7 +48,7 @@ internal static class ReadingLocalAssets
         await Gate.WaitAsync(token);
         try
         {
-            if (_ready is not null) return _ready;
+            if (_ready is not null && Path.GetDirectoryName(_ready) == parent && Ready(_ready)) return _ready;
             var root = Path.Combine(parent,
                 ReceiverUpdateService.CurrentVersionText + "-" + typeof(ReadingLocalAssets).Module.ModuleVersionId.ToString("N"));
             RequireUnlinkedPath(parent);
@@ -33,11 +56,17 @@ internal static class ReadingLocalAssets
             RequireUnlinkedPath(parent);
             using (await LockPublicationAsync(parent, token))
             {
-                var marker = Path.Combine(root, ".complete");
-                RequireUnlinkedPath(marker);
-                if (!File.Exists(marker)) await PopulateAsync(root, token);
-                // WebView2 opens assets on demand. Keep a read lease for the process lifetime.
-                _activeCache = new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.Read);
+                // Never replace a directory that another WebView may still be reading.
+                if (!Ready(root))
+                {
+                    if (Directory.Exists(root))
+                        root = Directory.EnumerateDirectories(parent, Path.GetFileName(root) + ".repair-*")
+                            .FirstOrDefault(d => CacheDirectoryName.IsMatch(Path.GetFileName(d)) &&
+                                !CacheDirectoryName.Match(Path.GetFileName(d)).Groups["staged"].Success && Ready(d))
+                            ?? root + ".repair-" + Guid.NewGuid().ToString("N");
+                    if (!Directory.Exists(root)) await PopulateAsync(root, token);
+                }
+                Leases.Add(new FileStream(Path.Combine(root, ".complete"), FileMode.Open, FileAccess.Read, FileShare.Read));
             }
             _ready = root;
             _ = Task.Run(() => Prune(parent, root));
@@ -69,7 +98,7 @@ internal static class ReadingLocalAssets
         }
         if (!File.Exists(Path.Combine(stage, "reading", "index.html"))) throw new IOException("客户端缺少本地活动资源。");
         await File.WriteAllTextAsync(Path.Combine(stage, ".complete"), ReceiverUpdateService.CurrentVersionText, token);
-        if (Directory.Exists(root)) MoveAside(root);
+        if (!Ready(stage)) throw new IOException("客户端活动资源不完整。");
         Directory.Move(stage, root);
     }
 

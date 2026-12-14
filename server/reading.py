@@ -112,13 +112,14 @@ def migrate_schema_v2(db):
 
 
 class ReadingFeature:
-    def __init__(self, db, rooms, *, user, admin, authenticate, access, reply, clock, digest, audit, class_sort=None):
+    def __init__(self, db, rooms, *, user, admin, authenticate, bound_device, access, reply, clock, digest, audit, class_sort=None):
         self.db, self.rooms = db, rooms
         self.user, self.admin, self.authenticate, self.access = user, admin, authenticate, access
         self.reply, self.clock, self.digest = reply, clock, digest
         self.audit = audit
         self.class_sort = class_sort or (lambda name: name)
         from offline_reading import OfflineReading
+        self.bound_device = bound_device
         self.offline = OfflineReading(self)
 
     def settings(self):

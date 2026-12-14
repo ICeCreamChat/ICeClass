@@ -35,7 +35,7 @@ internal sealed class ReadingCompanionWindow : Window
     public ReadingCompanionWindow(ReceiverConfig config)
     {
         ClassroomStyle.Apply(this);
-        _config = new ReceiverConfig { Endpoint = config.Endpoint, DeviceId = config.DeviceId, DeviceToken = config.DeviceToken, ClassId = config.ClassId, ClassName = config.ClassName };
+        _config = config.Snapshot();
         _offline = ReadingOfflineService.For(_config);
         var endpointOrigin = new Uri(config.Endpoint.TrimEnd('/') + "/");
         // Preserve the existing HTTPS origin/profile so saved gameplay preferences and
@@ -113,7 +113,7 @@ internal sealed class ReadingCompanionWindow : Window
         return button;
     }
 
-    public bool Matches(ReceiverConfig config) => string.Equals(_config.Endpoint.TrimEnd('/'), config.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) && _config.DeviceId == config.DeviceId && _config.DeviceToken == config.DeviceToken;
+    public bool Matches(ReceiverConfig config) => string.Equals(_config.Endpoint.TrimEnd('/'), config.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) && _config.DeviceId == config.DeviceId && _config.DeviceToken == config.DeviceToken && _config.BindingVersion == config.BindingVersion;
     public bool HasClass(string classId) => _config.ClassId == classId;
     public void SetClassName(string name) { _config.ClassName = name; _classLabel.Text = name; }
     public void BringForward() { Show(); WindowState = WindowState.FullScreen; Activate(); _browser.FocusPage(); }

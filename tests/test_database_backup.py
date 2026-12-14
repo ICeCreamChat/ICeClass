@@ -291,6 +291,24 @@ class DatabaseBackupTests(unittest.TestCase):
         self.assertEqual(self.sql(copied_school, 'SELECT file_name FROM ideas_media'), [])
         self.assertFalse((copied_school.parent / 'ideas-media' / 'work.webp').exists())
 
+    def test_incomplete_media_restore_does_not_replace_live_catalog_or_child(self):
+        self.register_school()
+        self.init_db(self.school, '原分校')
+        self.sql(self.school, 'CREATE TABLE ideas_media (file_name TEXT NOT NULL)')
+        self.sql(self.school, "INSERT INTO ideas_media VALUES ('work.webp')")
+        media = self.school.parent / 'ideas-media' / 'work.webp'
+        media.parent.mkdir()
+        media.write_bytes(b'fixture')
+        self.helper('snapshot')
+        (self.backup / media.relative_to(self.database.parent)).unlink()
+        for db in (self.database, self.school):
+            self.sql(db, "UPDATE classes SET name='现有记录'")
+        with self.assertRaises(backup_helper.MissingSnapshotMedia):
+            backup_helper.restore_snapshot(self.database, self.backup, with_media=True)
+        for db in (self.database, self.school):
+            self.assertEqual(self.sql(db, 'SELECT name FROM classes'), [('现有记录',)])
+        self.assertEqual(media.read_bytes(), b'fixture')
+
     def test_daily_rejects_persistently_missing_media_without_rotating(self):
         self.helper('daily')
         previous, = self.backup.iterdir()

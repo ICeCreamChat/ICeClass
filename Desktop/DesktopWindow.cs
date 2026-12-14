@@ -61,8 +61,7 @@ internal sealed partial class DesktopWindow : Window
     {
         _app = app; _endpoint = endpoint; _main = main; _initialAddress = address ?? endpoint + "/";
         _updateTrust = updateTrust ?? UpdateTrust.Pinned;
-        var portable = Program.Options.Portable;
-        _browser = portable ? new PortableDesktopBrowser() : new ReadingBrowser();
+        _browser = new ReadingBrowser();
         _browser.HandleEscapeKey = false; _browser.HandleFullscreenKey = false; _browser.IsVisible = false;
         InitializeClientDiagnostics();
         TeacherAction[] teacherActions =
@@ -97,9 +96,6 @@ internal sealed partial class DesktopWindow : Window
             new("teacher.voice.status", "查看语音资源进度", false, "读取本机语音资源的当前准备状态。",
                 _ => Task.FromResult(TeacherVoiceStatus(_app.VoicePreparation)))
         ];
-        if (portable)
-            teacherActions = teacherActions.Where(action => action.Id is not ("teacher.updates.check" or "teacher.updates.download"
-                or "teacher.updates.install" or "teacher.voice.download")).ToArray();
         _teacherActions = new(endpoint, ReadTeacherActionContextAsync, teacherActions);
         Title = main ? "ICeClass 班伴 · 教师端" : "ICeClass 班伴 · 教师端 · 新窗口";
         Width = 1280; Height = 820; MinWidth = 800; MinHeight = 560;
@@ -180,8 +176,7 @@ internal sealed partial class DesktopWindow : Window
     private async Task InitializePage()
     {
         if (_initialized || _disposed) return;
-        var portable = Program.Options.Portable;
-        var confirmingUpdate = _main && !portable && DesktopUpdates.IsConfirmationLaunch;
+        var confirmingUpdate = _main && DesktopUpdates.IsConfirmationLaunch;
         ShowLoading();
         try
         {
@@ -211,7 +206,7 @@ internal sealed partial class DesktopWindow : Window
                     _app.Diagnostics.RecordBrowser(args.WebMessageAsJson, _endpoint);
                 }
             };
-            if (!portable) await core.AddScriptToExecuteOnDocumentCreatedAsync(UpdateWorkScript);
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(UpdateWorkScript);
             var origin = new Uri(_endpoint).GetLeftPart(UriPartial.Authority);
             await RegisterSchoolScriptAsync(core, actionsScript, origin);
             core.IsDocumentPlayingAudioChanged += (_, _) => { if (core.IsDocumentPlayingAudio) _updateDownload?.Cancel(); };
@@ -293,7 +288,7 @@ internal sealed partial class DesktopWindow : Window
                 _selfStudyInbox = new SelfStudyInbox(_endpoint, ReadSessionAsync);
                 _selfStudyInbox.Changed += UpdateSelfStudyNotice;
                 _ = WatchClassroomVoiceAsync(_lifetime.Token);
-                if (!portable) _ = WatchDesktopUpdatesAsync(_lifetime.Token);
+                _ = WatchDesktopUpdatesAsync(_lifetime.Token);
                 if (confirmingUpdate && !_needsRestart)
                 {
                     try { await DesktopUpdates.ConfirmLaunchAsync(() => Task.FromResult(!_disposed && !_needsRestart), _lifetime.Token); }
@@ -303,7 +298,7 @@ internal sealed partial class DesktopWindow : Window
             }
         }
         catch (OperationCanceledException) { }
-        catch (WebView2RuntimeNotFoundException error) when (!portable)
+        catch (WebView2RuntimeNotFoundException error)
         {
             if (confirmingUpdate) DesktopLog.Write(error);
             if (_disposed) return;
@@ -315,9 +310,7 @@ internal sealed partial class DesktopWindow : Window
             if (_disposed) return;
             if (confirmingUpdate && _browser.Core is not null) _needsRestart = true;
             DesktopLog.Write(error);
-            ShowError("工作台暂时无法启动", portable
-                ? "请从 U 盘重新启动教师端，并检查包内的 WebView2 运行组件。"
-                : "请关闭并重新打开客户端；如仍无法启动，可先使用学校网页端。");
+            ShowError("工作台暂时无法启动", "请关闭并重新打开客户端；如仍无法启动，可先使用学校网页端。");
         }
     }
     private async Task ExitFullscreen()
@@ -661,7 +654,7 @@ internal sealed partial class DesktopWindow : Window
         if (_voiceNotice is not null) { _voiceNotice.UpdateMessages(); return; }
         if (_voiceInbox.Pending.Count == 0) return;
         _updateDownload?.Cancel();
-        _voiceNotice = new ClassroomVoiceNoticeWindow(_voiceInbox, this, Program.Options.Portable ? null : StartVoiceDownload);
+        _voiceNotice = new ClassroomVoiceNoticeWindow(_voiceInbox, this, StartVoiceDownload);
         _voiceNotice.Closed += (_, _) => _voiceNotice = null;
         _voiceNotice.Show();
     }
@@ -758,13 +751,11 @@ internal sealed partial class DesktopWindow : Window
         window.Height = 660; window.SizeToContent = SizeToContent.Manual; window.CanResize = true;
         window.MinWidth = 600; window.MinHeight = 500;
         DesktopStyle.KeepWindowInWorkingArea(window);
-        var portable = Program.Options.Portable;
-        Action? checkUpdates = portable ? null : async () => { window.Close(); await CheckUpdatesAsync(); };
-        var cacheDirectory = portable ? Path.Combine(App.DataDirectory, "About") : null;
+        Action checkUpdates = async () => { window.Close(); await CheckUpdatesAsync(); };
         window.Content = AboutContent.Build("教师端", DesktopUpdates.CurrentVersion,
             () => window.Close(), checkUpdates, CollectFeedbackDiagnostics,
             (report, token) => SubmitClientDiagnosticsAsync("manual", report, token, diagnosticSession),
-            acknowledgementsEndpoint: _endpoint, acknowledgementsCacheDirectory: cacheDirectory);
+            acknowledgementsEndpoint: _endpoint);
         await window.ShowDialog(this);
     }
     internal async Task CheckUpdatesAsync() => await CheckUpdatesCoreAsync(checkOnly: false);
@@ -779,8 +770,6 @@ internal sealed partial class DesktopWindow : Window
 
     private TeacherActionResult ReadTeacherUpdateStatus()
     {
-        if (Program.Options.Portable)
-            return new(true, true, $"当前运行版本 {DesktopUpdates.CurrentVersion}。U 盘版随便携包更新。", "checked", UpdateAvailable: false);
         var version = _readyUpdate?.Version ?? _offeredUpdate?.Version;
         var detail = $"当前运行版本 {DesktopUpdates.CurrentVersion}。";
         if (version is not null) detail += $"{(_readyUpdate is null ? "可用更新" : "待安装版本")} {version}。";
@@ -887,7 +876,6 @@ internal sealed partial class DesktopWindow : Window
 
     private async Task<TeacherActionResult> CheckUpdatesCoreAsync(bool checkOnly)
     {
-        if (Program.Options.Portable) return TeacherActionResult.Refused("update-disabled", "U 盘版随便携包更新。");
         if (_checkingUpdate) return TeacherActionResult.Refused("update-busy", "已有更新检查正在进行，请查看教师端状态。");
         _checkingUpdate = true;
         try

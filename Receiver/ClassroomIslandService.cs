@@ -61,7 +61,7 @@ internal sealed class ClassroomIslandService : IDisposable, IShoutPresenter
     public void SetBinding(ReceiverConfig binding)
     {
         if (_disposed) return;
-        var scope = ReceiverConfig.NormalizeEndpoint(binding.Endpoint) + "\n" + binding.DeviceId + "\n" + binding.ClassId;
+        var scope = ReceiverConfig.NormalizeEndpoint(binding.Endpoint) + "\n" + binding.DeviceId + "\n" + binding.ClassId + "\n" + binding.VersionHeader;
         if (_bindingScope.Length > 0 && _bindingScope != scope) { EndDemo(); CancelShouts(); }
         if (_bindingScope != scope) { _pendingSelfStudyStatus = null; _selfStudyUntil = 0; }
         _bindingScope = scope;

@@ -345,7 +345,7 @@ class Ideas:
         self.unlink_media()
 
     def device(self, request):
-        return self.service.authenticate_device(request, request.headers.get('X-ICeClass-Device-Id') or None)
+        return self.service.bound_device(request, request.headers.get('X-ICeClass-Device-Id') or None)
 
     def has_device_credentials(self, request):
         return (self.service.is_classroom_request(request) or 'Authorization' in request.headers

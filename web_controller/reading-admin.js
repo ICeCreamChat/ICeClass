@@ -267,20 +267,64 @@
       if (button.disabled !== disabled) button.disabled = disabled;
     });
   }
-  async function control(action, volume) {
+  function resetControlRetry() {
+    $('controlRetry').hidden = true;
+    $('controlRetry').onclick = null;
+  }
+  async function control(action, volume, retryIds = null) {
     if (controlBusy) return;
     const selected = $('controlClass').value;
     if (!selected) return window.ICeClass.toast('请先选择操作班级。');
     if (action === 'set_volume' && (!Number.isInteger(volume) || volume < 0 || volume > 100)) return window.ICeClass.toast('音量需要在 0 至 100 之间。');
-    const classes = window.ICeClass.state.classes.filter(c => boundClasses.has(c.id) && Number(c.enabled) === 1 && (selected === 'all' || c.id === selected));
+    const owner = window.ICeClass.state.user;
+    const classes = window.ICeClass.state.classes.filter(c => (!retryIds || retryIds.has(c.id)) && boundClasses.has(c.id) && Number(c.enabled) === 1 && (selected === 'all' || c.id === selected));
     if (!classes.length) return window.ICeClass.toast('该班级没有启用的已绑定设备，请刷新后重试。');
     controlBusy = true; updateControlActions();
+    resetControlRetry();
+    $('controlClass').disabled = $('controlVolume').disabled = true;
+    $('controlMessage').textContent = '正在等待 ' + classes.length + ' 个班级的结果…';
     try {
-      const results = await Promise.all(classes.map(c => api(`/api/classes/${encodeURIComponent(c.id)}/control`, { method: 'POST', body: JSON.stringify({ action, volume }) })));
-      const delivered = results.reduce((sum, r) => sum + r.delivered, 0);
-      $('controlMessage').textContent = action === 'set_volume' ? `已为 ${classes.length} 个班级保存 ${volume}% 播放音量，发往 ${delivered} 台在线教室端。请查看下方应用状态。` : `打开早读的指令已发往 ${delivered} 台在线教室端。`;
-      await loadControls();
-    } catch (e) { error(e); } finally { controlBusy = false; updateControlActions(); }
+      const results = await Promise.allSettled(classes.map(async c => api('/api/classes/' + encodeURIComponent(c.id) + '/control',
+        { method: 'POST', body: JSON.stringify({ action, volume }) })));
+      if (window.ICeClass.state.user !== owner) return;
+      const failed = [], unknown = [], offline = [];
+      let delivered = 0, saved = 0;
+      results.forEach((result, i) => {
+        const c = classes[i];
+        if (result.status === 'rejected') {
+          const status = result.reason?.status;
+          if (status >= 400 && status < 500 && status !== 408) failed.push(c);
+          else unknown.push(c.name);
+        } else {
+          delivered += result.value.delivered;
+          if (result.value.saved) saved++;
+          if (!result.value.delivered) offline.push(c.name);
+        }
+      });
+      const message = [action === 'set_volume' ? saved + ' 个班级已保存 ' + volume + '% 音量' : '打开早读',
+        '已发往 ' + delivered + ' 台在线教室端，实际应用请查看下方状态。'];
+      if (offline.length) message.push((action === 'set_volume' ? '待上线应用：' : '未投递：') + offline.join('、'));
+      if (failed.length) message.push('失败：' + failed.map(c => c.name).join('、'));
+      if (unknown.length) message.push('结果待核对，请勿重复发送：' + unknown.join('、'));
+      $('controlMessage').textContent = message.join(' ');
+      const targets = new Set(failed.map(c => c.id));
+      if (action === 'open_reading') results.forEach((r, i) => {
+        if (r.status === 'fulfilled' && !r.value.delivered) targets.add(classes[i].id);
+      });
+      if (targets.size && selected === $('controlClass').value) {
+        const retry = $('controlRetry');
+        retry.hidden = false;
+        retry.textContent = '仅重试失败或未投递的 ' + targets.size + ' 个班级';
+        retry.onclick = () => {
+          if (window.ICeClass.state.user === owner && $('controlClass').value === selected) void control(action, volume, targets);
+        };
+      }
+      void loadControls().catch(error);
+    } finally {
+      controlBusy = false;
+      $('controlClass').disabled = $('controlVolume').disabled = false;
+      updateControlActions();
+    }
   }
   function syncClasses() {
     const reading = $('readingClass').value, control = $('controlClass').value;
@@ -324,7 +368,8 @@
     $('control50').onclick = () => { $('controlVolume').value = 50; void control('set_volume', 50); };
     $('controlOpenReading').onclick = () => void control('open_reading');
     $('controlRefresh').onclick = () => loadControls().catch(error);
-    $('controlClass').onchange = () => loadControls().catch(error);
+    $('controlClass').onchange = () => { resetControlRetry(); loadControls().catch(error); };
+    $('controlVolume').oninput = resetControlRetry;
     $('mainNav').addEventListener('click', e => {
       const view = e.target.closest('[data-view]')?.dataset.view;
       if (view === 'reading' || view === 'controls') syncClasses();

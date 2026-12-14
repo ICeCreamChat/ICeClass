@@ -38,7 +38,7 @@ public sealed class CreativeIdeasWindow : Window
 
     public CreativeIdeasWindow(ReceiverConfig config)
     {
-        _config = config;
+        _config = config.Snapshot();
         _origin = new Uri(config.Endpoint.TrimEnd('/') + "/");
         _browser = CreateBrowser();
         AutomationProperties.SetLiveSetting(_message, AutomationLiveSetting.Polite);
@@ -87,7 +87,7 @@ public sealed class CreativeIdeasWindow : Window
 
     public bool Matches(ReceiverConfig config) =>
         string.Equals(_config.Endpoint.TrimEnd('/'), config.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)
-        && _config.DeviceId == config.DeviceId && _config.DeviceToken == config.DeviceToken && _config.ClassId == config.ClassId;
+        && _config.DeviceId == config.DeviceId && _config.DeviceToken == config.DeviceToken && _config.ClassId == config.ClassId && _config.BindingVersion == config.BindingVersion;
 
     private ReadingBrowser CreateBrowser()
     {
@@ -161,6 +161,8 @@ public sealed class CreativeIdeasWindow : Window
                         || !new Uri(args.Request.Uri).AbsolutePath.StartsWith("/api/ideas/", StringComparison.Ordinal)
                         || !AllowedPage(core.Source)) return;
                     args.Request.Headers.SetHeader("Authorization", "Bearer " + _config.DeviceToken);
+                    args.Request.Headers.SetHeader("X-ICeClass-Class", _config.ClassId);
+                    args.Request.Headers.SetHeader("X-ICeClass-Binding", _config.VersionHeader);
                     args.Request.Headers.SetHeader("X-ICeClass-Device-Id", _config.DeviceId);
                 };
                 core.WebMessageReceived += (_, args) =>

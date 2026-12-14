@@ -84,19 +84,21 @@ internal sealed class ClassroomPluginLaunchFiles(string entryPoint, bool usesHos
     internal static void AssertSingleLink(string path)
     {
         using var handle = Open(path, ReadAttributes, FileShare.ReadWrite | FileShare.Delete, directory: false);
-        AssertSingleLink(handle);
     }
 
-    private static SafeFileHandle OpenSingleFileHandle(string path, bool useAsync = false)
-    {
-        var handle = Open(path, GenericRead, FileShare.Read, directory: false, useAsync);
-        try { AssertSingleLink(handle); return handle; }
-        catch { handle.Dispose(); throw; }
-    }
+    private static SafeFileHandle OpenSingleFileHandle(string path, bool useAsync = false) =>
+        Open(path, GenericRead, FileShare.Read, directory: false, useAsync);
 
-    internal static void AssertSingleLink(SafeFileHandle handle)
+    internal static void AssertSingleLink(SafeFileHandle handle) => CheckHandle(handle, directory: false);
+
+    private static void CheckHandle(SafeFileHandle handle, bool directory)
     {
-        if (!GetFileStandardInformation(handle, 1, out var info, (uint)Marshal.SizeOf<FileStandardInfo>()) || info.NumberOfLinks != 1)
+        // FAT32 rejects FileAttributeTagInfo. Check attributes and link count on the same pinned handle.
+        if (!GetFileInformationByHandle(handle, out var info) ||
+            (info.Attributes & FileAttributes.ReparsePoint) != 0 ||
+            ((info.Attributes & FileAttributes.Directory) != 0) != directory)
+            throw new InvalidDataException("视频展台的运行目录或文件无效。");
+        if (!directory && info.Links != 1)
             throw new InvalidDataException("展台安装文件、运行组件或资料包含硬链接，无法安全授予访问权限。");
     }
 
@@ -114,14 +116,8 @@ internal sealed class ClassroomPluginLaunchFiles(string entryPoint, bool usesHos
             handle.Dispose();
             throw new IOException("无法安全打开视频展台文件。", error);
         }
-        if (!GetFileInformationByHandleEx(handle, 9, out var attributes, 8) ||
-            (attributes.Attributes & FileAttributes.ReparsePoint) != 0 ||
-            ((attributes.Attributes & FileAttributes.Directory) != 0) != directory)
-        {
-            handle.Dispose();
-            throw new InvalidDataException("视频展台的运行目录或文件无效。");
-        }
-        return handle;
+        try { CheckHandle(handle, directory); return handle; }
+        catch { handle.Dispose(); throw; }
     }
 
     public void Dispose()
@@ -131,18 +127,11 @@ internal sealed class ClassroomPluginLaunchFiles(string entryPoint, bool usesHos
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct FileAttributeTag
+    private struct FileHandleInfo
     {
         public FileAttributes Attributes;
-        public uint Tag;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FileStandardInfo
-    {
-        public long AllocationSize, EndOfFile;
-        public uint NumberOfLinks;
-        public byte DeletePending, Directory;
+        public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
     }
 
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -151,11 +140,7 @@ internal sealed class ClassroomPluginLaunchFiles(string entryPoint, bool usesHos
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass, out FileAttributeTag data, uint size);
-
-    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetFileStandardInformation(SafeFileHandle file, int informationClass, out FileStandardInfo data, uint size);
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileHandleInfo data);
 }
 
 /// <summary>Only the local VideoBooth package is supported. Personal booth data lives outside this tree.</summary>
@@ -180,10 +165,17 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         && (trust.Runtime is null || trust.Runtime == runtime)
         && trust.Sha256.All(char.IsAsciiHexDigit) && Version.TryParse(trust.Version, out _);
 
-    internal bool NeedsBundledProvision(ClassroomPluginInstallation? installation) => HasApprovedBuild &&
-        bundledArchive is not null && File.Exists(bundledArchive) &&
-        (installation is null || installation.Manifest.Version != trust!.Version || installation.Manifest.WebView2 is null ||
-         !string.Equals(installation.ArchiveSha256, trust.Sha256, StringComparison.OrdinalIgnoreCase));
+    internal bool NeedsBundledProvision(ClassroomPluginInstallation? installation)
+    {
+        if (!HasApprovedBuild || bundledArchive is null || !File.Exists(bundledArchive)) return false;
+        if (installation is null)
+        {
+            using var state = ReadState();
+            return state is null || !state.RootElement.TryGetProperty("uninstalled", out var removed) || removed.ValueKind != JsonValueKind.True;
+        }
+        return installation.Manifest.Version != trust!.Version || installation.Manifest.WebView2 is null ||
+            !string.Equals(installation.ArchiveSha256, trust.Sha256, StringComparison.OrdinalIgnoreCase);
+    }
 
     internal ClassroomPluginInstallation? Read()
     {
@@ -201,7 +193,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
             hash.ValueKind == JsonValueKind.String ? hash.GetString() : null);
     }
 
-    internal async Task<ClassroomPluginLaunchFiles> VerifyLaunchAsync(bool requireEnabled, CancellationToken token, string? installedBrowserFolder = null)
+    internal async Task<ClassroomPluginLaunchFiles> VerifyLaunchAsync(bool requireEnabled, CancellationToken token,
+        string? installedBrowserFolder = null, bool prepareBrowser = false)
     {
         if (!HasApprovedBuild) throw new InvalidDataException(Unapproved);
         var installation = Read() ?? throw new InvalidOperationException("请先安装视频展台插件。");
@@ -243,7 +236,7 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
                 AllowFixedBrowserRenderers(lease.BrowserFolder);
             }
 #if ICECLASS_RECEIVER
-            if (lease.UsesHostWebView2 && requireEnabled)
+            if (lease.UsesHostWebView2 && (requireEnabled || prepareBrowser))
                 lease.BrowserFolder = await ClassroomWebViewRuntime.SelectForPluginAsync(lease, runtime == "win-x64" ? Architecture.X64 : Architecture.X86,
                     installedBrowserFolder, token);
 #endif

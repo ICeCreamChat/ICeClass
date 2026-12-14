@@ -39,6 +39,42 @@ for (const mode of ['classic', 'rocket']) {
   });
 }
 
+test('partial controls wait for delayed classes and retry only known failures', async () => {
+  const js = fs.readFileSync(path.join(root, '..', 'reading-admin.js'), 'utf8');
+  const fields = { controlClass: { value: 'all' }, controlMessage: {}, controlVolume: {}, controlRetry: {} };
+  const calls = [], classes = ['A', 'B', 'C', 'D'].map(id => ({ id, name: id, enabled: 1 }));
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const ctx = vm.createContext({
+    $: id => fields[id], window: { ICeClass: { state: { classes, user: {} } } },
+    controlBusy: false, boundClasses: new Set(classes.map(item => item.id)),
+    updateControlActions() {}, async loadControls() {}, error: assert.fail,
+    async api(url) {
+      const id = url.split('/')[3];
+      calls.push(id);
+      if (id === 'A') await waiting;
+      if (id === 'B') throw Object.assign(new Error(), { status: 409 });
+      if (id === 'C') throw new Error('timeout');
+      return { delivered: id === 'D' ? 0 : 1 };
+    }
+  });
+  vm.runInContext(js.slice(js.indexOf('function resetControlRetry()'), js.indexOf('function syncClasses()')), ctx);
+  const run = ctx.control('open_reading');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ctx.controlBusy, true);
+  await ctx.control('open_reading');
+  assert.deepEqual(calls, ['A', 'B', 'C', 'D']);
+  release(); await run;
+  assert.equal(ctx.controlBusy, false);
+  assert.match(fields.controlMessage.textContent, /失败：B/);
+  assert.match(fields.controlMessage.textContent, /待核对.*C/);
+  assert.match(fields.controlMessage.textContent, /未投递：D/);
+  assert.equal(fields.controlRetry.hidden, false);
+  fields.controlRetry.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.slice(4), ['B', 'D']);
+});
+
 const pinScript = fs.readFileSync(path.join(root, 'panel-pins.js'), 'utf8');
 
 function pinHarness(values = {}, storageUnavailable = false) {

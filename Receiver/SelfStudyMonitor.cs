@@ -51,12 +51,12 @@ internal sealed class SelfStudyMonitor : IDisposable
     }
     internal void SetBinding(ReceiverConfig config)
     {
-        var scope = config.Endpoint + "\n" + config.ClassId + "\n" + config.DeviceId + "\n" + config.DeviceToken;
+        var scope = config.Endpoint + "\n" + config.ClassId + "\n" + config.DeviceId + "\n" + config.DeviceToken + "\n" + config.VersionHeader;
         if (_scope == scope) return;
         _period = null;
         StopAudio(); _generation++; _scope = scope; _snapshot = null; _session = ""; _paused = "";
         _aiRetryAfter = _retryAfter = 0;
-        _binding = new() { Endpoint = config.Endpoint, ClassId = config.ClassId, DeviceId = config.DeviceId,
+        _binding = new() { BindingVersion = config.BindingVersion, Endpoint = config.Endpoint, ClassId = config.ClassId, DeviceId = config.DeviceId,
             DeviceToken = config.DeviceToken };
         _nextSync = 0; Tick();
     }
@@ -367,6 +367,7 @@ internal sealed class SelfStudyMonitor : IDisposable
     {
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post,
             binding.Endpoint.TrimEnd('/') + "/api/self-study/device/" + path);
+        binding.ScopeRequest(request);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", binding.DeviceToken);
         request.Headers.Add("X-ICeClass-Device", binding.DeviceId);
         if (body is not null) request.Content = JsonContent.Create(body, options: Json);

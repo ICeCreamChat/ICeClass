@@ -253,11 +253,11 @@ class SelfStudyFeature:
         return user
 
     def device(self, request):
-        return self.s.authenticate_device(request, request.headers.get('X-ICeClass-Device', ''))
+        return self.s.bound_device(request, request.headers.get('X-ICeClass-Device', ''))
 
     def still_bound(self, request, device):
         current = self.device(request)
-        return current and current['class_id'] == device['class_id']
+        return current == device
 
     def payload(self, cid):
         self.prune()
@@ -381,7 +381,7 @@ class SelfStudyFeature:
         async with self.locks.setdefault(cid, asyncio.Lock()):
             # Reauthenticate after waiting. A disabled/rebound device cannot use an old lease.
             fresh_device = self.device(request)
-            if not fresh_device or fresh_device['class_id'] != cid:
+            if fresh_device != device:
                 return self.s.json_response({'error': '教室绑定已变化。'}, 401)
             cfg, revision = self.settings(cid)
             if observation['revision'] != revision:
@@ -451,7 +451,7 @@ class SelfStudyFeature:
                 current = self.device(request)
                 latest_cfg, latest_revision = self.settings(cid)
                 latest_event = self.db.one('SELECT ended_at FROM self_study_events WHERE id=?', (event['id'],)) if event else None
-                if (not current or current['class_id'] != cid or latest_revision != revision
+                if (current != device or latest_revision != revision
                         or not self.active(cid, latest_cfg) or self.session(cid)['key'] != session['key']
                         or event and (not latest_event or latest_event['ended_at'] is not None)):
                     result = {'action': 'inactive'}

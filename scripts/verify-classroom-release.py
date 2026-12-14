@@ -174,6 +174,13 @@ def verify(args, work):
     subprocess.run(['node', str(ROOT / 'tests/fixtures/paper-camera-fixture.cjs'), str(card_video)], check=True, timeout=15)
     candidate = old_runtime(args.old_runtime.resolve(), work / 'old-webview')
 
+    def check_voice(target):
+        # The native apphost carries the UTF-8 manifest required by the speech
+        # models on non-ASCII paths. Keep the model cache inside this fixture.
+        host = (target / args.checks.name).with_suffix('.exe')
+        subprocess.run([str(host), '--classroom-offline-voice-checks'], check=True, timeout=120,
+                       env={**os.environ, 'ICECLASS_ACCEPTANCE_PROFILE': '1'})
+
     def probe(target, expected):
         result = subprocess.run([args.dotnet, str(target / args.checks.name), '--classroom-webview-checks',
                                  expected, str(candidate), str(card_video)], capture_output=True,
@@ -187,8 +194,7 @@ def verify(args, work):
         if args.booth:
             # The classroom primary features start from an isolated install with no school endpoint.
             checks = fresh / args.checks.name
-            subprocess.run([args.dotnet, str(checks), '--classroom-offline-voice-checks'],
-                           check=True, timeout=120)
+            check_voice(fresh)
             result = subprocess.run([args.dotnet, str(checks), '--workshop-package-checks',
                                      str(args.booth.resolve()), str(candidate)],
                                     capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=210)
@@ -210,8 +216,7 @@ def verify(args, work):
         asyncio.run(update(server, upgraded, upgraded / args.checks.name, args.dotnet, previous_version))
         probe(upgraded, 'bundled')
         if args.booth:
-            subprocess.run([args.dotnet, str(upgraded / args.checks.name), '--classroom-offline-voice-checks'],
-                           check=True, timeout=120)
+            check_voice(upgraded)
     finally:
         close_test_processes(work, 'ICeClass,msedgewebview2', wait_for_browser=True)
 

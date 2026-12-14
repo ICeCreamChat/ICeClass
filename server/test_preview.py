@@ -98,6 +98,8 @@ class PreviewHttpTest(unittest.IsolatedAsyncioTestCase):
         async with self.client.get(unheard['audio_url'], headers=self.staff) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(service.validate_wav(await response.read())[0], unheard['audio_duration_ms'])
+        async with self.client.post(f"/api/classroom-voice/{unheard['id']}/played", headers=self.staff) as response:
+            self.assertEqual(response.status, 200)
         self.assertTrue(all(m['played_by_me'] for m in (await self.get('/api/classroom-voice'))['messages']))
         ideas = (await self.get('/api/ideas/admin'))['items']
         self.assertCountEqual([item['status'] for item in ideas], ['pending', 'adopted', 'implementing', 'launched', 'declined'])

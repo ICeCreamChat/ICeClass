@@ -150,8 +150,9 @@ test('A stalled notice write releases the confirmation and preserves the draft',
   await posted;
   assert.equal(await send.isDisabled(), true);
   await page.clock.fastForward(31000);
-  await page.locator('#confirmSendError').filter({hasText:'未能确认发送结果，请先查看通知记录。'}).waitFor();
+  await page.locator('#confirmSendError').filter({hasText:'未能确认发送结果。可重试本次发送'}).waitFor();
   assert.equal(await send.isEnabled(), true);
+  assert.equal(await send.textContent(), '重试本次发送');
   assert.equal(await page.locator('#shoutText').inputValue(), draft);
   assert.equal(requests.filter(request => request.path === '/api/shouts').length, 1);
   await page.locator('#cancelNoticeSend').press('Enter');

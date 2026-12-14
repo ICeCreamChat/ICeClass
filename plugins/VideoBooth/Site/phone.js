@@ -240,9 +240,12 @@ $('mobileReview').onclick = () => sendControl(board.review?.state === 'error' ? 
 
 function release(retryPending = false) {
   ++epoch;
+  // A manual permission prompt may never settle. The epoch owns its late result,
+  // not the controls for the next camera attempt.
+  if (retryPending) busy = false;
   if (autoAttempt) {
     clearTimeout(autoAttempt.timer);
-    if (retryPending) { autoAttempt = null; busy = false; }
+    if (retryPending) autoAttempt = null;
     else if (busy && !stream) autoAttempt.showButton = true;
     else autoAttempt = null;
   }
@@ -670,7 +673,7 @@ $('stopPhone').onclick = () => {
   stoppedManually = true; autoStart = wanted = cameraInterrupted = false;
   clearTimeout(command?.timer); command = null;
   if (approved && board) sendControl('stop_display');
-  release();
+  release(true);
   if (viewer) connection('电脑已连接', 'connected');
   reportPhoneStep('stopped'); status('画面已停止，摄像头已释放。');
   report('手机已停止展示，点手机上的「开启摄像头」可重新连接。', 'stopped');

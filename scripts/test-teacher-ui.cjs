@@ -804,11 +804,12 @@ if (require.main === module) {
     await page.evaluate(() => {
       // Older browser protocols omit file parts from inspected multipart requests.
       const fetch = window.fetch.bind(window);
-      window.sentRecordings = [];
+      window.sentRecordings = []; window.sentOperations = [];
       window.fetch = async (input, options) => {
         const audio = options?.body instanceof FormData && options.body.get('audio');
         if (audio instanceof File) {
           const header = new Uint8Array(await audio.slice(0, 44).arrayBuffer());
+          window.sentOperations.push(options.body.get("operationId"));
           window.sentRecordings.push({name:audio.name, header:[...header], size:audio.size});
         }
         return fetch(input, options);
@@ -834,7 +835,7 @@ if (require.main === module) {
     await page.getByRole('button',{name:'发送语音通知'}).click();
     const confirm = page.locator('#confirmSend');
     await confirm.click();
-    await page.getByRole('alert').filter({hasText:'发送暂时失败，请重试。'}).waitFor();
+    await page.getByRole('alert').filter({hasText:'未能确认发送结果'}).waitFor();
     assert.equal(await preview.getAttribute('src'),audioUrl);
     assert.equal(await confirm.isEnabled(),true);
     await confirm.click();
@@ -846,6 +847,10 @@ if (require.main === module) {
     await record.waitFor();
     assert.equal(await preview.getAttribute('src'),null);
     assert.equal(sendAttempts,3);
+    const ids = await page.evaluate(() => window.sentOperations);
+    assert.match(ids[0], /^[0-9a-f]{32}$/);
+    assert.equal(ids[0], ids[1]);
+    assert.notEqual(ids[0], ids[2]);
     const recordings = await page.evaluate(() => window.sentRecordings);
     assert.equal(recordings.length,3);
     const first = recordings[0];
@@ -930,7 +935,9 @@ if (require.main === module) {
     await page.locator('#deliveryState').filter({hasText:'教室已知晓'}).waitFor();
     await page.locator('#recentList').getByText('教室已知晓').waitFor();
     assert.equal(await page.locator('#shoutText').inputValue(),'');
-    assert.deepEqual(attempts,[false,true].map(quietAcknowledged=>({classId:'c2',alertLevel:'warning',displayDurationSec:15,ttsSpeed:2,ttsVolume:1,quietAcknowledged,text:notice})));
+    const operationId=attempts[0].operationId;
+    assert.match(operationId,/^[0-9a-f]{32}$/);
+    assert.deepEqual(attempts,[false,true].map(quietAcknowledged=>({operationId,classId:'c2',alertLevel:'warning',displayDurationSec:15,ttsSpeed:2,ttsVolume:1,quietAcknowledged,text:notice})));
   });
   test('Recent records and classroom status stay with the selected class across a failed read and retry', async t => {
     let releaseStatus, releaseRetry, reads=0;

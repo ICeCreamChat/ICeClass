@@ -32,15 +32,20 @@ public sealed class EnrollmentWindow : Window
     private readonly TextBlock _error = ClassroomStyle.Text("", 14);
     private readonly TextBlock _lookupStatus = ClassroomStyle.Text("先输入全校绑定码，再读取班级。", 14, muted: true);
     private readonly Button _save = ClassroomStyle.Button("绑定此教室", true);
+    private readonly Button _discard = ClassroomStyle.Button("放弃上次核对，重新绑定");
     private readonly Button _lookup = ClassroomStyle.Button("读取班级");
     private readonly Button _checkUpdate = ClassroomStyle.Button("检查更新");
     private readonly Button _audioTest = ClassroomStyle.Button("测试本机声音");
     private readonly TextBlock _audioTestStatus = ClassroomStyle.Text("", 14, muted: true);
     private readonly List<ClassOption> _allClasses = new();
     private List<ClassOption> _visibleClasses = new();
-    private string _loadedCode = "", _loadedEndpoint = "", _loadedSchool = "";
+    private string _loadedCode = "", _loadedEndpoint = "";
+    private EnrollmentSchool? _loadedSchool;
     private int _classRequest;
-    private bool _loadingClasses;
+    private bool _loadingClasses, _saving;
+    private string? _confirmedQueues;
+    private EnrollmentJournal? _pendingJournal;
+    private readonly Action? _showBindingForm;
     private bool _revealUpdateProgress;
     private readonly StackPanel _classFields = new() { Spacing = 10 };
 
@@ -62,10 +67,8 @@ public sealed class EnrollmentWindow : Window
         _code.MaxLength = 40;
         _code.Watermark = existing is null ? "输入全校绑定码" : "输入绑定码以更换班级";
         _startup.Content = "开机后自动接收班级通知";
-        _startup.IsChecked = !ReceiverConfig.UsesPortableMode && (existing?.StartWithWindows ?? true);
-        _checkUpdate.IsVisible = !ReceiverConfig.UsesPortableMode;
-        _updateProgress.SetState(ReceiverConfig.UsesPortableMode
-            ? $"便携版 {ReceiverUpdateService.CurrentVersionText}" : $"当前版本 {ReceiverUpdateService.CurrentVersionText}", false);
+        _startup.IsChecked = (existing?.StartWithWindows ?? true);
+        _updateProgress.SetState($"当前版本 {ReceiverUpdateService.CurrentVersionText}", false);
         _error.Foreground = DesktopStyle.Brush("#B42318");
         AutomationProperties.SetLiveSetting(_error, AutomationLiveSetting.Polite);
         AutomationProperties.SetLiveSetting(_lookupStatus, AutomationLiveSetting.Polite);
@@ -75,9 +78,10 @@ public sealed class EnrollmentWindow : Window
         {
             if (change.Property == TextBlock.TextProperty) _error.IsVisible = !string.IsNullOrWhiteSpace(_error.Text);
         };
-        _save.Content = existing is null ? "绑定此教室" : "保存设置";
-        _save.MinHeight = 40;
+        _save.MinHeight = _discard.MinHeight = 40;
         _save.Click += SaveOnClick;
+        _discard.Click += async (_, _) => await DiscardPendingAsync();
+        CheckPending();
         CompactAction(_checkUpdate); _checkUpdate.MinWidth = 104;
         CompactAction(_audioTest); _audioTest.MinWidth = 132;
         _audioTestStatus.IsVisible = false;
@@ -93,7 +97,11 @@ public sealed class EnrollmentWindow : Window
         _audioTest.Click += (_, _) => AudioTestRequested?.Invoke(this, EventArgs.Empty);
         _singleUse.IsCheckedChanged += (_, _) => _classFields.IsVisible = _singleUse.IsChecked != true;
         _code.TextChanged += (_, _) => InvalidateClasses();
-        _endpoint.TextChanged += (_, _) => { InvalidateClasses(); UpdateStartupControl(); };
+        _endpoint.TextChanged += (_, _) =>
+        {
+            InvalidateClasses(); UpdateStartupControl();
+            CheckPending();
+        };
         _grades.SelectionChanged += (_, _) => FilterClasses();
         AutomationProperties.SetName(_endpoint, "平台网址");
         AutomationProperties.SetName(_deviceName, "设备名称");
@@ -135,12 +143,14 @@ public sealed class EnrollmentWindow : Window
             Grid.SetColumn(classActions, 1); current.Children.Add(classActions);
             var bindingForm = new StackPanel { Spacing = 12, IsVisible = false,
                 Children = { Divider(), binding } };
-            changeClass.Click += (_, _) =>
+            void SetBindingForm(bool visible)
             {
-                bindingForm.IsVisible = !bindingForm.IsVisible;
-                changeClass.Content = bindingForm.IsVisible ? "收起" : "更换班级";
-                AutomationProperties.SetName(changeClass, bindingForm.IsVisible ? "收起更换班级表单" : "更换班级");
-            };
+                bindingForm.IsVisible = visible;
+                changeClass.Content = visible ? "收起" : "更换班级";
+                AutomationProperties.SetName(changeClass, visible ? "收起更换班级表单" : "更换班级");
+            }
+            changeClass.Click += (_, _) => SetBindingForm(!bindingForm.IsVisible);
+            _showBindingForm = () => SetBindingForm(true);
             body.Children.Add(SettingsCard(new StackPanel { Spacing = 12, Children = { current, bindingForm } }));
         }
 
@@ -171,12 +181,14 @@ public sealed class EnrollmentWindow : Window
         root.Children.Add(new ScrollViewer {
             Content = new Border { Padding = new Thickness(28, 20), Child = body },
             HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled });
-        var actions = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        var actions = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
         var cancel = ClassroomStyle.Button("取消"); cancel.MinWidth = 100; cancel.HorizontalAlignment = HorizontalAlignment.Left;
         cancel.IsCancel = true;
         cancel.Click += (_, _) => Close(); actions.Children.Add(cancel);
         _save.MinWidth = 144; _save.HorizontalAlignment = HorizontalAlignment.Right;
-        Grid.SetColumn(_save, 1); actions.Children.Add(_save);
+        _discard.HorizontalAlignment = HorizontalAlignment.Center;
+        Grid.SetColumn(_discard, 1); actions.Children.Add(_discard);
+        Grid.SetColumn(_save, 2); actions.Children.Add(_save);
         var errorBox = new Border { Background = DesktopStyle.Brush("#FFF1EF"), CornerRadius = new CornerRadius(8),
             Padding = new Thickness(12, 10), Child = _error, IsVisible = _error.IsVisible };
         _error.PropertyChanged += (_, change) => { if (change.Property == IsVisibleProperty) errorBox.IsVisible = _error.IsVisible; };
@@ -245,7 +257,7 @@ public sealed class EnrollmentWindow : Window
     private void InvalidateClasses()
     {
         ++_classRequest;
-        _loadedCode = ""; _loadedEndpoint = ""; _loadedSchool = ""; _allClasses.Clear(); _visibleClasses.Clear();
+        _loadedCode = ""; _loadedEndpoint = ""; _loadedSchool = null; _allClasses.Clear(); _visibleClasses.Clear();
         _grades.SelectedIndex = -1; _grades.IsEnabled = false; _grades.PlaceholderText = "请先读取班级";
         _classes.ItemsSource = null; _classes.IsEnabled = false; _classes.PlaceholderText = "请先选择年级";
         _lookup.Content = _loadingClasses ? "读取中…" : "读取班级";
@@ -253,14 +265,7 @@ public sealed class EnrollmentWindow : Window
     }
     private void UpdateStartupControl()
     {
-        if (ReceiverConfig.UsesPortableMode)
-        {
-            _startup.IsChecked = false;
-            _startup.IsEnabled = false;
-            _startup.Content = "便携版不开机启动";
-            return;
-        }
-        var local = Uri.TryCreate(_endpoint.Text, UriKind.Absolute, out var endpoint) && endpoint.IsLoopback;
+        var local = ReceiverConfig.UsesAcceptanceProfile || Uri.TryCreate(_endpoint.Text, UriKind.Absolute, out var endpoint) && endpoint.IsLoopback;
         _startup.IsEnabled = !local;
         _startup.Content = local ? "本地验收不会修改电脑的开机启动设置" : "开机后自动接收班级通知";
     }
@@ -276,16 +281,18 @@ public sealed class EnrollmentWindow : Window
         _classes.PlaceholderText = grade is null ? "请先选择年级" : _visibleClasses.Count == 0 ? "该年级暂无启用班级" : "请选择本教室的班级";
         if (_allClasses.Count > 0)
         {
-            var school = string.IsNullOrEmpty(_loadedSchool) ? "" : _loadedSchool + " · ";
+            var school = string.IsNullOrEmpty(_loadedSchool?.Name) ? "" : _loadedSchool.Name + " · ";
             _lookupStatus.Text = school + (grade is null ? $"已同步 {_allClasses.Count} 个班级，请先选择年级。" : $"{grade} · {_visibleClasses.Count} 个班级，请核对本教室归属。");
         }
     }
-    private bool TryEndpoint(out Uri endpoint)
+    private bool TryEndpoint(out Uri endpoint, bool showError = true)
     {
         var value = (_endpoint.Text ?? "").Trim().TrimEnd('/');
         if (!value.Contains("://", StringComparison.Ordinal)) value = "https://" + value;
         if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))) { endpoint = uri; return true; }
-        endpoint = null!; _error.Text = "请在“连接与设备”中填写完整的 HTTPS 平台网址。"; _endpoint.Focus(); return false;
+        endpoint = null!;
+        if (showError) { _error.Text = "请在“连接与设备”中填写完整的 HTTPS 平台网址。"; _endpoint.Focus(); }
+        return false;
     }
     private async Task LoadClassesAsync()
     {
@@ -294,14 +301,14 @@ public sealed class EnrollmentWindow : Window
         if (!TryEndpoint(out var endpoint)) return;
         var code = (_code.Text ?? "").Trim();
         if (code.Length == 0) { _error.Text = "请输入全校绑定码。"; _code.Focus(); return; }
-        var selectedId = SelectedClass?.Id ?? (_loadedCode.Length == 0 ? _existing?.ClassId : null);
+        var selectedId = SelectedClass?.Id;
         var selectedGrade = _grades.SelectedItem as string;
         var request = ++_classRequest;
         _loadingClasses = true; _grades.IsEnabled = false; _classes.IsEnabled = false;
         _lookup.IsEnabled = false; _save.IsEnabled = false; _lookup.Content = "读取中…";
         try
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+            using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20) };
             using var response = await client.PostAsJsonAsync(new Uri(endpoint, "/api/device/enrollment/classes"), new { code });
             var text = await response.Content.ReadAsStringAsync();
             if (request != _classRequest) return;
@@ -310,8 +317,16 @@ public sealed class EnrollmentWindow : Window
             if ((_code.Text ?? "").Trim() != code || !TryEndpoint(out var current) || current != endpoint) return;
             var data = JsonSerializer.Deserialize<ClassList>(text, JsonOptions) ?? throw new InvalidOperationException("班级列表无法识别。");
             _allClasses.Clear(); _allClasses.AddRange(data.Classes.Where(c => !string.IsNullOrWhiteSpace(c.Id) && !string.IsNullOrWhiteSpace(c.Name)));
+            if (_loadedCode.Length == 0 && _existing is not null && SamePlatform(endpoint, _existing) &&
+                string.Equals(data.School?.Code, TokenSchool(_existing.DeviceToken), StringComparison.OrdinalIgnoreCase))
+                selectedId = _existing.ClassId;
+            else if (!string.Equals(_loadedSchool?.Code, data.School?.Code, StringComparison.OrdinalIgnoreCase))
+            {
+                selectedId = null;
+                selectedGrade = null;
+            }
             _loadedCode = code; _loadedEndpoint = endpoint.ToString();
-            _loadedSchool = data.School?.Name ?? "";
+            _loadedSchool = data.School;
             var grades = _allClasses.Select(c => c.GradeName).Distinct().ToArray();
             _grades.ItemsSource = grades;
             _grades.SelectedItem = grades.Length == 1 ? grades[0] : selectedGrade ?? _allClasses.FirstOrDefault(c => c.Id == selectedId)?.GradeName;
@@ -328,60 +343,260 @@ public sealed class EnrollmentWindow : Window
         finally
         {
             _loadingClasses = false;
-            _lookup.Content = _loadedCode.Length > 0 ? "刷新班级" : "读取班级"; _lookup.IsEnabled = true; _save.IsEnabled = true;
+            _lookup.Content = _loadedCode.Length > 0 ? "刷新班级" : "读取班级";
+            if (_pendingJournal is not null) CheckPending();
+            else _lookup.IsEnabled = _save.IsEnabled = true;
             _grades.IsEnabled = _allClasses.Count > 0; _classes.IsEnabled = _visibleClasses.Count > 0;
         }
     }
+    private void CheckPending(string? detail = null)
+    {
+        var journal = TryEndpoint(out var endpoint, showError: false) ? EnrollmentJournal.For(endpoint) : null;
+        string? blocked = null;
+        try
+        {
+            var pending = journal?.Pending;
+            _pendingJournal = pending is null ? null : journal;
+            blocked = pending?.RecoveryProblem(endpoint);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            _pendingJournal = journal;
+            blocked = error is InvalidDataException ? error.Message : "无法读取上次核对记录，请检查文件夹权限。";
+        }
+        var checking = _pendingJournal is not null;
+        _discard.IsVisible = checking;
+        _discard.IsEnabled = !_loadingClasses;
+        _lookup.IsEnabled = !checking && !_loadingClasses;
+        _save.IsEnabled = blocked is null && !_loadingClasses;
+        _save.Content = checking ? "核对上次绑定" : _existing is null ? "绑定此教室" : "保存设置";
+        _error.Text = detail ?? blocked ?? (checking ? "上次绑定结果待核对，请先联网核对，勿重复注册。" : "");
+    }
+
+    private async Task DiscardPendingAsync()
+    {
+        if (_saving || _loadingClasses || _pendingJournal is not { } journal) return;
+        try
+        {
+            if (!await journal.DiscardAsync(ConfirmDiscardAsync)) return;
+            _confirmedQueues = null;
+            InvalidateClasses();
+            CheckPending();
+            _showBindingForm?.Invoke();
+            _code.Focus();
+            _code.SelectAll();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            CheckPending(error is InvalidOperationException ? error.Message : "无法清除核对记录，请检查文件夹权限后重试。");
+        }
+    }
+
+    private Task<bool> ConfirmDiscardAsync()
+    {
+        var dialog = new Window { Title = "放弃上次核对", Width = 460, SizeToContent = SizeToContent.Height,
+            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = DesktopStyle.Brush("#F5F7FB") };
+        ClassroomStyle.Apply(dialog);
+        DesktopStyle.KeepWindowInWorkingArea(dialog);
+        var keep = ClassroomStyle.Button("保留核对", true);
+        var discard = ClassroomStyle.Button("确认放弃");
+        keep.IsCancel = true;
+        keep.Click += (_, _) => dialog.Close(false);
+        discard.Click += (_, _) => dialog.Close(true);
+        dialog.Opened += (_, _) => keep.Focus();
+        dialog.Content = new StackPanel { Margin = new Thickness(24), Spacing = 18, Children = {
+            ClassroomStyle.SectionTitle("放弃上次核对并重新绑定？"),
+            ClassroomStyle.Caption("上次绑定可能已注册成功，请管理员先在后台核对设备列表。放弃后无法再自动找回上次结果，不会删除当前绑定。"),
+            new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, HorizontalAlignment = HorizontalAlignment.Right,
+                Children = { keep, discard } } } };
+        return dialog.ShowDialog<bool>(this);
+    }
+
     private async void SaveOnClick(object? sender, Avalonia.Interactivity.RoutedEventArgs args)
     {
+        if (_saving || _loadingClasses) return;
         _error.Text = "";
         if (!TryEndpoint(out var endpoint)) return;
         var deviceName = (_deviceName.Text ?? "").Trim(); var code = (_code.Text ?? "").Trim();
-        if (deviceName.Length is < 1 or > 80) { _error.Text = "设备名称应为 1 至 80 个字符。"; _deviceName.Focus(); return; }
-        if (code.Length == 0 && _existing is null) { _error.Text = "请输入全校绑定码。"; _code.Focus(); return; }
+        var checking = _pendingJournal is not null;
+        if (!checking && deviceName.Length is (< 1 or > 80)) { _error.Text = "设备名称应为 1 至 80 个字符。"; _deviceName.Focus(); return; }
+        if (!checking && code.Length == 0 && _existing is null) { _error.Text = "请输入全校绑定码。"; _code.Focus(); return; }
         string? classId = null;
-        if (code.Length > 0 && _singleUse.IsChecked != true)
+        if (!checking && code.Length > 0 && _singleUse.IsChecked != true)
         {
             if (_loadedCode != code || _loadedEndpoint != endpoint.ToString()) { await LoadClassesAsync(); return; }
             if (_grades.SelectedIndex < 0) { _error.Text = "请先选择年级，再选择本教室的班级。"; _grades.Focus(); return; }
             if (_classes.SelectedIndex < 0 || _classes.SelectedIndex >= _visibleClasses.Count) { _error.Text = "请选择本教室的班级。"; _classes.Focus(); return; }
             classId = _visibleClasses[_classes.SelectedIndex].Id;
         }
-        _save.IsEnabled = false; _lookup.IsEnabled = false;
+        _saving = true;
+        var form = (Control)Content!;
+        form.IsEnabled = false;
         try
         {
             ReceiverConfig config;
-            if (code.Length == 0 && _existing is not null)
+            if (!checking && code.Length == 0 && _existing is not null)
             {
-                if (!string.Equals(endpoint.ToString().TrimEnd('/'), _existing.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("更换平台网址需要重新输入绑定码并绑定。原设备身份不会发送到新平台。");
-                config = new ReceiverConfig { Endpoint = _existing.Endpoint, DeviceId = _existing.DeviceId, DeviceToken = _existing.DeviceToken, ClassId = _existing.ClassId, ClassName = _existing.ClassName, DeviceName = deviceName, StartWithWindows = _startup.IsChecked == true };
+                if (!SamePlatform(endpoint, _existing)) throw new InvalidOperationException("更换平台网址需要重新输入绑定码并绑定。原设备身份不会发送到新平台。");
+                config = ReceiverConfig.SavePreferences(_existing, deviceName, _startup.IsChecked == true);
             }
             else
             {
                 _save.Content = "正在连接教室…";
-                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-                var samePlatform = _existing is not null && string.Equals(endpoint.ToString().TrimEnd('/'), _existing.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
-                if (samePlatform) client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _existing!.DeviceToken);
-                var response = await client.PostAsJsonAsync(new Uri(endpoint, "/api/device/enroll"), new { code, deviceName, classId,
-                    replaceDeviceId = samePlatform ? _existing!.DeviceId : null, computer = ComputerIdentity.Snapshot() });
-                var text = await response.Content.ReadAsStringAsync();
-                if (!response.IsSuccessStatusCode) throw new InvalidOperationException(TryReadError(text) ?? $"平台返回错误（{(int)response.StatusCode}）。");
-                var data = JsonSerializer.Deserialize<EnrollmentResponse>(text, JsonOptions) ?? throw new InvalidOperationException("平台返回内容无法识别。");
-                if (string.IsNullOrWhiteSpace(data.DeviceId) || string.IsNullOrWhiteSpace(data.DeviceToken)) throw new InvalidOperationException("平台未返回完整设备信息。");
-                config = new ReceiverConfig { Endpoint = endpoint.ToString().TrimEnd('/'), DeviceId = data.DeviceId, DeviceToken = data.DeviceToken, ClassId = data.ClassId, ClassName = data.ClassName, DeviceName = deviceName, StartWithWindows = _startup.IsChecked == true };
+                using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20) };
+                var journal = EnrollmentJournal.For(endpoint);
+                if (journal.Pending is { } pending)
+                {
+                    if (!checking) throw new InvalidOperationException("上次绑定结果待核对，请先联网核对。");
+                    config = await RecoverAsync(client, endpoint, journal, pending);
+                }
+                else
+                {
+                    if (checking) throw new InvalidOperationException("请重新核对绑定码和目标班级。");
+                    if (_existing is not null)
+                    {
+                        if (!ReceiverConfig.IsCurrentIdentity(_existing))
+                            throw new InvalidOperationException("绑定已更新，请重新打开设置核对。");
+                        var (cards, reading, review) = await Task.Run(() => PendingQueues(_existing));
+                        var intent = JsonSerializer.Serialize(new { endpoint, code, classId, cards, reading, review });
+                        if ((cards + reading + review > 0) && _confirmedQueues != intent)
+                        {
+                            _confirmedQueues = intent;
+                            throw new InvalidOperationException($"原班纸卡待同步或核对 {cards} 节，早读待传 {reading} 组、待核对 {review} 组。建议先同步。再次保存将保留在原设备名下，不移至新班。");
+                        }
+                    }
+                    var operation = journal.Begin(endpoint, _existing, _loadedSchool?.Code, classId, deviceName, _startup.IsChecked == true);
+                    config = await EnrollAsync(client, endpoint, _existing, _loadedSchool?.Code, code, classId,
+                        deviceName, operation.StartWithWindows, journal, operation.Proof);
+                }
+                ReceiverConfig.Save(config);
+                journal.Complete();
             }
-            ReceiverConfig.Save(config); Saved?.Invoke(this, config);
+            Saved?.Invoke(this, config);
+            // Keep the form locked until the application has switched services and closed it.
+            return;
         }
         catch (TaskCanceledException) { _error.Text = "连接超时，请检查网络后重试。"; }
         catch (HttpRequestException) { _error.Text = "无法连接平台，请检查网络和网址。"; }
         catch (UnauthorizedAccessException) { _error.Text = "无法保存配置，请将程序放在可写文件夹。"; }
         catch (IOException) { _error.Text = "配置保存失败，请检查文件夹权限和磁盘空间。"; }
         catch (Exception error) { _error.Text = error.Message; AppLog.Error("Device enrollment failed", error); }
-        finally { _save.Content = _existing is null ? "绑定此教室" : "保存设置"; _save.IsEnabled = true; _lookup.IsEnabled = true; }
+        _saving = false; form.IsEnabled = true;
+        CheckPending(_error.Text);
+    }
+
+    // Matches server/schools.py:token_school. The invitation itself is opaque, not a school identifier.
+    internal static string TokenSchool(string token)
+    {
+        var dot = token.IndexOf('.');
+        if (dot < 0) return "mas22";
+        if (dot is 0 or > 24 || dot == token.Length - 1 || token.Any(char.IsWhiteSpace) || !token[..dot].All(char.IsAsciiLetterOrDigit))
+            throw new InvalidOperationException("平台返回的设备身份无效，请重新核对。");
+        return token[..dot];
+    }
+
+    private static bool SamePlatform(Uri endpoint, ReceiverConfig config) => string.Equals(
+        ReceiverConfig.NormalizeEndpoint(endpoint.ToString()), ReceiverConfig.NormalizeEndpoint(config.Endpoint), StringComparison.OrdinalIgnoreCase);
+
+    internal static (int Cards, int Reading, int Review) PendingQueues(ReceiverConfig config)
+    {
+        var store = CardQuizService.OpenStore(config);
+        var reading = ReadingOfflineService.OpenOutbox(config);
+        return (store.PendingSessionIds(true).Length, reading.Pending, reading.ReviewCount);
+    }
+
+    internal static async Task<ReceiverConfig> RecoverAsync(HttpClient client, Uri endpoint,
+        EnrollmentJournal journal, PendingEnrollment pending)
+    {
+        if (pending.RecoveryProblem(endpoint) is { } problem) throw new InvalidOperationException(problem);
+        using var response = await client.PostAsJsonAsync(new Uri(endpoint, "/api/device/enroll"),
+            new { recoverOnly = true, enrollmentProof = pending.Proof });
+        var text = await response.Content.ReadAsStringAsync();
+        if (!response.IsSuccessStatusCode)
+        {
+            if (response.StatusCode == System.Net.HttpStatusCode.BadRequest)
+                throw new InvalidOperationException("该平台版本可能不支持自动核对。请管理员核对后台设备列表后，放弃上次核对并重新绑定。");
+            if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Conflict)
+                journal.Complete();
+            throw new InvalidOperationException(TryReadError(text) ?? "暂时不能核对，请稍后重试。");
+        }
+        var data = JsonSerializer.Deserialize<EnrollmentResponse>(text, JsonOptions);
+        if (data is null || string.IsNullOrWhiteSpace(data.DeviceId) || string.IsNullOrWhiteSpace(data.DeviceToken)
+            || string.IsNullOrWhiteSpace(data.ClassId) || string.IsNullOrWhiteSpace(data.ClassName)
+            || (pending.ClassId is not null && pending.ClassId != data.ClassId))
+            throw new InvalidOperationException("平台返回的绑定信息不完整或与目标班级不符。");
+        var school = TokenSchool(data.DeviceToken);
+        if ((!string.IsNullOrEmpty(pending.SchoolCode) && !school.Equals(pending.SchoolCode, StringComparison.OrdinalIgnoreCase))
+            || (journal.Prior(endpoint, school) is { } prior && prior.DeviceId != data.DeviceId))
+            throw new InvalidOperationException("绑定结果与本机保留的学校或设备不符，请联系管理员核对。");
+        return new ReceiverConfig { Endpoint = pending.Endpoint, DeviceId = data.DeviceId, DeviceToken = data.DeviceToken,
+            BindingVersion = data.BindingVersion, ClassId = data.ClassId, ClassName = data.ClassName,
+            DeviceName = pending.DeviceName, StartWithWindows = pending.StartWithWindows };
+    }
+
+    internal static async Task<ReceiverConfig> EnrollAsync(HttpClient client, Uri endpoint, ReceiverConfig? existing,
+        string? schoolCode, string code, string? classId, string deviceName, bool startup,
+        EnrollmentJournal? journal = null, string? enrollmentProof = null)
+    {
+        var address = ReceiverConfig.NormalizeEndpoint(endpoint.ToString());
+        var knownSchool = classId is not null && !string.IsNullOrWhiteSpace(schoolCode);
+        if (knownSchool && journal is not null && (existing is null || !SamePlatform(endpoint, existing) ||
+            !string.Equals(TokenSchool(existing.DeviceToken), schoolCode, StringComparison.OrdinalIgnoreCase)))
+            existing = journal.Prior(endpoint, schoolCode!) ?? existing;
+        var previousSchool = existing is not null && SamePlatform(endpoint, existing) ? TokenSchool(existing.DeviceToken) : null;
+        var replace = previousSchool is not null && (!knownSchool || previousSchool.Equals(schoolCode, StringComparison.OrdinalIgnoreCase));
+        var computer = ComputerIdentity.Snapshot();
+        while (true)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, "/api/device/enroll"));
+            if (replace)
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", existing!.DeviceToken);
+                request.Content = JsonContent.Create(new { code, deviceName, classId, replaceDeviceId = existing.DeviceId, computer, enrollmentProof });
+            }
+            else request.Content = JsonContent.Create(new { code, deviceName, classId, computer, enrollmentProof });
+            using var response = await client.SendAsync(request);
+            var text = await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode)
+            {
+                var error = TryReadError(text);
+                // For single-use codes the school is unknown until the server checks it. Only this
+                // specific rejection rolls back before consuming the code. Never retry ambiguous errors.
+                if (replace && !knownSchool && response.StatusCode == System.Net.HttpStatusCode.Forbidden &&
+                    error == "原设备与绑定码属于不同学校，请核对学校。")
+                {
+                    var schoolHint = JsonSerializer.Deserialize<ApiError>(text, JsonOptions)?.SchoolCode;
+                    var prior = string.IsNullOrEmpty(schoolHint) ? null : journal?.Prior(endpoint, schoolHint);
+                    replace = prior is not null;
+                    if (prior is not null)
+                    {
+                        existing = prior;
+                        previousSchool = TokenSchool(prior.DeviceToken);
+                        schoolCode = schoolHint;
+                        knownSchool = true;
+                    }
+                    continue;
+                }
+                if ((int)response.StatusCode is >= 400 and < 500 && response.StatusCode != System.Net.HttpStatusCode.RequestTimeout)
+                    journal?.Complete();
+                throw new InvalidOperationException(error ?? $"平台返回错误（{(int)response.StatusCode}）。");
+            }
+            var data = JsonSerializer.Deserialize<EnrollmentResponse>(text, JsonOptions);
+            if (data is null || string.IsNullOrWhiteSpace(data.DeviceId) || string.IsNullOrWhiteSpace(data.DeviceToken) ||
+                string.IsNullOrWhiteSpace(data.ClassId) || string.IsNullOrWhiteSpace(data.ClassName))
+                throw new InvalidOperationException("平台未返回完整设备信息。");
+            var school = TokenSchool(data.DeviceToken);
+            if ((classId is not null && classId != data.ClassId) || (knownSchool && !school.Equals(schoolCode, StringComparison.OrdinalIgnoreCase)) ||
+                (previousSchool is not null && (replace != (existing!.DeviceId == data.DeviceId) ||
+                    replace != school.Equals(previousSchool, StringComparison.OrdinalIgnoreCase))))
+                throw new InvalidOperationException("平台返回的设备或班级与本次绑定不符，请重新核对。");
+            return new ReceiverConfig { Endpoint = address, DeviceId = data.DeviceId, DeviceToken = data.DeviceToken,
+                BindingVersion = data.BindingVersion, ClassId = data.ClassId, ClassName = data.ClassName, DeviceName = deviceName, StartWithWindows = startup };
+        }
     }
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static string? TryReadError(string text) { try { return JsonSerializer.Deserialize<ApiError>(text, JsonOptions)?.Error; } catch { return null; } }
-    private sealed class ApiError { public string Error { get; set; } = ""; }
+    private sealed class ApiError { public string? SchoolCode { get; set; } public string Error { get; set; } = ""; }
     private sealed class ClassOption
     {
         public string Id { get; set; } = "";
@@ -390,11 +605,11 @@ public sealed class EnrollmentWindow : Window
         public string GradeName => Grade ?? new[] { "高一", "高二", "高三" }.FirstOrDefault(grade => Name.StartsWith(grade, StringComparison.Ordinal)) ?? "其他班级";
         public int Number => int.TryParse(Regex.Match(Name, @"\d+").Value, out var number) ? number : int.MaxValue;
     }
-    private sealed class EnrollmentSchool { public string Name { get; set; } = ""; }
+    private sealed class EnrollmentSchool { public string Code { get; set; } = ""; public string Name { get; set; } = ""; }
     private sealed class ClassList
     {
         public EnrollmentSchool? School { get; set; }
         public List<ClassOption> Classes { get; set; } = new();
     }
-    private sealed class EnrollmentResponse { public string DeviceId { get; set; } = ""; public string DeviceToken { get; set; } = ""; public string ClassId { get; set; } = ""; public string ClassName { get; set; } = ""; }
+    private sealed class EnrollmentResponse { public long BindingVersion { get; set; } public string DeviceId { get; set; } = ""; public string DeviceToken { get; set; } = ""; public string ClassId { get; set; } = ""; public string ClassName { get; set; } = ""; }
 }

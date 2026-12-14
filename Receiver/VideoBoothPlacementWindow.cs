@@ -220,7 +220,7 @@ internal sealed class VideoBoothPlacementWindow : Window
         update();
     }
 
-    private static PixelRect DefaultBounds(PixelRect area, double scale)
+    internal static PixelRect DefaultBounds(PixelRect area, double scale)
     {
         var width = Math.Min(area.Width, (int)Math.Round(580 * scale));
         var height = Math.Min(area.Height, (int)Math.Round(440 * scale));

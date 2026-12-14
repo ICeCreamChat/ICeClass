@@ -101,14 +101,6 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
         return "ICeClass.VideoBooth." + identity[..32];
     }
 
-    internal static void RemovePortableProfile()
-    {
-        if (!ReceiverConfig.UsesPortableMode) throw new InvalidOperationException("仅允许清理便携展台的 AppContainer。");
-        var result = DeleteAppContainerProfile(ContainerName(ReceiverPaths.BoothData));
-        if (result < 0)
-            throw new InvalidOperationException("无法清理便携展台的 Windows AppContainer。", Marshal.GetExceptionForHR(result));
-    }
-
     public void Dispose()
     {
         EndJob();
@@ -344,9 +336,6 @@ internal sealed class ClassroomPluginProcess(Process process, SafeFileHandle job
 
     [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
-
-    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
-    private static extern int DeleteAppContainerProfile(string name);
 
     [DllImport("kernelbase.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

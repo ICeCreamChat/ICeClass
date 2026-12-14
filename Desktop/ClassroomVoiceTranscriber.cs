@@ -10,22 +10,16 @@ internal sealed record VoiceModelFile(string Name, long Size, string Sha256);
 
 internal static class ClassroomVoiceTranscriber
 {
-    private static readonly string? PortableClassroomDirectory = Program.Options?.Portable == true
-        ? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Classroom"))
-        : null;
     internal static readonly ICeClass.Updates.VoiceResources Resources =
-        ICeClass.Updates.VoiceResources.ForClient(typeof(ClassroomVoiceTranscriber).Assembly, teacher: true,
-            readOnlyDirectory: PortableClassroomDirectory);
+        ICeClass.Updates.VoiceResources.ForClient(typeof(ClassroomVoiceTranscriber).Assembly, teacher: true);
     private static readonly VoiceModelFile[] Files = ReadManifest();
     private static string LegacyDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "ICeClass", "Voice", "sensevoice-small-int8-2365baea");
-    private static string _modelDirectory = PortableClassroomDirectory is null ? LegacyDirectory
-        : Path.Combine(PortableClassroomDirectory, "VoiceResources", "Asr");
+    private static string _modelDirectory = LegacyDirectory;
     internal static string ModelDirectory => _modelDirectory;
 
     internal static async Task<bool> ModelsReadyAsync(CancellationToken token)
     {
-        if (Resources.ReadOnly) return await Resources.IsReadyAsync(token).ConfigureAwait(false);
         foreach (var directory in new[] { Path.Combine(AppContext.BaseDirectory, "VoiceResources", "Asr"), LegacyDirectory })
         {
             var ready = true;

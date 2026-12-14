@@ -39,7 +39,7 @@ public sealed class CloudReceiverService
     public Task StartAsync(ReceiverConfig config)
     {
         _connectionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        _connectionTask = ConnectLoopAsync(config, _connectionCancellation.Token);
+        _connectionTask = ConnectLoopAsync(config.Snapshot(), _connectionCancellation.Token);
         return Task.CompletedTask;
     }
 
@@ -134,6 +134,7 @@ public sealed class CloudReceiverService
         content.Add(audioContent, "audio", "student.wav");
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = content };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.DeviceToken);
+        config.ScopeRequest(request);
         using var response = await Http.SendAsync(request, cancellationToken);
         if (response.IsSuccessStatusCode) return;
         var responseText = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -316,15 +317,22 @@ public sealed class CloudReceiverService
                         var name = config.DeviceName;
                         if (binding.TryGetProperty("deviceName", out var deviceName) && deviceName.ValueKind == JsonValueKind.String &&
                             !string.IsNullOrWhiteSpace(deviceName.GetString()) && deviceName.GetString()!.Length <= 80) name = deviceName.GetString()!;
-                        var changed = config.ClassId != classId.GetString() || config.ClassName != className.GetString() || config.DeviceName != name;
-                        if (config.ClassId != classId.GetString()) ComputerAgent.Stop();
-                        config.ClassId = classId.GetString()!; config.ClassName = className.GetString()!; config.DeviceName = name;
+                        var version = binding.TryGetProperty("bindingVersion", out var v) && v.TryGetInt64(out var epoch)
+                            ? epoch : config.BindingVersion;
+                        if (version < config.BindingVersion) continue;
+                        var changed = version != config.BindingVersion || config.ClassId != classId.GetString() || config.ClassName != className.GetString() || config.DeviceName != name;
                         if (changed)
                         {
-                            try { ReceiverConfig.Save(config, updateStartup: false); }
-                            catch (Exception error) { AppLog.Error("Save updated classroom binding failed", error); }
+                            var next = config.Snapshot();
+                            next.BindingVersion = version;
+                            next.ClassId = classId.GetString()!; next.ClassName = className.GetString()!; next.DeviceName = name;
+                            token.ThrowIfCancellationRequested();
+                            if (!ReceiverConfig.TrySaveBindingUpdate(next)) return;
+                            if (config.ClassId != next.ClassId || config.BindingVersion != version) ComputerAgent.Stop();
+                            config.BindingVersion = version;
+                            config.ClassId = next.ClassId; config.ClassName = next.ClassName; config.DeviceName = name;
                         }
-                        BindingChanged?.Invoke(this, config);
+                        BindingChanged?.Invoke(this, config.Snapshot());
                         SetState(true, $"已连接：{config.ClassName}");
                     }
                     continue;
@@ -342,7 +350,7 @@ public sealed class CloudReceiverService
             if (!TryAccept(payload) || payload is null) continue;
             await AckAsync(socket, sendLock, payload.MessageId, "received", null, token);
             // A queued message must not block receiving a later emergency.
-            _ = DisplayReceivedAsync(payload, config, socket, sendLock, token);
+            _ = DisplayReceivedAsync(payload, config.Snapshot(), socket, sendLock, token);
         }
     }
 

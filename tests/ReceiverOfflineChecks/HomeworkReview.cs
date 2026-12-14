@@ -21,7 +21,7 @@ internal static class HomeworkReview
     {
         SelfStudyMonitor? monitor = null;
         ClassroomIslandService? island = null;
-        var home = new StudentVoiceWindow(config, _ => Task.FromException(new InvalidOperationException("本地验收未启用录音发送。")),
+        var home = new StudentVoiceWindow(config, (_, _) => Task.FromException(new InvalidOperationException("本地验收未启用录音发送。")),
             selfStudy: selfStudy ? action => action == "pause" ? monitor?.Pause() : monitor?.View() : null);
         if (selfStudy)
         {
