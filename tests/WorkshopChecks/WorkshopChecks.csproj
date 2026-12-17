@@ -4,4 +4,5 @@
   <ItemGroup><Compile Include="../../Receiver/ReceiverPaths.cs" Link="ReceiverPaths.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../../Receiver/ClassroomMathReviewInput.cs" Link="ClassroomMathReviewInput.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../../plugins/VideoBooth/Transport/WritingProcess.cs" Link="WritingProcess.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../Receiver/RuntimeFileLease.cs" Link="RuntimeFileLease.cs" /></ItemGroup>
 </Project>

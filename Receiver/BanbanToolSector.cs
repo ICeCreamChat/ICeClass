@@ -91,6 +91,7 @@ internal sealed class BanbanToolSector : Button
             "voice" => ("mic", "说话"),
             "next" => ("plus", "加题"),
             "exempt" => ("list-checks", "卡号"),
+            "collect" when name == "重试相机" => ("camera", "重试"),
             "collect" => ("rotate-ccw", name == "讲解后练习" ? "练习" : "重收"),
             "source" => name == "换回本机" ? ("monitor", "本机") : ("scan-line", "扫码"),
             "edit" => name switch {

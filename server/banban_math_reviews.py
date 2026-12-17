@@ -516,13 +516,13 @@ class MathReviews:
 
     def binding(self, owner):
         device, class_id, teacher, _ = owner
-        row = self.db.one('''SELECT d.token_hash FROM devices d JOIN classes c ON c.id=d.class_id
+        row = self.db.one('''SELECT d.token_hash,d.binding_version FROM devices d JOIN classes c ON c.id=d.class_id
             WHERE d.id=? AND d.class_id=? AND d.enabled=1 AND d.deleted_at IS NULL AND c.enabled=1''', (device, class_id))
         heads = self.db.all('''SELECT u.id,u.updated_at FROM users u JOIN teacher_classes tc ON tc.user_id=u.id
             WHERE tc.class_id=? AND u.role='teacher' AND u.enabled=1 AND u.deleted_at IS NULL LIMIT 2''', (class_id,))
         if not row or len(heads) != 1 or heads[0]['id'] != teacher:
             return ()
-        return row['token_hash'], heads[0]['updated_at']
+        return row['token_hash'], row['binding_version'], heads[0]['updated_at']
 
     def authorize(self, request):
         if self.closed:

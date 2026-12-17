@@ -10,4 +10,19 @@
     <Error Condition="!Exists('$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)')"
            Text="A video booth build requires ICECLASS_UPDATE_PUBLIC_KEY_FILE." />
   </Target>
+  <!-- A previously signed file can be older than the last unsigned build. Include
+       the optional trust inputs by content, not just their disk timestamps. -->
+  <Target Name="TrackVideoBoothTrustInputs" BeforeTargets="_GenerateCompileDependencyCache">
+    <ItemGroup>
+      <_TrustInput Include="$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)" Condition="'$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)' != ''" Role="key" />
+      <_TrustInput Include="$(VideoBoothManifest)" Condition="'$(VideoBoothManifest)' != ''" Role="receipt" />
+      <_TrustInput Include="$(VideoBoothSignature)" Condition="'$(VideoBoothSignature)' != ''" Role="signature" />
+    </ItemGroup>
+    <GetFileHash Files="@(_TrustInput)" Algorithm="SHA256" Condition="'@(_TrustInput)' != ''">
+      <Output TaskParameter="Items" ItemName="_HashedTrustInput" />
+    </GetFileHash>
+    <ItemGroup>
+      <CoreCompileCache Include="@(_HashedTrustInput->'ICeClass.Trust.%(Role).%(FileHash)')" />
+    </ItemGroup>
+  </Target>
 </Project>

@@ -754,8 +754,17 @@ if (require.main === module) {
       const controls = '.auth-card, #loginHeading, #loginRoles, #loginUsername, #loginPassword, #loginSubmit';
       const initial = await position(controls);
       const cardHeight = (await page.locator('.auth-card').boundingBox()).height;
+      const downloads = page.locator('.auth-downloads a');
+      assert.deepEqual(await downloads.evaluateAll(links => links.map(link => [link.pathname, link.hasAttribute('download')])),
+        [['/api/client/download/classroom-offline',true],['/api/client/download/teacher-offline',true]]);
+      await page.locator('#loginSubmit').press('Tab');
+      assert.ok(await downloads.first().evaluate(link => link === document.activeElement));
+      await downloads.first().press('Tab');
+      assert.ok(await downloads.last().evaluate(link => link === document.activeElement));
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
       await role.nth(1).click();
       assert.ok(await student.isChecked());
+      assert.equal(await downloads.first().isVisible(), false);
       assert.deepEqual(await position(controls), initial, 'Mouse switch keeps controls in place');
       assert.equal((await page.locator('.auth-card').boundingBox()).height, cardHeight);
       await student.press('ArrowLeft');
@@ -793,8 +802,14 @@ if (require.main === module) {
     assert.match(await page.locator('#settingsAccount').textContent(),/测试教师/);
   });
   test('Hold-to-record keeps the playable recording after a failed or offline send', async t => {
-    let sendAttempts = 0;
+    let sendAttempts = 0, deliveryPolls = 0;
     const {page,context} = await setup(t,{handle:({url,request}) => {
+      if (sendAttempts === 3 && url.pathname === '/api/history' && url.searchParams.get('limit') === '20') {
+        const pending = ++deliveryPolls === 1;
+        return {json:{history:[{...historyItem('c1','voice-sent'),content_type:'audio',status:'displayed',
+          acknowledged_at:1794000001000,delivery_pending:pending,
+          status_detail:pending ? '教室屏幕已反馈 1/2，失败 0 台' : '成功 1 台，超时未确认 1 台'}]}};
+      }
       if (url.pathname !== '/api/shouts' || request.method() !== 'POST') return;
       sendAttempts++;
       if (sendAttempts === 1) return {status:503,json:{error:'发送暂时失败，请重试。'}};
@@ -858,6 +873,8 @@ if (require.main === module) {
     assert.equal(Buffer.from(first.header).toString('ascii',0,4),'RIFF');
     assert.ok(first.size > 44);
     for (const audio of recordings.slice(1)) assert.deepEqual(audio,first);
+    await page.locator('#deliveryState').filter({hasText:'超时未确认 1 台'}).waitFor({timeout:5000});
+    assert.equal(deliveryPolls,2);
   });
   test('A stale quiet-hours check cannot open a confirmation after leaving the composer', async t => {
     let holdCheck=false, release;
@@ -1152,6 +1169,49 @@ if (require.main === module) {
     assert.equal(assignment.grade, '七年级');
     assert.equal(assignment.role, 'grade_leader');
   });
+  for (const width of [390, 1280]) test(`Voice receipt failure survives playback and retries without replay at ${width}px`, async t => {
+    let attempts = 0, refreshed = false;
+    const {page} = await setup(t, {width, handle:async ({url}) => {
+      if (url.pathname === '/api/classroom-voice') return {json:{messages:[{
+        id:'receipt', class_name:refreshed ? '合成班（更名）' : '合成班', audio_duration_ms:2000, created_at:1794000000000, audio_url:'/api/mock-voice'
+      }]}};
+      if (url.pathname === '/api/mock-voice') return {body:'fixture-audio',contentType:'audio/wav'};
+      if (url.pathname.endsWith('/played')) return ++attempts === 1 ? {status:503,json:{error:'未同步'}} : {json:{ok:true}};
+    }});
+    await page.evaluate(() => {
+      window.plays = 0;
+      HTMLMediaElement.prototype.play = async function() {
+        window.plays++;
+        this.dispatchEvent(new Event('playing'));
+        this.dispatchEvent(new Event('playing'));
+      };
+    });
+    await navigate(page,'classroom-voice');
+    const play = page.locator('[data-voice-playing="receipt"]');
+    await play.click();
+    const player = page.locator('.classroom-voice-player');
+    if (width === 390) await player.getByText(/已听状态未同步/).waitFor({timeout:3000});
+    await player.locator('audio').dispatchEvent('ended');
+    const retry = player.getByRole('button',{name:'重试同步已听'});
+    await retry.waitFor({timeout:3000});
+    assert.match(await player.innerText(), /播放完成/);
+    assert.match(await player.innerText(), /已听状态未同步/);
+    assert.equal(attempts, 1);
+    refreshed = true;
+    await page.locator('#refreshClassroomVoice').click();
+    await page.getByText('合成班（更名）').waitFor({timeout:3000});
+    assert.equal(await retry.isVisible(), true);
+    assert.match(await player.innerText(), /已听状态未同步/);
+    assert.ok(await player.evaluate(p => p.scrollWidth <= p.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1));
+    await retry.focus();
+    await retry.press('Enter');
+    await player.getByText('已听状态已同步').waitFor({timeout:3000});
+    assert.equal(await retry.isVisible(), false);
+    assert.ok(await play.evaluate(p => p === document.activeElement));
+    assert.equal(attempts, 2);
+    assert.equal(await page.evaluate(() => window.plays), 1);
+  });
+
   test('Refreshing classroom voice releases audio URLs and late downloads stay detached', async t => {
     let version=1,release; const gate=new Promise(resolve => {release=resolve;});
     const message=() => ({id:'voice-'+version,class_name:'高一（1）班',audio_duration_ms:2000,created_at:1794000000000,audio_url:'/api/review-audio?version='+version});

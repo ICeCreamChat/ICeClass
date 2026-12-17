@@ -84,6 +84,14 @@ class ReleaseChecks(unittest.TestCase):
             release.publish(self.directory, "v2.4.0", "owner/repo")
         gh.assert_not_called()
 
+    def test_complete_clients_replace_lightweight_packages_from_2546(self):
+        for version in ("2.5.46", "2.6.0"):
+            names = release.asset_names(version, archive_signatures=True)
+            self.assertEqual({name for name in names if name.endswith(".zip")}, {
+                f"ICeClass-{version}-{kind}.zip" for kind in (
+                    "classroom-offline", "desktop-windows-x64-offline", "windows-x64", "server")
+            })
+
     def test_offline_installers_are_required_and_checksummed_with_lightweight_packages(self):
         version = "2.5.24"
         names = release.asset_names(version)

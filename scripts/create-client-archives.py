@@ -1,4 +1,4 @@
-"""Create lightweight and fully offline client ZIPs from a verified server release."""
+"""Create complete client ZIPs; reproduce legacy installers only for old releases."""
 from __future__ import annotations
 
 import argparse
@@ -63,9 +63,9 @@ def offline_voice_files(root, entries):
     return voice
 
 
-def describe_archives(output: Path, version: str):
+def describe_archives(output: Path, version: str, kinds):
     archives = []
-    for kind in ARCHIVE_KINDS:
+    for kind in kinds:
         name = f'ICeClass-{kind}.zip'
         files = []
         with zipfile.ZipFile(output / name) as archive:
@@ -138,7 +138,7 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
         raise ValueError('The signed classroom release requires VideoBooth and the fixed WebView2 payload')
     teacher_app = payload(teacher, teacher_manifest, 'ICeClass.Desktop.exe') if teacher_manifest is not None else None
     if (write_manifest or signed) and teacher_app is None:
-        raise ValueError('The school download manifest requires all four client archives')
+        raise ValueError('The school download manifest requires both clients')
     models = []
     kinds = ARCHIVE_KINDS if teacher_app is not None else ARCHIVE_KINDS[:2]
     if teacher_app is not None:
@@ -146,6 +146,11 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
             path = 'VoiceResources/Asr/' + name
             item = entries[path]
             models.append((item, voice.get(path) or payload(receiver, item)))
+    direct_launch = install.get('directLaunch') is True
+    if direct_launch:
+        kinds = tuple(kind for kind in kinds if kind.endswith('-offline'))
+    if direct_launch and (not external_voice or runtime_item is None):
+        raise ValueError('Direct launch requires voice resources and a verified fixed WebView2 cabinet')
     sheets = root / 'docs' / '纸卡'
     if not sheets.is_dir():
         sheets = receiver / '纸卡'
@@ -153,6 +158,7 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
     for kind in kinds:
         offline = kind.endswith('-offline')
         classroom = kind.startswith('classroom')
+        direct = offline and direct_launch
         destination = output / f'ICeClass-{kind}.zip'
         temporary = destination.with_suffix('.zip.tmp')
         try:
@@ -160,13 +166,19 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
                 if classroom:
                     prefix = 'ICeClass/教室端/'
                     archive.write(full if offline else lightweight, prefix + 'ICeClass.exe')
-                    for name in ('install.ps1', '安装或升级.cmd'):
-                        archive.write(receiver / name, prefix + name)
+                    if direct:
+                        prefix += 'Resources/'
+                    else:
+                        for name in ('install.ps1', '安装或升级.cmd'):
+                            archive.write(receiver / name, prefix + name)
                     program = dict(classroom_manifest) if offline else {
                         'version': plan['version'], 'size': core['size'], 'sha256': core['sha256'],
                     }
                     if offline and runtime:
-                        archive.write(runtime, prefix + 'WebView2-x64.cab', compress_type=zipfile.ZIP_STORED)
+                        archive.write(runtime, prefix + (RUNTIME_PATH if direct else 'WebView2-x64.cab'),
+                                      compress_type=zipfile.ZIP_STORED)
+                        if direct:
+                            program['directLaunch'] = True
                         program['webView2'] = runtime_metadata
                     if external_voice:
                         if offline:
@@ -188,39 +200,51 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
                 else:
                     prefix = 'Windows教师端/'
                     archive.write(teacher_app, prefix + 'ICeClass.Desktop.exe')
-                    for name in ('install.ps1', 'install-voice-resources.ps1', '安装到本机.cmd'):
-                        archive.write(teacher / name, prefix + name)
+                    if direct:
+                        prefix += 'Resources/'
+                        archive.write(runtime, prefix + RUNTIME_PATH, compress_type=zipfile.ZIP_STORED)
+                    else:
+                        for name in ('install.ps1', 'install-voice-resources.ps1', '安装到本机.cmd'):
+                            archive.write(teacher / name, prefix + name)
                     if offline:
                         for item, source in models:
                             archive.write(source, prefix + item['path'])
                         archive.writestr(prefix + 'voice-resources.json', json.dumps({'files': [
                             {key: item[key] for key in ('path', 'size', 'sha256')} for item, _ in models
                         ]}, ensure_ascii=False))
-                preparation = ('已包含本客户端所需的全部离线语音资源。' if offline else
-                    '这是轻量安装包。语音资源会在课间空闲时自动下载，也可在程序内点击“下载语音资源”。')
-                if classroom and offline and runtime:
-                    preparation += ' 旧白板请运行“安装或升级”，安装器会将随包的 Microsoft WebView2 放入教室端程序目录。'
-                elif classroom and runtime_item is not None:
-                    preparation += ' 旧白板首次安装请使用教室端完整包，随包准备白板网页组件。'
-                client_version = plan['version'] if classroom else teacher_manifest['version']
-                archive.writestr(prefix + '一步使用说明.txt', '\ufeff' + '\r\n'.join([
-                    'ICeClass 班伴 ' + client_version, preparation,
-                    '完整解压后，打开“教室端”文件夹，双击“安装或升级.cmd”。' if classroom else
-                    '完整解压后，打开“Windows教师端”文件夹，双击“安装到本机.cmd”。',
-                    '资源未就绪时仍可使用文字和原声录音等功能；语音准备页面显示进度，可暂停、重试和续传。',
-                    '已有程序先从托盘退出再安装，绑定、账号资料和设置会保留。',
-                    '首次绑定、账号登录和学校同步需要联网；离线资源不代表学校在线服务可离线使用。',
-                ]))
+                if direct:
+                    executable = 'ICeClass.exe' if classroom else 'ICeClass.Desktop.exe'
+                    archive.writestr(prefix + '一步使用说明.txt', '\ufeff' + '\r\n'.join([
+                        f'完整解压到本机固定文件夹，保留 Resources，双击 {executable}。无需安装或运行脚本。',
+                        '已有程序先从托盘退出，绑定、账号资料和设置会保留。首次绑定、登录及学校同步仍需联网。',
+                        '首次使用自动准备随包网页组件，离线语音资源已包含在本文件夹内。',
+                    ]))
+                else:
+                    preparation = ('已包含本客户端所需的全部离线语音资源。' if offline else
+                        '这是轻量安装包。语音资源会在课间空闲时自动下载，也可在程序内点击“下载语音资源”。')
+                    if classroom and offline and runtime:
+                        preparation += ' 旧白板请运行“安装或升级”，安装器会将随包的 Microsoft WebView2 放入教室端程序目录。'
+                    elif classroom and runtime_item is not None:
+                        preparation += ' 旧白板首次安装请使用教室端完整包，随包准备白板网页组件。'
+                    client_version = plan['version'] if classroom else teacher_manifest['version']
+                    archive.writestr(prefix + '一步使用说明.txt', '\ufeff' + '\r\n'.join([
+                        'ICeClass 班伴 ' + client_version, preparation,
+                        '完整解压后，打开“教室端”文件夹，双击“安装或升级.cmd”。' if classroom else
+                        '完整解压后，打开“Windows教师端”文件夹，双击“安装到本机.cmd”。',
+                        '资源未就绪时仍可使用文字和原声录音等功能；语音准备页面显示进度，可暂停、重试和续传。',
+                        '已有程序先从托盘退出再安装，绑定、账号资料和设置会保留。',
+                        '首次绑定、账号登录和学校同步需要联网；离线资源不代表学校在线服务可离线使用。',
+                    ]))
             temporary.replace(destination)
         finally:
             if temporary.exists():
                 temporary.unlink()
     if write_manifest:
-        manifest = describe_archives(output, plan['version'])
+        manifest = describe_archives(output, plan['version'], kinds)
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')
     elif signed:
         manifest_bytes = manifest_path.read_bytes()
-        if json.loads(manifest_bytes) != describe_archives(output, plan['version']):
+        if json.loads(manifest_bytes) != describe_archives(output, plan['version'], kinds):
             raise ValueError('Regenerated school downloads differ from the release manifest')
         (output / SCHOOL_MANIFEST).write_bytes(manifest_bytes)
         (output / SCHOOL_SIGNATURE).write_bytes(signature_path.read_bytes())

@@ -335,7 +335,7 @@ class UpdatePayloadTests(unittest.TestCase):
         workspace = self.root / "workspace"
         for folder in ("scripts", "Receiver", "Desktop", "server", "web_controller", "cloud/migrations", "docs/superpowers/specs"):
             (workspace / folder).mkdir(parents=True, exist_ok=True)
-        for name in ("package-release.ps1", "prepare-update-payloads.py", "prepare-delivery.ps1",
+        for name in ("package-release.ps1", "prepare-update-payloads.py", "prepare-delivery.ps1", "direct-resources.ps1",
                      "install-classroom.ps1", "install-desktop.ps1", "install-voice-resources.ps1",
                      "create-client-archives.py", "update-ubuntu.sh"):
             shutil.copyfile(ROOT / "scripts" / name, workspace / "scripts" / name)
@@ -458,22 +458,19 @@ class Program {
                         self.assertEqual(archive.read(paper_path + sheet), (workspace / "docs/纸卡" / sheet).read_bytes())
                 for name in archive.namelist():
                     self.assertNotIn(Path(name).name.lower(), {"config.json", ".env", "agents.md", "credentials.dpapi", "iceclass.db", "腾讯云api运维.md"})
-        with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-classroom.zip') as archive:
-            self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), receiver_bytes)
-            self.assertNotIn('ICeClass/教室端/VoiceResources/Asr/model.int8.onnx', archive.namelist())
+        self.assertFalse((distribution / 'release/ICeClass-9.8.7-classroom.zip').exists())
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-classroom-offline.zip') as archive:
             self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), receiver_bytes)
-            self.assertEqual(archive.read('ICeClass/教室端/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
+            self.assertEqual(archive.read('ICeClass/教室端/Resources/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-windows-x64.zip') as archive:
             self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), receiver_bytes)
             self.assertEqual(archive.read('ICeClass/Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher application')
-            self.assertNotIn('ICeClass/Windows教师端/VoiceResources/Asr/model.int8.onnx', archive.namelist())
-            self.assertEqual(archive.read('ICeClass/教室端/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
+            self.assertIn('ICeClass/Windows教师端/Resources/VoiceResources/Asr/model.int8.onnx', archive.namelist())
+            self.assertEqual(archive.read('ICeClass/教室端/Resources/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-desktop-windows-x64-offline.zip') as archive:
             self.assertEqual(archive.read('Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher application')
-            self.assertEqual(archive.read('Windows教师端/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
-        with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-desktop-windows-x64.zip') as archive:
-            self.assertEqual(archive.read('Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher application')
+            self.assertEqual(archive.read('Windows教师端/Resources/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
+        self.assertFalse((distribution / 'release/ICeClass-9.8.7-desktop-windows-x64.zip').exists())
 
         previous = self.root / "previous-server"
         with zipfile.ZipFile(server_zip) as archive:

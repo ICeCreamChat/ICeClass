@@ -21,6 +21,10 @@
 .wb-meter::-moz-meter-bar { background: var(--blue); border-radius: 12px; }
 .wb-meter-track { display: inline-block; min-width: 60px; width: clamp(60px, 9vw, 124px); vertical-align: middle; }
 .cq-table .cq-proportion { white-space: nowrap; }
+/* Keep the report scrollport clear of the default floating Banban launcher. */
+.teacher-liquid .cq-table-wrap:is([aria-label="学生统计"], [aria-label="知识点样本与正确率"]) { width: calc(100% - 72px); }
+.teacher-liquid [aria-label="学生统计"] :is(th, td):first-child { min-width: 8em; white-space: nowrap; }
+.teacher-liquid [aria-label="学生统计"] :is(th, td):last-child { padding-inline-end: 20px; }
 .cq-proportion .wb-meter-track { margin-inline-end: 9px; }
 .teacher-liquid [aria-label="本轮匿名选项分布"] .cq-table { min-width: 360px; }
 .teacher-liquid [aria-label="本轮匿名选项分布"] :is(th, td) { padding-inline: 10px; }
@@ -61,6 +65,11 @@
 #view-classroom-voice .classroom-voice-actions { grid-area: 1 / 2; justify-content: flex-end; }
 #view-classroom-voice .classroom-voice-actions .btn { flex: 0 0 auto; white-space: nowrap; min-height: 44px; padding: 6px 10px; font-size: 14px; }
 #view-classroom-voice .classroom-voice-player audio { grid-column: 1 / -1; justify-self: end; min-width: 0; }
+#view-classroom-voice .classroom-voice-receipt:not([hidden]) {
+  grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+}
+#view-classroom-voice .classroom-voice-receipt .btn { min-height: 44px; }
+#view-classroom-voice .classroom-voice-receipt [hidden] { display: none; }
 
 .teacher-liquid #controlOverview {
   grid-template-columns: repeat(2, minmax(0, 1fr));

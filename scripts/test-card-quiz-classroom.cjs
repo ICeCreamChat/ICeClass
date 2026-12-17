@@ -1954,6 +1954,81 @@ test('紧凑圆盘通过原生消息扫码、保存题目、翻页揭晓和返�
   } finally { await context.close(); }
 });
 
+test('无相机时停在原轮，主按钮仅按需显示手机码，取消后可重试相机或扫码接手',async t=>{
+  const {page,context,fixture}=await open({companion:true,scannerFixture:true,quickScan:true});
+  t.after(()=>context.close());
+  const session=()=>fixture.journals[0].session;
+  const waitPhase=phase=>page.waitForFunction(phase=>__quizWheelState.lesson.phase===phase&&!__quizWheelState.lesson.busy,phase);
+  await useNativeDisc(page); await startInPet(page);
+  await sector(page,'collect'); await waitPhase('collect');
+  await page.evaluate(()=>testScanner.options.onRead({cardNumber:1,option:'A'}));
+  await sector(page,'pause'); await waitPhase('paused');
+  const {currentRoundId}=session(), previous=(await wheel(page)).lesson;
+  assert.equal(previous.label,'继续收答');
+  await page.evaluate(()=>{
+    window.goodStart=testScanner.start;
+    testScanner.start=async()=>{throw new DOMException('not a device label','NotFoundError');};
+  });
+  const from=fixture.messages.length;
+  await sector(page,'collect',{key:previous.key});
+  await page.waitForFunction(()=>__quizWheelState.lesson.primary==='source'&&!__quizWheelState.lesson.busy);
+  const {lesson,actions,feedback}=await wheel(page);
+  assert.equal(lesson.label,'手机扫码'); assert.ok(lesson.enabled);
+  assert.equal(feedback,'未找到相机');
+  assert.ok(actions.some(a=>a.id==='collect'&&a.label==='重试相机'&&a.enabled));
+  assert.ok(actions.some(a=>a.id==='seal'&&a.enabled));
+  assert.deepEqual(fixture.messages.filter(m=>m.type==='camera-failure'),[{type:'camera-failure',reason:'NotFoundError'}]);
+  assert.equal(fixture.messages.slice(from).some(m=>m.state?.preview||m.action==='pair'),false);
+  const seq=session().seq;
+  await sector(page,'collect',{key:previous.key});
+  await sector(page,lesson.primary,{key:lesson.key}); await waitPhoneCode(page);
+  await sector(page,'source',{key:lesson.key});
+  assert.equal(fixture.messages.filter(m=>m.action==='pair').length,1);
+  assert.equal(session().seq,seq);
+  await sector(page,'back'); await waitPanel(page,'');
+  await page.evaluate(()=>{testScanner.start=window.goodStart;});
+  await sector(page,'collect',{key:lesson.key}); await waitPhase('collect');
+  await sector(page,'pause'); await waitPhase('paused');
+  assert.equal((await wheel(page)).lesson.label,'继续收答');
+  await page.evaluate(()=>{testScanner.start=async()=>{throw new DOMException('denied','NotAllowedError');};});
+  await sector(page,'collect');
+  await page.waitForFunction(()=>__quizWheelState.feedback==='相机权限受限'&&!__quizWheelState.lesson.busy);
+  await sector(page,'source'); await waitPhoneCode(page);
+  fixture.pairings=[{pairId:fixture.pairId,claimed:true}];
+  await waitPhase('collect'); await waitPanel(page,'');
+  assert.equal(session().source,'phone');
+  assert.equal(session().currentRoundId,currentRoundId);
+  assert.equal(session().questions[0].rounds[0].answers.s1.option,'A');
+  assert.deepEqual(fixture.errors,[]);
+});
+
+test('本机相机占用只重试一次，权限拒绝不重试也不弹出取景框',async t=>{
+  const {page,context,fixture}=await open({companion:true});
+  t.after(()=>context.close());
+  await page.evaluate(()=>window.__quizReceive({type:'visibility',visible:true,nativeDisc:true,cameraHandoff:true}));
+  await startInPet(page);
+  await page.evaluate(()=>{
+    const media=navigator.mediaDevices, start=media.getUserMedia.bind(media);
+    window.tries=0;
+    media.getUserMedia=async opts=>{if(++window.tries===1)throw new DOMException('busy','NotReadableError');return start(opts);};
+  });
+  await sector(page,'collect');
+  await page.waitForFunction(()=>__quizWheelState.cameraRunning&&!__quizWheelState.lesson.busy);
+  assert.equal(await page.evaluate(()=>window.tries),2);
+  await sector(page,'pause');
+  await page.waitForFunction(()=>__quizWheelState.lesson.phase==='paused'&&!__quizWheelState.lesson.busy);
+  await page.evaluate(()=>{
+    window.tries=0;
+    navigator.mediaDevices.getUserMedia=async()=>{window.tries++;throw new DOMException('denied','NotAllowedError');};
+  });
+  const from=fixture.messages.length;
+  await sector(page,'collect');
+  await page.waitForFunction(()=>__quizWheelState.lesson.primary==='source'&&!__quizWheelState.lesson.busy);
+  assert.equal(await page.evaluate(()=>window.tries),1);
+  assert.equal(fixture.messages.slice(from).some(m=>m.state?.preview),false);
+  assert.deepEqual(fixture.errors,[]);
+});
+
 test('本机无取景时可重开或换设备，相机失败和换源都先保存暂停，过期与后台命令无效', async () => {
   const {page,context,fixture} = await open({companion:true,scannerFixture:true,quickScan:true});
   const state = () => fixture.journals[0].session;

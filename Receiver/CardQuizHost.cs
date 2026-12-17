@@ -23,6 +23,7 @@ internal sealed class CardQuizHost : IDisposable
     private TaskCompletionSource<bool>? _leave;
     private sealed record CameraRelease(string Id, TaskCompletionSource<bool> Reply);
     private CameraRelease? _cameraRelease;
+    private readonly HashSet<string> _cameraFailures = [];
     private readonly TaskCompletionSource<bool> _paperLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource<JsonObject>? _paperReceipt;
     private string? _paperOperationId;
@@ -211,6 +212,12 @@ internal sealed class CardQuizHost : IDisposable
                                 release.Reply.TrySetException(new InvalidOperationException(error));
                             else release.Reply.TrySetResult(message["released"]?.GetValue<bool>() == true);
                         }
+                        break;
+                    case "camera-failure":
+                        if (_visible && AllowedPage(core.Source) && message["reason"]?.GetValue<string>() is { } reason &&
+                            reason is "NotFoundError" or "NotAllowedError" or "SecurityError" or "NotReadableError" or
+                                "AbortError" or "OverconstrainedError" or "NotSupportedError" && _cameraFailures.Add(reason))
+                            AppLog.Info("Paper camera unavailable: " + reason);
                         break;
                     case "camera-settled":
                         if (message["id"]?.GetValue<string>() is { } cameraId) _workshop?.FinishCameraOpen(this, cameraId);

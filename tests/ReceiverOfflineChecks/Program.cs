@@ -242,6 +242,7 @@ if (args is ["--island-acceptance", var acceptanceBinding, var acceptanceOutput]
 if (args is ["--island-restart-write", var restartWriteBinding, var restartWriteOutput]) { NativeIslandAcceptanceChecks.Run("write", restartWriteBinding, restartWriteOutput); return; }
 if (args is ["--island-restart-read", var restartReadBinding, var restartReadOutput]) { NativeIslandAcceptanceChecks.Run("read", restartReadBinding, restartReadOutput); return; }
 if (args is ["--island-fullscreen-probe", var probeOutput]) { NativeIslandAcceptanceChecks.FullscreenProbe(probeOutput); return; }
+if (args is ["--binding-reconnect-checks"]) { NativeIslandChecks.CheckReconnect(); return; }
 if (args is ["--native-island", var bindingPath]) { NativeIslandChecks.Run(bindingPath); return; }
 if (args is ["--island-visibility", var visibilityOutput]) { NativeIslandVisibilityChecks.Run(visibilityOutput); return; }
 if (args is ["--island-ribbon"]) { NativeRibbonChecks.Run(); return; }

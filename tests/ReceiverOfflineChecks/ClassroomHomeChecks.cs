@@ -11,7 +11,7 @@ internal static class ClassroomHomeChecks
         using var client = new HttpClient(handler);
         var api = new ClassroomHomeApi(client);
         var binding = new ReceiverConfig {Endpoint = "http://127.0.0.1:8869", DeviceId = "review-device",
-            DeviceToken = "review-token", ClassId = "review-class"};
+            DeviceToken = "review-token", ClassId = "review-class", BindingVersion = 7};
         var result = await api.SendAsync(binding, "?date=2026-11-04", null, default);
         Check(result.GetProperty("ok").GetBoolean(), "JSON response is returned");
         Check(handler.Uri == "http://127.0.0.1:8869/api/homework/classroom?date=2026-11-04", "request stays on configured service");
@@ -50,6 +50,7 @@ internal static class ClassroomHomeChecks
             Authorization = request.Headers.Authorization?.ToString();
             Device = request.Headers.GetValues("X-ICeClass-Device-Id").Single();
             Class = request.Headers.GetValues("X-ICeClass-Class-Id").Single();
+            Check(request.Headers.GetValues("X-ICeClass-Binding").Single() == "7", "homework pins the current binding generation");
             Body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
             return new HttpResponseMessage(Status) {Content = new StringContent(Response, Encoding.UTF8, "application/json")};
         }

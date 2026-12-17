@@ -142,10 +142,10 @@ class Homework:
             return self.reply({'error': '请使用教师账号登录。'}, 401)
         return self.service.require_user(request)
 
-    def device(self, request):
-        device = self.service.authenticate_device(request, request.headers.get('X-ICeClass-Device-Id') or '')
-        expected_class = request.headers.get('X-ICeClass-Class-Id')
-        if not device or not expected_class or device['class_id'] != expected_class:
+    def device(self, request, expected=None):
+        device = self.service.classroom_device(request, request.headers.get('X-ICeClass-Device-Id') or '',
+                                               request.headers.get('X-ICeClass-Class-Id'), expected)
+        if not device:
             return self.reply({'error': '教室绑定已失效或发生变化，请关闭后重新打开班级管理。'}, 401)
         return device
 
@@ -241,6 +241,9 @@ class Homework:
         if body.get('classId') != cid:
             return self.reply({'error': '只能登记当前绑定班级的作业。'}, 403)
         with self.db.transaction():
+            current = self.device(request, device)
+            if isinstance(current, web.Response):
+                return current
             profile = self.profile(cid)
             value = profile['value']
             if profile['revision'] != profile_revision or not profile_revision or value['activeTermId'] != tid:

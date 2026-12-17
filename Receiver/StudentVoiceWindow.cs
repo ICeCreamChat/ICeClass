@@ -144,7 +144,14 @@ public sealed class StudentVoiceWindow : Window
         && uri.Scheme == "https" && uri.Host == Host && uri.IsDefaultPort && uri.AbsolutePath == "/homework/classroom/index.html";
     private ReadingBrowser CreateBrowser()
     {
-        var browser = new ClassroomBrowser {HandleEscapeKey = false, HandleFullscreenKey = false, IsVisible = false};
+        var page = _pageLifetime.Token;
+        var browser = new ClassroomBrowser {
+            HandleEscapeKey = false, HandleFullscreenKey = false, IsVisible = false,
+            Preparation = new Progress<string>(message =>
+            {
+                if (!page.IsCancellationRequested && !_closed && !_retry.IsVisible) _message.Text = message;
+            })
+        };
         browser.FocusOutside += next => {
             if (!_closed && ReferenceEquals(browser, _browser))
                 browser.FocusPage(next ? CoreWebView2MoveFocusReason.Next : CoreWebView2MoveFocusReason.Previous);
@@ -159,9 +166,10 @@ public sealed class StudentVoiceWindow : Window
     {
         if (_closed || _loaded && !_failed) return;
         _browser.SetPageVisible(false); _browser.IsVisible = false;
-        _retry.IsVisible = false; _notice.IsVisible = true; _message.Text = "正在打开教室首页…";
+        _retry.IsVisible = false; _notice.IsVisible = true; _message.Text = ClassroomWebViewPackage.DirectLaunch
+            ? "正在打开教室首页，首次使用将自动准备组件…" : "正在打开教室首页…";
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, _pageLifetime.Token);
-        cancellation.CancelAfter(TimeSpan.FromSeconds(30));
+        cancellation.CancelAfter(TimeSpan.FromSeconds(ClassroomWebViewPackage.DirectLaunch ? 150 : 30));
         try {
             if (_failed) ResetBrowser();
             if (!_initialized) {

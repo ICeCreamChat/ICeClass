@@ -9,7 +9,8 @@
     <AssemblyName>ICeClass</AssemblyName>
     <RootNamespace>ICeClass.Receiver</RootNamespace>
     <DefineConstants>$(DefineConstants);ICECLASS_RECEIVER</DefineConstants>
-    <Version>2.5.44</Version>
+    <DefineConstants Condition="'$(ClassroomFieldTrial)' == 'true'">$(DefineConstants);ICECLASS_FIELD_TRIAL</DefineConstants>
+    <Version>2.5.46</Version>
     <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
     <EmbedVoiceResources Condition="'$(EmbedVoiceResources)' == ''">false</EmbedVoiceResources>
     <Product>ICeClass 班伴</Product>

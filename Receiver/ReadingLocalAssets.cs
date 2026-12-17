@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 
 namespace ICeClass.Receiver;
@@ -10,26 +11,41 @@ internal static class ReadingLocalAssets
         @"\A[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?-[a-f0-9]{32}(?:\.repair-[a-f0-9]{32})?(?<staged>\.(?:extract|incomplete)-[a-f0-9]{32})?\z",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private static readonly List<FileStream> Leases = [];
-    private static readonly Lazy<(string Path, long Size)[]> Required = new(() =>
+    // Extract and verify the same manifest, including the portrait used on classroom pages.
+    private static readonly Lazy<(string Name, string Path, long Size, byte[] Digest)[]> Required = new(() =>
     {
-        const string prefix = "ICeClass.Local/";
+        const string prefix = "ICeClass.Local/", portrait = "ICeClass.Island.banban.portrait.webp";
         var assembly = typeof(ReadingLocalAssets).Assembly;
-        return assembly.GetManifestResourceNames().Where(name => name.StartsWith(prefix, StringComparison.Ordinal)).Select(name =>
-        {
-            using var stream = assembly.GetManifestResourceStream(name)!;
-            return (name[prefix.Length..].Replace('\\', '/'), stream.Length);
-        }).ToArray();
+        return assembly.GetManifestResourceNames().Where(name => name.StartsWith(prefix, StringComparison.Ordinal) || name == portrait)
+            .Select(name =>
+            {
+                using var stream = assembly.GetManifestResourceStream(name)!;
+                var path = name == portrait ? "assets/banban/portrait.webp" : name[prefix.Length..].Replace('\\', '/');
+                return (name, path, stream.Length, SHA256.HashData(stream));
+            }).ToArray();
     });
 
-    private static bool Ready(string directory)
+    private static bool Ready(string directory, CancellationToken token)
     {
         var marker = Path.Combine(directory, ".complete");
         RequireUnlinkedPath(marker);
         if (!File.Exists(marker)) return false;
-        foreach (var (relative, size) in Required.Value)
+        var checkedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { directory };
+        foreach (var (_, relative, size, digest) in Required.Value)
         {
+            token.ThrowIfCancellationRequested();
             var file = new FileInfo(Path.Combine(directory, relative));
-            if (!file.Exists || file.Length != size || file.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+            if (checkedDirectories.Add(file.DirectoryName!)) RequireUnlinkedPath(file.DirectoryName!);
+            try
+            {
+                if (!file.Exists || file.Length != size || file.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+                using var stream = file.OpenRead();
+                if (!SHA256.HashData(stream).AsSpan().SequenceEqual(digest)) return false;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
         return true;
     }
@@ -48,7 +64,7 @@ internal static class ReadingLocalAssets
         await Gate.WaitAsync(token);
         try
         {
-            if (_ready is not null && Path.GetDirectoryName(_ready) == parent && Ready(_ready)) return _ready;
+            if (_ready is not null && Path.GetDirectoryName(_ready) == parent && Ready(_ready, token)) return _ready;
             var root = Path.Combine(parent,
                 ReceiverUpdateService.CurrentVersionText + "-" + typeof(ReadingLocalAssets).Module.ModuleVersionId.ToString("N"));
             RequireUnlinkedPath(parent);
@@ -57,12 +73,12 @@ internal static class ReadingLocalAssets
             using (await LockPublicationAsync(parent, token))
             {
                 // Never replace a directory that another WebView may still be reading.
-                if (!Ready(root))
+                if (!Ready(root, token))
                 {
                     if (Directory.Exists(root))
                         root = Directory.EnumerateDirectories(parent, Path.GetFileName(root) + ".repair-*")
                             .FirstOrDefault(d => CacheDirectoryName.IsMatch(Path.GetFileName(d)) &&
-                                !CacheDirectoryName.Match(Path.GetFileName(d)).Groups["staged"].Success && Ready(d))
+                                !CacheDirectoryName.Match(Path.GetFileName(d)).Groups["staged"].Success && Ready(d, token))
                             ?? root + ".repair-" + Guid.NewGuid().ToString("N");
                     if (!Directory.Exists(root)) await PopulateAsync(root, token);
                 }
@@ -82,12 +98,9 @@ internal static class ReadingLocalAssets
         Directory.CreateDirectory(stage);
         var stagePrefix = stage + Path.DirectorySeparatorChar;
         var assembly = typeof(ReadingLocalAssets).Assembly;
-        foreach (var name in assembly.GetManifestResourceNames().Where(n =>
-            n.StartsWith("ICeClass.Local/", StringComparison.Ordinal) || n == "ICeClass.Island.banban.portrait.webp"))
+        foreach (var (name, relative, _, _) in Required.Value)
         {
             token.ThrowIfCancellationRequested();
-            var relative = name == "ICeClass.Island.banban.portrait.webp" ? "assets/banban/portrait.webp"
-                : name["ICeClass.Local/".Length..].Replace('\\', '/');
             var path = Path.GetFullPath(Path.Combine(stage, relative));
             if (!path.StartsWith(stagePrefix, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("活动资源路径无效。");
@@ -98,7 +111,7 @@ internal static class ReadingLocalAssets
         }
         if (!File.Exists(Path.Combine(stage, "reading", "index.html"))) throw new IOException("客户端缺少本地活动资源。");
         await File.WriteAllTextAsync(Path.Combine(stage, ".complete"), ReceiverUpdateService.CurrentVersionText, token);
-        if (!Ready(stage)) throw new IOException("客户端活动资源不完整。");
+        if (!Ready(stage, token)) throw new IOException("客户端活动资源不完整。");
         Directory.Move(stage, root);
     }
 

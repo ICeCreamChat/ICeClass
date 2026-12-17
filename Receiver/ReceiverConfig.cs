@@ -11,6 +11,9 @@ public sealed class ReceiverConfig
     public string DeviceToken { get; set; } = "";
     public long BindingVersion { get; set; }
     internal ReceiverConfig Snapshot() => (ReceiverConfig)MemberwiseClone();
+    internal bool SameClassroom(ReceiverConfig other) =>
+        NormalizeEndpoint(Endpoint) == NormalizeEndpoint(other.Endpoint) && DeviceId == other.DeviceId &&
+        DeviceToken == other.DeviceToken && ClassId == other.ClassId && BindingVersion == other.BindingVersion;
     internal string VersionHeader => BindingVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
     internal void ScopeRequest(System.Net.Http.HttpRequestMessage request)
     {
@@ -23,16 +26,22 @@ public sealed class ReceiverConfig
     public bool StartWithWindows { get; set; } = true;
 
     internal static bool UsesAcceptanceProfile => Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") == "1";
-    internal static bool AllowsInstallIntegration => !UsesAcceptanceProfile;
+#if ICECLASS_FIELD_TRIAL
+    internal static bool FieldTrial => true;
+#else
+    internal static bool FieldTrial => false;
+#endif
+    internal static bool AllowsInstallIntegration => !UsesAcceptanceProfile && !FieldTrial;
     internal static string InstallationProfileDirectory(string installation) => UsesAcceptanceProfile
         ? Path.Combine(installation, "AcceptanceProfile") : installation;
-    private static ReceiverConfigStore Store => new(InstallationProfileDirectory(AppContext.BaseDirectory),
+    private static ReceiverConfigStore Store => new(FieldTrial && !UsesAcceptanceProfile ? null : InstallationProfileDirectory(AppContext.BaseDirectory),
         UsesAcceptanceProfile ? InstallationProfileDirectory(AppContext.BaseDirectory) : ReceiverPaths.ReceiverDirectory);
 
     public static string? TryLoadDefaultEndpoint()
     {
         foreach (var path in new[]
         {
+            Path.Combine(AppContext.BaseDirectory, "Resources", "cloud-url.txt"),
             Path.Combine(AppContext.BaseDirectory, "cloud-url.txt"),
             Path.Combine(AppContext.BaseDirectory, "receiver-defaults.json"),
         })

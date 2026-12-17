@@ -77,7 +77,7 @@ public sealed partial class App : Application
             base.OnFrameworkInitializationCompleted();
             return;
         }
-        if (!ReceiverConfig.UsesAcceptanceProfile) InitializeClientDiagnostics();
+        if (ReceiverConfig.AllowsInstallIntegration) InitializeClientDiagnostics();
         _speech = new SpeechService();
         _receiver = new CloudReceiverService(_speech, new ClassroomAgentService(paperOperation: OperatePaperAsync,
             captureApproval: ClassroomAgentCapturePrompt.ConfirmAsync));
@@ -86,8 +86,10 @@ public sealed partial class App : Application
         var lessonAudio = new ClassroomLessonAudio(() => ReadingExperience.IsOpen || _selfStudy?.UsesMicrophone == true ||
             _banbanVoiceWindow?.IsBusy == true || _studentVoiceWindow?.IsBusy == true || _creativeIdeasWindow?.IsVisible == true ||
             _speech?.IsBusy == true);
-        _workshop = new ClassroomWorkshopService(ReceiverPaths.PluginDirectory(AppContext.BaseDirectory, workshopPreview),
-            workshopPreview ? Path.Combine(AppContext.BaseDirectory, "PluginData", "VideoBooth", "data") : null) { LessonAudio = lessonAudio };
+        var workshopRoot = ReceiverConfig.FieldTrial ? Path.Combine(ReceiverPaths.DataRoot, "FieldTrial", "Hosted") : AppContext.BaseDirectory;
+        workshopPreview |= ReceiverConfig.FieldTrial;
+        _workshop = new ClassroomWorkshopService(ReceiverPaths.PluginDirectory(workshopRoot, workshopPreview),
+            workshopPreview ? Path.Combine(workshopRoot, "PluginData", "VideoBooth", "data") : null) { LessonAudio = lessonAudio };
         _mathReview = new ClassroomMathReview(_workshop, () => ReceiverConfig.TryLoad(out var current) ? current : null,
             transcript: lessonAudio.SnapshotAsync, speech: lessonAudio.SpeechAsync);
         lessonAudio.Changed = async (epoch, state, message) =>
@@ -168,6 +170,8 @@ public sealed partial class App : Application
         }
         else
         {
+            // Prepare in parallel with first enrollment. No platform connection is required.
+            if (ClassroomWebViewPackage.DirectLaunch && !confirmingUpdate) ClassroomWebViewPackage.PrepareInBackground();
             ShowEnrollment();
             waitForSurface = _ => Task.FromResult(_enrollmentWindow is { IsVisible: true } && !ReceiverConfig.HasBindingFile());
         }
@@ -258,7 +262,8 @@ public sealed partial class App : Application
         _updateMenuItem = new NativeMenuItem { Header = "检查更新" };
         _updateMenuItem.Click += async (_, _) => await CheckForUpdateAsync(true);
         menu.Items.Add(_updateMenuItem);
-        InstallTray(menu, "ICeClass 班伴", ShowStudentVoice);
+        if (ReceiverConfig.FieldTrial) _updateMenuItem.IsEnabled = false;
+        InstallTray(menu, ReceiverConfig.FieldTrial ? "ICeClass 班伴 · 现场验收" : "ICeClass 班伴", ShowStudentVoice);
     }
 
     private void InstallTray(NativeMenu menu, string name, Action open)
@@ -611,6 +616,7 @@ public sealed partial class App : Application
 
     private async Task CheckForUpdateAsync(bool userInitiated, ReceiverConfig? knownConfig = null, CancellationToken token = default)
     {
+        if (ReceiverConfig.FieldTrial) { SetUpdateState("现场验收版不更新原安装。", false); return; }
         if (Interlocked.Exchange(ref _updateInProgress, 1) != 0) return;
         try
         {

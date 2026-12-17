@@ -1,9 +1,17 @@
 function Invoke-VideoBoothSigningTool([string[]]$SigningArguments, [string]$Dotnet, [string]$ArtifactsPath) {
     if (!$Dotnet) { $Dotnet = if ($env:ICECLASS_DOTNET) { $env:ICECLASS_DOTNET } else { 'dotnet' } }
-    $buildArguments = if ($ArtifactsPath) { @('--artifacts-path', [IO.Path]::GetFullPath($ArtifactsPath)) } else { @() }
+    $project = Join-Path $PSScriptRoot 'UpdateSigning/UpdateSigning.csproj'
     Push-Location (Split-Path -Parent $PSScriptRoot)
     try {
-        & $Dotnet run --project (Join-Path $PSScriptRoot 'UpdateSigning/UpdateSigning.csproj') -c Release --no-launch-profile @buildArguments -- @SigningArguments | Out-Host
+        if ($ArtifactsPath) {
+            # .NET 8 run may launch the default bin/ path even after an isolated build.
+            $artifacts = [IO.Path]::GetFullPath($ArtifactsPath)
+            & $Dotnet build $project -c Release --artifacts-path $artifacts --nologo | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw '无法构建视频展台校验工具。' }
+            & $Dotnet (Join-Path $artifacts 'bin/UpdateSigning/release/UpdateSigning.dll') @SigningArguments | Out-Host
+        } else {
+            & $Dotnet run --project $project -c Release --no-launch-profile -- @SigningArguments | Out-Host
+        }
         if ($LASTEXITCODE -ne 0) { throw '视频展台发布签名或 ZIP 校验失败。' }
     } finally { Pop-Location }
 }

@@ -265,7 +265,8 @@ internal static partial class WorkshopLifecycleChecks
                     Assert(ClassroomBoothInstall.TryRun(["--install-classroom-booth", "rollback", installer, transaction, "preview"]) &&
                         Environment.ExitCode == 1 && errors.ToString().Contains("有效的本机绑定", StringComparison.Ordinal),
                         "the installer rejects preview scope without a local binding");
-                    File.WriteAllText(Path.Combine(installer, "config.json"), JsonSerializer.Serialize(binding));
+                    var profile = Directory.CreateDirectory(ReceiverConfig.InstallationProfileDirectory(installer));
+                    File.WriteAllText(Path.Combine(profile.FullName, "config.json"), JsonSerializer.Serialize(binding));
                     Environment.ExitCode = 0;
                     Assert(ClassroomBoothInstall.TryRun(["--install-classroom-booth", "rollback", installer, transaction, "profile"]) &&
                         Environment.ExitCode == 1 && errors.ToString().Contains("必须使用预览安装范围", StringComparison.Ordinal),
@@ -640,7 +641,7 @@ internal static partial class WorkshopLifecycleChecks
     {
         var root = Path.Combine(Path.GetTempPath(), "ICeClass-workshop-package-" + Guid.NewGuid().ToString("N"));
         ClassroomWorkshopService? service = null;
-        BanbanPetWindow? pet = null;
+        BanbanVoiceWindow? voice = null;
         StudentVoiceWindow? home = null;
         CardQuizHost? quiz = null;
         Window? quizWindow = null;
@@ -663,7 +664,7 @@ internal static partial class WorkshopLifecycleChecks
                 CameraEnvironmentOptions = new CoreWebView2EnvironmentOptions($"--disable-features=WebRtcHideLocalIpsWithMdns {fakeCamera}")
             };
             var binding = new ReceiverConfig { Endpoint = "http://127.0.0.1:1", DeviceId = Guid.NewGuid().ToString(),
-                ClassId = Guid.NewGuid().ToString(), ClassName = "展台交接测试", DeviceToken = "synthetic-token" };
+                ClassId = Guid.NewGuid().ToString(), ClassName = "展台交接测试", DeviceToken = "synthetic-token", BindingVersion = 1 };
             service.SetBinding(binding);
             await ReadingLocalAssets.EnsureAsync(Path.Combine(root, "ReadingAssets"), CancellationToken.None);
             CardQuizService.For(binding).Store.SaveCache("context", new JsonObject { ["classId"] = binding.ClassId,
@@ -734,8 +735,10 @@ internal static partial class WorkshopLifecycleChecks
             Console.WriteLine("PASS one workshop click enables and opens the signed booth without selection or interrupting paper capture");
             await service.StopAsync();
 
-            pet = new BanbanPetWindow(() => { }, () => { }, () => { }, _ => { }, Path.Combine(root, "pet.json"), binding, service);
-            pet.ShowPet(false);
+            // Use the real voice-window handoff: constructing a pet directly masks lost binding versions.
+            voice = new BanbanVoiceWindow(binding, () => { }, enabled: false, petPreferencePath: Path.Combine(root, "pet.json"), workshop: service);
+            voice.ShowPet();
+            var pet = desktop.Windows.OfType<BanbanPetWindow>().Single();
             VideoBoothPlacementWindow OpenPlacement()
             {
                 pet.PetMenu.ShowPage(pet, size: false, classroom: false, opener: null);
@@ -790,6 +793,34 @@ internal static partial class WorkshopLifecycleChecks
             if (!Status().GetProperty("ready").GetBoolean())
                 throw new InvalidOperationException("The touch placement did not open a ready booth window.");
             var readyMilliseconds = placementTime.ElapsedMilliseconds;
+            if (ReceiverConfig.FieldTrial)
+            {
+                var form = System.Windows.Forms.Application.OpenForms.OfType<WorkbenchForm>().Single();
+                var trialPorts = JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(Path.Combine(data, "ports.json")));
+                var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+                foreach (var key in new[] { "http", "https" })
+                {
+                    var port = trialPorts.GetProperty(key).GetInt32();
+                    if (!listeners.Any(p => p.Port == port && IPAddress.IsLoopback(p.Address)) ||
+                        listeners.Any(p => p.Port == port && !IPAddress.IsLoopback(p.Address)))
+                        throw new InvalidOperationException("The trial booth must only listen on loopback.");
+                }
+                if (trialPorts.GetProperty("stun").GetInt32() != 0 || !paper.CameraRunning)
+                    throw new InvalidOperationException("Unexpected trial listener or camera transfer.");
+                Task<bool> BoothPage(string script) => (Task<bool>)form.Invoke((Func<Task<bool>>)(async () =>
+                    await form.Browser.CoreWebView2.ExecuteScriptAsync(script) == "true"));
+                await BoothPage("document.getElementById('startCamera').click(); true");
+                await WaitForPaper(state => !state.CameraRunning && state.Lesson.Phase == "paused" && state.Lesson.Number == question,
+                    "Hosted booth did not pause paper capture.");
+                await WaitForAsync(() => BoothPage("!!document.querySelector('#stage.has-video video')?.videoWidth"), "No synthetic booth frames.");
+                await service.StopAsync();
+                if (service.IsRunning || System.Windows.Forms.Application.OpenForms.OfType<WorkbenchForm>().Any())
+                    throw new InvalidOperationException("Hosted booth remained open after stop.");
+                quiz.ActivateCompanionAction(new("collect", Key: paper.Lesson.Key));
+                await WaitForPaper(state => state.CameraRunning && state.Lesson.Number == question, "Paper capture failed after booth closed.");
+                Console.WriteLine($"PASS trial: signed bundle, Esc, placement ({readyMilliseconds} ms), loopback only, synthetic camera handoff and return.");
+                return;
+            }
             var expectedExe = Path.Combine(root, "Plugins", ClassroomPluginPackage.PluginId, "ICeClass.VideoBooth.exe");
             Task<IntPtr> WaitForPlacedBooth(Func<AutomationElement, bool> ready) => Task.Run(async () =>
             {
@@ -828,7 +859,7 @@ internal static partial class WorkshopLifecycleChecks
             if (installedBrowserFolder is not null)
             {
                 GetWindowThreadProcessId(boothHandle, out var boothPid);
-                var fixedFolder = Path.Combine(AppContext.BaseDirectory, "WebView2", ClassroomWebViewRuntime.BundledVersion);
+                var fixedFolder = Path.Combine(ClassroomWebViewPackage.CacheRoot, "WebView2", ClassroomWebViewRuntime.BundledVersion);
                 if (boothPid == 0 || !UsesBrowserExecutable(boothPid, fixedFolder))
                     throw new InvalidOperationException("The managed booth did not start a browser from the classroom's fixed runtime.");
                 if (Directory.Exists(Path.Combine(Path.GetDirectoryName(expectedExe)!, "browser")))
@@ -926,7 +957,7 @@ internal static partial class WorkshopLifecycleChecks
             quiz?.Dispose();
             quizWindow?.Close();
             CardQuizService.Stop();
-            pet?.Shutdown();
+            voice?.Shutdown();
             home?.Close();
             if (service is not null) try { await service.DisposeAsync(); } catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
             ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(Environment.ExitCode);

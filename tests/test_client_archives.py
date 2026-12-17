@@ -77,6 +77,36 @@ def make_external_release(root):
 
 
 class ClientArchiveTests(unittest.TestCase):
+    def test_direct_launch_packages_are_independent_and_full_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receiver, _, _ = make_external_release(root)
+            install = receiver / 'program-manifest.json'
+            install.write_text(json.dumps({**json.loads(install.read_bytes()), 'directLaunch': True}))
+            output = root / 'downloads'
+            generator.create_archives(root, output, write_manifest=True)
+            expected = {'ICeClass-classroom-offline.zip', 'ICeClass-teacher-offline.zip'}
+            self.assertEqual({p.name for p in output.glob('*.zip')}, expected)
+            receipt = json.loads((receiver / generator.SCHOOL_MANIFEST).read_bytes())
+            self.assertEqual({entry['name'] for entry in receipt['archives']}, expected)
+            for kind, prefix, exe in [('classroom', 'ICeClass/教室端/', 'ICeClass.exe'),
+                                      ('teacher', 'Windows教师端/', 'ICeClass.Desktop.exe')]:
+                with zipfile.ZipFile(output / f'ICeClass-{kind}-offline.zip') as full:
+                    resources = prefix + 'Resources/'
+                    members = [name.removeprefix(prefix) for name in full.namelist() if name.startswith(prefix)]
+                    self.assertEqual({name.split('/')[0] for name in members}, {exe, 'Resources'})
+                    self.assertFalse(any(name.endswith(('.cmd', '.ps1', '.bat')) for name in members))
+                    self.assertEqual(full.read(resources + generator.RUNTIME_PATH), b'fixed cabinet')
+                    self.assertEqual(full.read(resources + 'VoiceResources/Asr/model.int8.onnx'), b'model')
+                    if kind == 'classroom':
+                        self.assertEqual(full.read(resources + generator.BOOTH_PATH), b'signed booth')
+            plan_path = receiver / 'update-plan.json'
+            plan = json.loads(plan_path.read_bytes())
+            plan['files'] = [file for file in plan['files'] if file['path'] != generator.RUNTIME_PATH]
+            plan_path.write_text(json.dumps(plan))
+            with self.assertRaises(ValueError):
+                generator.create_archives(root, output, write_manifest=True)
+
     def test_lightweight_and_offline_contents_match_their_promises(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

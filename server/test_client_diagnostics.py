@@ -170,6 +170,25 @@ class ClientDiagnosticTests(ServerTestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(self.app[service.STORE_KEY].one('SELECT count(*) AS n FROM client_diagnostics')['n'], 0)
 
+    async def test_device_rebound_to_same_class_during_upload_is_rejected(self):
+        device = await self.enroll_test_device()
+        db = self.app[service.STORE_KEY]
+        authenticate = service.authenticate_device
+
+        def rebind_after_snapshot(request, device_id):
+            snapshot = authenticate(request, device_id)
+            # A -> B -> A leaves the same class but advances the binding twice.
+            if snapshot['binding_version'] == device['bindingVersion']:
+                db.run('UPDATE devices SET binding_version=binding_version+2 WHERE id=?', (device_id,))
+            return snapshot
+
+        headers = {'Authorization': 'Bearer ' + device['deviceToken'], 'X-ICeClass-Device': device['deviceId']}
+        with patch.object(service, 'authenticate_device', side_effect=rebind_after_snapshot):
+            response = await self.client.post('/api/client-diagnostics',
+                json={**self.report(), 'edition': 'classroom', 'kind': 'error'}, headers=headers)
+        self.assertEqual(response.status, 401, await response.text())
+        self.assertEqual(db.one('SELECT count(*) AS n FROM client_diagnostics')['n'], 0)
+
     async def test_only_superadmin_can_read_diagnostics(self):
         await self.bootstrap_and_login()
         _, sent = await self.json_request('POST', '/api/client-diagnostics', self.report(), csrf=True)

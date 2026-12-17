@@ -227,6 +227,7 @@ class Management:
             self.db.run('DELETE FROM devices WHERE class_id=?', (cid,))
             self.db.run('DELETE FROM classes WHERE id=?', (cid,))
             self.service.audit(self.db, user['id'], 'class.delete', 'class', cid, json.dumps({'name': row['name']}, ensure_ascii=False))
+        self.service.rooms(request).prune_voice_deadlines()
         ideas.unlink_media(attachments)
         self.service.unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
         await self.service.rooms(request).disconnect_all(cid)

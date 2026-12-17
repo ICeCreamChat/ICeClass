@@ -105,8 +105,11 @@ def verify_classroom_voice(archive, directory, manifest, voice, *, offline):
     if manifest.get('offlineVoice', False) is not offline:
         raise ValueError(f'{archive.filename}: incorrect classroom offline voice mode')
     prefix = directory + 'VoiceResources/'
+    separate = {directory + BOOTH_PATH}
+    if offline and manifest.get('directLaunch') is True:
+        separate.add(prefix + 'WebView2-x64.cab')
     actual = {name for name in archive.namelist()
-              if name.startswith(prefix) and not name.endswith('/') and name != directory + BOOTH_PATH}
+              if name.startswith(prefix) and not name.endswith('/') and name not in separate}
     expected = {directory + path for path in voice} if offline else set()
     if actual != expected:
         raise ValueError(f'{archive.filename}: unexpected or missing classroom voice resources')
@@ -153,11 +156,17 @@ async def boot_packaged_server(root, version):
 def verify(args):
     root, version = args.directory.resolve(), args.version
     checks, artifacts = [], []
-    lightweight = tuple(map(int, version.split('.'))) >= (2, 5, 5)
+    release_version = tuple(map(int, version.split('.')))
+    lightweight = release_version >= (2, 5, 5)
+    full_only = release_version >= (2, 5, 46)
     if args.require_authenticode and not lightweight:
-        raise ValueError('Authenticode verification requires the full and lightweight Windows packages')
-    kinds = ['windows-x64', 'server', 'classroom', 'desktop-windows-x64']
-    if lightweight: kinds += ['classroom-offline', 'desktop-windows-x64-offline']
+        raise ValueError('Authenticode verification requires Windows packages with offline resources')
+    packages = {} if full_only else {'classroom': 'classroom', 'teacher': 'desktop-windows-x64'}
+    if lightweight:
+        packages.update({'classroom-offline': 'classroom-offline', 'teacher-offline': 'desktop-windows-x64-offline'})
+    kinds = ['windows-x64', 'server', *packages.values()]
+    if full_only and any((root / f'ICeClass-{version}-{kind}.zip').exists() for kind in ('classroom', 'desktop-windows-x64')):
+        raise ValueError('Unexpected lightweight client package in release directory')
     if args.require_signatures:
         verify_signature(root / f'ICeClass-{version}-archives.json')
     for kind in kinds:
@@ -188,6 +197,9 @@ def verify(args):
         receiver_release = server / 'receiver_release'
         install_path = receiver_release / 'program-manifest.json'
         classroom_install = json.loads(install_path.read_text('utf-8-sig')) if install_path.is_file() else {}
+        direct_launch = classroom_install.get('directLaunch') is True
+        if full_only and not direct_launch:
+            raise ValueError('This release requires complete direct-launch clients')
         addressed = classroom_install.get('offlineVoice') is True or not (receiver_release / CLASSROOM_EXE).exists()
         hashes = {}
         executables = {}
@@ -292,34 +304,38 @@ def verify(args):
             assert start and end, 'Missing Ubuntu package-preparation block'
             prepared = Path(temporary) / "server-download"
             prepared.mkdir()
-            # Rebuilding all four client downloads includes the offline models and fixed runtimes.
+            # Rebuild downloads including the offline models and fixed runtimes.
             result = subprocess.run([sys.executable, "-c", preflight,
                 str(root / f"ICeClass-{version}-server.zip"), str(prepared), version],
                 capture_output=True, text=True, encoding="utf-8", timeout=600)
             assert result.returncode == 0, result.stdout + result.stderr
             download_root = prepared / 'ICeClass-server/client-downloads' if lightweight else prepared
-            with zipfile.ZipFile(download_root / "ICeClass-classroom.zip") as download, \
-                    zipfile.ZipFile(root / f"ICeClass-{version}-classroom.zip") as classroom:
+            sample = 'classroom-offline' if full_only else 'classroom'
+            with zipfile.ZipFile(download_root / f"ICeClass-{sample}.zip") as download, \
+                    zipfile.ZipFile(root / f"ICeClass-{version}-{sample}.zip") as classroom:
                 assert download.testzip() is None
-                for filename in ("install.ps1", "安装或升级.cmd", "program-manifest.json", "一步使用说明.txt"):
-                    name = "ICeClass/教室端/" + filename
+                files = ["program-manifest.json", "一步使用说明.txt"]
+                if not full_only:
+                    files += ["install.ps1", "安装或升级.cmd"]
+                for filename in files:
+                    name = "ICeClass/教室端/" + ("Resources/" if full_only else "") + filename
                     assert download.read(name) == classroom.read(name), filename
             checks.append("Ubuntu preparation generates the same classroom installer and instructions without deploying")
             if lightweight:
-                for public, release in [('classroom', 'classroom'), ('classroom-offline', 'classroom-offline'),
-                                        ('teacher', 'desktop-windows-x64'), ('teacher-offline', 'desktop-windows-x64-offline')]:
+                assert {p.name for p in download_root.glob('*.zip')} == {f'ICeClass-{k}.zip' for k in packages}
+                for public, release in packages.items():
                     with zipfile.ZipFile(download_root / f'ICeClass-{public}.zip') as generated, \
                             zipfile.ZipFile(root / f'ICeClass-{version}-{release}.zip') as packaged:
                         assert [(f.filename, f.file_size, f.CRC) for f in generated.infolist()] == [
                             (f.filename, f.file_size, f.CRC) for f in packaged.infolist()], release
-                checks.append('Ubuntu preparation regenerates all four identical client package contents')
+                checks.append('Ubuntu preparation regenerates identical client package contents')
             if args.require_signatures:
                 for filename in (SCHOOL_MANIFEST, SCHOOL_SIGNATURE):
                     assert (download_root / filename).read_bytes() == (server / 'receiver_release' / filename).read_bytes(), filename
-                for kind in ('classroom', 'classroom-offline', 'teacher', 'teacher-offline'):
+                for kind in packages:
                     run_signer('verify-school-archive', download_root / SCHOOL_MANIFEST, download_root / SCHOOL_SIGNATURE,
                                version, download_root / f'ICeClass-{kind}.zip')
-                checks.append('all four regenerated school downloads pass the public installer verification command')
+                checks.append('all regenerated school downloads pass the public installer verification command')
                 boot_root = prepared / 'ICeClass-server'
         result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--server-root", str(boot_root), "--version", version],
             cwd=temporary, capture_output=True, text=True, encoding="utf-8", timeout=40)
@@ -327,9 +343,8 @@ def verify(args):
         checks.append("extracted backend imports, initializes a fresh database and serves authenticated island routes")
         if args.require_signatures:
             checks.append('school HTTP download endpoints serve the original detached manifest and signature')
-        clients = [("classroom", "ICeClass.exe"), ("desktop-windows-x64", "ICeClass.Desktop.exe"),
-                   ("windows-x64", "ICeClass.exe"), ("windows-x64", "ICeClass.Desktop.exe")]
-        if lightweight: clients += [('classroom-offline', 'ICeClass.exe'), ('desktop-windows-x64-offline', 'ICeClass.Desktop.exe')]
+        clients = [('windows-x64', CLASSROOM_EXE), ('windows-x64', DESKTOP_EXE)]
+        clients += [(kind, CLASSROOM_EXE if kind.startswith('classroom') else DESKTOP_EXE) for kind in packages.values()]
         for kind, filename in clients:
             with zipfile.ZipFile(root / f"ICeClass-{version}-{kind}.zip") as archive:
                 names = [name for name in archive.namelist() if name.endswith("/" + filename)]
@@ -340,10 +355,20 @@ def verify(args):
                     if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
                         raise ValueError(f'{kind}: {filename} differs from the verified executable')
                 directory = names[0].rsplit('/', 1)[0] + '/'
+                direct = direct_launch and (kind == 'windows-x64' or kind.endswith('-offline'))
+                if direct:
+                    members = [name[len(directory):] for name in archive.namelist() if name.startswith(directory)]
+                    if {item.split('/')[0] for item in members if item} != {filename, 'Resources'} or any(
+                            item.lower().endswith(('.cmd', '.bat', '.ps1')) for item in members):
+                        raise ValueError(f'{kind}: expected one EXE and Resources, no installation scripts')
+                    directory += 'Resources/'
+                    verify_archive_file(archive, directory + 'VoiceResources/WebView2-x64.cab', runtime)
+                    checks.append(kind + ': direct EXE and pinned fixed WebView2 for ' + filename)
                 if filename == "ICeClass.exe" and tuple(map(int, version.split("."))) >= (2, 5, 1):
-                    install = archive.read(directory + "install.ps1")
-                    assert install.startswith(b"\xef\xbb\xbf"), "Windows PowerShell installer requires UTF-8 BOM"
-                    assert b"powershell.exe" in archive.read(directory + "安装或升级.cmd")
+                    if not direct:
+                        install = archive.read(directory + "install.ps1")
+                        assert install.startswith(b"\xef\xbb\xbf"), "Windows PowerShell installer requires UTF-8 BOM"
+                        assert b"powershell.exe" in archive.read(directory + "安装或升级.cmd")
                     manifest = json.loads(archive.read(directory + "program-manifest.json").decode("utf-8-sig"))
                     assert tuple(map(int, manifest["version"].split(".")))[:3] == tuple(map(int, version.split(".")))
                     assert manifest["size"] == archive.getinfo(names[0]).file_size
@@ -352,7 +377,7 @@ def verify(args):
                         assert manifest.get('webView2') == (None if kind == 'classroom' else runtime), kind
                     if 'webView2' in manifest:
                         assert kind != 'classroom', 'Lightweight classroom includes a runtime prerequisite'
-                        cabinet_name = directory + 'WebView2-x64.cab'
+                        cabinet_name = directory + ('VoiceResources/' if direct else '') + 'WebView2-x64.cab'
                         assert archive.getinfo(cabinet_name).file_size == manifest['webView2']['size']
                         with archive.open(cabinet_name) as stream:
                             assert hashlib.file_digest(stream, 'sha256').hexdigest() == manifest['webView2']['sha256']
@@ -366,20 +391,21 @@ def verify(args):
                         verify_classroom_voice(archive, directory, manifest, classroom_voice, offline=kind != 'classroom')
                         if args.require_signatures:
                             signed_names = ('update-plan.json', 'update-plan.sig')
-                            if kind == 'windows-x64':
+                            if kind == 'windows-x64' or direct:
                                 signed_names += ('VideoBooth.json', 'VideoBooth.sig')
                             for name in signed_names:
                                 if archive.read(directory + name) != (receiver_release / name).read_bytes():
                                     raise ValueError(f'{kind}: classroom installer has different {name}')
-                    checks.append(kind + ": classroom installer encoding, entry point and verified program manifest")
+                    checks.append(kind + ': classroom entry point and verified program manifest')
                 if lightweight and filename == 'ICeClass.Desktop.exe':
-                    assert 'install-voice-resources.ps1' in archive.read(directory + 'install.ps1').decode('utf-8-sig')
-                    assert directory + 'install-voice-resources.ps1' in archive.namelist()
+                    if not direct:
+                        assert 'install-voice-resources.ps1' in archive.read(directory + 'install.ps1').decode('utf-8-sig')
+                        assert directory + 'install-voice-resources.ps1' in archive.namelist()
                     if kind in ('windows-x64', 'desktop-windows-x64-offline'):
                         manifest = json.loads(archive.read(directory + 'voice-resources.json').decode('utf-8-sig'))
                         assert sorted(manifest['files'], key=lambda f: f['path']) == sorted([
                             {key: item[key] for key in ('path', 'size', 'sha256')} for item in voice_files], key=lambda f: f['path'])
-                        shared_classroom = addressed and kind == 'windows-x64'
+                        shared_classroom = addressed and kind == 'windows-x64' and not direct
                         if manifest.get('sharedClassroom', False) is not shared_classroom:
                             raise ValueError(f'{kind}: incorrect teacher voice resource source')
                         if shared_classroom:
@@ -388,7 +414,7 @@ def verify(args):
                         else:
                             for item in voice_files:
                                 verify_archive_file(archive, directory + item['path'], item)
-                        checks.append(kind + ': complete, verified teacher ASR resources and installer')
+                        checks.append(kind + ': complete, verified teacher ASR resources')
                     else:
                         assert not any('/VoiceResources/' in name for name in archive.namelist())
                         checks.append(kind + ': lightweight teacher package contains no models')

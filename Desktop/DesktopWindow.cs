@@ -61,7 +61,10 @@ internal sealed partial class DesktopWindow : Window
     {
         _app = app; _endpoint = endpoint; _main = main; _initialAddress = address ?? endpoint + "/";
         _updateTrust = updateTrust ?? UpdateTrust.Pinned;
-        _browser = new ReadingBrowser();
+        _browser = new TeacherBrowser(new Progress<string>(message =>
+        {
+            if (!_disposed && !_initialized && !_retry.IsVisible) _errorNote.Text = message;
+        }));
         _browser.HandleEscapeKey = false; _browser.HandleFullscreenKey = false; _browser.IsVisible = false;
         InitializeClientDiagnostics();
         TeacherAction[] teacherActions =
@@ -298,6 +301,12 @@ internal sealed partial class DesktopWindow : Window
             }
         }
         catch (OperationCanceledException) { }
+        catch (Exception error) when (ClassroomWebViewPackage.DirectLaunch && _browser.Core is null)
+        {
+            if (_disposed) return;
+            DesktopLog.Write(error);
+            ShowError("工作台组件未能启动", "请检查本机可用空间后点“重新连接”。若仍失败，请完整解压教师端到本机新文件夹，保留 Resources，再打开 ICeClass.Desktop.exe。也可先用学校网页端。");
+        }
         catch (WebView2RuntimeNotFoundException error)
         {
             if (confirmingUpdate) DesktopLog.Write(error);
@@ -695,7 +704,8 @@ internal sealed partial class DesktopWindow : Window
     private void ShowLoading()
     {
         _browser.SetPageVisible(false); _browser.IsVisible = false;
-        _errorTitle.Text = "正在准备工作台"; _errorNote.Text = "首次打开可能需要片刻，请稍候。";
+        _errorTitle.Text = "正在准备工作台"; _errorNote.Text = !_initialized && ClassroomWebViewPackage.DirectLaunch
+            ? "首次打开会自动准备随包网页组件，请稍候。" : "首次打开可能需要片刻，请稍候。";
         _error.IsVisible = true; _retry.IsVisible = false; _runtime.IsVisible = false; _progress.IsVisible = true;
     }
     private void ShowPage() { _error.IsVisible = false; _browser.IsVisible = true; _browser.SetPageVisible(IsVisible); }

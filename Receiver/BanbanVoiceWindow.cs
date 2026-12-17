@@ -33,10 +33,9 @@ internal sealed class BanbanVoiceWindow : Window
         // The receiver updates its configuration object in place on re-binding.
         // Keep an immutable identity snapshot. The device token stays in native
         // memory and is only attached to this origin's API requests, never JS.
-        _binding = new ReceiverConfig { Endpoint = binding.Endpoint, DeviceId = binding.DeviceId, DeviceToken = binding.DeviceToken,
-            ClassId = binding.ClassId, ClassName = binding.ClassName };
+        _binding = binding.Snapshot();
         _stopComputer = stopComputer;
-        _origin = new Uri(binding.Endpoint.TrimEnd('/') + "/");
+        _origin = new Uri(_binding.Endpoint.TrimEnd('/') + "/");
         _voicePreferencePath = petPreferencePath is null ? null :
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(petPreferencePath))!, "banban-voice.json");
         _voice = new BanbanVoiceService(enabled ?? BanbanVoicePreferences.Load(_voicePreferencePath));
@@ -130,8 +129,7 @@ internal sealed class BanbanVoiceWindow : Window
         ReportCallFailure();
     }
 
-    internal bool Matches(ReceiverConfig binding) => _binding.Endpoint == binding.Endpoint && _binding.DeviceId == binding.DeviceId
-        && _binding.DeviceToken == binding.DeviceToken && _binding.ClassId == binding.ClassId && _binding.ClassName == binding.ClassName;
+    internal bool Matches(ReceiverConfig binding) => _binding.SameClassroom(binding) && _binding.ClassName == binding.ClassName;
 
     internal void CancelCurrentTask() => _voice.CancelTask();
 
@@ -188,6 +186,7 @@ internal sealed class BanbanVoiceWindow : Window
                 e.Request.Headers.SetHeader("Authorization", "Bearer " + _binding.DeviceToken);
                 e.Request.Headers.SetHeader("X-ICeClass-Device", _binding.DeviceId);
                 e.Request.Headers.SetHeader("X-ICeClass-Class", _binding.ClassId);
+                e.Request.Headers.SetHeader("X-ICeClass-Binding", _binding.VersionHeader);
                 e.Request.Headers.RemoveHeader("Cookie");
             };
             core.NavigationStarting += (_, e) =>

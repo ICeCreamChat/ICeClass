@@ -76,7 +76,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
     internal ClassroomWorkshopService(string? root = null, string? boothData = null)
         : this(new ClassroomPluginPackage(root ?? ReceiverPaths.PluginDirectory(AppContext.BaseDirectory),
             RuntimeInformation.OSArchitecture == Architecture.X86 ? "win-x86" : "win-x64",
-            ClassroomPluginTrust.ReadEmbedded(), Path.Combine(AppContext.BaseDirectory, ClassroomPluginPackage.BundledArchivePath)),
+            ClassroomPluginTrust.ReadEmbedded(), ICeClass.Updates.IncrementalUpdates.TargetPath(AppContext.BaseDirectory, ClassroomPluginPackage.BundledArchivePath)),
             boothData ?? ReceiverPaths.BoothData)
     { }
 
@@ -351,23 +351,32 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
             }
             var name = "ICeClass.VideoBooth." + Guid.NewGuid().ToString("N");
             var prepare = _waitingForPlacement;
-            NamedPipeServerStream pipe;
-            int pid;
-            try
+            // The field kit runs our compiled-in booth with its own data tree, never an external assembly.
+            // A normal installation still falls back only on the two recognized process policy errors.
+            NamedPipeServerStream? pipe = null;
+            if (!ReceiverConfig.FieldTrial)
             {
-                var (child, channel) = await Task.Run(() =>
+                try
                 {
-                    var process = LaunchPlugin(files, name, _boothData, out var channel, prepare);
-                    return (process, channel);
-                }, opening.Token);
-                _child = child;
-                pipe = channel;
+                    (_child, pipe) = await Task.Run(() =>
+                    {
+                        var process = LaunchPlugin(files, name, _boothData, out var channel, prepare);
+                        return (process, channel);
+                    }, opening.Token);
+                }
+                catch (ClassroomPluginProcess.PolicyBlocked error)
+                {
+                    AppLog.Info($"VideoBooth standalone blocked by Windows policy ({error.NativeErrorCode}); starting built-in workshop.");
+                }
+            }
+            int pid;
+            if (_child is { } child && pipe is not null)
+            {
                 pid = child.Process.Id;
                 _boothExit = ObserveExitAsync(child.Process);
             }
-            catch (ClassroomPluginProcess.PolicyBlocked error)
+            else
             {
-                AppLog.Info($"VideoBooth standalone blocked by Windows policy ({error.NativeErrorCode}); starting built-in workshop.");
                 (pipe, _boothExit) = await StartBuiltInAsync(files, name, prepare, run.Token, opening.Token);
                 _builtInFiles = files;
                 pid = Environment.ProcessId;
@@ -415,6 +424,9 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                 opening.ThrowIfCancellationRequested();
                 ClassroomPluginPackage.PrepareBoothData(_boothData);
                 var online = files.HasApprovedOnlineSettings ? ConnectionChoice.ReadSettings(Path.GetDirectoryName(files.EntryPoint)!) : null;
+                // The signed kit uses online pairing. Only the local desktop needs this HTTP(S) listener.
+                var hosted = new BoothHostSettings(ReceiverConfig.UsesAcceptanceProfile && ReceiverConfig.FieldTrial ? null : online,
+                    LoopbackOnly: ReceiverConfig.FieldTrial);
                 var pipe = ClassroomPluginProcess.CreatePipe(name);
                 try
                 {
@@ -424,7 +436,7 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                         try
                         {
                             var options = new VideoBooth.StartupOptions(_boothData, name, null, prepare, browser);
-                            exited.TrySetResult(VideoBooth.Program.Run(options, new BoothHostSettings(online), stopping));
+                            exited.TrySetResult(VideoBooth.Program.Run(options, hosted, stopping));
                         }
                         catch (Exception error)
                         {
@@ -544,7 +556,13 @@ internal sealed class ClassroomWorkshopService : IAsyncDisposable
                         var text = message.Payload.GetProperty("message").GetString();
                         if (text is not { Length: <= 200 }) throw new InvalidDataException("插件状态无效。");
                         var reportsLaunchFailure = text.StartsWith("展台启动失败：", StringComparison.Ordinal);
-                        if (reportsLaunchFailure) startupFailure = text;
+                        if (reportsLaunchFailure)
+                        {
+                            startupFailure = text;
+                            var kind = processId == Environment.ProcessId ? "built-in" : "standalone";
+                            var code = text.Contains("0x80070005", StringComparison.OrdinalIgnoreCase) ? " (0x80070005)" : "";
+                            AppLog.Info($"VideoBooth {kind} failed before ready{code}.");
+                        }
                         Dispatcher.UIThread.Post(() => { if (ReferenceEquals(_pipe, pipe)) SetMessage(text, needsAttention: reportsLaunchFailure); }); break;
                     case "page_reset":
                         Dispatcher.UIThread.Post(() => {

@@ -146,9 +146,10 @@ class CardQuiz(SessionHandlers, RelayHandlers):
             fail('请重新登录。', 401)
         return user
 
-    def device(self, request):
-        device = self.service.authenticate_device(request, request.headers.get('X-ICeClass-Device-Id') or '')
-        if not device or device['class_id'] != request.headers.get('X-ICeClass-Class-Id'):
+    def device(self, request, expected=None):
+        device = self.service.classroom_device(request, request.headers.get('X-ICeClass-Device-Id') or '',
+                                               request.headers.get('X-ICeClass-Class-Id'), expected)
+        if not device:
             fail('教室绑定已失效或发生变化，请重新打开。', 401, 'device_unauthorized')
         return device
 
@@ -417,7 +418,9 @@ class CardQuiz(SessionHandlers, RelayHandlers):
         refs = self.db.all('''SELECT DISTINCT r.class_id FROM card_quiz_image_refs r
             WHERE r.image_id=? AND ((r.kind='publication' AND EXISTS(
                 SELECT 1 FROM card_quiz_publications p WHERE p.id=r.ref_id AND p.withdrawn=0))
-                OR (r.kind='session' AND EXISTS(SELECT 1 FROM card_quiz_sessions s WHERE s.id=r.ref_id)))''', (iid,))
+                OR (r.kind='session' AND EXISTS(SELECT 1 FROM card_quiz_sessions s
+                    WHERE s.id=r.ref_id AND s.class_id=r.class_id AND (s.deleted_at IS NULL OR s.device_id=?))))''',
+                           (iid, device['id'] if device else None))
         return any(device and device['class_id'] == r['class_id'] or user and
                    self.service.can_access_class(self.db, user, r['class_id']) for r in refs)
 
@@ -601,7 +604,9 @@ def install(app, service, banban):
         ('DELETE', '/publications/{id}', feature.delete_publication), ('GET', '/device/bootstrap', feature.bootstrap),
         ('GET', '/device/publications/{id}', feature.device_publication), ('POST', '/device/sync', feature.sync),
         ('GET', '/sessions', feature.list_sessions), ('GET', '/sessions/{id}', feature.get_session),
-        ('PUT', '/sessions/{id}', feature.put_session), ('GET', '/report', feature.report), ('GET', '/export', feature.export),
+        ('PUT', '/sessions/{id}', feature.put_session), ('DELETE', '/sessions/{id}', feature.delete_session),
+        ('POST', '/sessions/{id}/restore', feature.restore_session),
+        ('GET', '/report', feature.report), ('GET', '/export', feature.export),
         ('POST', '/device/pair', feature.device_pair), ('POST', '/pair', feature.claim_pair),
         ('POST', '/scan', feature.claim_scan), ('POST', '/device/pair/cancel', feature.cancel_pair),
         ('GET', '/pairs/{pair_id}', feature.get_pair), ('POST', '/pairs/{pair_id}/commands', feature.post_command),

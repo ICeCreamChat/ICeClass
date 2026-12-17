@@ -12,20 +12,24 @@ from teacher_capabilities import teacher_manual
 REASON = '报告与题图须使用学生登录。实名账号按历史名单读取，通用卡按本班、本号和最近一节已结束的通用卡课堂读取。'
 
 # The same historical class and roster link must authorize the report, its images and single-lesson analysis.
-NAMED_SESSION = """s.ended_at IS NOT NULL AND s.attendance_mode='roster' AND EXISTS (
+NAMED_SESSION = """s.deleted_at IS NULL AND s.ended_at IS NOT NULL AND s.attendance_mode='roster' AND EXISTS (
     SELECT 1 FROM student_account_links l JOIN json_each(s.value,'$.roster') r
     ON json_extract(r.value,'$.id')=l.student_id WHERE l.account_id=:account AND l.class_id=s.class_id)"""
 REPORT_COLUMNS = """s.id,s.class_id,s.subject_id,s.started_at,s.ended_at,s.revision,s.value,s.publication_id,
     CASE WHEN s.publication_id IS NULL THEN (
         SELECT json_group_array(json_array(json_extract(q.value,'$.bankId'),json_extract(q.value,'$.bankVersion')))
         FROM json_each(s.raw_value,'$.questions') q) END AS original_sequence"""
-ANALYSIS_COLUMNS = 's.id,s.class_id,s.device_id,s.subject_id,s.revision,s.value'
+# An ended lesson was revised once per accepted batch, then once per teacher edit.
+# Reuse that historical content revision even after trash/restore bumps the concurrency revision.
+ANALYSIS_COLUMNS = """s.id,s.class_id,s.device_id,s.subject_id,s.revision,s.value,
+    COALESCE((SELECT max(revision) FROM card_quiz_reviews WHERE session_id=s.id),
+             max(1,(SELECT count(*) FROM card_quiz_batches WHERE session_id=s.id))) AS content_revision"""
 
 
 class StudentReports:
     def latest_number_lesson_id(self, cid):
         row = self.db.one('''SELECT id FROM card_quiz_sessions WHERE class_id=? AND ended_at IS NOT NULL
-            AND attendance_mode='scanned' ORDER BY started_at DESC,id DESC LIMIT 1''', (cid,))
+            AND deleted_at IS NULL AND attendance_mode='scanned' ORDER BY started_at DESC,id DESC LIMIT 1''', (cid,))
         return row['id'] if row else None
 
     def latest_number_lesson(self, account, columns, subject=None, session_id=None):

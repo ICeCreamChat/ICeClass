@@ -47,8 +47,15 @@ async function setup(t,width=1280){
     if(relative==='/classes/c1/publications')return{json:{publications:copy(fixture.publications)}};
     if(relative==='/publications/publication1'&&method==='DELETE'){fixture.publications=[];return{json:{ok:true}};}
     if(relative==='/report'||relative==='/sessions'){
-      const history=fixture.historyPage?fixture.historyPage(url):{sessions:[{...fixture.detail.session,questionCount:1}]};
+      const history=fixture.historyPage?fixture.historyPage(url):{canManageSessions:fixture.cards.canEdit,
+        sessions:Boolean(fixture.deleted)===(url.searchParams.get('deleted')==='1')
+          ? [{...fixture.detail.session,questionCount:1,revision:fixture.detail.revision}] : []};
       return{json:relative==='/sessions'?history:{...history,students:fixture.detail.report.students,knowledge:fixture.knowledge||[{subjectId:'math',tag:'集合',questionCount:1,answers:1,...count}]}};
+    }
+    if((relative==='/sessions/session1'&&method==='DELETE')||(relative==='/sessions/session1/restore'&&method==='POST')){
+      if(body.revision!==fixture.detail.revision)return{status:409,json:{error:'课堂记录已变化，请重新载入后核对。'}};
+      fixture.deleted=method==='DELETE';
+      return{json:{id:'session1',revision:++fixture.detail.revision,deleted:fixture.deleted}};
     }
     if(relative==='/sessions/session1'){
       if(body){fixture.detail.revision++;if(body.teacherId)fixture.detail.session.teacherId=body.teacherId;for(const q of body.questions||[]){Object.assign(fixture.detail.session.questions[0],q);Object.assign(fixture.detail.report.questions[0],q);}}
@@ -259,6 +266,96 @@ test('从课堂另存只有配图的题，随新题一次提交草稿配图',asy
   assert.equal(create.body.value.text,'');
   assert.equal(create.body.value.imageId,null);
   assert.equal(fixture.questions.at(-1).imageId,'image1');
+});
+for (const width of [390,880,1000,1280]) test('课堂报告学生汇总单行可滚动，末列避开班班 '+width,async t=>{
+  const {page,fixture}=await setup(t,width);
+  fixture.detail.report.students[0].studentName='演示学生 01';
+  await page.setViewportSize({width,height:800});
+  await page.locator('[data-cq-tab=reports]').click();
+  const region=page.getByRole('region',{name:'学生统计'});
+  await page.locator('#bbLauncher').waitFor();
+  await region.focus();
+  const layout=await region.evaluate(el=>{
+    const first=el.querySelector('tbody td'),last=el.querySelector('th:last-child');
+    const text=document.createRange();
+    text.selectNodeContents(first);
+    el.scrollLeft=el.scrollWidth;
+    const box=el.getBoundingClientRect(),end=last.getBoundingClientRect();
+    return {lines:text.getClientRects().length,columns:el.querySelectorAll('th').length,
+      pageWidth:document.documentElement.scrollWidth,tableWidth:el.scrollWidth,visible:el.clientWidth,
+      gap:document.querySelector('#bbLauncher').getBoundingClientRect().left-box.right,
+      inset:parseFloat(getComputedStyle(last).paddingRight),lastVisible:end.left>=box.left&&end.right<=box.right+1};
+  });
+  t.diagnostic(JSON.stringify(layout));
+  assert.equal(layout.columns,11);
+  assert.equal(layout.lines,1);
+  assert.ok(layout.pageWidth<=width&&layout.lastVisible&&layout.gap>=0&&layout.inset>=16);
+});
+test('删除课堂的确认框保持清晰，减少动态和强制颜色下可取消',async t=>{
+  const {page,fixture}=await setup(t);
+  await page.locator('[data-cq-tab=reports]').click();
+  const remove=page.locator('[data-cq-action=delete-session]'),dialog=page.locator('#workbenchConfirm[open]');
+  for(const forcedColors of ['none','active']){
+    await page.emulateMedia({reducedMotion:'reduce',forcedColors});
+    await remove.press('Enter');
+    await dialog.waitFor();
+    const color=await dialog.evaluate(el=>getComputedStyle(el).backgroundColor);
+    t.diagnostic(forcedColors+' '+color);
+    assert.ok(color.startsWith('rgb(')||Number(color.match(/[,/]\s*([.\d]+)\)$/)?.[1])>=0.97);
+    assert.ok(await dialog.locator('#workbenchConfirmCancel').evaluate(el=>el===document.activeElement));
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+  }
+  assert.equal(fixture.writes.length,0);
+});
+test('课堂记录在窄屏可取消、删除未结束课堂并在已删除中恢复，确认前不写入',async t=>{
+  const {page,fixture}=await setup(t,390);
+  fixture.detail.session.endedAt=null;
+  const remove=page.locator('[data-cq-action=delete-session]'),toggle=page.locator('[data-cq-action=toggle-trash]');
+  const accept=page.locator('#workbenchConfirmAccept');
+  await page.locator('[data-cq-tab=reports]').click();
+  await remove.waitFor();
+  assert.match(await remove.getAttribute('aria-label'),/删除课堂记录：数学/);
+  assert.equal(await remove.evaluate(b=>b.getBoundingClientRect().right<=innerWidth && b.offsetHeight>=44),true);
+  await remove.press('Enter');
+  await page.locator('#workbenchConfirm[open]').waitFor();
+  assert.match(await page.locator('#workbenchConfirmText').textContent(),/高一（1）班.*数学.*1 题.*尚未结束.*白板.*已删除/);
+  assert.equal(await page.locator('#workbenchConfirmCancel').evaluate(b=>document.activeElement===b),true);
+  await page.keyboard.press('Escape');
+  await page.locator('#workbenchConfirm[open]').waitFor({state:'hidden'});
+  assert.equal(fixture.writes.length,0);
+  await remove.click();await accept.click();
+  await page.getByText('当前筛选下暂无已同步课堂。').waitFor();
+  assert.deepEqual(fixture.writes,[{path:'/sessions/session1',method:'DELETE',body:{classId:'c1',revision:1}}]);
+  await toggle.click();
+  await page.locator('[data-cq-action=restore-session]').waitFor();
+  assert.equal(await page.locator('[data-cq-action=export], [data-cq-action=open-session]').count(),0);
+  await page.locator('[data-cq-action=restore-session]').click();await accept.click();
+  await page.getByText('当前筛选下没有已删除的课堂。').waitFor();
+  assert.deepEqual(fixture.writes[1],{path:'/sessions/session1/restore',method:'POST',body:{classId:'c1',revision:2}});
+  await toggle.click();await remove.waitFor();
+});
+test('课堂记录删除尊重管理权限，版本冲突保留条目，成功后刷新失败不再展示旧统计',async t=>{
+  const {page,fixture}=await setup(t);
+  const remove=page.locator('[data-cq-action=delete-session]'),reload=page.locator('[data-cq-action=reload]');
+  const accept=page.locator('#workbenchConfirmAccept');
+  fixture.cards.canEdit=false;
+  await page.locator('[data-cq-tab=reports]').click();
+  await page.locator('[data-cq-action=open-session]').waitFor();
+  assert.equal(await page.locator('[data-cq-action=delete-session], [data-cq-action=toggle-trash]').count(),0);
+  fixture.cards.canEdit=true;
+  await reload.click();await remove.waitFor();
+  fixture.detail.revision++;
+  await remove.click();await accept.click();
+  await page.getByText('课堂记录已变化，请重新载入后核对。').waitFor();
+  assert.equal(await remove.isVisible(),true);
+  await reload.click();await page.getByText('已重新载入。').waitFor();
+  await page.route('**/api/card-quiz/report?*',route=>route.fulfill({status:503,json:{error:'报告读取中断'}}),{times:1});
+  await remove.click();await accept.click();
+  await page.locator('.cq-feedback.cq-error').filter({hasText:'已删除，可在“已删除”中恢复。列表刷新失败'}).waitFor();
+  assert.equal(await page.locator('#cardQuizRoot .cq-panel').count(),0);
+  await reload.click();await page.getByText('当前筛选下暂无已同步课堂。').waitFor();
+  assert.equal(fixture.writes.length,2);
 });
 test('课堂翻页保留全班统计，往期课堂可打开并返回原页，切学科回到首页',async t=>{
   const {page,fixture}=await setup(t,390);

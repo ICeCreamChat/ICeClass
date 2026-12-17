@@ -118,7 +118,17 @@
       let stream;
       const camera=deviceId?{deviceId:{exact:deviceId}}:{facingMode:{ideal:'environment'}};
       try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{...camera,width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}}});}
-      catch(error){if(opening!==this.opening)return;throw error;}
+      catch(error){
+        if(opening!==this.opening)return;
+        // A board camera may still be releasing its previous stream after a pause.
+        // Retry only device/driver failures, never a denied permission.
+        const stale=deviceId&&['OverconstrainedError','NotFoundError'].includes(error.name);
+        if(!this.readTrack||(!stale&&!['NotReadableError','AbortError'].includes(error.name)))throw error;
+        await new Promise(resolve=>setTimeout(resolve,400));
+        if(opening!==this.opening)return;
+        try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:stale||!deviceId?true:camera});}
+        catch(retry){if(opening!==this.opening)return;throw retry;}
+      }
       let released=false;
       const ended=()=>{if(opening===this.opening)this.cameraError('相机连接已结束，请重新开启相机。');};
       const release=()=>{

@@ -160,9 +160,16 @@ def verify(args, work):
     full = unpack(directory / f'ICeClass-{args.version}-classroom-offline.zip', work / '完整 \U0001f680') / PACKAGE
     previous = unpack(args.previous.resolve(), work / 'previous') / PACKAGE
     previous_version = json.loads((previous / 'program-manifest.json').read_text('utf-8-sig'))['version']
-    runtime = json.loads((full / 'program-manifest.json').read_text('utf-8-sig'))['webView2']
+    direct = (full / 'Resources').is_dir()
+    manifest = (full / 'Resources' if direct else full) / 'program-manifest.json'
+    runtime = json.loads(manifest.read_text('utf-8-sig'))['webView2']
     fresh, upgraded = work / 'classroom-installed', work / '升级 \U0001f680'
-    install(full, fresh, verify=True)
+    if direct:
+        if {child.name for child in full.iterdir()} != {'Resources', 'ICeClass.exe'}:
+            raise RuntimeError('Direct launch requires only the EXE and Resources')
+        shutil.copytree(full, fresh)
+    else:
+        install(full, fresh, verify=True)
     fresh_installed_bytes = sum(path.stat().st_size for path in fresh.rglob('*')
                                 if path.is_file() and path.name != 'config.json')
     install(previous, upgraded)
@@ -181,23 +188,30 @@ def verify(args, work):
         subprocess.run([str(host), '--classroom-offline-voice-checks'], check=True, timeout=120,
                        env={**os.environ, 'ICECLASS_ACCEPTANCE_PROFILE': '1'})
 
+    isolated = {**os.environ, 'ICECLASS_ACCEPTANCE_PROFILE': '1'}
+
     def probe(target, expected):
         result = subprocess.run([args.dotnet, str(target / args.checks.name), '--classroom-webview-checks',
                                  expected, str(candidate), str(card_video)], capture_output=True,
-                                text=True, encoding='utf-8', errors='replace', timeout=120)
+                                text=True, encoding='utf-8', errors='replace', timeout=120, env=isolated)
         print(result.stdout + result.stderr, end='', flush=True)
         if result.returncode != 0 or 'Installed candidate: 109.0.1518.78' not in result.stdout.splitlines():
             raise RuntimeError(f'Expected a 109.0.1518.78 fallback probe in mode {expected}')
 
     try:
         probe(fresh, 'bundled')
+        if direct:
+            # Never run an installer to make the direct-launch test pass.
+            subprocess.run(POWERSHELL + ['-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'tests/test_classroom_package.ps1'),
+                           '-Package', str(full), '-InstallDirectory', str(fresh), '-VerifyWebView2'],
+                           check=True, timeout=120, env={**WINPS_ENV, 'ICECLASS_ACCEPTANCE_PROFILE': '1'})
         if args.booth:
             # The classroom primary features start from an isolated install with no school endpoint.
             checks = fresh / args.checks.name
             check_voice(fresh)
             result = subprocess.run([args.dotnet, str(checks), '--workshop-package-checks',
                                      str(args.booth.resolve()), str(candidate)],
-                                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=210)
+                                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=210, env=isolated)
             print(result.stdout + result.stderr, end='', flush=True)
             if result.returncode or 'PASS the managed booth and classroom reused the same fixed WebView2:' not in result.stdout:
                 raise RuntimeError('The managed booth did not demonstrate shared fixed WebView2 and local capture')

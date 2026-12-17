@@ -29,6 +29,8 @@ internal static class Program
             return;
         }
 
+        if (ReceiverConfig.FieldTrial || ClassroomWebViewPackage.DirectLaunch)
+            ClassroomWebViewPackage.UsePrivateFolders();
         ProcessFailures.Register(AppLog.ProcessFailure);
         if (worker) { ClassroomAgentWorker.Run(); return; }
         if (VoiceResourcePackage.TryRun(args)) return;
@@ -74,6 +76,12 @@ internal static class Program
         {
             try
             {
+                if (ReceiverConfig.FieldTrial && !ReceiverConfig.UsesAcceptanceProfile && !ReceiverConfig.TryLoad(out _))
+                {
+                    MessageBoxW(IntPtr.Zero, "当前 Windows 用户没有可用的教室绑定。请用已绑定班伴的账号打开，不要重新绑定。", "班伴 · 现场验收", 0x30);
+                    Environment.ExitCode = 2;
+                    return;
+                }
                 // Only startup skips the helper's own confirmation launch. Later manual updates remain available.
                 if (PaperBinding is null && ReceiverConfig.AllowsInstallIntegration && !confirmingUpdate && UpdateInstaller.TryLaunchPending(AppContext.BaseDirectory,
                     "ICeClass.exe", ReceiverUpdateService.RestartArguments(), ReceiverUpdateService.CurrentVersionText)) return;

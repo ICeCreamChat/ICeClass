@@ -68,7 +68,7 @@ internal static class ClassroomWebViewChecks
     {
         using var process = Process.GetProcessById((int)core.BrowserProcessId);
         var actual = process.MainModule!.FileName!;
-        var bundled = Path.Combine(AppContext.BaseDirectory, "WebView2", ClassroomWebViewRuntime.BundledVersion, "msedgewebview2.exe");
+        var bundled = Path.Combine(ClassroomWebViewPackage.CacheRoot, "WebView2", ClassroomWebViewRuntime.BundledVersion, "msedgewebview2.exe");
         var version = core.Environment.BrowserVersionString;
         Console.WriteLine($"{core.Source} | {version} | {actual}");
         var fromBundle = actual.Equals(bundled, StringComparison.OrdinalIgnoreCase);
@@ -77,7 +77,7 @@ internal static class ClassroomWebViewChecks
             throw new InvalidOperationException("Unexpected WebView2 executable or version.");
     }
 
-    private static bool IsRecovery(string? message) => message?.Contains("安装或升级.cmd") == true &&
+    private static bool IsRecovery(string? message) => message?.Contains("ICeClass.exe") == true &&
         message.Contains("无需重新绑定") && !message.Contains("HRESULT") && !message.Contains("ICoreWebView2");
 
     private static async Task CheckHomeNavigation(CoreWebView2 core)
@@ -191,9 +191,11 @@ internal static class ClassroomWebViewChecks
         var quiz = new CardQuizHost(config);
         try
         {
+            var started = Stopwatch.StartNew();
             home.Show();
             bool HomeRecovery() => home.GetVisualDescendants().OfType<TextBlock>().Any(t => t.IsEffectivelyVisible && IsRecovery(t.Text));
             await Until(() => homeBrowser.IsVisible || HomeRecovery(), "Classroom home handshake or recovery");
+            Console.WriteLine($"Home handshake or recovery after Show: {started.ElapsedMilliseconds} ms");
             if (expected == "recovery")
             {
                 if (!HomeRecovery() || homeBrowser.Core is not null) throw new InvalidOperationException("Home loaded an unsuitable runtime.");
@@ -262,6 +264,42 @@ internal static class ClassroomWebViewChecks
                 cameraDecisions.Any(d => d != (CoreWebView2PermissionState.Allow, false)))
                 throw new InvalidOperationException("Camera authorization was not requested separately on reopen.");
             Console.WriteLine($"Collected two cards. Camera authorizations before and after reopen: {firstRequests}, {cameraDecisions.Count}; none saved.");
+            quiz.ActivateCompanionAction(new("pause", Key: state.Lesson.Key));
+            await Until(() => state.Lesson is { Phase: "paused", Enabled: true, Primary: "collect" }, "Pause synthetic capture");
+            await core.ExecuteScriptAsync("""
+                const originalCamera = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('synthetic', 'NotFoundError'); };
+                """);
+            quiz.ActivateCompanionAction(new("collect", Key: state.Lesson.Key));
+            await Until(() => state is { CameraRunning: false, Preview: null, Feedback: "未找到相机",
+                Lesson: { Phase: "paused", Primary: "source", Enabled: true, Received: 2 } }, "Offer phone on missing camera");
+            var wheel = new BanbanClassroomWheel { IsVisible = true };
+            var host = new Window { Content = wheel, Opacity = 0, ShowActivated = false, ShowInTaskbar = false };
+            try
+            {
+                host.Show();
+                wheel.ActionRequested += quiz.ActivateCompanionAction;
+                wheel.Update(state);
+                static void Click(Button button)
+                {
+                    if (!button.IsEnabled || !button.IsEffectivelyVisible) throw new InvalidOperationException("Unavailable camera action.");
+                    button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                }
+                Button Find(string name) => wheel.GetVisualDescendants().OfType<Button>().Single(b =>
+                    b.IsEffectivelyVisible && Avalonia.Automation.AutomationProperties.GetName(b) == name);
+                if (Find("手机扫码") != wheel.ActivePrimary) throw new InvalidOperationException("Phone not primary.");
+                Click(wheel.ActivePrimary);
+                await Until(() => state.Panel == "pair-dialog", "Open invite from native wheel");
+                quiz.ActivateCompanionAction(new("back", Key: state.Lesson.Key));
+                await Until(() => state.Panel == "" && state.Lesson.Enabled, "Dismiss phone invite");
+                wheel.Update(state);
+                Click(Find("课堂工具"));
+                await core.ExecuteScriptAsync("navigator.mediaDevices.getUserMedia = originalCamera;");
+                Click(Find("重试相机"));
+                await Until(() => state is { CameraRunning: true, Lesson: { Phase: "collect", Busy: false, Received: 2 } }, "Retry saved round");
+                Console.WriteLine("PASS native wheel: missing camera, phone invitation, cancel, camera retry with both cards preserved.");
+            }
+            finally { host.Close(); }
             quiz.SetVisible(false);
             await CheckReadingFrame(config, expected, installed);
         }
@@ -282,7 +320,7 @@ internal static class ClassroomWebViewChecks
                 ("Vad", "silero-vad-v5-20261025"), ("Speaker", "campplus-zh-en-20261027") })
             {
                 var prefix = group.Length == 0 ? "ICeClass.Voice." : $"ICeClass.Voice.{group}.";
-                var installed = Path.TrimEndingDirectorySeparator(Path.Combine(AppContext.BaseDirectory, "VoiceResources", group));
+                var installed = Path.TrimEndingDirectorySeparator(Path.Combine(IncrementalUpdates.ResourceRoot(AppContext.BaseDirectory), "VoiceResources", group));
                 if (!string.Equals(BanbanVoiceModels.Resolve(prefix, version), installed, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException($"The installed offline models were copied to the user cache ({group}).");
             }

@@ -101,7 +101,7 @@ internal static class UpdateInstaller
         {
             if (file is null || file.Path != signed.Path || !IncrementalUpdates.MatchesReleaseFile(file.Size, file.Sha256, signed.Size, signed.Sha256))
                 throw new UpdateTrustException("本机待安装文件与发布签名不一致。请重新检查更新。");
-            IncrementalUpdates.SafePath(installDirectory, file.Path);
+            IncrementalUpdates.TargetPath(installDirectory, file.Path);
             if (file.StagedPath is { } stage)
             {
                 if (!Path.IsPathFullyQualified(stage) || !Path.GetFullPath(stage).StartsWith(updateRoot, StringComparison.OrdinalIgnoreCase))
@@ -115,7 +115,7 @@ internal static class UpdateInstaller
     {
         ValidateMetadata(update, installDirectory, executableName, trust ?? UpdateTrust.Pinned);
         foreach (var file in update.Files)
-            if (!await IncrementalUpdates.MatchesAsync(file.StagedPath ?? IncrementalUpdates.SafePath(installDirectory, file.Path), file.Size, file.Sha256, token))
+            if (!await IncrementalUpdates.MatchesAsync(file.StagedPath ?? IncrementalUpdates.TargetPath(installDirectory, file.Path), file.Size, file.Sha256, token))
                 throw new InvalidDataException("暂存或复用的更新文件已变化，请重新检查更新。");
     }
 
@@ -199,6 +199,13 @@ function Resolve-Safe([string]$relative){
   }
   return $resolved
 }
+$directLaunch=Test-Path -LiteralPath (Join-Path $root 'Resources') -PathType Container
+function Resolve-Target([string]$relative){
+  if($directLaunch -and $relative.StartsWith('VoiceResources/',[StringComparison]::Ordinal)){
+    return Resolve-Safe ('Resources/'+$relative)
+  }
+  return Resolve-Safe $relative
+}
 function Assert-Target([string]$relative){
   if($relative -eq $ExecutableName){return}
   if($ExecutableName -ne 'ICeClass.exe' -or $relative -notmatch '^VoiceResources/[A-Za-z0-9_./-]+$'){throw 'Invalid update destination.'}
@@ -225,7 +232,7 @@ function Restore-Previous {
     foreach($entry in $entries){
       Assert-Target $entry.path
       if($entry.backup -ne ('.updates/previous/'+$entry.path)){throw 'Invalid recovery backup.'}
-      $target=Resolve-Safe $entry.path
+      $target=Resolve-Target $entry.path
       $backup=Resolve-Safe $entry.backup
       if($entry.existed){
         foreach($delay in @(100,200,400,0)){
@@ -233,7 +240,7 @@ function Restore-Previous {
           catch [IO.IOException]{
             if($delay -eq 0 -or ($_.Exception.HResult -band 65535) -notin 32,33){throw}
             Start-Sleep -Milliseconds $delay
-            $target=Resolve-Safe $entry.path
+            $target=Resolve-Target $entry.path
             $backup=Resolve-Safe $entry.backup
           }
         }
@@ -274,7 +281,7 @@ try {
     Assert-Target $file.path
     if($destinations.ContainsKey($file.path)){throw 'Duplicate prepared destination.'}
     $destinations[$file.path]=$true
-    $target=Resolve-Safe $file.path
+    $target=Resolve-Target $file.path
     if($null -eq $file.stagedPath){Assert-Content $target $file;continue}
     $staged=[IO.Path]::GetFullPath($file.stagedPath)
     if(-not $staged.StartsWith($updates+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid staging directory.'}
@@ -286,7 +293,7 @@ try {
   Remove-Item -LiteralPath $marker,$health -Force -ErrorAction SilentlyContinue
   foreach($file in @($plan.files | Sort-Object @{Expression={if($_.path -eq $ExecutableName){1}else{0}}})){
     if($null -eq $file.stagedPath){continue}
-    $target=Resolve-Safe $file.path
+    $target=Resolve-Target $file.path
     $staged=Resolve-Safe ([IO.Path]::GetFullPath($file.stagedPath).Substring($root.Length))
     $backupRelative='.updates/previous/'+$file.path
     $backup=Resolve-Safe $backupRelative
@@ -299,7 +306,7 @@ try {
     # ReplaceFile keeps the EXE path present if the machine loses power during replacement.
     if($existed){[IO.File]::Replace($staged,$target,[System.Management.Automation.Language.NullString]::Value)}else{[IO.File]::Move($staged,$target)}
   }
-  foreach($file in $plan.files){Assert-Content (Resolve-Safe $file.path) $file}
+  foreach($file in $plan.files){Assert-Content (Resolve-Target $file.path) $file}
   $newProcess=Start-App $true
   $identity=$attempt+':'+$newProcess.Id
   $ready=$false

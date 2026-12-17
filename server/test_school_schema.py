@@ -37,7 +37,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(env.stop)
 
     def check_schema(self, db, *, platform):
-        self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 6)
+        self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 7)
         self.assertEqual(db.db.execute('PRAGMA foreign_keys').fetchone()[0], 1)
         self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
         self.assertEqual(db.db.execute('PRAGMA integrity_check(1)').fetchone()[0], 'ok')
@@ -77,6 +77,26 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(path)) as db:
             return db.execute('PRAGMA user_version').fetchone()[0], list(db.iterdump())
 
+    async def test_v6_existing_lessons_stay_visible_in_main_and_child_school(self):
+        for code in (service.DEFAULT_SCHOOL, 'school2'):
+            path = self.root / f'{code}.db'
+            with patch.object(service, 'CORE_SCHEMA_VERSION', 6), closing(service.Store(path, code)) as db:
+                self.seed(db.db)
+                db.run("""INSERT INTO devices(id,class_id,name,token_hash,created_at,updated_at)
+                    VALUES('board','class','Fixture','hash',1,1)""")
+                db.run("""INSERT INTO card_quiz_sessions(id,class_id,device_id,subject_id,started_at,seq,revision,raw_value,value,updated_at)
+                    VALUES('lesson','class','board','math',1,0,2,'{}','{}',1)""")
+                self.assertNotIn('deleted_at', db.one('SELECT * FROM card_quiz_sessions'))
+            backup = self.root / 'backup'
+            copy_database(path, backup / path.name)
+            for _ in range(2):
+                with closing(service.Store(path, code)) as db:
+                    self.check_schema(db, platform=code == service.DEFAULT_SCHOOL)
+                    self.assertEqual(db.one('SELECT id,revision,deleted_at FROM card_quiz_sessions'),
+                                     {'id': 'lesson', 'revision': 2, 'deleted_at': None})
+            with patch('builtins.print'):
+                verify_upgrade(path, backup)
+
     async def test_v4_school_settings_are_preserved_and_get_independent_revisions(self):
         for code in (service.DEFAULT_SCHOOL, 'school2'):
             path = self.root / f'{code}.db'
@@ -114,7 +134,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         copy_database(path, backup / path.name)
         for _ in range(2):
             with closing(service.Store(path)) as db:
-                self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 6)
+                self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 7)
                 self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
                 self.assertEqual(db.all('''SELECT id,attendance_mode,question_count,student_count,public_state,value
                     FROM card_quiz_sessions ORDER BY id'''), [
@@ -272,7 +292,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(service, 'CORE_SCHEMA_VERSION', 2):
             for filename in (path, child):
-                with self.assertRaisesRegex(RuntimeError, '数据库的结构版本为 6'), closing(service.Store(filename)):
+                with self.assertRaisesRegex(RuntimeError, '数据库的结构版本为 7'), closing(service.Store(filename)):
                     pass
 
     def drifted_shouts(self, path, value):

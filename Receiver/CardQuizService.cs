@@ -46,8 +46,8 @@ internal sealed class CardQuizService : IDisposable
     internal event Action<string>? AuthorizationRevoked;
     private CardQuizService(ReceiverConfig config)
     {
-        _config = new ReceiverConfig { Endpoint = ReceiverConfig.NormalizeEndpoint(config.Endpoint), DeviceId = config.DeviceId,
-            DeviceToken = config.DeviceToken, ClassId = config.ClassId, ClassName = config.ClassName };
+        _config = config.Snapshot();
+        _config.Endpoint = ReceiverConfig.NormalizeEndpoint(config.Endpoint);
         Store = OpenStore(_config);
         _revoked = Store.LoadCache("context")?["revoked"]?.GetValue<bool>() == true;
         _worker = Task.Run(() => RunAsync(_lifetime.Token));
@@ -64,12 +64,17 @@ internal sealed class CardQuizService : IDisposable
         Encoding.UTF8.GetBytes(ReceiverConfig.NormalizeEndpoint(config.Endpoint) + "\n" + config.DeviceId + "\n" + config.ClassId)))[..24];
 
     internal bool Matches(ReceiverConfig config) => _config.Endpoint == ReceiverConfig.NormalizeEndpoint(config.Endpoint) &&
-        _config.DeviceId == config.DeviceId && _config.ClassId == config.ClassId && _config.DeviceToken == config.DeviceToken;
+        _config.DeviceId == config.DeviceId && _config.ClassId == config.ClassId && _config.DeviceToken == config.DeviceToken &&
+        _config.BindingVersion == config.BindingVersion;
     internal static CardQuizService For(ReceiverConfig config)
     {
         lock (Registry)
         {
-            if (_current is not null && _current.Matches(config)) return _current;
+            if (_current is not null && _current.Matches(config))
+            {
+                _current._config.ClassName = config.ClassName;
+                return _current;
+            }
             _current?.Dispose(); return _current = new(config);
         }
     }
@@ -126,6 +131,7 @@ internal sealed class CardQuizService : IDisposable
         var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, _config.Endpoint.TrimEnd('/') + "/api/card-quiz/" + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.DeviceToken);
         request.Headers.Add("X-ICeClass-Device-Id", _config.DeviceId); request.Headers.Add("X-ICeClass-Class-Id", _config.ClassId);
+        request.Headers.Add("X-ICeClass-Binding", _config.VersionHeader);
         if (body is not null)
         {
             request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body));

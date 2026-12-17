@@ -13,7 +13,6 @@ if errorlevel 1 (
 echo.
 echo Build succeeded:
 echo   %CD%\dist\receiver\ICeClass.exe
-echo   %CD%\dist\receiver-core\ICeClass.exe
-echo Copy dist\receiver\ICeClass.exe to each classroom computer and double-click it.
-echo The receiver-core EXE is used by packaged file updates.
+echo This EXE is the update core, not the full classroom kit.
+echo Distribute the verified classroom-offline ZIP including Resources.
 if /i not "%ICECLASS_NO_PAUSE%"=="1" pause

@@ -127,7 +127,7 @@ def install_client_diagnostics(app: web.Application, service) -> None:
         # Reading a large body yields: recheck live ownership before storing it.
         if device:
             current = service.authenticate_device(request, device['id'])
-            if not current or current['class_id'] != device['class_id']:
+            if current != device:
                 return service.json_response({'error': '教室绑定已变化，请重新提交诊断。'}, 401)
         else:
             current = service.require_user(request)

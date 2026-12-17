@@ -231,6 +231,7 @@ class RelayHandlers:
         body = await self.body(request)
         if set(body) != {'sessionId', 'ids'}:
             fail('命令来源查询只接受课堂编号和请求编号列表。')
+        self.device(request, device)
         row = self.device_session(identifier(body['sessionId']), device)
         ids = [identifier(cid) for cid in array(body['ids'], 128, '历史请求编号')]
         unique(ids, '历史请求编号')
@@ -282,6 +283,7 @@ class RelayHandlers:
         quick = body.get('quickScan') is True
         stamp = self.service.now_ms()
         with self.db.transaction():
+            self.device(request, device)
             row = self.device_session(sid, device, active=True)
             state, _ = self.effective_state(row)
             if state['ended']:
@@ -352,6 +354,7 @@ class RelayHandlers:
         body = await self.body(request, 1024)
         cancelled = False
         with self.db.transaction():
+            self.device(request, device)
             session = self.device_session(identifier(body.get('sessionId')), device)
             pid = identifier(body.get('pairId'))
             state, _ = self.effective_state(session)
@@ -782,6 +785,7 @@ class RelayHandlers:
         stamp = self.service.now_ms()
         invalidated = set()
         with self.db.transaction():
+            self.device(request, device)
             row = self.device_session(sid, device)
             session = json.loads(row['raw_value']) if row.get('public_state') is None else None
             saved = self.saved_public_state(row, session=session)

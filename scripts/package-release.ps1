@@ -69,6 +69,11 @@ if ($signUpdates -or $RequireAuthenticode) {
 # Authenticating the PE changes its bytes. Finish before delivery copies, manifests, deltas and ZIPs.
 if ($RequireAuthenticode) { & $authenticode -Operation Sign -Executable $programs }
 $releaseRoot = Join-Path $distributionRoot 'release'
+foreach ($obsolete in @('classroom', 'desktop-windows-x64')) {
+    if (Test-Path -LiteralPath (Join-Path $releaseRoot "ICeClass-$version-$obsolete.zip")) {
+        throw '发布目录中存在同版本旧轻量包，请使用新的输出目录。'
+    }
+}
 $stage = Join-Path $releaseRoot ('stage-' + [Guid]::NewGuid().ToString('N'))
 $windowsRoot = Join-Path $stage 'ICeClass'
 $serverRoot = Join-Path $stage 'ICeClass-server'
@@ -117,24 +122,30 @@ try {
     Get-ChildItem -LiteralPath (Join-Path $projectRoot 'cloud\migrations') -Filter '*.sql' -File |
         Copy-Item -Destination (Join-Path $serverRoot 'cloud\migrations')
     Copy-Item -LiteralPath (Join-Path $windowsRoot 'docs') -Destination $serverRoot -Recurse
-    foreach ($name in @('install.ps1', '安装或升级.cmd', 'program-manifest.json', '一步使用说明.txt')) {
-        Copy-Item -LiteralPath (Join-Path $windowsRoot "教室端\$name") -Destination (Join-Path $serverRoot "receiver_release\$name")
-    }
-    foreach ($name in @('install.ps1', 'install-voice-resources.ps1', '安装到本机.cmd')) {
-        Copy-Item -LiteralPath (Join-Path $windowsRoot "Windows教师端\$name") -Destination (Join-Path $serverRoot 'desktop_release')
+    # Installer scripts remain confined to the legacy lightweight distribution.
+    $classroom = Join-Path $serverRoot 'receiver_release'
+    $desktopFolder = Join-Path $serverRoot 'desktop_release'
+    # Windows PowerShell 5.1 needs the BOM to display Chinese installer messages.
+    [IO.File]::WriteAllText((Join-Path $classroom 'install.ps1'), (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'install-classroom.ps1') -Raw -Encoding UTF8), (New-Object Text.UTF8Encoding($true)))
+    [IO.File]::WriteAllText((Join-Path $classroom '安装或升级.cmd'), "@echo off`r`ncd /d `"%~dp0`"`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0install.ps1`"`r`nif errorlevel 1 pause`r`n", [Text.Encoding]::ASCII)
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-desktop.ps1') -Destination (Join-Path $desktopFolder 'install.ps1') -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-voice-resources.ps1') -Destination $desktopFolder -Force
+    [IO.File]::WriteAllText((Join-Path $desktopFolder '安装到本机.cmd'), "@echo off`r`ncd /d `"%~dp0`"`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0install.ps1`"`r`nif errorlevel 1 pause`r`n", [Text.Encoding]::ASCII)
+    foreach ($name in @('program-manifest.json', '一步使用说明.txt')) {
+        Copy-Item -LiteralPath (Join-Path $windowsRoot "教室端\Resources\$name") -Destination $classroom
     }
     $receiverPayloadArguments = @(
         (Join-Path $PSScriptRoot 'prepare-update-payloads.py'),
         '--project', (Join-Path $projectRoot 'Receiver\Receiver.csproj'),
         '--executable', $receiver,
         '--voice-directory', (Join-Path $projectRoot 'Receiver\Assets\Voice'),
-        '--webview2-cab', (Join-Path $windowsRoot '教室端\WebView2-x64.cab'),
+        '--webview2-cab', (Join-Path $windowsRoot '教室端\Resources\VoiceResources\WebView2-x64.cab'),
         '--release-directory', (Join-Path $serverRoot 'receiver_release')
     )
     if ($deliveryVideoBooth.Count) {
-        $receiverPayloadArguments += @('--video-booth-zip', (Join-Path $windowsRoot '教室端\VoiceResources\VideoBooth.zip'))
+        $receiverPayloadArguments += @('--video-booth-zip', (Join-Path $windowsRoot '教室端\Resources\VoiceResources\VideoBooth.zip'))
         foreach ($name in @('VideoBooth.json', 'VideoBooth.sig')) {
-            Copy-Item -LiteralPath (Join-Path $windowsRoot "教室端\$name") -Destination (Join-Path $serverRoot 'receiver_release')
+            Copy-Item -LiteralPath (Join-Path $windowsRoot "教室端\Resources\$name") -Destination (Join-Path $serverRoot 'receiver_release')
         }
     }
     $desktopPayloadArguments = @(
@@ -157,14 +168,14 @@ try {
             Invoke-ReleaseSigning -SignerArguments @('sign', (Join-Path $updateDirectory 'update-plan.json'), (Join-Path $updateDirectory 'update-plan.sig'))
         }
         foreach ($name in @('update-plan.json', 'update-plan.sig')) {
-            Copy-Item -LiteralPath (Join-Path $serverRoot "receiver_release\$name") -Destination (Join-Path $windowsRoot '教室端')
+            Copy-Item -LiteralPath (Join-Path $serverRoot "receiver_release\$name") -Destination (Join-Path $windowsRoot '教室端\Resources')
         }
     }
     $clientDownloads = Join-Path $stage 'client-downloads'
     $archiveArguments = @((Join-Path $PSScriptRoot 'create-client-archives.py'), $serverRoot, $clientDownloads)
     if ($signUpdates) { $archiveArguments += '--write-manifest' }
     & $payloadPython @archiveArguments
-    if ($LASTEXITCODE -ne 0) { throw '轻量或完整离线安装包校验失败。' }
+    if ($LASTEXITCODE -ne 0) { throw '完整离线包校验失败。' }
     if ($signUpdates) {
         $schoolManifest = Join-Path $serverRoot 'receiver_release\ICeClass-school-downloads.json'
         $schoolSignature = Join-Path $serverRoot 'receiver_release\ICeClass-school-downloads.sig'
@@ -178,7 +189,7 @@ try {
     Compress-Archive -LiteralPath $windowsRoot -DestinationPath $windowsZip -Force
     Compress-Archive -LiteralPath $serverRoot -DestinationPath $serverZip -Force
     $archivePaths = @($windowsZip, $serverZip)
-    foreach ($kind in @('classroom', 'classroom-offline', 'teacher', 'teacher-offline')) {
+    foreach ($kind in @('classroom-offline', 'teacher-offline')) {
         $releaseKind = if ($kind.StartsWith('teacher')) { $kind.Replace('teacher', 'desktop-windows-x64') } else { $kind }
         $archive = Join-Path $releaseRoot "ICeClass-$version-$releaseKind.zip"
         Copy-Item -LiteralPath (Join-Path $clientDownloads "ICeClass-$kind.zip") -Destination $archive -Force
@@ -198,7 +209,7 @@ try {
     Write-Host 'ICeClass 班伴发布包已生成：' -ForegroundColor Green
     Write-Host $windowsZip
     Write-Host $serverZip
-    Write-Host '两端轻量安装包和完整离线包已生成。'
+    Write-Host '教室端和教师端完整包已生成。'
 } finally {
     $resolvedStage = [IO.Path]::GetFullPath($stage)
     $resolvedReleaseRoot = [IO.Path]::GetFullPath($releaseRoot).TrimEnd('\') + '\'

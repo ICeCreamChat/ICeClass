@@ -24,6 +24,52 @@ internal sealed class IslandCheckHost : Application
 internal static class NativeIslandChecks
 {
     private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
+    public static void CheckReconnect()
+    {
+        if (!ReceiverConfig.UsesAcceptanceProfile) throw new InvalidOperationException("Use only an isolated acceptance profile.");
+        AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect().AfterSetup(_ =>
+            Dispatcher.UIThread.Post(ReplayBinding)).StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);
+    }
+
+    private static void ReplayBinding()
+    {
+        var desktop = (IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!;
+        var binding = new ReceiverConfig { Endpoint = "http://127.0.0.1:1", ClassId = "room", DeviceId = Guid.NewGuid().ToString(),
+            DeviceToken = "local-reconnect", ClassName = "合成班", BindingVersion = 1 };
+        var reminders = new ReadingReminderService();
+        var island = new ClassroomIslandService(_ => Task.CompletedTask, () => { });
+        try
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            ReadingOfflineService.OpenOutbox(binding).SaveContext(System.Text.Json.JsonSerializer.Serialize(new {
+                classId = binding.ClassId, className = binding.ClassName, serverTime = now, savedAt = now, contextId = Guid.NewGuid().ToString(),
+                config = new { enabled = true, reminderEnabled = true, threshold = 30,
+                    periods = new[] { new { weekdays = new[] { 1,2,3,4,5,6,7 }, start = 0, end = 1440 } } }
+            }));
+            void Connect() { reminders.Start(binding); island.SetBinding(binding); }
+            Connect();
+            typeof(ClassroomIslandService).GetMethod("ShowSettings", Private)!.Invoke(island, null);
+            var settings = desktop.Windows.OfType<IslandSettingsWindow>().Single();
+            var reminder = desktop.Windows.OfType<ReadingReminderWindow>().Single();
+            var width = settings.GetVisualDescendants().OfType<NumericUpDown>().First();
+            width.Value = 420;
+            Connect();
+            if (!settings.IsVisible || width.Value != 420 || !reminder.IsVisible)
+                throw new Exception("同身份重连不应关闭设置草稿和早读提醒");
+            Console.WriteLine("PASS 同身份重连保留未保存设置和正在显示的离线规则提醒");
+            binding.BindingVersion++;
+            Connect();
+            if (settings.IsVisible || reminder.IsVisible) throw new Exception("真实换绑必须关闭旧窗口");
+            Console.WriteLine("PASS 原对象仅代次变化时仍清除旧界面");
+        }
+        catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+        finally
+        {
+            reminders.Stop(); island.Dispose(); ReadingOfflineService.Stop();
+            desktop.Shutdown(Environment.ExitCode);
+        }
+    }
+
     public static void Run(string bindingPath)
     {
         if (!ReceiverConfig.TryRead(bindingPath, out var binding) || !ReceiverConfig.IsPreview(binding))
@@ -79,13 +125,20 @@ internal static class NativeIslandChecks
             // Advance only this test process's reading clock to a real timetable boundary.
             // The OS clock, remote profile and classroom records are unchanged.
             var profile = sync.Snapshot.Profile!;
-            profile.Reminders.Enabled = false; profile.Reminders.DisplaySeconds = 3;
+            profile.Automation.Clear();
+            profile.Reminders.Enabled = profile.Reminders.Sound = profile.Reminders.Speech = false;
+            profile.Reminders.DisplaySeconds = 3;
             var ruleId = Guid.NewGuid().ToString();
             var ruleName = "集成课表提醒 · " + ruleId[..6];
             var day = DateOnly.FromDateTime(DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8)).DateTime);
             var target = Enumerable.Range(0, 8).SelectMany(i => IslandSchedule.On(profile, day.AddDays(i))).First();
             profile.Automation.Add(new() { Id = ruleId, Name = ruleName, Trigger = "start", Action = "reminder", Value = $"下一节是{target.Lesson.Subject}，请准备好课本和文具。", Weekdays = [1,2,3,4,5,6,7] });
             var at = target.At(target.Slot.Start);
+            // The school may hide the first lesson. Test both policies on this in-memory fixture only.
+            profile.Visibility = new() { FollowSchool = false, HiddenSlotIds = [target.Slot.Id] };
+            Assert(!IslandSchedule.Due(profile, at.AddSeconds(-1), at).Any(e => e.Automation?.Id == ruleId),
+                "an explicitly hidden lesson suppresses the synthetic reminder");
+            profile.Visibility.HiddenSlotIds.Clear();
             var offline = (ReadingOfflineService)typeof(ClassroomIslandService).GetField("_offline", Private)!.GetValue(service)!;
             var gate = typeof(ReadingOfflineService).GetField("_gate", Private)!.GetValue(offline)!;
             lock (gate)
@@ -94,8 +147,10 @@ internal static class NativeIslandChecks
                 typeof(ReadingOfflineService).GetField("_anchoredAt", Private)!.SetValue(offline, Stopwatch.GetTimestamp());
             }
             typeof(ClassroomIslandService).GetField("_lastTick", Private)!.SetValue(service, at.AddSeconds(-1));
-            Refresh(); await Task.Delay(650);
-            Assert(!window.IsExpanded && window.ClientSize.Height <= 60 && local.RecentActions.Any(s => s.Contains(ruleName)), "a timetable event executes its automation inside the compact native ribbon"); Screenshot("reminder-light-380");
+            Refresh();
+            service.SetBinding(binding.Snapshot()); // Reconnect between the durable claim and the posted UI action.
+            await Task.Delay(650);
+            Assert(!window.IsExpanded && window.ClientSize.Height <= 60 && local.RecentActions.Any(s => s.Contains(ruleName)), "a claimed timetable event survives reconnect and executes inside the compact native ribbon"); Screenshot("reminder-light-380");
             Refresh(); Refresh(); await Task.Delay(50);
             Assert(local.RecentActions.Count(s => s.Contains(ruleName)) == 1, "repeated native refreshes cannot execute the same timetable action twice");
             await Task.Delay(4000);
@@ -109,6 +164,10 @@ internal static class NativeIslandChecks
             var settings = (IslandSettingsWindow)typeof(ClassroomIslandService).GetField("_settingsWindow", Private)!.GetValue(service)!;
             Assert(settings.IsVisible && settings.GetVisualDescendants().OfType<Button>().Any(b => b.Content?.ToString() == "选择并允许应用…"), "native settings expose working appearance controls and the application picker");
             var widths = settings.GetVisualDescendants().OfType<NumericUpDown>().ToArray(); widths[0].Value = 420;
+            service.SetBinding(binding.Snapshot());
+            Assert(settings.IsVisible && widths[0].Value == 420 &&
+                ReferenceEquals(sync, typeof(ClassroomIslandService).GetField("_islandSync", Private)!.GetValue(service)),
+                "an unchanged reconnect preserves the settings draft and sync worker");
             settings.GetVisualDescendants().OfType<Button>().Single(b => b.Content?.ToString() == "保存本机设置").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             var applied = (IslandLocalSettings)localField.GetValue(service)!;
             Assert(applied.Appearance?.Width == 420 && sync.Store.Read<IslandLocalSettings>("local-settings.json")?.Appearance?.Width == 420,

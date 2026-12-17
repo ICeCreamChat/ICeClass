@@ -152,14 +152,15 @@ def session_report(session):
 
 
 class SessionHandlers:
-    def session_row(self, sid):
+    def session_row(self, sid, *, include_deleted=False):
         row = self.db.one('SELECT * FROM card_quiz_sessions WHERE id=?', (identifier(sid),))
-        if not row:
+        if not row or (row['deleted_at'] is not None and not include_deleted):
             fail('课堂不存在。', 404)
         return row
 
     def device_session(self, sid, device, *, active=False):
-        row = self.session_row(sid)
+        # Removing a report must not interrupt the original whiteboard's live lesson or pending receipts.
+        row = self.session_row(sid, include_deleted=True)
         if row['class_id'] != device['class_id'] or row['device_id'] != device['id']:
             fail('只能访问本设备、本班保存的课堂。', 403)
         if active and row['ended_at'] is not None:
@@ -258,6 +259,7 @@ class SessionHandlers:
             publication = identifier(publication)
         invalidated = set()
         with self.db.transaction():
+            self.device(request, device)
             row = self.db.one('''SELECT id,class_id,device_id,seq,revision,publication_id,raw_value
                 FROM card_quiz_sessions WHERE id=?''', (session['id'],))
             if row and (row['class_id'] != device['class_id'] or row['device_id'] != device['id']):
@@ -320,16 +322,23 @@ class SessionHandlers:
         self.drop_relay_pairs(invalidated)
         return self.reply({'syncedSeq': session['seq'], 'receiptIds': receipt_ids})
 
-    def session_filter(self, request):
+    def can_manage_sessions(self, user, cid):
+        return self.service.can_access_class(self.db, user, cid, include_teaching=False)
+
+    def session_filter(self, request, *, deleted=False):
         user = self.staff(request)
         cid = identifier(request.query.get('classId'))
         self.access(user, cid)
+        manage = self.can_manage_sessions(user, cid)
+        if deleted and not manage:
+            fail('仅本班班主任和有管理权限的管理员可查看已删除课堂。', 403)
+        where = 'class_id=? AND deleted_at IS NOT NULL' if deleted else 'class_id=? AND deleted_at IS NULL'
         subject = request.query.get('subjectId')
         if subject is None:
-            return 'class_id=?', (cid,)
-        return 'class_id=? AND subject_id=?', (cid, identifier(subject))
+            return where, (cid,), manage
+        return where + ' AND subject_id=?', (cid, identifier(subject)), manage
 
-    def session_page(self, query, where, args):
+    def session_page(self, query, where, args, manage):
         limit = query_integer(query.get('limit', '50'), '每页课堂数', 1, 100)
         started, sid = query.get('beforeStartedAt'), query.get('beforeId')
         if (started is None) != (sid is None):
@@ -350,14 +359,49 @@ class SessionHandlers:
         # Legacy clients reverse this array. Select the newest page, then keep its original chronological order.
         rows.reverse()
         total = self.db.one(f'SELECT COUNT(*) AS n FROM card_quiz_sessions WHERE {where}', args)['n']
-        return {'sessions': rows, 'nextCursor': next_cursor, 'total': total}
+        return {'sessions': rows, 'nextCursor': next_cursor, 'total': total, 'canManageSessions': manage}
 
     def report_rows(self, where, args):
         return self.db.run(f'SELECT id,class_id,value FROM card_quiz_sessions WHERE {where} ORDER BY started_at,id', args)
 
-    @teacher_read('card-quiz.sessions', '查看纸卡课堂列表', fields='classId subjectId limit beforeStartedAt beforeId')
+    @teacher_read('card-quiz.sessions', '查看纸卡课堂列表（deleted=1 查看已删除课堂）',
+                  fields='classId subjectId limit beforeStartedAt beforeId deleted')
     async def list_sessions(self, request):
-        return self.reply(self.session_page(request.query, *self.session_filter(request)))
+        deleted = query_integer(request.query.get('deleted', '0'), '已删除筛选', 0, 1)
+        return self.reply(self.session_page(request.query, *self.session_filter(request, deleted=deleted)))
+
+    @teacher_action('card-quiz.session.delete', '删除一节纸卡课堂记录', fields='id revision', target='class',
+                    head_only=True, impact='从师生报告、统计和导出中移除，可恢复。不会结束白板课堂。')
+    async def delete_session(self, request):
+        return await self.set_session_deleted(request, True)
+
+    @teacher_action('card-quiz.session.restore', '恢复一节纸卡课堂记录', fields='id revision', target='class',
+                    head_only=True, impact='恢复课堂记录，重新纳入报告、统计和导出。')
+    async def restore_session(self, request):
+        return await self.set_session_deleted(request, False)
+
+    async def set_session_deleted(self, request, deleted):
+        self.staff(request)
+        body = await self.body(request, 4096)
+        sid = self.resource_id(request, body)
+        cid = identifier(request.match_info.get('class_id', body.get('classId')))
+        expected = revision(body.get('revision'))
+        with self.db.transaction():
+            user = self.staff(request)
+            if not self.can_manage_sessions(user, cid):
+                fail('仅本班班主任和有管理权限的管理员可删除或恢复课堂。', 403)
+            row = self.db.one('SELECT revision,deleted_at FROM card_quiz_sessions WHERE id=? AND class_id=?', (sid, cid))
+            if not row:
+                fail('本班没有这节课堂。', 404)
+            if row['revision'] != expected or (row['deleted_at'] is not None) == deleted:
+                fail('课堂记录已变化，请重新载入后核对。', 409)
+            # Keep the event log and seq intact. Sync updates the snapshot, never the deletion marker.
+            now = self.service.now_ms()
+            self.db.run('UPDATE card_quiz_sessions SET deleted_at=?,revision=revision+1,updated_at=? WHERE id=?',
+                        (now if deleted else None, now, sid))
+            action = 'card-quiz.session.delete' if deleted else 'card-quiz.session.restore'
+            self.audit(user, action, 'class', cid, ('删除' if deleted else '恢复') + '纸卡课堂 ' + sid)
+        return self.reply({'id': sid, 'revision': expected + 1, 'deleted': deleted})
 
     def session_payload(self, row):
         value = json.loads(row['value'])
@@ -460,8 +504,8 @@ class SessionHandlers:
 
     @teacher_read('card-quiz.report', '查看纸卡答题学生与知识点统计', fields='classId subjectId limit beforeStartedAt beforeId')
     async def report(self, request):
-        where, args = self.session_filter(request)
-        page = self.session_page(request.query, where, args)
+        where, args, manage = self.session_filter(request)
+        page = self.session_page(request.query, where, args, manage)
         key = (where, args)
         revisions = tuple((r['id'], r['revision']) for r in self.db.run(
             f'SELECT id,revision FROM card_quiz_sessions WHERE {where} ORDER BY started_at,id', args))
@@ -476,7 +520,8 @@ class SessionHandlers:
 
     @teacher_action('card-quiz.export', '导出纸卡答题 CSV', confirm=False, workflow='download', fields='classId subjectId')
     async def export(self, request):
-        rows = self.report_rows(*self.session_filter(request))
+        where, args, _ = self.session_filter(request)
+        rows = self.report_rows(where, args)
         output = io.StringIO(newline='')
         writer = csv.writer(output)
         writer.writerow(['班级编号', '课堂编号', '学科', '题目', '题干', '轮次', '用途', '学生编号', '学生', '作答', '标准答案', '状态', '标签'])

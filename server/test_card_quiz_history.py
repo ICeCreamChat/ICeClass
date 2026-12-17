@@ -27,6 +27,98 @@ class TeacherHistoryTests(CardQuizHttpCase):
     async def history(self, path='/sessions', **params):
         return await self.api('GET', path + '?' + urlencode({'classId': self.cid, **params}), headers=self.teacher)
 
+    async def test_delete_and_restore_one_lesson_with_its_reviews_and_cached_statistics(self):
+        await self.initialize()
+        original = self.session(sid='lesson')
+        await self.sync(original)
+        path = '/sessions/lesson'
+        uid, head = await self.account('history-head', head=[self.cid])
+        review = await self.api('PUT', path, {'revision': 1, 'teacherId': uid,
+                                'questions': [{'id': 'q1', 'text': '已修订'}]}, headers=head)
+        self.assertEqual((await self.history('/report'))['knowledge'][0]['samples'], 2)
+        self.assertTrue((await self.api('GET', '/report?classId=' + self.cid, headers=head))['canManageSessions'])
+        body = {'classId': self.cid, 'revision': review['revision']}
+        await self.api('DELETE', path, {**body, 'revision': 1}, 409, head)
+        deleted = await self.api('DELETE', path, body, headers=head)
+        await self.api('DELETE', path, body, 409, head)
+        await self.sync(original)
+        await self.api('GET', path, status=404, headers=head)
+        await self.api('PUT', path, {'revision': deleted['revision'], 'questions': []}, 404, head)
+        report = await self.history('/report')
+        self.assertEqual((report['total'], report['students'], report['knowledge']), (0, [], []))
+        self.assertEqual((await self.history())['sessions'], [])
+        self.assertEqual(len((await self.history('/export')).decode('utf-8-sig').splitlines()), 1)
+        trash = await self.api('GET', '/sessions?deleted=1&classId=' + self.cid, headers=head)
+        self.assertEqual([s['id'] for s in trash['sessions']], ['lesson'])
+        self.assertEqual(trash['sessions'][0]['revision'], deleted['revision'])
+        restore = {**body, 'revision': deleted['revision']}
+        await self.api('POST', path + '/restore', body, 409, head)
+        await self.api('POST', path + '/restore', restore, headers=head)
+        await self.api('DELETE', path, body, 409, head)
+        self.assertEqual((await self.api('GET', path))['session'], review['session'])
+        self.assertEqual((await self.history('/report'))['knowledge'][0]['samples'], 2)
+        self.assertIn('lesson', (await self.history('/export')).decode('utf-8-sig'))
+        self.assertEqual(self.db.one("""SELECT count(*) n FROM audit_events WHERE actor_id=?
+            AND action IN ('card-quiz.session.delete','card-quiz.session.restore')""", (uid,))['n'], 2)
+
+    async def test_trash_requires_login_before_parsing_invalid_body(self):
+        self.client.session.cookie_jar.clear()
+        for method, suffix in (('DELETE', ''), ('POST', '/restore')):
+            with self.subTest(method=method):
+                response = await self.client.request(method, '/api/card-quiz/sessions/lesson' + suffix,
+                                                     data=b'{', headers={'Content-Type': 'application/json'})
+                self.assertEqual(response.status, 401, await response.text())
+
+    async def test_session_trash_requires_management_of_the_actual_class(self):
+        self.insert_session('lesson', STAMP)
+        path = '/sessions/lesson'
+        other = await self.other_class()
+        _, outside = await self.account('outside-head', head=[other], teaching=[self.cid])
+        self.assertFalse((await self.history('/report'))['canManageSessions'])
+        body = {'classId': self.cid, 'revision': 1}
+        for headers in (outside, self.teacher, {'Cookie': self.admin['Cookie']}):
+            await self.api('DELETE', path, body, 403, headers)
+        await self.api('DELETE', path, body, 401, self.dh)
+        await self.api('DELETE', path, {**body, 'classId': other}, 404, outside)
+        await self.api('DELETE', path, {**body, 'id': 'unrelated'}, 400)
+        await self.api('DELETE', path, {**body, 'revision': True}, 400)
+        await self.api('DELETE', path, body)
+        await self.api('GET', '/sessions?deleted=1&classId=' + self.cid, status=403, headers=self.teacher)
+        await self.api('POST', path + '/restore', {**body, 'revision': 2}, 403, self.teacher)
+
+    async def test_unfinished_lesson_stays_in_trash_through_later_whiteboard_sync(self):
+        await self.initialize()
+        initial = self.session(sid='unfinished', ended=False)
+        await self.sync(initial)
+        await self.sync(self.session(sid='other'))
+        body = {'classId': self.cid, 'revision': 1}
+        await self.api('DELETE', '/sessions/unfinished', body)
+        await self.api('POST', '/device/pair', {'sessionId': 'unfinished'}, headers=self.dh)
+        closed = self.advance(initial, 'end_session')
+        await self.sync(closed)
+        await self.sync(closed)
+        self.assertEqual([s['id'] for s in (await self.history())['sessions']], ['other'])
+        trash = await self.api('GET', '/sessions?deleted=1&subjectId=math&classId=' + self.cid)
+        self.assertEqual(trash['total'], 1)
+        row = trash['sessions'][0]
+        self.assertEqual((row['id'], row['endedAt'], row['revision']), ('unfinished', closed['session']['endedAt'], 3))
+        await self.api('POST', '/sessions/unfinished/restore', {**body, 'revision': row['revision']})
+        self.assertEqual((await self.history())['total'], 2)
+
+    async def test_trash_operations_use_registered_handlers_only_after_confirmation(self):
+        self.insert_session('demo', STAMP)
+        for revision, action in enumerate(('delete', 'restore'), 1):
+            response = await self.client.post('/api/banban/operations', json={'kind': 'platform', 'args': {
+                'operation': 'card-quiz.session.' + action, 'classId': self.cid,
+                'payload': {'id': 'demo', 'revision': revision}}}, headers=self.admin)
+            self.assertEqual(response.status, 200, await response.text())
+            op = (await response.json())['id']
+            self.assertEqual((await self.history())['total'], int(action == 'delete'))
+            response = await self.client.post('/api/banban/operations/' + op + '/confirm',
+                                              json={'confirmed': True}, headers=self.admin)
+            self.assertEqual(response.status, 200, await response.text())
+            self.assertEqual((await self.history())['total'], int(action == 'restore'))
+
     async def test_1000_and_1001_sessions_and_full_cursor_walk(self):
         ids = [f'lesson-{i:04d}' for i in range(1001)]
         with self.db.transaction():

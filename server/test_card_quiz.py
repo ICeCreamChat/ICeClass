@@ -178,6 +178,43 @@ const Journal=require(path.join(input.root,'web_controller/card-quiz/journal.js'
         return value
 
 class CardQuizTests(CardQuizHttpCase):
+    async def test_pair_creation_rechecks_after_reading_body(self):
+        from card_quiz import CardQuiz
+        await self.sync(self.session(ended=False))
+        read = CardQuiz.body
+
+        async def rotate(quiz, request, *args):
+            body = await read(quiz, request, *args)
+            service.rotate_binding(self.db, self.device['deviceId'], service.now_ms())
+            return body
+
+        with patch.object(CardQuiz, 'body', rotate):
+            await self.api('POST', '/device/pair', {'sessionId': 'session-1'}, status=401, headers=self.dh)
+        self.assertIsNone(self.db.one('SELECT 1 FROM card_quiz_pairs'))
+
+    async def test_rebinding_during_device_sync_requires_current_binding(self):
+        from card_quiz import CardQuiz
+        other = await self.other_class()
+        read = CardQuiz.body
+        batch = self.session()
+
+        async def move(quiz, request, *args):
+            result, _ = await self.json_request('PATCH', '/api/devices/' + self.device['deviceId'],
+                                                {'classId': other}, csrf=True)
+            self.assertEqual(result.status, 200)
+            return await read(quiz, request, *args)
+
+        with patch.object(CardQuiz, 'body', move):
+            await self.sync(batch, status=401)
+        self.assertIsNone(self.db.one('SELECT 1 FROM card_quiz_sessions'))
+        self.assertIsNone(self.db.one('SELECT 1 FROM card_quiz_events'))
+        await self.sync(batch, status=401)
+        await self.json_request('PATCH', '/api/devices/' + self.device['deviceId'], {'classId': self.cid}, csrf=True)
+        await self.sync(batch, status=401, headers={**self.dh, 'X-ICeClass-Binding': '0'})
+        await self.sync(batch, headers={**self.dh, 'X-ICeClass-Binding': '2'})
+        await self.sync(batch)  # unchanged same-class replay by a legacy board
+        self.assertEqual(self.db.one('SELECT count(*) n FROM card_quiz_sessions')['n'], 1)
+
     async def test_cards_read_never_assigns_and_initialize_is_versioned(self):
         path = f'/classes/{self.cid}/cards'
         data = await self.api('GET', path)

@@ -70,6 +70,26 @@ class MathReviewTest(ServerTestCase):
         self.assertEqual(response.status, 200, data)
         return data
 
+    async def test_return_to_same_class_invalidates_old_review_and_proof(self):
+        original = await self.prepare()
+        _, other = await self.json_request('POST', '/api/classes', {'name': '高一（2）班'}, csrf=True)
+        for cid in (other['id'], self.device['classId']):
+            response, _ = await self.json_request('PATCH', '/api/devices/' + self.device['deviceId'],
+                                                  {'classId': cid}, csrf=True)
+            self.assertEqual(response.status, 200)
+        response, _ = await self.post(body={'requestKey': 'synthetic-key'})
+        self.assertEqual(response.status, 401)
+        self.device_headers['X-ICeClass-Binding'] = '0'
+        response = await self.client.get('/api/session', headers=self.device_headers)
+        self.assertEqual(response.status, 401)
+        self.device_headers['X-ICeClass-Binding'] = '2'
+        response = await self.client.get('/api/session', headers=self.device_headers)
+        self.device_headers['X-CSRF-Token'] = (await response.json())['user']['csrfToken']
+        fresh = await self.prepare()
+        self.assertNotEqual(original['reviewId'], fresh['reviewId'])
+        self.assertEqual(fresh['quota']['used'], 0)
+        self.assertEqual((await self.prepare())['reviewId'], fresh['reviewId'])
+
     async def test_preparation_is_idempotent_and_does_not_charge(self):
         first = await self.prepare()
         second = await self.prepare()

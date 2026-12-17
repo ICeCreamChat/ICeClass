@@ -20,6 +20,7 @@ internal sealed class ClassroomHomeApi(HttpClient client)
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", binding.DeviceToken);
         request.Headers.Add("X-ICeClass-Device-Id", binding.DeviceId);
         request.Headers.Add("X-ICeClass-Class-Id", binding.ClassId);
+        request.Headers.Add("X-ICeClass-Binding", binding.VersionHeader);
         if (body is not null) request.Content = new StringContent(body.Value.GetRawText(), Encoding.UTF8, "application/json");
         using var response = await client.SendAsync(request, token);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));

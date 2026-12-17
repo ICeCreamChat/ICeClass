@@ -124,7 +124,7 @@ class StudentLessonAnalysis:
             fail('此课堂已不在当前账号的报告范围内，请重新载入。', 404)
         sid, digest = key
         row, evidence = self.context(account, sid, current)
-        if fingerprint([current, evidence]) != digest:
+        if fingerprint([row['content_revision'], evidence]) != digest:
             fail('本节可见的作答已变化，请重新载入。', 409, 'analysis_changed')
         return row
 
@@ -165,18 +165,23 @@ class StudentLessonAnalysis:
         envelope = {'accountId': identity[0], 'sessionId': sid, 'revision': current}
         if not evidence['questions']:
             return self.reports.quiz.reply({**envelope, 'status': 'insufficient'})
-        key = (sid, fingerprint([current, evidence]))
+        key = (sid, fingerprint([row['content_revision'], evidence]))
         result = self.saved_result(identity, key)
+        if result is None and current != row['content_revision']:
+            # A previous server may already have generated a report after a restore.
+            result = self.saved_result(identity, (sid, fingerprint([current, evidence])))
         if result and (not retry or 'error' not in result):
             return self.reply(envelope, result)
-        job = self.running.get(key)
+        # In-flight work must still pass the exact visibility revision, including after restore.
+        job_key = (*key, current)
+        job = self.running.get(job_key)
         if job is None or job[0].done():
             if len(self.running) >= 160:
                 fail('正在为其他学生生成报告，请稍后重试。', 429)
             participants = {identity}
             task = asyncio.create_task(self.generate(participants, key, current, evidence, retry))
-            self.running[key] = (task, participants)
-            task.add_done_callback(lambda done: self.finished(key, done))
+            self.running[job_key] = (task, participants)
+            task.add_done_callback(lambda done: self.finished(job_key, done))
         else:
             task, participants = job
             participants.add(identity)

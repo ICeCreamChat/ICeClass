@@ -28,6 +28,6 @@ internal static class VoiceResourceFiles
         foreach (var folder in new[] { "Asr", "Tts", "Vad", "Speaker" })
             if (relative.StartsWith(folder + ".", StringComparison.Ordinal)) { relative = folder + "/" + relative[(folder.Length + 1)..]; break; }
         if (!ICeClass.Updates.IncrementalUpdates.ValidTarget("VoiceResources/" + relative, "ICeClass.exe")) return null;
-        return ICeClass.Updates.IncrementalUpdates.SafePath(AppContext.BaseDirectory, "VoiceResources/" + relative);
+        return ICeClass.Updates.IncrementalUpdates.TargetPath(AppContext.BaseDirectory, "VoiceResources/" + relative);
     }
 }

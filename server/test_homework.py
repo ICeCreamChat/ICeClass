@@ -56,6 +56,27 @@ class HomeworkTests(ServerTestCase):
         self.assertEqual(response.status, expected_status, await response.text())
         return await response.json()
 
+    async def test_rebinding_during_upload_rejects_even_a_round_trip(self):
+        await self.configure()
+        _, other = await self.json_request('POST', '/api/classes', {'name': '高一（2）班'}, csrf=True)
+        read = service.read_json
+
+        async def move(request):
+            if request.path.endswith('/classroom/records'):
+                for cid in (other['id'], self.cid):
+                    response, _ = await self.json_request('PATCH', '/api/devices/' + self.device['deviceId'],
+                                                          {'classId': cid}, csrf=True)
+                    self.assertEqual(response.status, 200)
+            return await read(request)
+
+        with patch.object(service, 'read_json', move):
+            await self.save(expected_status=401)
+        self.device_headers['X-ICeClass-Binding'] = '0'
+        await self.save(expected_status=401)
+        self.assertIsNone(self.db.one('SELECT 1 FROM homework_records'))
+        self.device_headers['X-ICeClass-Binding'] = '2'
+        await self.save()
+
     async def test_new_class_has_no_roster_and_read_does_not_register(self):
         data = await self.get_json('/api/homework/classroom', device=True)
         self.assertEqual(data['value']['students'], [])

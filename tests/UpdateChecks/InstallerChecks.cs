@@ -84,7 +84,7 @@ internal static class InstallerChecks
 
         async Task SuccessfulInstallAsync()
         {
-            var install = new Installation(root, "successful install 中 文", fixtures, fixtures.Confirmed);
+            var install = new Installation(root, "successful install 中 文", fixtures, fixtures.Confirmed, direct: true);
             var result = await install.ApplyAsync(powershell, exited.ProcessId);
             install.AssertSuccessful(result);
             var launch = await install.LaunchAsync("confirmed");
@@ -95,7 +95,7 @@ internal static class InstallerChecks
 
         async Task FailedLaunchAsync()
         {
-            var install = new Installation(root, "failed launch", fixtures, fixtures.Failed);
+            var install = new Installation(root, "failed launch", fixtures, fixtures.Failed, direct: true);
             var result = await install.ApplyAsync(powershell, exited.ProcessId, RestartArguments);
             install.AssertRestored(result, expectAttemptedLaunch: "failed");
             var oldLaunch = await install.LaunchAsync("old");
@@ -145,7 +145,7 @@ internal static class InstallerChecks
 
         async Task InterruptedInstallAsync()
         {
-            var install = new Installation(root, "interrupted journal", fixtures, fixtures.Confirmed);
+            var install = new Installation(root, "interrupted journal", fixtures, fixtures.Confirmed, direct: true);
             install.InterruptAfterReplacements();
             // Leave a newer pending plan in place: recovery must discard it after restoring old files.
             var result = await install.ApplyAsync(powershell, exited.ProcessId, RestartArguments);
@@ -367,9 +367,10 @@ internal static class InstallerChecks
         private readonly Dictionary<string, byte[]> original;
         private readonly Dictionary<string, byte[]> expected;
 
-        internal Installation(string parent, string name, Fixtures fixtures, string newExecutable, string executableName = ExecutableName)
+        internal Installation(string parent, string name, Fixtures fixtures, string newExecutable, string executableName = ExecutableName, bool direct = false)
         {
             Root = Path.Combine(parent, name); Directory.CreateDirectory(Root);
+            if (direct) Directory.CreateDirectory(Path.Combine(Root, "Resources"));
             original = new()
             {
                 [executableName] = File.ReadAllBytes(fixtures.Old),
@@ -405,7 +406,9 @@ internal static class InstallerChecks
             UpdateInstaller.SavePending(Root, Update, CurrentVersion, fixtures.Signer.Trust);
         }
 
-        internal string PathFor(string relative) => Path.Combine(Root, relative.Replace('/', Path.DirectorySeparatorChar));
+        internal string PathFor(string relative) =>
+            Path.Combine(Directory.Exists(Path.Combine(Root, "Resources")) && relative.StartsWith("VoiceResources/")
+                ? Path.Combine(Root, "Resources") : Root, relative.Replace('/', Path.DirectorySeparatorChar));
 
         private void Write(string relative, byte[] bytes)
         {

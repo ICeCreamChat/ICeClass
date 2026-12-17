@@ -17,17 +17,25 @@ function Get-Process {
     else { throw 'Unexpected process query in classroom package verification.' }
 }
 
-$installer = Join-Path $Package 'install.ps1'
-$installOptions = @{ InstallDirectory = $InstallDirectory; NoLaunch = $true }
-if ((Get-Command -Name $installer).Parameters.ContainsKey('RequirePreviewBinding')) {
-    $installOptions.RequirePreviewBinding = $true
-}
-& $installer @installOptions
-if (-not $VerifyWebView2) { return }
+$direct = Test-Path -LiteralPath (Join-Path $Package 'Resources') -PathType Container
+$runtimeRoot = $InstallDirectory
+if ($direct) {
+    if ($env:ICECLASS_ACCEPTANCE_PROFILE -ne '1') { throw 'Use an isolated profile for direct-launch checks.' }
+    $runtimeRoot = Join-Path $InstallDirectory 'AcceptanceProfile\Receiver\Runtime'
+    $Package = Join-Path $Package 'Resources'
+} else {
+    $installer = Join-Path $Package 'install.ps1'
+    $installOptions = @{ InstallDirectory = $InstallDirectory; NoLaunch = $true }
+    if ((Get-Command -Name $installer).Parameters.ContainsKey('RequirePreviewBinding')) {
+        $installOptions.RequirePreviewBinding = $true
+    }
+    & $installer @installOptions
+    if (-not $VerifyWebView2) { return }
 
+}
 $manifest = Get-Content -LiteralPath (Join-Path $Package 'program-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $version = $manifest.webView2.version
-$runtime = Join-Path $InstallDirectory ('WebView2\' + $version)
+$runtime = Join-Path $runtimeRoot ('WebView2\' + $version)
 $browser = Join-Path $runtime 'msedgewebview2.exe'
 $marker = Get-Item -LiteralPath (Join-Path $runtime '.iceclass-cab-sha256')
 if ([IO.File]::ReadAllText($marker.FullName) -cne $manifest.webView2.sha256 -or
@@ -46,7 +54,8 @@ foreach ($sandbox in @('S-1-15-2-1','S-1-15-2-2')) {
 }
 
 $timestamp = $marker.LastWriteTimeUtc
-& $targetProgram '--install-classroom-webview2' $InstallDirectory (Join-Path $Package 'WebView2-x64.cab') | Out-Null
+$cabinet = if ($direct) { 'VoiceResources\WebView2-x64.cab' } else { 'WebView2-x64.cab' }
+& $targetProgram '--install-classroom-webview2' $runtimeRoot (Join-Path $Package $cabinet) | Out-Null
 if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $marker.FullName).LastWriteTimeUtc -ne $timestamp) {
     throw 'A valid local runtime was not reused.'
 }

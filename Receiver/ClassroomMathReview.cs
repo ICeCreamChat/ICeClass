@@ -165,7 +165,7 @@ internal sealed class ClassroomMathReview : IDisposable
             var ids = targets["windows"]!.AsArray().Select(item => item!["id"]!.GetValue<string>()).ToArray();
             var target = ids.Length == 1 ? ids[0] : ids.FirstOrDefault(id => id == _targetId);
             if (target is null) return null;
-            var capture = new Review(0, 0, Copy(binding)) { ConsentRevision = policy.ConsentRevision };
+            var capture = new Review(0, 0, binding.Snapshot()) { ConsentRevision = policy.ConsentRevision };
             using var lifetime = capture.Lifetime;
             var image = await CaptureQuestionAsync(capture, target, apps, token);
             var gap = Environment.TickCount64 - tick;
@@ -175,12 +175,10 @@ internal sealed class ClassroomMathReview : IDisposable
     }
 
     private bool Current(Review review) => !_disposed && ReferenceEquals(_current, review) && review.Generation == _generation;
-    private static ReceiverConfig Copy(ReceiverConfig config) => new() { Endpoint = config.Endpoint, DeviceId = config.DeviceId,
-        ClassId = config.ClassId, DeviceToken = config.DeviceToken, ClassName = config.ClassName, DeviceName = config.DeviceName };
-
     internal static bool SameBinding(ReceiverConfig expected, ReceiverConfig? current) => current is not null &&
         expected.Endpoint.TrimEnd('/') == current.Endpoint.TrimEnd('/') && expected.DeviceId == current.DeviceId &&
-        expected.ClassId == current.ClassId && expected.DeviceToken == current.DeviceToken;
+        expected.ClassId == current.ClassId && expected.DeviceToken == current.DeviceToken &&
+        expected.BindingVersion == current.BindingVersion;
 
     private ReceiverConfig RequireBinding(Review review, CancellationToken token)
     {
@@ -412,7 +410,7 @@ internal sealed class ClassroomMathReview : IDisposable
         }
         var binding = _binding();
         if (binding is null) return;
-        var review = new Review(++_generation, pluginGeneration, Copy(binding)) { FrozenAnswer = previousAnswer, Transcript = previousTranscript };
+        var review = new Review(++_generation, pluginGeneration, binding.Snapshot()) { FrozenAnswer = previousAnswer, Transcript = previousTranscript };
         _current = review;
         var lifetime = review.Lifetime!;
         var token = lifetime.Token;
@@ -702,6 +700,7 @@ internal sealed class ClassroomMathReview : IDisposable
         using var request = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, review.Binding.Endpoint.TrimEnd('/') + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", review.Binding.DeviceToken);
         request.Headers.Add("X-ICeClass-Device", review.Binding.DeviceId); request.Headers.Add("X-ICeClass-Class", review.Binding.ClassId);
+        request.Headers.Add("X-ICeClass-Binding", review.Binding.VersionHeader);
         var session = review.Session;
         if (session is not null) request.Headers.Add("X-CSRF-Token", session.Csrf);
         if (body is not null) request.Content = JsonContent.Create(body, options: RequestJson);

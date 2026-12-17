@@ -153,13 +153,17 @@ static void VerifySchoolArchive(string input, string signaturePath, string expec
 {
     var manifest = ReadVerifiedManifest(input, signaturePath);
     var release = JsonSerializer.Deserialize<SchoolDownloadManifest>(manifest, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-    if (release is not { Schema: 1, Purpose: "iceclass-school-downloads", Archives.Length: 4 } || release.Version != expectedVersion)
+    if (release is not { Schema: 1, Purpose: "iceclass-school-downloads", Archives.Length: 2 or 4 } || release.Version != expectedVersion)
         throw new InvalidDataException("The signed school download manifest does not match the expected release version and format.");
+    if (!Version.TryParse(expectedVersion, out var version) ||
+        release.Archives.Length != (version >= new Version(2, 5, 46) ? 2 : 4))
+        throw new InvalidDataException("Unexpected school archive count for this release.");
 
     var archives = new Dictionary<string, SchoolArchive>(StringComparer.Ordinal);
     foreach (var item in release.Archives)
     {
         if (item?.Name is not ("ICeClass-classroom.zip" or "ICeClass-classroom-offline.zip" or "ICeClass-teacher.zip" or "ICeClass-teacher-offline.zip") ||
+            (release.Archives.Length == 2 && !item.Name.EndsWith("-offline.zip", StringComparison.Ordinal)) ||
             !archives.TryAdd(item.Name, item))
             throw new InvalidDataException("Invalid or duplicate school archive name in the signed manifest.");
     }

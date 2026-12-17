@@ -26,6 +26,8 @@ def version_from_tag(tag):
 
 def asset_names(version, archive_signatures=False):
     kinds = PACKAGE_KINDS
+    if tuple(map(int, version.split("."))) >= (2, 5, 46):
+        kinds = ("windows-x64", "server")
     if tuple(map(int, version.split("."))) >= (2, 5, 5):
         kinds += ("classroom-offline", "desktop-windows-x64-offline")
     signed = [f"ICeClass-{version}-archives.{suffix}" for suffix in ("json", "sig")] if archive_signatures else []

@@ -429,7 +429,8 @@ internal sealed class BanbanClassroomWheel : Canvas
             if (tool == _toolsMenu) { tool.IsVisible = lesson.Phase == "result"; continue; }
             var action = Array.Find(state.Actions, item => item.Id == tool.ActionId);
             var belongsInTools = tool.ActionId switch {
-                "collect" => lesson.Phase == "result" && lesson.Primary != "collect",
+                "collect" => lesson.Phase == "result" && lesson.Primary != "collect" || lesson.Phase == "paused" && lesson.Primary == "source",
+                "source" => lesson.Primary != "source",
                 "edit" => lesson.Phase != "ready" || lesson.CanChooseType,
                 "exempt" => lesson.Phase == "result",
                 _ => true
@@ -644,7 +645,7 @@ internal sealed class BanbanClassroomWheel : Canvas
             multi ? "A 朝上表示选，B 朝上表示不选" : "A 朝上表示对，B 朝上表示错";
         AutomationProperties.SetName(_cardDirections, cardMeaning);
         ToolTip.SetTip(_cardDirections, cardMeaning);
-        _directions.Text = view == "paused" ? "已暂停 · 已保存" : presentAgain ? "放下再举" : lesson?.Phone == true ? "手机收答" : "";
+        _directions.Text = view == "paused" ? (lesson?.Primary == "source" ? "工具 → 重试" : "已暂停 · 已保存") : presentAgain ? "放下再举" : lesson?.Phone == true ? "手机收答" : "";
         _directions.IsVisible = collecting && !_cardDirections.IsVisible && _directions.Text.Length > 0;
         AutomationProperties.SetHelpText(_currentOption, _optionBadge.IsVisible ? optionStage + cardMeaning.TrimEnd('。') + "。换项时放下再举卡。" : "");
         _bars.IsVisible = _barScale.IsVisible = _answered.IsVisible = showChart;
@@ -762,7 +763,7 @@ internal sealed class BanbanClassroomWheel : Canvas
     {
         _lessonPrimary.IsEnabled = _main.IsEnabled && !lesson.Busy;
         _lessonTools.IsEnabled = _lessonSide.IsEnabled = !lesson.Busy;
-        string glyph = view == "paused" ? "play" : lesson.Primary switch { "multi" => "skip-forward", "open-camera" => "camera", _ => "square" };
+        string glyph = view == "paused" ? (lesson.Primary == "source" ? "scan-line" : "play") : lesson.Primary switch { "multi" => "skip-forward", "open-camera" => "camera", _ => "square" };
         var changingOption = lesson.Primary == "multi";
         _lessonPrimary.SetFace(lesson.Label, changingOption ? "下一项" : lesson.Label, glyph, quiet: changingOption);
         ToolTip.SetTip(_lessonPrimary, lesson.Label);

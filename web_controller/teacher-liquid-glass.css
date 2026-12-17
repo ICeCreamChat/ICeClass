@@ -296,6 +296,9 @@
 /* Every native <dialog>, including ones constructed after page load. */
 .teacher-liquid dialog { border-radius: 20px; border: 1px solid var(--teacher-surface-edge); max-height: calc(100dvh - 40px); max-width: calc(100vw - 32px); box-shadow: 0 25px 65px #153a5a35, inset 0 1px #ffffffb3; color: var(--text); background: var(--teacher-surface-highlight), var(--teacher-overlay); backdrop-filter: none; -webkit-backdrop-filter: none; }
 .teacher-liquid dialog::backdrop { background: #23486240; backdrop-filter: none; }
+@media (forced-colors: none) {
+  .teacher-liquid #workbenchConfirm { background-color: color-mix(in srgb, var(--teacher-overlay) 15%, white); }
+}
 .teacher-liquid dialog[open]:has(> .dialog-body), .teacher-liquid dialog[open]:has(> form > .dialog-body) { display: flex; flex-direction: column; overflow: hidden; }
 .teacher-liquid dialog > form:has(> .dialog-body) { display: flex; flex-direction: column; min-height: 0; max-height: inherit; overflow: hidden; }
 .teacher-liquid dialog .dialog-body { flex: 1 1 auto; overflow: auto; overscroll-behavior: contain; scroll-padding: 12px; }

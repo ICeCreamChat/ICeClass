@@ -525,8 +525,60 @@
       return `<article class="cq-item"><div class="cq-item-head"><h3>第 ${i+1} 题</h3><div class="cq-actions">${s.endedAt?button('review-question','课后修订',false,`data-id="${esc(q.id)}"`):''}${button('copy-session','另存为我的题目',false,`data-id="${esc(q.id)}"`)}</div></div><p class="cq-question-preview">${esc(q.text|| (snapshot?.imageId?'图片题':'课件临时题'))}</p>${snapshot?.imageId?`<img class="cq-image" src="${imageUrl(snapshot.imageId)}" alt="本题配图" loading="lazy">`:''}<ol type="A">${options.map(text=>`<li>${esc(text||'选项无文字')}</li>`).join('')}</ol><p class="cq-note">${q.answer?'标准答案 '+q.answer:'未设置答案'}${q.tags.length?' · '+esc(q.tags.join('、')):''}</p>${rounds}</article>`;
     }).join('')}</section><section class="cq-panel"><h2>本课学生汇总</h2>${statistics(detail.report.students,'学生')}</section>`;
   }
-  function reportQuery(classId, subjectId, cursor) {
-    return new URLSearchParams({classId, ...(subjectId ? {subjectId} : {}), limit: '20', ...cursor});
+  function reportQuery(classId, subjectId, cursor, trash) {
+    return new URLSearchParams({classId, ...(subjectId ? {subjectId} : {}), limit:'20', ...cursor, ...(trash ? {deleted:'1'} : {})});
+  }
+  async function readReport(classId, subjectId, cursors, trash) {
+    const query = reportQuery(classId, subjectId, cursors[cursors.length - 1], trash);
+    const data = await api((trash ? '/sessions?' : '/report?') + query);
+    return {...data, trash};
+  }
+  function lessonLabel(session) {
+    return `${names[session.subjectId] || session.subjectId} · ${date(session.startedAt)}`;
+  }
+  function lessonRow(session) {
+    const label = lessonLabel(session), attr = `data-id="${esc(session.id)}"`;
+    const action = report.trash ? 'restore-session' : 'delete-session', verb = report.trash ? '恢复' : '删除';
+    const manage = report.canManageSessions && Number.isInteger(session.revision);
+    return `<article class="cq-item"><div class="cq-item-head"><p>${esc(label)}<br><small>${session.questionCount} 题 · ${session.endedAt ? '已结束' : '尚未结束'} · ${session.teacherId ? '已认领' : '待认领'}</small></p>
+      <div class="cq-actions">${report.trash ? '' : button('open-session','查看与修订',false,attr)}
+      ${manage ? button(action,verb,false,`${attr} aria-label="${verb}课堂记录：${esc(label)}"`) : ''}</div></div></article>`;
+  }
+  async function changeLesson(id, restore) {
+    const session = report?.sessions.find(item => item.id === id);
+    if (!report?.canManageSessions || report.trash !== restore || !Number.isInteger(session?.revision)) return;
+    const current = generation, scope = owner, classId = cid;
+    const valid = () => current === generation && scope === userScope() && classId === cid && !app().state.sessionExpired;
+    const className = app().state.classes.find(item => item.id === classId)?.name || classId;
+    const target = `${className} · ${lessonLabel(session)} · ${session.questionCount} 题。`;
+    const impact = restore ? '恢复后，这节课将重新计入报告、统计和导出。'
+      : (session.endedAt ? '' : '课堂尚未结束，删除记录不会中断白板收答。') +
+        '这节课将从师生报告、统计和导出中移除，可在“已删除”中恢复。';
+    if (!await confirm(restore ? '恢复这节课堂记录？' : '删除这节课堂记录？', target + impact,
+      restore ? '恢复记录' : '删除记录', !restore) || !valid()) return;
+    const done = restore ? '课堂记录已恢复。' : '课堂记录已删除，可在“已删除”中恢复。';
+    const ok = await work(async () => {
+      const path = '/sessions/' + encodeURIComponent(id);
+      await api(restore ? path + '/restore' : path, restore ? 'POST' : 'DELETE', {classId, revision:session.revision});
+      if (!valid()) return;
+      const cursors = reportCursors.length > 1 && report.sessions.length === 1 && !report.nextCursor
+        ? reportCursors.slice(0, -1) : reportCursors;
+      try {
+        const next = await readReport(classId, subject, cursors, restore);
+        if (!valid()) return;
+        report = next;
+        reportCursors = cursors;
+        notify(done);
+      } catch (error) {
+        if (!valid()) return;
+        report = undefined;
+        reportCursors = [null];
+        notify(`${done}列表刷新失败，请重新载入。${error.message}`, true);
+      }
+    });
+    if (ok && valid() && (root.contains(document.activeElement) || document.activeElement === document.body)) {
+      root.querySelector(report ? '[data-cq-action="toggle-trash"]' : '[data-cq-action="reload"]')?.focus();
+    }
   }
   function reportPagination() {
     const page = reportCursors.length;
@@ -543,22 +595,29 @@
     const cursors = next ? [...reportCursors, report.nextCursor] : reportCursors.slice(0, -1);
     const current = ++generation, scope = owner;
     const success = await work(async () => {
-      const page = await api('/sessions?' + reportQuery(cid, subject, cursors[cursors.length - 1]));
+      const page = await api('/sessions?' + reportQuery(cid, subject, cursors[cursors.length - 1], report.trash));
       if (current !== generation || scope !== userScope() || app().state.sessionExpired) return;
       report = {...report, ...page};
       reportCursors = cursors;
       notify();
     });
     if (current === generation && (document.activeElement === document.body || root.contains(document.activeElement))) {
-      const selector = success ? '[data-cq-action="open-session"], [data-cq-action="previous-sessions"]:enabled'
+      const selector = success ? '[data-cq-action="open-session"], [data-cq-action="restore-session"], [data-cq-action="previous-sessions"]:enabled'
         : `[data-cq-action="${action}"]`;
       root.querySelector(selector)?.focus();
     }
   }
   function renderReports() {
     if(detail)return renderDetail();
-    if(!report)return'<p class="cq-empty">请选择班级查询课堂记录。</p>';
-    return `<section class="cq-panel"><div class="cq-item-head"><h2>课堂记录</h2>${button('export','导出明细 CSV')}</div><div class="cq-list">${[...report.sessions].reverse().map(s=>`<article class="cq-item"><div class="cq-item-head"><p>${esc(names[s.subjectId]||s.subjectId)} · ${date(s.startedAt)}<br><small>${s.questionCount} 题 · ${s.endedAt?'已结束':'尚未结束'} · ${s.teacherId?'已认领':'待认领'}</small></p>${button('open-session','查看与修订',false,`data-id="${esc(s.id)}"`)}</div></article>`).join('')||'<p class="cq-empty">本班暂无已同步课堂。</p>'}</div>${reportPagination()}</section>
+    if(!report)return cid ? '' : '<p class="cq-empty">请选择班级查询课堂记录。</p>';
+    const {trash, canManageSessions} = report;
+    const empty = trash ? '当前筛选下没有已删除的课堂。' : '当前筛选下暂无已同步课堂。';
+    const list = `<section class="cq-panel"><div class="cq-item-head"><h2>${trash ? '已删除的课堂' : '课堂记录'}</h2>
+      <div class="cq-actions">${canManageSessions ? button('toggle-trash',trash ? '返回课堂记录' : '已删除') : ''}
+      ${trash ? '' : button('export','导出明细 CSV')}</div></div><div class="cq-list">
+      ${[...report.sessions].reverse().map(lessonRow).join('') || `<p class="cq-empty">${empty}</p>`}</div>${reportPagination()}</section>`;
+    if (trash) return list;
+    return list + `
       <section class="cq-panel"><h2>学生汇总</h2><p class="cq-note">同人、同题、同版本取最近的有效正式作答。正确率按已判定的作答计算。</p>${statistics(report.students,'学生')}</section><section class="cq-panel"><h2>知识点表现</h2><p class="cq-note">按教师确认的知识点汇总，请结合判定样本数看正确率。</p>${table(['学科','知识点','题数','作答数','判定样本','正确','错误','未完成','已答正确率'],report.knowledge.map(k=>`<tr><td>${esc(names[k.subjectId]||k.subjectId)}</td><td>${esc(k.tag)}</td><td>${k.questionCount}</td><td>${k.answers}</td><td>${k.samples}</td><td>${k.correct}</td><td>${k.wrong}</td><td>${k.incomplete||0}</td><td>${rate(k.accuracy)}</td></tr>`),'知识点样本与正确率')}</section>`;
   }
   function render() {
@@ -570,22 +629,25 @@
     if(busy)root.querySelectorAll('.cq-form input,.cq-form select,.cq-form textarea,.cq-form button').forEach(node=>node.disabled=true);
     if(tab==='cards'&&accounts)syncAccountSelection();
   }
-  async function fetchTab({classId=cid, nextTab=tab, nextSubject=subject, replace=false}={}) {
+  async function fetchTab({classId=cid, nextTab=tab, nextSubject=subject, replace=false,
+    trash=nextTab==='reports' && tab===nextTab && classId===cid && !!report?.trash}={}) {
     if (replace && editor?.kind === 'import') editor.cancelRequest();
     const current=++generation, scope=owner, base='/classes/'+encodeURIComponent(classId);
-    const cursors = classId === cid && nextTab === tab && nextSubject === subject ? reportCursors : [null];
+    const sameView = classId === cid && nextTab === tab && nextSubject === subject && trash === !!report?.trash;
+    const cursors = sameView ? reportCursors : [null];
     const [questions, lists, published, freshCards, freshReport] = await Promise.all([
       nextTab==='bank'?api('/questions'):null,
       nextTab==='decks'?api('/decks'):null,
       classId&&nextTab==='decks'?api(base+'/publications'):null,
       classId&&nextTab==='cards'?api(base+'/cards'):null,
-      classId&&nextTab==='reports'?api('/report?'+reportQuery(classId,nextSubject,cursors[cursors.length-1])):null,
+      classId&&nextTab==='reports'?readReport(classId,nextSubject,cursors,trash):null,
       window.CardQuizSubjects || window.ICeClassAssets.script('/card-quiz/subjects.js?v=1')
     ]);
     if(current!==generation||scope!==userScope()||app().state.sessionExpired)return;
     ({options: subjects, names} = window.CardQuizSubjects);
     if(classId!==cid){cards=cardsDraft=accounts=undefined;accountClassCode='';accountsConflict=false;accountsError='';}
     if(replace || classId!==cid){discard();acceptDetail();}
+    if(!sameView)notify();
     cid=classId;tab=nextTab;subject=nextSubject;
     if(questions)bank=new Map(questions.questions.map(q=>[q.id,q]));
     if(lists){decks=lists.decks;publications=published?.publications||[];}
@@ -858,6 +920,8 @@
     const action=control.dataset.cqAction,id=control.dataset.id;
     if(!action)return;
     if(action==='previous-sessions'||action==='next-sessions'){await turnReportPage(action);return;}
+    if(action==='toggle-trash'){await work(()=>fetchTab({trash:!report.trash}));return;}
+    if(action==='delete-session'||action==='restore-session'){await changeLesson(id,action==='restore-session');return;}
     if (action === 'open-import') {
       editor = new window.ICeClassQuestionImport(bankSubject || subject || 'math', fileData);
       changed = conflict = false; notify(); render(); focusImport('[data-cq-action="choose-screenshot"]'); return;

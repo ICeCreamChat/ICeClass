@@ -283,6 +283,23 @@ class ICeClassServerTest(ServerTestCase):
         def result(mid):
             return db.one('SELECT status,status_detail,audio_path FROM shouts WHERE id=?', (mid,))
 
+        mid = await send({Screen(): first['deviceId'], Screen(): second['deviceId']})
+        deadline = room.voice_deadlines[mid]
+        room._record_ack(cid, {'message_id': mid, 'status': 'displayed'}, first['deviceId'])
+        room._record_ack('other', {'message_id': mid, 'status': 'displayed'}, second['deviceId'])
+        self.assertFalse(deadline.cancelled())
+        room._record_ack(cid, {'message_id': mid, 'status': 'acknowledged'}, second['deviceId'])
+        self.assertNotIn(mid, room.voice_deadlines)
+        self.assertTrue(deadline.cancelled())
+        self.assertIsNone(result(mid)['audio_path'])
+
+        mid = await send({Screen(): first['deviceId']})
+        deadline = room.voice_deadlines[mid]
+        response, _ = await self.json_request('DELETE', '/api/history/' + mid, csrf=True)
+        self.assertEqual(response.status, 200)
+        self.assertTrue(deadline.cancelled())
+        self.assertNotIn(mid, room.voice_deadlines)
+
         # One broken connection for the reachable device must not count as a second failure.
         mid = await send({Screen(broken=True): first['deviceId'], Screen(): first['deviceId'],
                           Screen(broken=True): second['deviceId']})
@@ -308,11 +325,82 @@ class ICeClassServerTest(ServerTestCase):
             self.assertEqual(row['status'], status)
             self.assertIn(f'2/2，失败 {failed} 台', row['status_detail'])
             self.assertIsNone(row['audio_path'])
+            self.assertNotIn(mid, room.voice_deadlines)
             self.assertFalse((self.app[service.AUDIO_ROOT_KEY] / f'{mid}.wav').exists())
+
+        mid = await send({Screen(early='displayed'): first['deviceId'], Screen(): second['deviceId']})
+        self.assertIn(mid, room.voice_deadlines)
+        room.schedule_voice_deadline(mid, cid, service.now_ms())
+        await asyncio.sleep(.02)
+        self.assertNotIn(mid, room.voice_deadlines)
+        self.assertIn('超时未确认 1 台', result(mid)['status_detail'])
+        self.assertIsNone(result(mid)['audio_path'])
+
+        async def pending(mid):
+            _, data = await self.json_request('GET', f'/api/history?classId={cid}')
+            return next(item['delivery_pending'] for item in data['history'] if item['id'] == mid)
+
+        for early in ('displayed', 'acknowledged', 'failed', None):
+            mid = await send({Screen(early=early): first['deviceId'], Screen(): second['deviceId']})
+            self.assertTrue(await pending(mid))
+            expires = db.one('SELECT expires_at FROM shouts WHERE id=?', (mid,))['expires_at']
+            service.cleanup_records(db, expires)
+            self.assertFalse(await pending(mid))
+            settled = result(mid)
+            self.assertEqual(settled['status'], 'displayed' if early in ('displayed', 'acknowledged') else 'failed')
+            self.assertIn('超时未确认 1 台' if early else '超时未确认 2 台', settled['status_detail'])
+            self.assertIsNone(settled['audio_path'])
+            self.assertIsNone(db.one('SELECT 1 FROM shout_targets WHERE message_id=? AND terminal IS NULL', (mid,)))
+            service.cleanup_records(db, expires + 1)
+            self.assertEqual(result(mid), settled)
+            room._record_ack(cid, {'message_id': mid, 'status': 'displayed'}, second['deviceId'])
+            self.assertEqual(result(mid)['status'], 'displayed')
+            self.assertIn('2/2' if early else '超时未确认 1 台', result(mid)['status_detail'])
 
         mid = await send({Screen(broken=True): first['deviceId'], Screen(broken=True): second['deviceId']})
         self.assertEqual(result(mid)['status'], 'offline')
+        self.assertNotIn(mid, room.voice_deadlines)
         self.assertIsNone(result(mid)['audio_path'])
+
+        mid = await send({Screen(): first['deviceId']})
+        deadline = room.voice_deadlines[mid]
+        db.run('DELETE FROM shouts WHERE id=?', (mid,))
+        room._record_ack(cid, {'message_id': mid, 'status': 'displayed'}, first['deviceId'])
+        self.assertTrue(deadline.cancelled())
+        self.assertNotIn(mid, room.voice_deadlines)
+
+        mid = await send({Screen(): first['deviceId']})
+        deadline = room.voice_deadlines[mid]
+        response, _ = await self.json_request('DELETE', '/api/classes/' + cid, {'confirmName': '高一（1）班'}, csrf=True)
+        self.assertEqual(response.status, 200)
+        self.assertTrue(deadline.cancelled())
+        self.assertNotIn(mid, room.voice_deadlines)
+
+    async def test_pending_voice_deadline_restarts_until_last_ack(self):
+        device = await self.enroll_test_device()
+        cid, did = device['classId'], device['deviceId']
+        async with self.client.ws_connect('/ws/device?deviceId=' + did,
+                headers={'Authorization': 'Bearer ' + device['deviceToken']}) as screen:
+            await screen.receive_json()
+            form = FormData()
+            form.add_field('classId', cid)
+            form.add_field('quietAcknowledged', 'true')
+            form.add_field('audio', self.wav_bytes(), filename='voice.wav', content_type='audio/wav')
+            response = await self.client.post('/api/shouts', data=form, headers=self.headers(csrf=True))
+            self.assertEqual(response.status, 202)
+            mid = (await screen.receive_json(timeout=2))['message_id']
+        old = self.app[service.ROOMS_KEY].voice_deadlines[mid]
+        await self.client.close()
+        self.assertTrue(old.cancelled())
+        self.app = service.create_app(Path(self.temp.name) / 'test.db', Path(self.temp.name) / 'receiver_release')
+        self.client = TestClient(TestServer(self.app))
+        await self.client.start_server()
+        room = self.app[service.ROOMS_KEY]
+        deadline = room.voice_deadlines[mid]
+        self.assertFalse(deadline.cancelled())
+        room._record_ack(cid, {'message_id': mid, 'status': 'displayed'}, did)
+        self.assertTrue(deadline.cancelled())
+        self.assertNotIn(mid, room.voice_deadlines)
 
     async def test_shout_acknowledgment_is_explicit_scoped_and_monotonic(self) -> None:
         device = await self.enroll_test_device()

@@ -132,7 +132,10 @@
         break;
       case 'paused':
         heading = '第 '+number+' 题'+(multi ? '' : ' · '+kind);
-        label = '继续收答'; enabled = !$('start').disabled; break;
+        if (s.source === 'board' && failedCameraRound === r.id && document.body.classList.contains('in-disc')) {
+          primary = 'source'; label = '手机扫码'; enabled = canChangeSource();
+        } else { label = '继续收答'; enabled = !$('start').disabled; }
+        break;
       case 'collect':
         heading = '第 '+number+' 题'+(multi ? '' : ' · '+kind);
         if (s.source === 'board' && !scanner.running) {
@@ -226,7 +229,7 @@
         'end-session':ended || history ? !operation : undefined},
       targets:s?{collect:target,camera:$('camera-toggle'),pause:$('pause'),seal:$('stop'),source:$('source'),next:$('next'),
         'end-session':$('end-session'),exempt:$('exempt'),edit:$('edit'),distribution:$('show-distribution'),multi:$('multi-next')}:{},
-      labels:{collect:collectLabel,camera:openCamera ? '开启相机' : captureControls ? '收答控制' : '本机相机',
+      labels:{collect:lesson.primary === 'source' ? '重试相机' : collectLabel,camera:openCamera ? '开启相机' : captureControls ? '收答控制' : '本机相机',
         edit:captureControls ? '查看题目' : inDisc && lesson.phase === 'result' ? '设置与揭晓答案' : '题目答案',
         source:s?.source==='phone'?'换回本机':'手机扫码','end-session':ended?'课堂汇总':history?'待同步课堂':'结束课堂'},
       progress,
@@ -271,12 +274,13 @@
   const canCapture = () => hostVisible && !document.hidden && !suspension && !disposed && !data?.context?.revoked && !frozen;
   const liveVideo = new CardQuizClassroomVideo(native);
   let previewPeer = null, previewSetup = null, phoneLens = null, foldedPreview = '', nextPeerAt = 0, unsupportedScope = '';
-  let cancelBoardOpen, lastBoardDeviceId;
+  let cancelBoardOpen, lastBoardDeviceId, pendingLens = false, failedCameraRound;
   function canChangeSource() {
     // The round is already saved while waiting for the physical camera.
     return active() && canCapture() && (!operation || Boolean(cancelBoardOpen && !scanner.running));
   }
   function stopBoardCamera() {
+    pendingLens = false;
     scanner.stop();
     cancelBoardOpen?.(false);
   }
@@ -322,7 +326,7 @@
         }
       }
     } else {
-      if (!scanner.running && !scanner.starting) { foldedPreview = ''; return null; }
+      if (!scanner.running && !(scanner.starting && pendingLens)) { foldedPreview = ''; return null; }
       key = scope + '/board-' + scanner.opening;
     }
     return {key,phone,folded:foldedPreview === key};
@@ -471,6 +475,7 @@
     const current = controller, before = current.session.seq;
     const result = await commit(current,value);
     if (current === controller && current.session.seq !== before) {
+      if (value.action === 'set_source' || value.action === 'resume_round' || value.action === 'end_round') failedCameraRound = null;
       if (value.action === 'answer') scheduleRender();
       else render();
       if (value.action === 'set_source') scheduleRelay();
@@ -1122,7 +1127,7 @@
   async function openBoardCamera(visibleAt) {
     if (visibleAt === visibilityRevision && canCapture() && session().source === 'board' && round()?.status === 'collecting' && !scanner.running) {
       const generation = session().generation;
-      let issue, cancel, cancelledEarly = false;
+      let issue, cancel, cancelledEarly = false, cameraFailure;
       const cancelled = new Promise(resolve => { cancel = () => { cancelledEarly = true; resolve(false); }; });
       cancelBoardOpen = cancel;
       const open = async () => {
@@ -1140,9 +1145,18 @@
           }
           if (cancelledEarly || visibleAt !== visibilityRevision || !canCapture() || session()?.generation !== generation) return false;
           scanner.setReading(true);
-          const started = scanner.start(device?.deviceId);
-          render();
-          await started;
+          // Don't move the entire native wheel for an immediately rejected camera request.
+          // A slow open still needs a cancellable lens and the phone handoff controls.
+          const lensTimer = setTimeout(() => {
+            if (cancelBoardOpen !== cancel || cancelledEarly || !scanner.starting || !canCapture()) return;
+            pendingLens = true; renderWheel();
+          },700);
+          try {
+            const started = scanner.start(device?.deviceId);
+            render();
+            await started;
+          }
+          finally { clearTimeout(lensTimer); if (cancelBoardOpen === cancel) pendingLens = false; }
           if (cameraHandoff && !cancelledEarly && scanner.running) lastBoardDeviceId = scanner.stream?.getVideoTracks()[0]?.getSettings?.()?.deviceId;
           return !cancelledEarly;
         } finally { if (id) native.postMessage({type:'camera-settled', id}); }
@@ -1150,15 +1164,35 @@
       try {
         render();
         if (await Promise.race([open(), cancelled]) === false) return;
-      } catch (error) { issue = error.message; }
-      finally { if (cancelBoardOpen === cancel) cancelBoardOpen = null; }
+      } catch (error) {
+        const hints = {
+          NotAllowedError:'相机未开启：请检查系统相机权限',
+          SecurityError:'相机未开启：请检查系统相机权限',
+          NotFoundError:'未找到相机，请检查连接或扫码收答',
+          NotReadableError:'相机忙，请关闭占用软件或扫码收答',
+          AbortError:'相机启动中断，请重试或扫码收答',
+          OverconstrainedError:'相机不支持当前模式，请扫码收答',
+          NotSupportedError:'当前环境无法使用相机，请扫码收答'
+        };
+        if (Object.hasOwn(hints,error.name)) cameraFailure = error.name;
+        issue = cameraFailure ? hints[cameraFailure] : error.message;
+      } finally { if (cancelBoardOpen === cancel) cancelBoardOpen = null; }
       if (!scanner.running && visibleAt === visibilityRevision && canCapture() && session()?.generation === generation)
-        await pauseForCameraError(issue || $('camera-status').textContent);
+        await pauseForCameraError(issue || $('camera-status').textContent, cameraFailure);
     }
   }
-  async function pauseForCameraError(message) {
+  async function pauseForCameraError(message, reason) {
+    const visibleAt = visibilityRevision, id = round()?.id;
     await pauseRound();
-    feedback('本机相机未开启。可恢复本轮重试，或使用手机继续。' + message,'error');
+    if (!id || visibleAt !== visibilityRevision || !canCapture() || round()?.id !== id || session()?.source !== 'board') return;
+    // Do not open an invitation automatically. Only the teacher can hand this saved round to a phone.
+    if (reason && document.body.classList.contains('in-disc')) {
+      failedCameraRound = id;
+      native.postMessage({type:'camera-failure',reason});
+      const short = {NotFoundError:'未找到相机',NotAllowedError:'相机权限受限',SecurityError:'相机权限受限',
+        NotReadableError:'相机无法读取',AbortError:'相机启动中断',OverconstrainedError:'相机模式不符',NotSupportedError:'相机不可用'};
+      feedback(short[reason],'error');
+    } else feedback(reason ? message : '本机相机未开启。可恢复本轮重试，或使用手机继续。' + message,'error');
   }
   async function pauseRound(operationId) {
     scanner.stop();
@@ -1209,6 +1243,7 @@
   }
   function suspend(retryPause = false) {
     visibilityRevision++;
+    failedCameraRound = null;
     if ($('pair-dialog').open) closePhoneInvite();
     closePreviewPeer(); foldedPreview = '';
     stopBoardCamera(); clearTimeout(relayTimer);
@@ -1243,6 +1278,7 @@
     finally { operation = false; pendingStatus = ''; render(); }
   }
   function resetSessionControls() {
+    failedCameraRound = null;
     releasePair(); relayReceipts.clear(); relayFailures = 0; distributionRound = '';
     clearTimeout(relayTimer); clearTimeout(syncTimer); syncPoll = null;
   }

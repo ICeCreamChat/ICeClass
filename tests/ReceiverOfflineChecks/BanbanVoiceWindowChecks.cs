@@ -119,6 +119,22 @@ public sealed class BanbanWindowCheckApp : Application
             && await core.ExecuteScriptAsync(script) == "true";
         try
         {
+            await Run("workshop-binding", async () =>
+            {
+                var current = binding.Snapshot();
+                current.BindingVersion = 1;
+                await using var workshop = new ClassroomWorkshopService(Path.Combine(output, "plugins"), Path.Combine(output, "booth"));
+                workshop.SetBinding(current);
+                window = new BanbanVoiceWindow(current, () => { }, enabled: false, petPreferencePath: preference, workshop: workshop);
+                var pet = Field<BanbanPetWindow>(window, "_pet");
+                var ring = Field<ReceiverConfig>(pet, "_classroomBinding");
+                var scope = ClassroomWorkshopService.Scope(current);
+                Assert(window.Matches(current) && ClassroomWorkshopService.Scope(ring) == scope,
+                    "the pet's booth entry uses the same binding version as the workshop");
+                current.BindingVersion++;
+                Assert(!window.Matches(current), "a version-only rebind replaces the voice window and pet");
+                Assert(ClassroomWorkshopService.Scope(ring) == scope, "a pending ring action retains the original binding snapshot");
+            });
             await Run("loading", async () =>
             {
                 server.DelayPage();

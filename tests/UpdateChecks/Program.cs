@@ -61,6 +61,15 @@ transport.Payloads["/payload/app"] = newApp; transport.Payloads["/payload/voice"
 try
 {
     await ProgressChecks.RunAsync(root, Check);
+    var direct = Path.Combine(root, "direct");
+    Directory.CreateDirectory(Path.Combine(direct, "Resources", "VoiceResources", "Asr"));
+    File.WriteAllBytes(Path.Combine(direct, "Resources", voiceFile.Path), voice);
+    File.WriteAllBytes(Path.Combine(direct, "ICeClass.exe"), oldApp);
+    var directUpdate = await Prepare(plan, direct);
+    await UpdateInstaller.ValidateAsync(directUpdate, direct, "ICeClass.exe", default, trust);
+    Check(transport.Requests.SequenceEqual(["/payload/app"]) && directUpdate.Files[1].StagedPath is null &&
+        !Directory.Exists(Path.Combine(direct, "VoiceResources")), "direct kit reuses Resources payloads without a second copy");
+    transport.Requests.Clear();
     var prepared = await Prepare(plan, install);
     Check(transport.Requests.Count == 1 && transport.Requests[0] == "/payload/app", "unchanged voice files never download");
     Check(File.ReadAllBytes(Path.Combine(install, "ICeClass.exe")).SequenceEqual(oldApp), "preparing an update leaves the running application unchanged");

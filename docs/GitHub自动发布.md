@@ -30,7 +30,7 @@ CI 先构建展台 ZIP 和收据 JSON，再用发布 RSA 密钥生成同名 `.si
 首批升级到验签版本的设备从可信渠道取得发布公钥、安装 ZIP、同版本 `archives.json` 和 `archives.sig`。将环境变量 `ICECLASS_UPDATE_PUBLIC_KEY_FILE` 指向已核验的公钥，再用可信源码中的工具检查 ZIP，成功后解压安装。
 
 ```powershell
-dotnet run --project scripts/UpdateSigning -c Release -- verify-archive ICeClass-VERSION-archives.json ICeClass-VERSION-archives.sig VERSION ICeClass-VERSION-classroom.zip
+dotnet run --project scripts/UpdateSigning -c Release -- verify-archive ICeClass-VERSION-archives.json ICeClass-VERSION-archives.sig VERSION ICeClass-VERSION-classroom-offline.zip
 ```
 
 ### 核验学校平台的安装包
@@ -38,7 +38,7 @@ dotnet run --project scripts/UpdateSigning -c Release -- verify-archive ICeClass
 学校平台按同一份发布内容生成四种客户端 ZIP。下载所需 ZIP，再从同一学校平台的 `/api/client/download/manifest` 和 `/api/client/download/signature` 取得 `ICeClass-school-downloads.json` 与 `ICeClass-school-downloads.sig`。用独立核验过的发布公钥和期望版本，在 PowerShell 中运行下面的命令。通过后用 `Expand-Archive` 解压到空目录，再运行安装入口。
 
 ```powershell
-dotnet run --project scripts/UpdateSigning -c Release -- verify-school-archive ICeClass-school-downloads.json ICeClass-school-downloads.sig VERSION ICeClass-classroom.zip
+dotnet run --project scripts/UpdateSigning -c Release -- verify-school-archive ICeClass-school-downloads.json ICeClass-school-downloads.sig VERSION ICeClass-classroom-offline.zip
 ```
 
 学校下载清单签名覆盖 ZIP 内所有文件的路径、大小和 SHA256。每台学校服务重新压缩时可以使用本机的压缩库，文件内容必须和签名清单一致。GitHub 发布清单校验附件 ZIP 的完整字节。
@@ -79,11 +79,11 @@ python scripts/verify-release.py --directory dist/release --version VERSION --re
 ## 工作流做什么
 
 - 使用 Windows runner，按源码的 `global.json` 安装 .NET SDK，并安装 Python 3.12 和 Node.js 22。
-- 2.5.0 起先准备并校验离线唤醒、SenseVoice、MeloTTS、VAD 和说话人模型。模型按固定上游版本和 SHA256 恢复。完整教室包内置语音资源，轻量包可在安装后补齐。
+- 2.5.0 起先准备并校验离线唤醒、SenseVoice、MeloTTS、VAD 和说话人模型。模型按固定上游版本和 SHA256 恢复。完整教室包内置语音资源，旧版轻量安装可在安装后补齐。
 - 运行自动发布、Ruff、ESLint、TypeScript、旧 Cloudflare、教室端核心和 Windows 教师端检查。浏览器检查覆盖教师工作台、早读、白板及手机收答。微信小程序另用本地演示库验证学校接口。
 - Windows 检查实际的目录联接、硬链接和停止任务行为，启动工坊测试子进程核对进程树退出，并运行原生数学批阅的窗口权限、取消和结果回传测试。
 - Ubuntu 24.04 用 Python 3.12 和 Node.js 22 运行完整的学校服务测试，并使用临时数据和模拟的系统服务覆盖首次安装、已有安装保护、升级隔离、开放前回退以及开放后保留写入。Windows 和 Ubuntu 检查都通过后才进入发布任务，缺少显式调用的测试文件会使作业失败。
-- 发布教室端和教师端各自的轻量、完整离线包，以及 Windows 合集和学校服务端，共六个 ZIP，并附 ZIP 索引及对应签名。
+- 自 2.5.46 起只发布教室端和教师端各自的完整离线包，以及 Windows 合集和学校服务端，共四个 ZIP，并附 ZIP 索引及对应签名。
 - 用构建内置的同一公钥校验发布 ZIP 索引、学校下载清单和两端的更新清单签名。重新生成学校下载 ZIP 并核对内容，在隔离进程中启动服务并检查公开下载的清单和签名。
 - 生成版本化的 Ubuntu 更新脚本和 SHA256 校验文件。
 - 先创建草稿并上传对应版本的所有附件，再核对 GitHub 返回的文件大小与 SHA256，全部正确后才公开发布。失败时保留草稿，可重跑恢复。

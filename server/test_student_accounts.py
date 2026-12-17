@@ -1066,6 +1066,28 @@ class StudentAccountsTests(CardQuizHttpCase):
             self.assertEqual(self.db.one("SELECT used FROM banban_quota_usage WHERE month='2026-11'")['used'], 0)
             self.assertIsNone(self.db.one('SELECT quota_month FROM student_lesson_analysis_cache'))
 
+    async def test_analysis_restore_reuses_result_without_ignoring_edit_or_access(self):
+        await self.enable_report_model()
+        auth = await self.signin((await self.generate())['credentials'][0])
+        await self.sync()
+        path = '/report/session-1/analysis'
+        valid = json.dumps({'strengths': '读懂题意', 'review': '核对条件', 'nextStep': '练习', 'explanations': {}})
+        with patch('banban.Banban.complete', return_value=valid) as model:
+            for rev in (1, 3):
+                await self.student('POST', path, {'revision': rev}, headers=auth)
+                await self.api('DELETE', '/sessions/session-1', {'classId': self.cid, 'revision': rev})
+                await self.student('POST', path, {}, headers=auth, status=404)
+                await self.api('POST', '/sessions/session-1/restore', {'classId': self.cid, 'revision': rev + 1})
+                await self.student('POST', path, {'revision': rev}, headers=auth, status=409)
+            await self.restart_accounts_service()
+            _, reused = await self.student('POST', path, {'revision': 5}, headers=auth)
+            self.assertEqual(reused['revision'], 5)
+            self.assertEqual(model.await_count, 1)
+            self.assertEqual(self.db.one('SELECT used FROM banban_quota_usage')['used'], 1)
+            await self.api('PUT', '/sessions/session-1', {'revision': 5, 'questions': [{'id': 'q1', 'answer': 'B'}]})
+            await self.student('POST', path, {'revision': 6}, headers=auth)
+            self.assertEqual(model.await_count, 2)
+
     async def test_analysis_uses_matching_legacy_result_without_new_charge(self):
         auth_card = (await self.generate())['credentials'][0]
         auth = await self.signin(auth_card)

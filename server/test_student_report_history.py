@@ -59,6 +59,23 @@ class StudentHistoryTests(CardQuizHttpCase):
             for iid in {q['imageId'] for q in value['questions'] if q['imageId']}:
                 db.run("INSERT INTO card_quiz_image_refs VALUES(?,'session',?,?)", (iid, sid, value['classId']))
 
+    async def test_removed_lesson_cannot_authorize_named_report_image_or_analysis(self):
+        student = await self.signin((await self.credentials())[0])
+        image = await self.image_id()
+        self.insert_lesson('removed', {**self.lesson, 'questions': [
+            {**self.lesson['questions'][0], 'imageId': image, 'answer': None}]})
+        _, teacher = await self.account('math-teacher', teaching=[self.cid])
+        self.assertEqual(await self.request('GET', '/images/' + image, student), PNG)
+        await self.api('GET', '/images/' + image, headers=teacher)
+        await self.api('DELETE', '/sessions/removed', {'classId': self.cid, 'revision': 1})
+        self.assertEqual((await self.request('GET', '/report', student))['sessions'], [])
+        await self.request('GET', '/images/' + image, student, 403)
+        await self.api('GET', '/images/' + image, status=403, headers=teacher)
+        await self.request('POST', '/report/removed/analysis', student, 404, {})
+        await self.api('POST', '/sessions/removed/restore', {'classId': self.cid, 'revision': 2})
+        self.assertEqual(await self.request('GET', '/images/' + image, student), PNG)
+        self.assertEqual((await self.request('GET', '/report', student))['sessions'][0]['id'], 'removed')
+
     async def test_1001_named_lessons_across_linked_classes_keep_only_own_outcomes(self):
         one, two, *_ = await self.credentials()
         own, peer = await self.signin(one), await self.signin(two)
@@ -162,6 +179,10 @@ class StudentHistoryTests(CardQuizHttpCase):
         self.assertEqual((await self.request('GET', '/report?subjectId=math', two))['sessions'], [])
         await self.request('GET', '/images/' + second, two, 403)
         await self.request('POST', '/report/current/analysis', two, 404, {})
+        await self.api('DELETE', '/sessions/latest', {'classId': self.cid, 'revision': 1})
+        self.assertEqual([s['id'] for s in (await self.request('GET', '/report', two))['sessions']], ['current'])
+        await self.api('POST', '/sessions/latest/restore', {'classId': self.cid, 'revision': 2})
+        self.assertEqual((await self.request('GET', '/report', two))['sessions'], [])
 
     async def test_identical_school_resource_ids_keep_image_validators_and_ai_results_separate(self):
         card = (await self.credentials())[0]

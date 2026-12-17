@@ -473,7 +473,7 @@ install() {
     fi
 }
 ln() {
-    if [[ "$WINDOWS_FIXTURE" == 1 ]]; then command cp -a "$3" "$4"; else command ln "$@"; fi
+    if [[ "$WINDOWS_FIXTURE" == 1 && "$1" == "-s" ]]; then command cp -a "$3" "$4"; else command ln "$@"; fi
 }
 python3() {
     if [[ "$1" == "-m" && "$2" == "venv" ]]; then
@@ -783,6 +783,23 @@ curl() {
         self.assertIn("did not report version 2.5.2", result.stderr)
         self.assertIn("Previous release restarted", result.stderr)
         self.assert_previous_service_running()
+
+    def test_direct_launch_upgrade_replaces_legacy_downloads_with_full_aliases(self):
+        self.use_content_addressed_programs()
+        program = self.package / "receiver_release/program-manifest.json"
+        program.write_text(json.dumps({**json.loads(program.read_bytes()), "directLaunch": True}))
+        result = self.run_update("success")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        downloads = self.root / "opt/downloads"
+        generated = self.root / "opt/app/client-downloads"
+        for kind in ("classroom", "teacher"):
+            full = f"ICeClass-{kind}-offline.zip"
+            legacy = f"ICeClass-{kind}.zip"
+            self.assertFalse((generated / legacy).exists())
+            self.assertEqual((downloads / full).read_bytes(), (generated / full).read_bytes())
+            self.assertTrue((downloads / legacy).samefile(downloads / full))
+        self.assertEqual((self.root / "backups/latest/rollback/downloads/ICeClass-classroom.zip").read_bytes(),
+                         b"old downloads")
 
     def test_successful_upgrade_publishes_previous_environment_and_a_verified_daily_backup(self):
         self.use_content_addressed_programs()

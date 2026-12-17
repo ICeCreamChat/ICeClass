@@ -19,7 +19,7 @@ using QRCoder;
 namespace ICeClass.VideoBooth.Transport;
 
 public sealed record ConnectionSettings(string? Address = null, string? RelayUrl = null, JsonElement[]? IceServers = null, bool? AddressSelected = null);
-internal sealed record BoothHostSettings(OnlineServiceSettings? OnlineService);
+internal sealed record BoothHostSettings(OnlineServiceSettings? OnlineService, bool LoopbackOnly = false);
 
 public sealed class BoothServer : IAsyncDisposable
 {
@@ -82,8 +82,7 @@ public sealed class BoothServer : IAsyncDisposable
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.Limits.MaxRequestBodySize = 65536;
-            options.ListenAnyIP(ports?.Http ?? 0);
-            options.ListenAnyIP(ports?.Https ?? 0, listen =>
+            void Secure(Microsoft.AspNetCore.Server.Kestrel.Core.ListenOptions listen)
             {
                 // Observe arrival before TLS so a stalled or mismatched ClientHello is visible.
                 // Store only stage timestamps, never the peer address or requested hostname.
@@ -108,7 +107,17 @@ public sealed class BoothServer : IAsyncDisposable
                             : new SslServerAuthenticationOptions { ServerCertificate = Certificates.Server });
                     }
                 });
-            });
+            }
+            if (host?.LoopbackOnly == true)
+            {
+                options.Listen(IPAddress.Loopback, ports?.Http ?? 0);
+                options.Listen(IPAddress.Loopback, ports?.Https ?? 0, Secure);
+            }
+            else
+            {
+                options.ListenAnyIP(ports?.Http ?? 0);
+                options.ListenAnyIP(ports?.Https ?? 0, Secure);
+            }
         });
         app = builder.Build();
         AddCommonRoutes(app, Rooms, room => IceServers(room.Registration.IceServers));
@@ -347,7 +356,7 @@ public sealed class BoothServer : IAsyncDisposable
                 ports = null;
                 portNotice = "原连接地址暂时不可用，已自动换用可用地址。手机再次出现摄像头权限提示时，请点“允许”。";
             }
-            server.localStun = new LocalStunResponder(ports?.Stun ?? 0);
+            if (host?.LoopbackOnly != true) server.localStun = new LocalStunResponder(ports?.Stun ?? 0);
             var addresses = server.app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses;
             server.HttpPort = new Uri(addresses.Single(a => a.StartsWith("http:"))).Port;
             server.HttpsPort = new Uri(addresses.Single(a => a.StartsWith("https:"))).Port;
@@ -433,7 +442,7 @@ public sealed class BoothServer : IAsyncDisposable
     }
 
     public string? JoinUrl() => JoinUrl(TrustedEndpoint);
-    private JsonElement[] IceServers(JsonElement[]? configured) => RelayUrl is null && (configured is null || configured.Length == 0)
+    private JsonElement[] IceServers(JsonElement[]? configured) => localStun is not null && RelayUrl is null && (configured is null || configured.Length == 0)
         ? [JsonSerializer.SerializeToElement(new { urls = $"stun:{Address}:{StunPort}" })] : configured ?? [];
     private string? JoinUrl(TrustedEndpoint endpoint)
     {

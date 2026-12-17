@@ -78,7 +78,17 @@
 .auth-card :is(.form-error, .hint) { margin: 0; overflow-wrap: anywhere; }
 .auth-card .form-error:empty { display: none; }
 .auth-help { display: grid; text-align: center; }
-.auth-help > [data-login-role] { grid-area: 1 / 1; }
+.auth-help > p[data-login-role] { grid-area: 1 / 1; }
+.auth-downloads { display: flex; flex-wrap: wrap; justify-content: center; column-gap: 20px; }
+.auth-downloads a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-size: 14px;
+  color: var(--blue-text);
+  text-underline-offset: 3px;
+}
+.bb-native-voice-page .auth-downloads { display: none; }
 .auth-card :is(input, button) { scroll-margin-block: 24px; }
 .auth-card .password-toggle { min-width: 44px; min-height: 44px; }
 .auth-card .btn.block { min-height: var(--control-height); }

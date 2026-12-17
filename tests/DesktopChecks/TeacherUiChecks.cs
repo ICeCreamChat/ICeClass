@@ -97,6 +97,23 @@ public sealed class TeacherUiCheckApp : Application
             _=Task.Run(async()=>{try{while(!lifetime.IsCancellationRequested){var context=await listener.GetContextAsync().WaitAsync(lifetime.Token);_=Reply(context);}}catch(Exception error)when(error is OperationCanceledException or HttpListenerException or ObjectDisposedException){}});
             typeof(App).Assembly.GetType("ICeClass.Desktop.Program")!.GetProperty("Options",BindingFlags.Static|BindingFlags.NonPublic)!
                 .SetValue(null,LaunchOptions.Parse(["--server",endpoint,"--data-dir",Path.Combine(TeacherUiChecks.Output,"profile")]));
+            string? bundled = null;
+            if (ClassroomWebViewPackage.DirectLaunch)
+            {
+                if (Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") != "1")
+                    throw new InvalidOperationException("Use an isolated profile for the direct-launch check.");
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                bundled = await Task.Run(() => ClassroomWebViewPackage.PrepareAsync(lifetime.Token));
+                Console.WriteLine($"Teacher fixed runtime prepared in {clock.ElapsedMilliseconds} ms");
+                Assert(await ClassroomVoiceTranscriber.Resources.IsReadyAsync(lifetime.Token) &&
+                    await ClassroomVoiceTranscriber.ModelsReadyAsync(lifetime.Token), "Teacher kit has its own verified offline ASR");
+                var stamp = Path.Combine(bundled, ".iceclass-cab-sha256");
+                var before = File.GetLastWriteTimeUtc(stamp);
+                clock.Restart();
+                await Task.Run(() => ClassroomWebViewPackage.PrepareAsync(lifetime.Token));
+                Assert(File.GetLastWriteTimeUtc(stamp) == before, "Teacher reuses the prepared runtime without extracting it again");
+                Console.WriteLine($"Teacher warm runtime check in {clock.ElapsedMilliseconds} ms");
+            }
             var main=new DesktopWindow(_product,endpoint,false);
             using var pollLifetime=new CancellationTokenSource();
             var slowVoice=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -131,6 +148,9 @@ public sealed class TeacherUiCheckApp : Application
             Assert(AutomationProperties.GetLiveSetting(Field<TextBlock>(main,"_errorTitle"))==AutomationLiveSetting.Polite,"Loading and error title has an accessible status notification");
             release.TrySetResult();await Until(()=>Field<bool>(main,"_navigated"));
             Assert(browser.IsVisible,"Real WebView becomes visible after successful navigation");
+            if (bundled is not null)
+                Assert(ICeClass.WebViews.ClassroomWebViewBrowser.IsBrowserProcess(browser.Core!.BrowserProcessId, bundled),
+                    "Teacher uses the exact bundled WebView2 browser before exposing the bridge");
             failPage=true;browser.Core!.Navigate(endpoint+"/unavailable");
             await Until(()=>Field<Button>(main,"_retry").IsVisible);
             Assert(!browser.IsVisible && Field<StackPanel>(main,"_error").IsVisible,"A failed real navigation exposes the native retry action");

@@ -170,7 +170,7 @@ for directory, filename in (
     assert manifest['version'] == version, directory
     archives['payload'](release, manifest, filename)
 archives['create_archives'](root, root / 'client-downloads')
-print('Package and four verified client downloads ready.', flush=True)
+print('Package and verified client downloads ready.', flush=True)
 PY
 NEW_VENV=$(mktemp -d "$APP_ROOT/venv-$VERSION-XXXXXX")
 printf 'Installing Python dependencies before stopping the service.\n'
@@ -258,7 +258,14 @@ systemctl stop iceclass.service
 python3 "$BACKUP_HELPER" verify "$DATABASE" "$BACKUP_DATABASE"
 
 DOWNLOADS_REPLACING=1
-for kind in classroom classroom-offline teacher teacher-offline; do
+for kind in classroom-offline teacher-offline classroom teacher; do
+    # Older Nginx configurations serve the two original names directly.
+    # Bind them to the complete ZIPs without storing a second copy.
+    if [[ "$kind" != *-offline && ! -f "$APP/client-downloads/ICeClass-$kind.zip" ]]; then
+        ln -- "$DOWNLOADS/ICeClass-$kind-offline.zip" "$DOWNLOADS/ICeClass-$kind.zip.new"
+        mv -fT -- "$DOWNLOADS/ICeClass-$kind.zip.new" "$DOWNLOADS/ICeClass-$kind.zip"
+        continue
+    fi
     install -m 0644 "$APP/client-downloads/ICeClass-$kind.zip" "$DOWNLOADS/ICeClass-$kind.zip.new"
     mv -fT -- "$DOWNLOADS/ICeClass-$kind.zip.new" "$DOWNLOADS/ICeClass-$kind.zip"
 done

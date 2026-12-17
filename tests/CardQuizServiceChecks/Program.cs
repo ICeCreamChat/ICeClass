@@ -99,7 +99,8 @@ async Task Handle(HttpListenerContext request) {
                 heldSyncStarted!.TrySetResult();
                 await releaseSync!.Task.WaitAsync(lifetime.Token);
             }
-            if (request.Request.Headers["Authorization"] != "Bearer isolated-device-token" || request.Request.Headers["X-ICeClass-Class-Id"] != "c1") failures.Enqueue("native authentication headers missing");
+            if (request.Request.Headers["Authorization"] != "Bearer isolated-device-token" || request.Request.Headers["X-ICeClass-Class-Id"] != "c1" ||
+                request.Request.Headers["X-ICeClass-Binding"] is not ("0" or "9")) failures.Enqueue("native authentication headers missing");
             if (syncedId == timedOutSyncId) {
                 request.Response.StatusCode = 408; response = new() { ["error"] = "本堂课同步超时。" };
             } else {
@@ -403,9 +404,16 @@ try {
     if (args is ["--write-bench"]) { await MeasureJournalWrites(); return; }
     if (args is ["--wake-checks"]) { await CheckSyncWakeAndDispose(); Console.WriteLine($"{count} checks passed"); return; }
     if (args is ["--publication-checks"]) { await CheckPublicationImages(); Console.WriteLine($"{count} checks passed"); return; }
-    var config = new ReceiverConfig { Endpoint = endpoint, ClassId = "c1", ClassName = "隔离服务检查班", DeviceId = "d1", DeviceToken = "isolated-device-token" };
+    var config = new ReceiverConfig { Endpoint = endpoint, ClassId = "c1", ClassName = "隔离服务检查班", BindingVersion = 9, DeviceId = "d1", DeviceToken = "isolated-device-token" };
     var service = CardQuizService.For(config); await bootstrap.Task.WaitAsync(TimeSpan.FromSeconds(5));
     Check(service.Matches(config) && ReferenceEquals(service, CardQuizService.For(config)), "运行时绑定复用不使用磁盘DPAPI保护副本");
+    var renamed = config.Snapshot();
+    renamed.ClassName = "合成新班名";
+    Check(ReferenceEquals(service, CardQuizService.For(renamed)) && service.Status()["className"]!.GetValue<string>() == renamed.ClassName,
+          "班名变更刷新纸卡展示，不重启队列");
+    renamed.BindingVersion++;
+    Check(!service.Matches(renamed) && service.Matches(config), "仅换绑代次改变也会停止复用旧纸卡服务");
+    CardQuizService.For(config);
     var sid = Guid.NewGuid().ToString(); var j = Initial(sid); service.Store.Commit(j);
     var invitation = await service.PairAsync(sid, lifetime.Token);
     Check(invitationRequest?["quickScan"]?.GetValue<bool>() == true && invitationRequest["sessionId"]?.GetValue<string>() == sid &&
@@ -638,6 +646,9 @@ finally { CardQuizService.Stop(); lifetime.Cancel(); listener.Stop(); await serv
 namespace ICeClass.Receiver {
     internal sealed class ReceiverConfig {
         public string Endpoint { get; set; } = ""; public string ClassId { get; set; } = ""; public string ClassName { get; set; } = ""; public string DeviceId { get; set; } = ""; public string DeviceToken { get; set; } = "";
+        public long BindingVersion { get; set; }
+        internal string VersionHeader => BindingVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        internal ReceiverConfig Snapshot() => (ReceiverConfig)MemberwiseClone();
         internal static ReceiverConfig ProtectedCopy(ReceiverConfig c) => new() { Endpoint = c.Endpoint, ClassId = c.ClassId, ClassName = c.ClassName, DeviceId = c.DeviceId, DeviceToken = "dpapi:synthetic-persistence-value" };
         internal static bool IsPreview(ReceiverConfig _) => true;
         internal static string NormalizeEndpoint(string value) => value.TrimEnd('/');

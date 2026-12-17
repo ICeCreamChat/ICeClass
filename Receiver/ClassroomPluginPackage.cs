@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.ComponentModel;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -7,7 +6,6 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Microsoft.Win32.SafeHandles;
 
 namespace ICeClass.Receiver;
 
@@ -43,17 +41,12 @@ internal sealed record ClassroomPluginTrust(string Version, long Size, string Sh
 #endif
 }
 
-internal sealed class ClassroomPluginLaunchFiles(string entryPoint, bool usesHostWebView2 = false) : IDisposable
+internal sealed class ClassroomPluginLaunchFiles(string entryPoint, bool usesHostWebView2 = false) : RuntimeFileLease
 {
-    private const uint ReadAttributes = 0x80, ListDirectory = 0x01, GenericRead = 0x80000000;
-    private readonly List<IDisposable> _handles = [];
     internal string EntryPoint { get; } = entryPoint;
     internal bool UsesHostWebView2 { get; } = usesHostWebView2;
     internal bool HasApprovedOnlineSettings { get; set; }
     internal string? BrowserFolder { get; set; }
-    internal string? FixedRuntimeFolder { get; set; }
-
-    internal void LockDirectory(string path) => _handles.Add(Open(path, ListDirectory | ReadAttributes, FileShare.ReadWrite, directory: true));
 
     internal void AllowAppContainer(SecurityIdentifier sid)
     {
@@ -61,86 +54,6 @@ internal sealed class ClassroomPluginLaunchFiles(string entryPoint, bool usesHos
         if (FixedRuntimeFolder is { } runtime)
             ClassroomPluginPackage.GrantAppContainerAccess(new DirectoryInfo(runtime), sid, writable: false);
     }
-
-    internal void LockFile(string path) => _handles.Add(OpenSingleFileHandle(path));
-
-    internal FileStream OpenFile(string path)
-    {
-        var file = OpenSingleFile(path);
-        _handles.Add(file);
-        return file;
-    }
-
-    internal static FileStream OpenSingleFile(string path, bool useAsync = false)
-    {
-        var handle = OpenSingleFileHandle(path, useAsync);
-        try
-        {
-            return new FileStream(handle, FileAccess.Read, 81920, useAsync);
-        }
-        catch { handle.Dispose(); throw; }
-    }
-
-    internal static void AssertSingleLink(string path)
-    {
-        using var handle = Open(path, ReadAttributes, FileShare.ReadWrite | FileShare.Delete, directory: false);
-    }
-
-    private static SafeFileHandle OpenSingleFileHandle(string path, bool useAsync = false) =>
-        Open(path, GenericRead, FileShare.Read, directory: false, useAsync);
-
-    internal static void AssertSingleLink(SafeFileHandle handle) => CheckHandle(handle, directory: false);
-
-    private static void CheckHandle(SafeFileHandle handle, bool directory)
-    {
-        // FAT32 rejects FileAttributeTagInfo. Check attributes and link count on the same pinned handle.
-        if (!GetFileInformationByHandle(handle, out var info) ||
-            (info.Attributes & FileAttributes.ReparsePoint) != 0 ||
-            ((info.Attributes & FileAttributes.Directory) != 0) != directory)
-            throw new InvalidDataException("视频展台的运行目录或文件无效。");
-        if (!directory && info.Links != 1)
-            throw new InvalidDataException("展台安装文件、运行组件或资料包含硬链接，无法安全授予访问权限。");
-    }
-
-    private static SafeFileHandle Open(string path, uint access, FileShare share, bool directory, bool useAsync = false)
-    {
-        const uint openExisting = 3, noTraverse = 0x00200000, openDirectory = 0x02000000, sequentialScan = 0x08000000, overlapped = 0x40000000;
-        path = Path.GetFullPath(path);
-        if (!path.StartsWith(@"\\?\", StringComparison.Ordinal))
-            path = path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
-        var handle = CreateFile(path, access, share, IntPtr.Zero,
-            openExisting, noTraverse | (directory ? openDirectory : access == GenericRead ? sequentialScan : 0) | (useAsync ? overlapped : 0), IntPtr.Zero);
-        if (handle.IsInvalid)
-        {
-            var error = new Win32Exception(Marshal.GetLastWin32Error());
-            handle.Dispose();
-            throw new IOException("无法安全打开视频展台文件。", error);
-        }
-        try { CheckHandle(handle, directory); return handle; }
-        catch { handle.Dispose(); throw; }
-    }
-
-    public void Dispose()
-    {
-        for (var i = _handles.Count - 1; i >= 0; i--) _handles[i].Dispose();
-        _handles.Clear();
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FileHandleInfo
-    {
-        public FileAttributes Attributes;
-        public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
-        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-    }
-
-    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, IntPtr securityAttributes,
-        uint disposition, uint flags, IntPtr template);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileHandleInfo data);
 }
 
 /// <summary>Only the local VideoBooth package is supported. Personal booth data lives outside this tree.</summary>
@@ -670,25 +583,8 @@ internal sealed class ClassroomPluginPackage(string root, string runtime, Classr
         return resolved;
     }
 
-    internal static IEnumerable<string> EnumerateFiles(string path, Action<string>? lockDirectory = null)
-    {
-        ReceiverPaths.AssertNoLinks(path);
-        var directories = new Stack<string>();
-        directories.Push(path);
-        var count = 0;
-        while (directories.TryPop(out var directory))
-        {
-            lockDirectory?.Invoke(directory);
-            foreach (var child in Directory.EnumerateFileSystemEntries(directory))
-            {
-                if (++count > 24000) throw new InvalidDataException("插件目录的文件数量无效。");
-                var attributes = File.GetAttributes(child);
-                if ((attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("插件文件包含链接，请先恢复原安装文件。");
-                if ((attributes & FileAttributes.Directory) != 0) directories.Push(child);
-                else yield return child;
-            }
-        }
-    }
+    internal static IEnumerable<string> EnumerateFiles(string path, Action<string>? lockDirectory = null) =>
+        RuntimeFileLease.EnumerateFiles(path, lockDirectory);
 
     private static void AssertTree(string path)
     {

@@ -3,7 +3,7 @@ from aiohttp import web
 from teacher_capabilities import teacher_manual
 
 
-PACKAGES = {kind: (f'ICeClass-{kind}.zip', 'application/zip')
+PACKAGES = {kind: (f'ICeClass-{kind.removesuffix("-offline")}-offline.zip', 'application/zip')
             for kind in ('classroom', 'classroom-offline', 'teacher', 'teacher-offline')}
 DOWNLOADS = {**PACKAGES,
              'manifest': ('ICeClass-school-downloads.json', 'application/json'),

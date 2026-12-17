@@ -31,7 +31,6 @@ internal sealed class ClassroomIslandService : IDisposable, IShoutPresenter
     private bool _actionsRunning, _lessonHidden;
     private readonly Queue<(IslandDueEvent Event, IslandProfile Profile, ReceiverConfig Binding, int Generation)> _pendingActions = new();
     private int _generation;
-    private string _bindingScope = "";
     private QueuedShout? _activeShout;
     private readonly List<QueuedShout> _waitingShouts = [];
     private long _shoutOrder;
@@ -61,11 +60,14 @@ internal sealed class ClassroomIslandService : IDisposable, IShoutPresenter
     public void SetBinding(ReceiverConfig binding)
     {
         if (_disposed) return;
-        var scope = ReceiverConfig.NormalizeEndpoint(binding.Endpoint) + "\n" + binding.DeviceId + "\n" + binding.ClassId + "\n" + binding.VersionHeader;
-        if (_bindingScope.Length > 0 && _bindingScope != scope) { EndDemo(); CancelShouts(); }
-        if (_bindingScope != scope) { _pendingSelfStudyStatus = null; _selfStudyUntil = 0; }
-        _bindingScope = scope;
-        _binding = binding; _state.SetBinding(binding);
+        // The cloud client also publishes a binding on every reconnect. Preserve the
+        // draft, sync worker, lesson visibility and already claimed actions in that case.
+        var unchanged = _binding?.SameClassroom(binding) == true;
+        if (!unchanged && _binding is not null) { EndDemo(); CancelShouts(); _state.DismissNotice(); }
+        _binding = binding.Snapshot();
+        _state.SetBinding(_binding);
+        if (unchanged) { Refresh(); return; }
+        _pendingSelfStudyStatus = null; _selfStudyUntil = 0;
         _generation++; _islandSync?.Dispose(); _islandSync = new(binding); _lastTick = null; _pendingActions.Clear();
         _manualShowUntil = 0; _lessonHidden = false;
         _settingsWindow?.Close(); _settingsWindow = null;

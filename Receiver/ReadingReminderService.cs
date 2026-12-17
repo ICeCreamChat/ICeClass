@@ -23,7 +23,13 @@ internal sealed class ReadingReminderService
 
     public void Start(ReceiverConfig config)
     {
-        Stop(); _config = config; _cancellation = new CancellationTokenSource();
+        if (_config?.SameClassroom(config) == true)
+        {
+            _config = config.Snapshot();
+            _attemptedAt = 0; // Refresh rules on the next tick without dismissing the current reminder.
+            return;
+        }
+        Stop(); _config = config.Snapshot(); _cancellation = new CancellationTokenSource();
         _timer.Start(); _ = TickAsync();
     }
 

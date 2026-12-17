@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ICeClass.Desktop</AssemblyName>
     <RootNamespace>ICeClass.Desktop</RootNamespace>
-    <Version>2.5.44</Version>
+    <Version>2.5.46</Version>
     <Product>ICeClass 班伴 · 教师端</Product>
     <Title>ICeClass 班伴 · 教师端</Title><Company>ICeCreamChat</Company>
     <Description>供教师与管理员使用的 Windows 工作台</Description>
@@ -14,6 +14,16 @@
     <ApplicationManifest>..\Receiver\app.manifest</ApplicationManifest>
     <ApplicationIcon>..\branding\teacher\app.ico</ApplicationIcon>
   </PropertyGroup>
+  <!-- Switching keys (including older files) must invalidate the incremental build. -->
+  <Target Name="TrackUpdatePublicKey" BeforeTargets="_GenerateCompileDependencyCache"
+          Condition="'$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)' != ''">
+    <GetFileHash Files="$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_HashedUpdatePublicKey" />
+    </GetFileHash>
+    <ItemGroup>
+      <CoreCompileCache Include="@(_HashedUpdatePublicKey->'ICeClass.Update.%(FileHash)')" />
+    </ItemGroup>
+  </Target>
   <ItemGroup>
     <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
     <EmbeddedResource Include="$(ICECLASS_UPDATE_PUBLIC_KEY_FILE)" LogicalName="ICeClass.Update.ReleasePublicKey.pem"
@@ -22,6 +32,10 @@
     <EmbeddedResource Include="desktop-diagnostics.js" LogicalName="ICeClass.Desktop.diagnostics.js" />
     <EmbeddedResource Include="teacher-actions.js" LogicalName="ICeClass.Desktop.teacher-actions.js" />
     <Compile Include="..\Receiver\ReadingBrowser.cs" Link="Shared\ReadingBrowser.cs" />
+    <Compile Include="..\Receiver\ClassroomWebViewPackage.cs" Link="Shared\ClassroomWebViewPackage.cs" />
+    <Compile Include="..\Receiver\RuntimeFileLease.cs" Link="Shared\RuntimeFileLease.cs" />
+    <Compile Include="..\Receiver\ReceiverPaths.cs" Link="Shared\ReceiverPaths.cs" />
+    <EmbeddedResource Include="..\scripts\classroom-webview2.json" LogicalName="ICeClass.Classroom.WebView2.json" />
     <Compile Include="..\Receiver\ClassroomWebViewBrowser.cs" Link="Shared\ClassroomWebViewBrowser.cs" />
     <Compile Include="..\Receiver\DesktopStyle.cs" Link="Shared\DesktopStyle.cs" />
     <Compile Include="..\Receiver\ClassroomGlassHost.cs" Link="Shared\ClassroomGlassHost.cs" />

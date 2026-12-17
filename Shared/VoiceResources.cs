@@ -59,7 +59,7 @@ internal sealed class VoiceResources
                     entry.GetProperty("size").GetInt64(), entry.GetProperty("sha256").GetString()!));
             }
         }
-        return new(files, AppContext.BaseDirectory,
+        return new(files, IncrementalUpdates.ResourceRoot(AppContext.BaseDirectory),
             path => assembly.GetManifestResourceStream(LogicalName(path)), cache);
     }
     internal static string LogicalName(string path) => "ICeClass.Voice." + path["VoiceResources/".Length..].Replace('/', '.');

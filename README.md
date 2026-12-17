@@ -2,7 +2,7 @@
 
 面向教室大屏、教师、学生和学校管理员的班级伴学与管理平台。早读、课表浮岛、通知、作业登记、班班助手、视频展台和纸卡答题在同一套系统中协作，教室端保留离线展示与早读能力。
 
-[学校平台](https://iceclass.icecreamchat.top/) · [下载教室端](https://iceclass.icecreamchat.top/api/client/download/classroom) · [下载教师端](https://iceclass.icecreamchat.top/api/client/download/teacher) · [GitHub Releases](https://github.com/ICeCreamChat/ICeClass/releases/latest)
+[学校平台](https://iceclass.icecreamchat.top/) · [下载教室端完整版](https://iceclass.icecreamchat.top/api/client/download/classroom-offline) · [下载教师端完整版](https://iceclass.icecreamchat.top/api/client/download/teacher-offline) · [GitHub Releases](https://github.com/ICeCreamChat/ICeClass/releases/latest)
 
 由 ICeCreamChat 维护。项目采用[非商业学习参考许可](LICENSE)，运行、部署、修改和再分发等使用须另行取得书面授权。
 
@@ -10,14 +10,14 @@
 
 | 组件 | 源码版本 | 技术 |
 | --- | --- | --- |
-| Windows 教室端 | 2.5.44 | .NET 8 / Avalonia / WebView2 |
-| Windows 教师端 | 2.5.44 | .NET 8 / Avalonia / WebView2 |
-| 学校服务 | 2.5.44 | Python / aiohttp / SQLite / WebSocket |
+| Windows 教室端 | 2.5.46 | .NET 8 / Avalonia / WebView2 |
+| Windows 教师端 | 2.5.46 | .NET 8 / Avalonia / WebView2 |
+| 学校服务 | 2.5.46 | Python / aiohttp / SQLite / WebSocket |
 | 视频展台插件 | 1.2.1 | .NET 8 / Windows Forms / WebView2 |
 
 本仓库包含教室端创意工坊中的视频展台和纸卡答题。源码、Release 附件和学校服务器分别更新，公开下载入口以实际发布内容为准。
 
-升级前请先阅读 [2.5.44 变更与升级顺序](docs/发布记录-2.5.44.md)，在学校服务和客户端都升级后再改班或重绑。
+升级前请先阅读 [2.5.46 变更与升级顺序](docs/发布记录-2.5.46.md)，在学校服务和客户端都升级后再改班或重绑。
 
 ## 三端分工
 
@@ -27,13 +27,13 @@
 | Windows 教师端 | 工作台，加桌面来音提醒、本机转文字和自动更新 | Windows 10/11 x64、WebView2 |
 | Windows 教室端 | 教室绑定、离线早读、课表浮岛、留言、作业登记、班班和创意工坊 | Windows 10/11 x64、WebView2 |
 
-发布的 Windows 程序自带 .NET 运行环境。教师与管理员使用学校账号登录，教室电脑使用独立设备绑定。
+Windows x64 完整包自带 .NET、固定版 WebView2 和各端所需语音资源。解压到本机固定文件夹，保留 EXE 旁的 `Resources/`，不需要运行脚本。已有旧版请先从托盘退出。教师与管理员使用学校账号登录，教室电脑使用独立设备绑定。
 
 ## 安装与首次使用
 
-**教室端**：完整解压下载包，运行“安装或升级.cmd”，填写平台地址及学校提供的绑定码，读取并选择班级后绑定。在本机确认声音、麦克风与课表。换校时直接在“教室设置”用新学校的绑定码绑定，成功后本机切换到新学校，无需先解绑。升班或管理员改绑后按平台信息同步。
+**教室端**：打开完整包的 `ICeClass.exe`，填写平台地址及学校提供的绑定码，读取并选择班级后绑定。在本机确认声音、麦克风与课表。换校时直接在“教室设置”用新学校的绑定码绑定，成功后本机切换到新学校，无需先解绑。升班或管理员改绑后按平台信息同步。
 
-**教师端**：完整解压下载包，运行“安装到本机.cmd”，使用学校账号登录。操作范围与网页权限一致，本机选项与语音资源在“桌面设置”管理。
+**教师端**：打开完整包的 `ICeClass.Desktop.exe`，使用学校账号登录。操作范围与网页权限一致，本机选项与语音资源在“桌面设置”管理。
 
 两端关闭窗口后收起到托盘，托盘“退出”才结束程序。正常升级保留原有绑定、登录资料和设置。详见[完整操作流程](docs/完整操作流程.md)、[Windows 教师端](docs/Windows教师端.md)和[三端本地验收](docs/三端本地验收.md)。
 
@@ -107,9 +107,9 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 
 详见[班班智能交互](docs/班班智能交互说明.md)、[功能接入](docs/班班功能接入.md)、[桌宠与响应速度](docs/班班桌宠与响应速度.md)和[晚自习管理](docs/晚自习管理.md)。
 
-## 轻量安装与语音资源
+## 完整包与语音资源
 
-轻量包先安装程序，语音资源在课间空闲时后台准备。文字通知、教师原声和来音播放可先使用；语音播报、唤醒和识别按各自资源状态就绪。
+从 2.5.46 起，教室端和教师端各只提供一个完整版，旧下载链接也返回完整版。此前安装的轻量版仍可在课间补齐语音资源。文字通知、教师原声和来音播放可先使用；语音播报、唤醒和识别按各自资源状态就绪。
 
 教室端从“教室设置 → 更新与测试 → 下载语音资源”，教师端从“桌面设置 → 语音资源”补齐当前客户端所需内容。支持暂停、继续、断点续传和校验复用，课堂活动优先。
 
@@ -204,13 +204,13 @@ dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c
 
 | 产物 | 内容 |
 | --- | --- |
-| `dist/receiver/` | 教室端唯一的自包含程序，离线语音由同目录的 `VoiceResources/` 提供 |
-| `dist/desktop/` | Windows 教师端 |
+| `dist/receiver/` | 教室端自包含更新核心，不单独分发；使用 classroom-offline 完整包 |
+| `dist/desktop/` | 教师端程序；单独构建的完整包在 `dist/desktop-delivery*/` |
 | `dist/release/` | 客户端、Windows 完整交付与服务端 ZIP |
 
-构建校验语音资源，模型二进制不进入 Git。打包默认重新构建两端，复用已验收产物时使用 `scripts/package-release.ps1 -SkipBuild`。单独运行 `scripts/package-video-booth-plugin.ps1` 可构建并签发自包含的 x64 和 x86 展台三件套。展台 ZIP 使用教室端提供的 WebView2。服务器包里的两端 EXE 均通过清单指向各自的 SHA-256 载荷，Windows 完整交付包内两端共用一份识别模型和词表。
+构建校验语音资源，模型二进制不进入 Git。打包默认重新构建两端，复用已验收产物时使用 `scripts/package-release.ps1 -SkipBuild`。单独运行 `scripts/package-video-booth-plugin.ps1` 可构建并签发自包含的 x64 和 x86 展台三件套。展台 ZIP 使用教室端提供的 WebView2。服务器包里的两端 EXE 均通过清单指向各自的 SHA-256 载荷，Windows 完整交付包内两端各自携带所需组件，可以单独复制。
 
-旧白板或断网环境首次安装时，完整解压教室端离线包，再运行“安装或升级.cmd”。安装器校验并准备离线语音和固定 WebView2，沿用已有的绑定和设置。系统 WebView2 缺失或低于 122.0.2365.46 时，教室内嵌页和受管展台共用安装目录内的固定运行时。轻量包包含签名展台和同一教室程序，语音模型与固定 WebView2 由完整包或配套学校服务提供。首次绑定、学校同步和 AI 数学点评仍需要连接学校服务。构建时用 `-WebView2Cab` 可指定 `scripts/classroom-webview2.json` 锁定的微软 x64 CAB 的本地副本。
+完整包首次打开自动准备网页组件。教室端和受管展台共用该用户的固定运行时。首次绑定、登录、学校同步和在线 AI 仍需联网。构建时用 `-WebView2Cab` 可指定 `scripts/classroom-webview2.json` 锁定的微软 x64 CAB 的本地副本。
 
 GitHub Actions 的 **Publish release** 在推送 v* 标签或手动运行时检查、构建和发布；普通分支推送只更新源码。发布步骤见[GitHub 自动发布](docs/GitHub自动发布.md)。
 

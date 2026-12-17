@@ -64,7 +64,7 @@ WEB_ROOT = ROOT / "web_controller"
 RECEIVER_RELEASE_ROOT = ROOT / "receiver_release"
 RECEIVER_EXECUTABLE_NAME = "ICeClass.exe"
 SCHEMA_PATH = ROOT / "cloud" / "migrations" / "0001_initial.sql"
-CORE_SCHEMA_VERSION = 6
+CORE_SCHEMA_VERSION = 7
 DATABASE_PATH = Path(os.environ.get("ICECLASS_DATABASE_PATH", ROOT / "data" / "iceclass.db"))
 BOOTSTRAP_TOKEN = os.environ.get("ICECLASS_BOOTSTRAP_TOKEN", "").strip()
 SESSION_DAYS = max(1, min(30, int(os.environ.get("ICECLASS_SESSION_DAYS", "14"))))
@@ -218,7 +218,8 @@ class Store:
     def _migrate_core_schema(self) -> None:
         migrations = {1: self._upgrade_legacy_schema, 2: self._upgrade_module_schema,
                       3: self._upgrade_review_indexes, 4: self._upgrade_card_quiz_schema,
-                      5: self._upgrade_school_settings, 6: self._upgrade_delivery_schema}
+                      5: self._upgrade_school_settings, 6: self._upgrade_delivery_schema,
+                      7: self._upgrade_card_quiz_trash}
         # SQLite must suspend foreign keys before opening a transaction that can rebuild a parent table.
         self.db.execute('PRAGMA foreign_keys=OFF')
         try:
@@ -237,6 +238,10 @@ class Store:
                 self.db.execute(f'PRAGMA user_version={CORE_SCHEMA_VERSION}')
         finally:
             self.db.execute('PRAGMA foreign_keys=ON')
+
+    def _upgrade_card_quiz_trash(self):
+        if 'deleted_at' not in {row['name'] for row in self.all('PRAGMA table_info(card_quiz_sessions)')}:
+            self.run('ALTER TABLE card_quiz_sessions ADD COLUMN deleted_at INTEGER')
 
     def _upgrade_delivery_schema(self):
         if 'binding_version' not in {row['name'] for row in self.all('PRAGMA table_info(devices)')}:
@@ -521,6 +526,31 @@ class Rooms:
         self.sockets: dict[str, dict[web.WebSocketResponse, str]] = defaultdict(dict)
         self.reading = None
         self.operations = None
+        self.voice_deadlines: dict[str, asyncio.TimerHandle] = {}
+
+    def cancel_voice_deadline(self, message_id):
+        deadline = self.voice_deadlines.pop(message_id, None)
+        if deadline:
+            deadline.cancel()
+
+    def prune_voice_deadlines(self):
+        # A bulk cleanup or class deletion can retire a message before its timer fires.
+        for mid in list(self.voice_deadlines):
+            if not self.store.one("SELECT 1 FROM shouts WHERE id=? AND audio_path IS NOT NULL", (mid,)):
+                self.cancel_voice_deadline(mid)
+
+    def schedule_voice_deadline(self, message_id, class_id, expires_at):
+        # The hourly retention sweep is too late for the teacher's live delivery panel.
+        def expire():
+            self.voice_deadlines.pop(message_id, None)
+            try:
+                clear_shout_audio(self, message_id, class_id, expired=True)
+            except sqlite3.Error:
+                logging.getLogger("iceclass").exception("Could not settle voice delivery; periodic cleanup will retry")
+
+        self.cancel_voice_deadline(message_id)
+        delay = max(0, expires_at - now_ms()) / 1000
+        self.voice_deadlines[message_id] = asyncio.get_running_loop().call_later(delay, expire)
 
     def online(self, class_id: str) -> bool:
         return any(not ws.closed for ws in self.sockets.get(class_id, {}))
@@ -639,20 +669,20 @@ class Rooms:
                    status_detail='教室已点击“已知晓”' WHERE id=? AND class_id=?""",
                 (timestamp, timestamp, timestamp, message_id, class_id),
             )
-            clear_shout_audio(self.store, self.audio_root, message_id, class_id)
+            clear_shout_audio(self, message_id, class_id)
         elif status == "displayed":
             self.store.run(
                 """UPDATE shouts SET status='displayed', displayed_at=COALESCE(displayed_at, ?), received_at=COALESCE(received_at, ?),
                    status_detail=CASE WHEN acknowledged_at IS NULL THEN ? ELSE status_detail END WHERE id=? AND class_id=?""",
                 (timestamp, timestamp, detail, message_id, class_id),
             )
-            clear_shout_audio(self.store, self.audio_root, message_id, class_id)
+            clear_shout_audio(self, message_id, class_id)
         else:
             self.store.run(
                 "UPDATE shouts SET status='failed', status_detail=? WHERE id=? AND class_id=? AND status!='displayed'",
                 (detail or "教室端处理失败", message_id, class_id),
             )
-            clear_shout_audio(self.store, self.audio_root, message_id, class_id)
+            clear_shout_audio(self, message_id, class_id)
 
 
 STORE_KEY = web.AppKey("store", Store)
@@ -684,6 +714,20 @@ def authenticate_device(request: web.Request, device_id: str | None = None) -> d
            WHERE d.id=? AND d.token_hash=? AND d.enabled=1 AND d.deleted_at IS NULL AND c.enabled=1""",
         (device_id, sha256(token)),
     )
+
+
+def classroom_device(request, device_id, class_id, expected=None):
+    """Class-scoped clients predating the version header still send a mandatory class ID.
+
+    Pin even those requests to the snapshot taken before reading the upload.
+    """
+    device = authenticate_device(request, device_id)
+    if not device or device['class_id'] != class_id or (expected is not None and device != expected):
+        return None
+    version = request.headers.get('X-ICeClass-Binding')
+    if version is not None and version != str(device['binding_version']):
+        return None
+    return device
 
 
 def bound_device(request, device_id=None):
@@ -728,8 +772,8 @@ def is_classroom_request(request: web.Request) -> bool:
 
 def classroom_identity(request: web.Request) -> tuple[dict[str, Any] | None, str, str]:
     """Resolve live device -> class -> teacher; never fall back to a browser cookie."""
-    device = authenticate_device(request, request.headers.get("X-ICeClass-Device", ""))
-    if not device or device['class_id'] != request.headers.get("X-ICeClass-Class", ""):
+    device = classroom_device(request, request.headers.get("X-ICeClass-Device", ""), request.headers.get("X-ICeClass-Class"))
+    if not device:
         return None, "教室绑定已失效，请在教室设置中重新绑定班级。", "classroom_binding_invalid"
     teachers = store(request).all(
         """SELECT u.id,u.role,u.updated_at,c.name AS class_name
@@ -745,6 +789,8 @@ def classroom_identity(request: web.Request) -> tuple[dict[str, Any] | None, str
     # This proof binds every read and write to the account selected at startup.
     # A reassignment, password/role change or token rotation invalidates old pages.
     context = f"classroom-banban:{device['id']}:{device['class_id']}:{teacher['id']}:{teacher['updated_at']}"
+    if device['binding_version']:
+        context += f":binding:{device['binding_version']}"
     proof = hmac.new(request.headers['Authorization'][7:].encode(), context.encode(), hashlib.sha256).hexdigest()
     return {
         'id': teacher['id'], 'username': '', 'displayName': teacher['class_name'],
@@ -968,28 +1014,42 @@ def unlink_audio_files(db: Store, root: Path, paths: Iterable[str | None]) -> No
             logger.warning("Could not remove audio file: %s", target.name)
 
 
-def clear_shout_audio(db: Store, audio_root: Path, message_id: str, class_id: str) -> None:
-    row = db.one("SELECT audio_path,status,expires_at FROM shouts WHERE id=? AND class_id=? AND content_type='audio'",
-                 (message_id, class_id))
-    if row and row['status'] != 'offline' and row['expires_at'] > now_ms():
-        counts = db.one("""SELECT count(*) total,count(terminal) done,
-                         sum(CASE WHEN terminal='failed' THEN 1 ELSE 0 END) failed
-                         FROM shout_targets WHERE message_id=?""", (message_id,))
-        if counts['total'] > 1:
-            # A failed screen is not a final failure while another target is still playing.
-            partial = counts['done'] < counts['total']
-            db.run("""UPDATE shouts SET status=CASE WHEN ? AND status!='displayed' THEN 'failed'
-                      WHEN status='failed' AND ? THEN 'received' ELSE status END, status_detail=? WHERE id=?""",
-                   (counts['failed'] == counts['total'], partial,
-                    f"教室屏幕已反馈 {counts['done']}/{counts['total']}，失败 {counts['failed']} 台", message_id))
-        if counts['done'] < counts['total']:
+def summarize_voice(db: Store, message_id: str, *, expired: bool) -> bool:
+    """Return whether every target is settled. A timeout is not a playback failure."""
+    if expired:
+        db.run("UPDATE shout_targets SET terminal='unconfirmed' WHERE message_id=? AND terminal IS NULL", (message_id,))
+    counts = db.one("""SELECT count(*) total,count(terminal) done,
+                       count(CASE WHEN terminal='failed' THEN 1 END) failed,
+                       count(CASE WHEN terminal='unconfirmed' THEN 1 END) missing
+                       FROM shout_targets WHERE message_id=?""", (message_id,))
+    total, done, failed, missing = (counts[k] for k in ('total', 'done', 'failed', 'missing'))
+    if total > 1 or missing:
+        if missing:
+            detail = f"教室屏幕共 {total} 台，成功 {done - failed - missing} 台，失败 {failed} 台，超时未确认 {missing} 台"
+        else:
+            detail = f"教室屏幕已反馈 {done}/{total}，失败 {failed} 台"
+        db.run("""UPDATE shouts SET status=CASE WHEN ? AND status!='displayed' THEN 'failed'
+                  WHEN status='failed' AND ? THEN 'received' ELSE status END, status_detail=? WHERE id=?""",
+               (failed + missing == total, done < total, detail, message_id))
+    return done == total
+
+
+def clear_shout_audio(room: Rooms, message_id: str, class_id: str, *, expired=False) -> None:
+    db = room.store
+    row = db.one("SELECT class_id,audio_path,status,expires_at FROM shouts WHERE id=? AND content_type='audio'",
+                 (message_id,))
+    if row and row['class_id'] != class_id:
+        return
+    if row and row['status'] != 'offline':
+        if not summarize_voice(db, message_id, expired=expired or row['expires_at'] <= now_ms()):
             return
+    room.cancel_voice_deadline(message_id)
     if row is None or not row["audio_path"]:
         return
     relative = row["audio_path"]
     if db.run("UPDATE shouts SET audio_path=NULL WHERE id=? AND class_id=? AND audio_path=?",
               (message_id, class_id, relative)).rowcount:
-        unlink_audio_files(db, audio_root, (relative,))
+        unlink_audio_files(db, room.audio_root, (relative,))
 
 
 def write_audio_file(db: Store, root: Path, relative: str, contents: bytes) -> None:
@@ -1837,7 +1897,7 @@ async def send_shout(request: web.Request) -> web.Response:
     if not online:
         if is_audio:
             # Offline voice messages are never replayed; remove the temporary file immediately.
-            clear_shout_audio(db, audio_root, message_id, class_id)
+            clear_shout_audio(room, message_id, class_id)
         return json_response({"id": message_id, "status": "offline", "detail": "教室电脑当前离线，消息不会在恢复网络后补播。"}, 202)
     payload = {
         "type": "shout", "version": "1.0", "message_id": message_id, "timestamp": timestamp,
@@ -1848,11 +1908,14 @@ async def send_shout(request: web.Request) -> web.Response:
             "audio_duration_ms": audio_duration_ms,
         },
     }
+    if is_audio:
+        room.schedule_voice_deadline(message_id, class_id, expires_at)
     delivered = await room.broadcast(class_id, payload, unreached=unreached)
     if delivered < 1:
         db.run("UPDATE shouts SET status='offline', status_detail='教室连接已断开' WHERE id=?", (message_id,))
         if is_audio:
-            clear_shout_audio(db, audio_root, message_id, class_id)
+            db.run("UPDATE shout_targets SET terminal='failed' WHERE message_id=? AND terminal IS NULL", (message_id,))
+            clear_shout_audio(room, message_id, class_id)
         return json_response({"id": message_id, "status": "offline", "detail": "教室连接刚刚断开。"}, 202)
     if unreached:
         # A transport failure is not a receipt. Preserve early feedback and settle the fan-out once.
@@ -1860,7 +1923,7 @@ async def send_shout(request: web.Request) -> web.Response:
             for device_id in unreached:
                 db.run("""UPDATE shout_targets SET terminal='failed'
                           WHERE message_id=? AND device_id=? AND terminal IS NULL""", (message_id, device_id))
-        clear_shout_audio(db, audio_root, message_id, class_id)
+        clear_shout_audio(room, message_id, class_id)
     return json_response({"id": message_id, "status": "sent"}, 202)
 
 
@@ -2048,7 +2111,8 @@ async def list_history(request: web.Request) -> web.Response:
     rows = store(request).all(
         f"""SELECT s.id, s.class_id, c.name class_name, s.sender_name, s.text, s.alert_level, s.status,
             s.status_detail, s.created_at, s.received_at, s.displayed_at, s.acknowledged_at, s.content_type,
-            s.audio_duration_ms, s.quiet_override
+            s.audio_duration_ms, s.quiet_override,
+            EXISTS(SELECT 1 FROM shout_targets t WHERE t.message_id=s.id AND t.terminal IS NULL) AS delivery_pending
             FROM shouts s JOIN classes c ON c.id=s.class_id {suffix}
             ORDER BY s.created_at DESC LIMIT ? OFFSET ?""",
         (*params, limit + 1, offset),
@@ -2103,6 +2167,7 @@ async def delete_history(request: web.Request) -> web.Response:
             return json_response({"error": "没有执行此操作的权限。"}, 403)
         db.run("DELETE FROM shouts WHERE id=?", (message_id,))
         audit(db, user["id"], "history.delete", "shout", message_id, json.dumps({"classId": row["class_id"]}))
+    rooms(request).cancel_voice_deadline(message_id)
     unlink_audio_files(db, request.app[AUDIO_ROOT_KEY], (row["audio_path"],))
     return json_response({"deleted": True, "id": message_id})
 
@@ -2304,6 +2369,10 @@ def cleanup_records(db: Store, timestamp: int) -> None:
             "UPDATE shouts SET status='failed', status_detail='教室端在有效期内未确认' WHERE status IN ('sent', 'received') AND expires_at<=?",
             (timestamp,),
         )
+        for row in db.all("""SELECT DISTINCT s.id FROM shouts s JOIN shout_targets t ON s.id=t.message_id
+                            WHERE s.content_type='audio' AND s.status!='offline' AND s.expires_at<=?
+                            AND t.terminal IS NULL""", (timestamp,)):
+            summarize_voice(db, row['id'], expired=True)
         db.run(
             """UPDATE shouts SET audio_path=NULL WHERE content_type='audio' AND audio_path IS NOT NULL
                AND (status='offline' OR expires_at<=? OR created_at<=? OR
@@ -2353,6 +2422,7 @@ async def cleanup(app: web.Application) -> None:
     db, timestamp = app[STORE_KEY], now_ms()
     jobs = [
         ("records", lambda: cleanup_records(db, timestamp)),
+        ("voice deadlines", app[ROOMS_KEY].prune_voice_deadlines),
         ("audio files", lambda: sweep_audio_files(db, app[AUDIO_ROOT_KEY])),
         ("student ideas", app[IDEAS_KEY].prune_orphans),
         ("client diagnostics", lambda: cleanup_client_diagnostics(db, timestamp)),
@@ -2383,10 +2453,17 @@ async def on_startup(app: web.Application) -> None:
     if app[UPGRADE_PROBE_KEY]:
         return
     await run_cleanup(app)
+    for row in app[STORE_KEY].all("""SELECT id,class_id,expires_at FROM shouts
+            WHERE content_type='audio' AND audio_path IS NOT NULL AND status!='offline'"""):
+        app[ROOMS_KEY].schedule_voice_deadline(row['id'], row['class_id'], row['expires_at'])
     app[CLEANUP_TASK_KEY] = asyncio.create_task(cleanup_loop(app))
 
 
 async def on_cleanup(app: web.Application) -> None:
+    room = app[ROOMS_KEY]
+    for deadline in room.voice_deadlines.values():
+        deadline.cancel()
+    room.voice_deadlines.clear()
     task = app.get(CLEANUP_TASK_KEY)
     if task:
         task.cancel()

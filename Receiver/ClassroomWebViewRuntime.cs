@@ -11,15 +11,16 @@ internal sealed class ClassroomBrowser : ReadingBrowser
     internal string? InstalledBrowserFolder { private get; set; }
     internal CoreWebView2EnvironmentOptions? EnvironmentOptions { private get; set; }
     internal bool AllowReadingFrames { private get; init; }
+    internal IProgress<string>? Preparation { private get; init; }
 
     protected override Task<CoreWebView2Controller> CreateControllerAsync(IntPtr handle, string profileDirectory, CancellationToken token) =>
-        ClassroomWebViewRuntime.CreateControllerAsync(handle, profileDirectory, token, InstalledBrowserFolder, AllowReadingFrames, EnvironmentOptions);
+        ClassroomWebViewRuntime.CreateControllerAsync(handle, profileDirectory, token, InstalledBrowserFolder, AllowReadingFrames, EnvironmentOptions, Preparation);
 }
 
 internal static class ClassroomWebViewRuntime
 {
     internal static string BundledVersion => ClassroomWebViewPackage.Version;
-    private const string Repair = "请从托盘退出班伴，完整解压教室端安装包，双击“安装或升级.cmd”修复运行组件，再打开班伴。无需重新绑定。";
+    private const string Repair = "请从托盘退出班伴，将教室端完整包解压到本机新文件夹，保留 Resources，直接打开 ICeClass.exe。无需重新绑定。";
     private const string CheckPolicy = "若仍无法打开，请让学校管理员检查 WebView2 运行路径策略和组件的读取、执行权限。";
 
     private sealed class RuntimeException(string message, Exception? cause = null) : Exception(message, cause) { }
@@ -39,9 +40,9 @@ internal static class ClassroomWebViewRuntime
             try
             {
                 var root = AppContext.BaseDirectory;
-                if (!File.Exists(IncrementalUpdates.SafePath(root, ClassroomWebViewPackage.UpdatePath))) return;
-                if (InstalledCandidate(RuntimeInformation.ProcessArchitecture, null) is not null) return;
-                await ClassroomWebViewPackage.EnsureAsync(root, null, CancellationToken.None);
+                if (!File.Exists(IncrementalUpdates.TargetPath(root, ClassroomWebViewPackage.UpdatePath))) return;
+                if (!ClassroomWebViewPackage.DirectLaunch && InstalledCandidate(RuntimeInformation.ProcessArchitecture, null) is not null) return;
+                await ClassroomWebViewPackage.PrepareAsync(CancellationToken.None);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             { AppLog.Error("Could not prepare the updated classroom WebView2 runtime", error); }
@@ -56,7 +57,7 @@ internal static class ClassroomWebViewRuntime
             var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installedBrowserFolder));
             return ClassroomWebViewBrowser.IsCompatible(folder, architecture) ? folder : null;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or NotSupportedException)
         {
             AppLog.Error("Could not inspect installed WebView2", error);
             return null;
@@ -66,8 +67,12 @@ internal static class ClassroomWebViewRuntime
     internal static Task<string> EnsureBundledAsync(CancellationToken token, ClassroomPluginLaunchFiles? files = null,
         Architecture architecture = Architecture.X64)
     {
-        return ClassroomWebViewPackage.EnsureAsync(AppContext.BaseDirectory, null, token, files, architecture);
+        return ClassroomWebViewPackage.PrepareAsync(token, files, architecture);
     }
+
+    private static volatile bool _installedFailed;
+    private static volatile bool _fixedFailed;
+    private static bool PreferFixed => ReceiverConfig.FieldTrial || ClassroomWebViewPackage.DirectLaunch;
 
     internal static async Task<string> SelectForPluginAsync(ClassroomPluginLaunchFiles files, Architecture architecture,
         string? installedBrowserFolder, CancellationToken token)
@@ -75,7 +80,18 @@ internal static class ClassroomWebViewRuntime
         try
         {
             token.ThrowIfCancellationRequested();
-            if (InstalledCandidate(architecture, installedBrowserFolder) is { } system) return system;
+            if (PreferFixed && !_fixedFailed)
+            {
+                try { return await EnsureBundledAsync(token, files, architecture); }
+                catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
+                {
+                    AppLog.Error("Bundled booth WebView2 unavailable", error);
+                    if (InstalledCandidate(architecture, installedBrowserFolder) is { } fallback) return fallback;
+                    throw;
+                }
+            }
+            if ((!_installedFailed || installedBrowserFolder is not null) &&
+                InstalledCandidate(architecture, installedBrowserFolder) is { } system) return system;
             return await EnsureBundledAsync(token, files, architecture);
         }
         catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
@@ -84,11 +100,11 @@ internal static class ClassroomWebViewRuntime
 
     internal static async Task<CoreWebView2Controller> CreateControllerAsync(IntPtr parent, string profile,
         CancellationToken token, string? installedBrowserFolder = null, bool allowReadingFrames = false,
-        CoreWebView2EnvironmentOptions? environmentOptions = null)
+        CoreWebView2EnvironmentOptions? environmentOptions = null, IProgress<string>? progress = null)
     {
-        async Task<CoreWebView2Controller> OpenAsync(string folder)
+        async Task<CoreWebView2Controller> OpenAsync(string folder, string userData)
         {
-            var environment = await CoreWebView2Environment.CreateAsync(folder, profile, environmentOptions);
+            var environment = await CoreWebView2Environment.CreateAsync(folder, userData, environmentOptions);
             token.ThrowIfCancellationRequested();
             // The loader can replace even an explicit folder through machine policy.
             if (!ClassroomWebViewBrowser.IsSuitableVersion(environment.BrowserVersionString))
@@ -119,19 +135,62 @@ internal static class ClassroomWebViewRuntime
         try
         {
             token.ThrowIfCancellationRequested();
-            try
+            async Task<CoreWebView2Controller> OpenBundledAsync(string userData)
             {
-                var requested = installedBrowserFolder ?? Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable);
-                if (InstalledCandidate(RuntimeInformation.ProcessArchitecture, requested) is { } installed)
-                    return await OpenAsync(installed);
+                var bundled = await Task.Run(() => ClassroomWebViewPackage.PrepareAsync(token, progress: progress), token);
+                token.ThrowIfCancellationRequested();
+                return await OpenAsync(bundled, userData);
             }
-            catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
-            { AppLog.Error("Installed WebView2 initialization failed", error); }
 
-            token.ThrowIfCancellationRequested();
-            var bundled = await Task.Run(() => EnsureBundledAsync(token), token);
-            token.ThrowIfCancellationRequested();
-            return await OpenAsync(bundled);
+            var requested = installedBrowserFolder ?? Environment.GetEnvironmentVariable(ClassroomWebViewBrowser.FolderVariable);
+            if (ClassroomWebViewPackage.DirectLaunch && !_installedFailed && requested is null &&
+                InstalledCandidate(RuntimeInformation.ProcessArchitecture, null) is { } fast &&
+                ClassroomWebViewPackage.CanStartImmediately(fast))
+            {
+                try
+                {
+                    var controller = await OpenAsync(fast, profile);
+                    ClassroomWebViewPackage.PrepareInBackground();
+                    return controller;
+                }
+                catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
+                {
+                    _installedFailed = true;
+                    AppLog.Error("First launch system browser unavailable", error);
+                }
+            }
+            if (PreferFixed)
+            {
+                // Use fresh, separate browser caches without moving classroom data or changing system policy.
+                try
+                {
+                    var controller = await OpenBundledAsync(profile + (ReceiverConfig.FieldTrial ? ".trial-fixed" : ".fixed"));
+                    _fixedFailed = false;
+                    return controller;
+                }
+                catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
+                {
+                    AppLog.Error("Fixed WebView2 initialization failed", error);
+                    token.ThrowIfCancellationRequested();
+                    if (_installedFailed || InstalledCandidate(RuntimeInformation.ProcessArchitecture, requested) is not { } fallback) throw;
+                    var recovered = await OpenAsync(fallback, ReceiverConfig.FieldTrial ? profile + ".trial-system" : profile);
+                    _fixedFailed = true;
+                    return recovered;
+                }
+            }
+
+            if (InstalledCandidate(RuntimeInformation.ProcessArchitecture, requested) is { } installed)
+            {
+                try { return await OpenAsync(installed, profile); }
+                catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
+                {
+                    AppLog.Error("Installed WebView2 initialization failed", error);
+                    var recovered = await OpenBundledAsync(profile + ".fixed");
+                    if (installedBrowserFolder is null) _installedFailed = true;
+                    return recovered;
+                }
+            }
+            return await OpenBundledAsync(profile);
         }
         catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException or RuntimeException))
         { throw new RuntimeException("教室端无法使用所需的 WebView2 运行组件。" + Repair + CheckPolicy, error); }

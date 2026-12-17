@@ -71,9 +71,9 @@ Windows 教师端使用网页原有账号与权限，不需要教室绑定码，
 ## 本地打开与安装
 
 - 体验当前本地数据：先运行 8838 本地验收服务，再双击项目根目录的 `start-desktop-preview.bat`。使用独立本机资料，不影响浏览器或教室端的登录。
-- 安装文件：`dist/release/ICeClass-2.3.0-desktop-windows-x64.zip`。完整解压后双击“安装到本机.cmd”，无需管理员权限。安装器将程序复制到当前 Windows 用户的 `%LocalAppData%\Programs\ICeClassDesktop`，创建桌面与开始菜单图标。
+- 完整包：选择文件名以 `desktop-windows-x64-offline.zip` 结尾的包。解压到本机固定位置，保留 `Resources`，双击 `ICeClass.Desktop.exe`。无须事先安装组件。旧版已运行时先从托盘退出；旧快捷方式可能仍指向旧文件夹。
 - 教师端默认连接正式平台 `https://iceclass.icecreamchat.top/`。本地验收入口明确连接 8838，与正式数据分开。
-- 系统要求：Windows 10/11 x64。内置 .NET 运行环境，另需 WebView2 Evergreen Runtime；缺少时显示 Microsoft 官方获取入口。
+- 系统要求：Windows 10/11 x64。完整包内置 .NET、固定版 WebView2 和本地转写模型，可单独复制教师端文件夹，不依赖教室端目录。旧版轻量安装需要系统 WebView2，从 2.5.46 起不再分发轻量包。
 
 关闭窗口默认收起到系统托盘。点击桌面“ICeClass 班伴 教师端”图标、托盘图标或托盘菜单“打开 ICeClass 班伴 · 教师端”可恢复已有窗口，不会多开。选择托盘菜单“退出 ICeClass 班伴 · 教师端”才结束程序。“桌面设置”也可改为关闭即退出。标准标题栏保留最小化、最大化和关闭按钮。
 

@@ -91,13 +91,29 @@ var repaired = await ReadingLocalAssets.EnsureAsync(cacheParent, lifetime.Token)
 var restoredIcon = repaired != folder && new FileInfo(icon).Length == 0 &&
     File.ReadAllBytes(Path.Combine(repaired, "favicon.ico")).SequenceEqual(original);
 Console.WriteLine((restoredIcon ? "PASS " : "FAIL ") + "a truncated binary resource triggers repair without replacing a live cache");
-folder = repaired;
+var page = Path.Combine(repaired, "reading", "index.html");
+var expected = File.ReadAllBytes(page);
+var corrupt = (byte[])expected.Clone();
+corrupt[0] ^= 1;
+File.WriteAllBytes(page, corrupt);
+folder = await ReadingLocalAssets.EnsureAsync(cacheParent, lifetime.Token);
+var restoredPage = folder != repaired && File.ReadAllBytes(page).SequenceEqual(corrupt) &&
+    File.ReadAllBytes(Path.Combine(folder, "reading", "index.html")).SequenceEqual(expected);
+Console.WriteLine((restoredPage ? "PASS " : "FAIL ") + "same-size corruption is repaired in a separate generation");
+var lockedPage = Path.Combine(folder, "reading", "index.html");
+var lockedFolder = folder;
+using (var writer = new FileStream(lockedPage, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    folder = await ReadingLocalAssets.EnsureAsync(cacheParent, lifetime.Token);
+var repairedLocked = folder != lockedFolder && Path.GetFileName(folder).Contains(".repair-") &&
+    File.ReadAllBytes(lockedPage).SequenceEqual(expected) &&
+    File.ReadAllBytes(Path.Combine(folder, "reading", "index.html")).SequenceEqual(expected);
+Console.WriteLine((repairedLocked ? "PASS " : "FAIL ") + "an exclusively locked resource is repaired without replacing the active cache");
 var files = Directory.GetFiles(folder, "*", SearchOption.AllDirectories);
-var metrics = new { independent, published, same, respectedCancellation, pruned, retained, released, restoredIcon, initialCallMs, coldMs, warmMs,
+var metrics = new { independent, published, same, respectedCancellation, pruned, retained, released, restoredIcon, restoredPage, repairedLocked, initialCallMs, coldMs, warmMs,
     queuedUiContinuations, resourceFiles = files.Length, bytes = files.Sum(file => new FileInfo(file).Length), folder };
 Console.WriteLine(JsonSerializer.Serialize(metrics));
 File.WriteAllText(Path.Combine(output, "metrics.json"), JsonSerializer.Serialize(metrics, new JsonSerializerOptions { WriteIndented = true }));
-Environment.ExitCode = independent && published && same && respectedCancellation && pruned && retained && released && restoredIcon ? 0 : 1;
+Environment.ExitCode = independent && published && same && respectedCancellation && pruned && retained && released && restoredIcon && restoredPage && repairedLocked ? 0 : 1;
 
 internal sealed class HeldUiContext : SynchronizationContext
 {

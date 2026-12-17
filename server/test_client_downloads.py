@@ -22,8 +22,8 @@ class ClientDownloadTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         self.temporary.cleanup()
 
-    async def test_four_fixed_packages_are_public_and_resumable(self):
-        for kind in ('classroom', 'classroom-offline', 'teacher', 'teacher-offline'):
+    async def test_complete_packages_are_public_and_resumable(self):
+        for kind in ('classroom-offline', 'teacher-offline'):
             data = b'PK installer ' + kind.encode()
             (self.root / f'ICeClass-{kind}.zip').write_bytes(data)
             response = await self.client.get('/api/client/download/' + kind, headers={'Range': 'bytes=3-'})
@@ -36,6 +36,19 @@ class ClientDownloadTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.head('/api/client/download/' + kind)
             self.assertEqual(response.status, 200)
             self.assertEqual(int(response.headers['Content-Length']), len(data))
+
+    async def test_legacy_names_serve_only_complete_packages(self):
+        for kind in ('classroom', 'teacher'):
+            (self.root / f'ICeClass-{kind}.zip').write_bytes(b'obsolete')
+            for url in ('/api/client/download/' + kind, f'/download/ICeClass-{kind}.zip'):
+                self.assertEqual((await self.client.get(url)).status, 404)
+            full = f'ICeClass-{kind}-offline.zip'
+            (self.root / full).write_bytes(b'PK full')
+            for url in ('/api/client/download/' + kind, f'/download/ICeClass-{kind}.zip'):
+                response = await self.client.get(url, headers={'Range': 'bytes=3-'})
+                self.assertEqual(response.status, 206)
+                self.assertEqual(await response.read(), b'full')
+                self.assertIn(full, response.headers['Content-Disposition'])
 
     async def test_missing_package_has_useful_feedback(self):
         response = await self.client.get('/api/client/download/teacher-offline')

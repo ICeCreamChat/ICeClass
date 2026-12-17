@@ -91,7 +91,7 @@ internal static class IncrementalUpdates
         foreach (var file in plan.Files)
         {
             token.ThrowIfCancellationRequested();
-            var currentPath = SafePath(installDirectory, file.Path);
+            var currentPath = TargetPath(installDirectory, file.Path);
             var stagedPath = SafePath(stage, "files/" + file.Path);
             if (await MatchesAsync(currentPath, file.Size, file.Sha256, token))
             {
@@ -233,6 +233,12 @@ internal static class IncrementalUpdates
             part.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') &&
             !new[] { "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9" }.Contains(part.Split('.')[0], StringComparer.OrdinalIgnoreCase));
     }
+    // Keep signed plan names stable for existing installations. Only physical paths change.
+    internal static bool DirectLaunch(string root) => Directory.Exists(Path.Combine(root, "Resources"));
+    internal static string ResourceRoot(string root) => DirectLaunch(root) ? SafePath(root, "Resources") : root;
+    internal static string TargetPath(string root, string relative) =>
+        SafePath(relative.StartsWith("VoiceResources/", StringComparison.Ordinal) ? ResourceRoot(root) : root, relative);
+
     internal static string SafePath(string root, string relative)
     {
         var absoluteRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;

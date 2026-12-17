@@ -304,6 +304,11 @@ foreach (var staleStatus in new[] { HttpStatusCode.Unauthorized, HttpStatusCode.
     await fixture.StartAsync();
     Check(fixture.Paths.Count(path => path == "/api/session") == 3 && fixture.PreparedKeys.Count == 4,
         "a renewed device binding fetches its own session proof");
+    await fixture.Review.ContinueAsync();
+    fixture.Binding.BindingVersion++;
+    await fixture.StartAsync();
+    Check(fixture.Paths.Count(path => path == "/api/session") == 4 && fixture.PreparedKeys.Count == 5,
+        "a version-only classroom change refreshes the review proof");
 }
 
 foreach (var (status, message) in new[] { (HttpStatusCode.BadGateway, "连接异常"),
@@ -378,6 +383,7 @@ internal sealed class Fixture : IAsyncDisposable
     private readonly HttpListener _listener = new();
     private readonly Task _server;
     private readonly ConcurrentBag<Task> _handlers = [];
+    private readonly ConcurrentDictionary<string, string> _requestVersions = new();
     internal readonly ConcurrentQueue<string> Paths = [], PreparedKeys = [], Cancellations = [];
     internal readonly TaskCompletionSource ReleaseAnalysis = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly ClassroomWorkshopService Workshop = new();
@@ -447,6 +453,13 @@ internal sealed class Fixture : IAsyncDisposable
             using var input = new StreamReader(context.Request.InputStream); var text = await input.ReadToEndAsync();
             using var document = JsonDocument.Parse(text.Length == 0 ? "{}" : text); var body = document.RootElement;
             object response;
+            // Cancel is fire-and-forget: it must carry the original request's generation
+            // even if the fixture has already received a new binding.
+            var expectedVersion = path.EndsWith("/cancel") &&
+                _requestVersions.TryGetValue(body.GetProperty("requestKey").GetString()!, out var original)
+                ? original : Binding.VersionHeader;
+            if (context.Request.Headers["X-ICeClass-Binding"] != expectedVersion)
+                throw new Exception("missing or stale review binding generation");
             if (path == "/api/session") response = new { user = new { csrfToken = IssuedProof } };
             else
             {
@@ -463,7 +476,9 @@ internal sealed class Fixture : IAsyncDisposable
                 }
                 if (path == "/api/banban/math-reviews")
                 {
-                    PreparedKeys.Enqueue(body.GetProperty("requestKey").GetString()!); _id = Guid.NewGuid().ToString("N");
+                    var key = body.GetProperty("requestKey").GetString()!;
+                    _requestVersions[key] = expectedVersion;
+                    PreparedKeys.Enqueue(key); _id = Guid.NewGuid().ToString("N");
                     RequestedHeldSupport = context.Request.QueryString["heldAnswer"] == "1";
                     var prepared = JsonSerializer.SerializeToNode(new { reviewId = _id, expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds(), quota = new { used = 0 },
                         acceptsHeldAnswer = RequestedHeldSupport && AcceptsHeldAnswer, supportsSingleImage = SupportsSingleImage })!.AsObject();
@@ -500,6 +515,9 @@ namespace ICeClass.Receiver
     internal class ReceiverConfig
     {
         public string Endpoint = "", DeviceId = "", ClassId = "", DeviceToken = "", ClassName = "", DeviceName = "";
+        public long BindingVersion;
+        internal ReceiverConfig Snapshot() => (ReceiverConfig)MemberwiseClone();
+        internal string VersionHeader => BindingVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
         internal static bool UsesAcceptanceProfile => false;
         internal static bool TryLoad(out ReceiverConfig config) => throw new NotSupportedException("Use isolated test bindings.");
     }
