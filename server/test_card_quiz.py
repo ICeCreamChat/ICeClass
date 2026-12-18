@@ -10,6 +10,8 @@ import subprocess
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from aiohttp.test_utils import TestClient, TestServer
+
 import app as service
 from card_quiz_events import public_state
 from card_quiz_sessions import SessionHandlers
@@ -178,6 +180,43 @@ const Journal=require(path.join(input.root,'web_controller/card-quiz/journal.js'
         return value
 
 class CardQuizTests(CardQuizHttpCase):
+    async def test_offline_recovery_after_server_restart_retry_and_class_change(self):
+        await self.initialize()
+        self.dh['X-ICeClass-Binding'] = str(self.device['bindingVersion'])
+        active = self.session(ended=False)
+        self.assertEqual((await self.sync(active))['syncedSeq'], 4)
+        await self.client.close()
+
+        # The board recovers and seals its local round while the school is offline.
+        journal = self.journal([{'action': action} for action in
+                                ('recover', 'resume_round', 'end_round', 'end_session')],
+                               base=active['session'])
+        pending = self.batch(journal, start=5)
+        root = Path(self.temp.name)
+        self.app = service.create_app(root / 'test.db', root / 'receiver_release')
+        self.db = self.app[service.STORE_KEY]
+        self.client = TestClient(TestServer(self.app))
+        await self.client.start_server()
+        # A lost response after a committed write must not count any answers twice.
+        for _ in range(2):
+            self.assertEqual((await self.sync(pending))['syncedSeq'], 8)
+        path = '/report?classId=' + self.cid + '&subjectId=math'
+        report = await self.api('GET', path)
+        self.assertEqual((report['knowledge'][0]['samples'], report['knowledge'][0]['wrong']), (2, 1))
+        self.assertEqual((await self.api('GET', '/sessions/session-1'))['report']['totals']['abstained'], 2)
+
+        other = await self.other_class()
+        did = self.device['deviceId']
+        with self.db.transaction():
+            self.db.run('UPDATE devices SET class_id=? WHERE id=?', (other, did))
+            service.rotate_binding(self.db, did, service.now_ms())
+        await self.sync(pending, 401)
+        new_headers = {**self.dh, 'X-ICeClass-Class-Id': other,
+                       'X-ICeClass-Binding': str(self.device['bindingVersion'] + 1)}
+        await self.sync(pending, 403, new_headers)
+        self.assertEqual((await self.api('GET', '/sessions?classId=' + other))['sessions'], [])
+        self.assertEqual((await self.api('GET', path))['students'], report['students'])
+
     async def test_pair_creation_rechecks_after_reading_body(self):
         from card_quiz import CardQuiz
         await self.sync(self.session(ended=False))

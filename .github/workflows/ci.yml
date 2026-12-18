@@ -65,12 +65,13 @@ jobs:
           node --test --test-concurrency=2 "${wechat[@]}" \
             scripts/test-ideas-*.cjs \
             scripts/test-card-quiz-model.cjs scripts/test-card-quiz-journal.cjs \
+            scripts/test-card-quiz-scanner.cjs scripts/test-card-quiz-video.cjs \
             scripts/test-card-quiz-print-origin.cjs scripts/test-island-schedule.cjs \
             scripts/test-island-ribbon.cjs scripts/test-reading-controls.cjs \
             tests/test_desktop_update_work.cjs
 
   windows:
-    name: Check repository tests and compile Windows test projects
+    name: Check repository and run Windows tests
     runs-on: windows-2022
     timeout-minutes: 25
     defaults:
@@ -105,18 +106,28 @@ jobs:
       - name: Run repository Python tests
         run: python -m unittest discover -s tests -p 'test_*.py'
 
-      - name: Compile every .NET test project
+      - name: Check isolated preview and build both clients without opening windows
         run: |
-          $projects = @(Get-ChildItem -LiteralPath 'tests', 'plugins/VideoBooth/tests' -Filter '*.csproj' -Recurse -File | Sort-Object FullName)
-          if (!$projects.Count) { throw 'No .NET test projects were found.' }
-          $artifacts = Join-Path $env:RUNNER_TEMP 'iceclass-dotnet-tests'
-          $failed = @()
-          foreach ($project in $projects) {
-            $relative = [IO.Path]::GetRelativePath($PWD.Path, $project.FullName)
-            Write-Host "::group::$relative"
-            dotnet build $project.FullName -c Release --artifacts-path $artifacts -p:EmbedVoiceResources=false --nologo
-            if ($LASTEXITCODE -ne 0) { $failed += $relative }
-            Write-Host '::endgroup::'
+          try {
+            ./scripts/start-local-review.ps1 -Client All -NoLaunch -PythonPath (Get-Command python.exe).Source
+          } finally {
+            ./scripts/start-local-review.ps1 -Client Stop
           }
-          if ($failed.Count) { throw "Failed .NET test projects: $($failed -join ', ')" }
-          Write-Host "Compiled $($projects.Count) .NET test projects."
+
+      - name: Compile all .NET test projects and run unattended suites
+        run: ./scripts/test-windows.ps1 -Artifacts (Join-Path $env:RUNNER_TEMP 'iceclass-dotnet-tests')
+
+  classroom:
+    name: Exercise whiteboard and phone in Edge
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: node --test --test-concurrency=2 scripts/test-card-quiz-classroom.cjs scripts/test-card-quiz-phone.cjs
