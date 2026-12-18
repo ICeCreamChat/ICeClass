@@ -65,7 +65,7 @@ jobs:
           done
           node --test --test-concurrency=2 "${wechat[@]}" \
             scripts/test-ideas-*.cjs \
-            scripts/test-card-quiz-model.cjs scripts/test-card-quiz-journal.cjs \
+            scripts/test-card-quiz-model.cjs scripts/test-card-quiz-results.cjs scripts/test-card-quiz-journal.cjs \
             scripts/test-card-quiz-scanner.cjs scripts/test-card-quiz-video.cjs \
             scripts/test-card-quiz-print-origin.cjs scripts/test-island-schedule.cjs \
             scripts/test-island-ribbon.cjs scripts/test-reading-controls.cjs \

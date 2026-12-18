@@ -368,8 +368,8 @@
       // without changing its official round or the teacher's position in the records.
       const cacheKey = JSON.stringify([s.id, s.seq, q.id, page.index]);
       if (this.recordKey !== cacheKey) {
-        const model = window.CardQuizModel, official = model.officialRound(q);
-        const counts = official && model.roundSummary(s, official);
+        const {officialCounts, tally, gradeLabel} = window.CardQuizResults;
+        const counts = officialCounts(s, q);
         this.record ??= document.createElement('article');
         this.record.className = 'disc-record';
         this.record.setAttribute('aria-label', '第 ' + (index + 1) + ' 题正式作答');
@@ -380,14 +380,14 @@
         if (counts) {
           const participation = document.createElement('p');
           participation.className = 'disc-record-count';
-          participation.textContent = '已答 ' + counts.received + (counts.participantCount === undefined ? ' / ' + counts.expected : '') + ' 人';
+          participation.textContent = '已答 ' + tally(counts);
           chart.setAttribute('aria-label', '匿名分布，按 ' + counts.received + ' 位完整作答者统计');
           chart.innerHTML = renderDistribution(q, counts, page.rows);
           this.record.append(participation, chart);
           if (counts.received) {
             const grade = document.createElement('p');
             grade.className = 'disc-record-grade';
-            grade.textContent = counts.correct === null ? '未设标准答案' : '已答正确 ' + counts.correct + ' / ' + counts.received + ' 人';
+            grade.textContent = gradeLabel(counts);
             this.record.append(grade);
           }
         } else {
