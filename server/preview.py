@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import sqlite3
@@ -437,13 +438,78 @@ def create_preview(database=None):
     return app
 
 
+def create_review(root: Path):
+    """Use the established local review directories so existing demonstrations survive upgrades."""
+    build = root / 'dist/local-review-2.3.0'
+    profile = build / 'AcceptanceProfile'
+    profile.mkdir(parents=True, exist_ok=True)
+    flag = build / 'offline.flag'
+    identifier = uuid.uuid4().hex
+    app = create_preview(root / '.tools/preview-2.3.0/demo.db')
+    try:
+        # Only seed the public, fictional device. Never overwrite an existing binding.
+        db = app[service.STORE_KEY]
+        room = next(demo_rooms(db), None)
+        config = profile / 'config.json'
+        if room and not config.exists():
+            device = db.one('SELECT binding_version FROM devices WHERE id=?', (room['device_id'],))
+            with config.open('x', encoding='utf-8') as output:
+                json.dump({'Endpoint': 'http://127.0.0.1:8838', 'DeviceId': room['device_id'],
+                           'DeviceToken': f"local-demo-device-{room['number']}", 'BindingVersion': device['binding_version'],
+                           'ClassId': room['id'], 'ClassName': room['name'], 'DeviceName': '验收演示白板',
+                           'StartWithWindows': False}, output, ensure_ascii=False)
+        (build / 'review.id').write_text(identifier, encoding='ascii')
+    except Exception:
+        db.close()
+        raise
+
+    @web.middleware
+    async def network_state(request, handler):
+        if flag.exists():
+            return web.json_response({'error': '本地演示已模拟断网。'}, status=503)
+        return await handler(request)
+
+    async def mark_review(request, response):
+        response.headers['X-ICeClass-Review'] = identifier
+
+    async def disconnect():
+        stop = build / 'stop.id'
+        while True:
+            if stop.is_file() and stop.read_text('ascii').strip() == identifier:
+                raise web.GracefulExit()
+            if flag.exists():
+                for sockets in list(app[service.ROOMS_KEY].sockets.values()):
+                    for socket in list(sockets):
+                        await socket.close(code=1001, message=b'Local review simulated offline')
+            await asyncio.sleep(.5)
+
+    async def monitor(application):
+        task = asyncio.create_task(disconnect())
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    app.middlewares.insert(0, network_state)
+    app.on_response_prepare.append(mark_review)
+    app.cleanup_ctx.append(monitor)
+    return app
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='ICeClass localhost demonstration')
-    parser.add_argument('--port', type=int, default=8837)
+    parser.add_argument('--port', type=int)
+    parser.add_argument('--review', action='store_true', help='Start the isolated three-client demonstration')
     parser.add_argument('--database', type=Path, help='Use a separate local demonstration database')
     args = parser.parse_args()
+    if args.review and (args.database or args.port is not None):
+        parser.error('--review uses its own database and port 8838')
+    if args.port is None:
+        args.port = 8838 if args.review else 8837
     print(f'ICeClass preview: http://127.0.0.1:{args.port}/', flush=True)
     print('Demo administrator: ICe / LocalDemo2026', flush=True)
     print('Demo teacher: teacher1 / LocalTeacher2026', flush=True)
     print('The sample classes and scores are fictional. This server listens only on localhost.', flush=True)
-    web.run_app(create_preview(args.database), host='127.0.0.1', port=args.port)
+    application = create_review(Path(__file__).resolve().parents[1]) if args.review else create_preview(args.database)
+    web.run_app(application, host='127.0.0.1', port=args.port)

@@ -1,4 +1,5 @@
 """Acceptance fixtures are visible through the same endpoints as the workbench."""
+import asyncio
 import json
 import sqlite3
 import unittest
@@ -14,6 +15,43 @@ import app as service
 import homework
 from preview import create_preview, demo_rooms, initialize_school
 from reading import local_day
+
+
+class ReviewTest(unittest.IsolatedAsyncioTestCase):
+    async def test_isolated_school_disconnect_reconnect_and_preserve_binding(self):
+        from preview import create_review
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            build = root / 'dist/local-review-2.3.0'
+            binding = build / 'AcceptanceProfile/config.json'
+            flag = build / 'offline.flag'
+            app = create_review(root)
+            async with TestClient(TestServer(app)) as client:
+                saved = json.loads(binding.read_text('utf-8'))
+                self.assertEqual(saved['Endpoint'], 'http://127.0.0.1:8838')
+                self.assertFalse(saved['StartWithWindows'])
+                uri = '/ws/device?deviceId=' + saved['DeviceId']
+                headers = {'Authorization': 'Bearer ' + saved['DeviceToken']}
+                async with client.ws_connect(uri, headers=headers) as socket:
+                    self.assertEqual((await socket.receive_json(timeout=3))['classId'], saved['ClassId'])
+                    flag.touch()
+                    async with client.get('/api/bootstrap') as offline:
+                        self.assertEqual(offline.status, 503)
+                        self.assertEqual(offline.headers['X-ICeClass-Review'], (build / 'review.id').read_text())
+                    async def disconnected():
+                        async for _ in socket:
+                            pass
+                    await asyncio.wait_for(disconnected(), 4)
+                flag.unlink()
+                async with client.ws_connect(uri, headers=headers) as socket:
+                    self.assertEqual((await socket.receive_json(timeout=3))['classId'], saved['ClassId'])
+            binding.write_text(json.dumps({**saved, 'DeviceName': '自定义演示白板'}), 'utf-8')
+            async with TestClient(TestServer(create_review(root))) as client:
+                async with client.get('/api/bootstrap') as online:
+                    self.assertEqual(online.status, 200)
+                    self.assertEqual(online.headers['X-ICeClass-Preview'], '1')
+                self.assertEqual(json.loads(binding.read_text('utf-8'))['DeviceName'], '自定义演示白板')
+            self.assertFalse((root / 'data').exists())
 
 
 class PreviewHttpTest(unittest.IsolatedAsyncioTestCase):
