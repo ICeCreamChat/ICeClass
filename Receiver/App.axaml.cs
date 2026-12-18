@@ -99,17 +99,20 @@ public sealed partial class App : Application
         };
         _workshop.Changed += () => Dispatcher.UIThread.Post(() => _studentVoiceWindow?.SetWorkshopState(_workshop.Snapshot()));
         _workshop.ActionRequested += (action, _) => { if (action == "open_workshop") { PresentStudentVoice(); _studentVoiceWindow?.OpenWorkshop(); } };
-        _readingReminders = new ReadingReminderService();
         _island = new ClassroomIslandService(config => ClassroomControlService.OpenReadingAsync(config), ShowStudentVoice);
-        _selfStudy = new SelfStudyMonitor(
-            token => _island.ShowSelfStudyWarningAsync(token),
-            () => _banbanVoiceWindow?.IsBusy == true || _studentVoiceWindow?.IsBusy == true ||
-                _creativeIdeasWindow?.IsVisible == true || _banbanVoiceWindow?.ClassroomHost?.IsBusy == true ||
-                _workshop?.IsRunning == true || ReadingExperience.IsOpen || _speech?.IsBusy == true,
-            () => _island.CancelSelfStudyWarning());
-        _selfStudy.FeedbackChanged += _island.UpdateSelfStudyFeedback;
-        _selfStudy.SoundLevelChanged += _island.UpdateSelfStudyLevel;
-        _receiver.SelfStudyChanged += () => Dispatcher.UIThread.Post(() => _selfStudy?.Invalidate());
+        if (!ReceiverConfig.LocalReview)
+        {
+            _readingReminders = new ReadingReminderService();
+            _selfStudy = new SelfStudyMonitor(
+                token => _island.ShowSelfStudyWarningAsync(token),
+                () => _banbanVoiceWindow?.IsBusy == true || _studentVoiceWindow?.IsBusy == true ||
+                    _creativeIdeasWindow?.IsVisible == true || _banbanVoiceWindow?.ClassroomHost?.IsBusy == true ||
+                    _workshop?.IsRunning == true || ReadingExperience.IsOpen || _speech?.IsBusy == true,
+                () => _island.CancelSelfStudyWarning());
+            _selfStudy.FeedbackChanged += _island.UpdateSelfStudyFeedback;
+            _selfStudy.SoundLevelChanged += _island.UpdateSelfStudyLevel;
+            _receiver.SelfStudyChanged += () => Dispatcher.UIThread.Post(() => _selfStudy?.Invalidate());
+        }
         _receiver.NotificationPresenter = _island;
         _island.ShoutPreviewRequested += PreviewShout;
         _island.PreferenceChanged += UpdateIslandMenu;
@@ -140,7 +143,7 @@ public sealed partial class App : Application
         if (ReceiverConfig.TryLoad(out var config))
         {
             _workshop.SetBinding(config);
-            if (ReceiverConfig.UsesAcceptanceProfile)
+            if (!config.AllowsClassroomConnection)
                 ReceiverOnConnectionStateChanged(this, new(false, "验收副本 · 点评直连学校平台"));
             else
             {
@@ -148,9 +151,9 @@ public sealed partial class App : Application
                 CardQuizService.For(config);
                 if (ReceiverConfig.AllowsInstallIntegration) StartupManager.SetEnabled(config);
                 _ = _receiver.StartAsync(config);
-                _readingReminders.Start(config);
+                _readingReminders?.Start(config);
                 _island.SetBinding(config);
-                _selfStudy.SetBinding(config);
+                _selfStudy?.SetBinding(config);
             }
             Dispatcher.UIThread.Post(() => StartBanbanVoice(config, true));
             StartAutomaticUpdates(config);
@@ -337,7 +340,7 @@ public sealed partial class App : Application
             var petPreference = Program.PaperPreferencePath;
             if (petPreference is null && ReceiverConfig.IsPreview(config)) petPreference = Path.Combine(AppContext.BaseDirectory, "banban-pet.json");
             var window = new BanbanVoiceWindow(config, () => _receiver?.ComputerAgent.Stop(),
-                petPreferencePath: petPreference, workshop: _workshop);
+                enabled: ReceiverConfig.LocalReview ? false : null, petPreferencePath: petPreference, workshop: _workshop);
             window.SetInClass(_island?.InClass == true);
             _banbanVoiceWindow = window;
             window.Closed += (_, _) => { if (ReferenceEquals(_banbanVoiceWindow, window)) _banbanVoiceWindow = null; };
@@ -391,7 +394,7 @@ public sealed partial class App : Application
             _workshop?.SetBinding(saved);
             _creativeIdeasWindow?.CloseWithoutPrompt(); _creativeIdeasWindow = null;
             await ReadingExperience.StopAsync();
-            if (!ReceiverConfig.UsesAcceptanceProfile)
+            if (saved.AllowsClassroomConnection)
             {
                 CardQuizService.For(saved);
                 ReadingOfflineService.For(saved);

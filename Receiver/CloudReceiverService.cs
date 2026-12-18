@@ -38,6 +38,8 @@ public sealed class CloudReceiverService
 
     public Task StartAsync(ReceiverConfig config)
     {
+        if (!config.AllowsClassroomConnection)
+            throw new InvalidOperationException("验收副本只允许联调脚本连接本机演示服务。");
         _connectionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         _connectionTask = ConnectLoopAsync(config.Snapshot(), _connectionCancellation.Token);
         return Task.CompletedTask;
@@ -224,17 +226,28 @@ public sealed class CloudReceiverService
         }
     }
 
-    private Task SendDeviceStatusAsync(ClientWebSocket socket, SemaphoreSlim sendLock, CancellationToken token) =>
-        SendAsync(socket, sendLock, new { type = "device_status", outputVolume = ClassroomControlService.ReadVolume(),
+    private Task SendDeviceStatusAsync(ClientWebSocket socket, SemaphoreSlim sendLock, CancellationToken token)
+    {
+        if (ReceiverConfig.LocalReview)
+            return SendAsync(socket, sendLock, new { type = "device_status", version = ReceiverUpdateService.CurrentVersionText,
+                capabilities = Array.Empty<string>() }, token);
+        return SendAsync(socket, sendLock, new { type = "device_status", outputVolume = ClassroomControlService.ReadVolume(),
             version = ReceiverUpdateService.CurrentVersionText, capabilities = ComputerAgent.PaperClassroomAvailable
                 ? new[] { "reading", "volume", "agent_control_v1", "paper_classroom_v1" }
                 : new[] { "reading", "volume", "agent_control_v1" }, computer = ComputerIdentity.Snapshot() }, token);
+    }
 
     private async Task HandleCommandAsync(JsonElement command, ClientWebSocket socket, SemaphoreSlim sendLock, ReceiverConfig config, CancellationToken token)
     {
         if (!command.TryGetProperty("commandId", out var id) || id.ValueKind != JsonValueKind.String || id.GetString()?.Length > 100 ||
             !command.TryGetProperty("action", out var actionNode) || actionNode.ValueKind != JsonValueKind.String) return;
         var action = actionNode.GetString();
+        if (ReceiverConfig.LocalReview)
+        {
+            await SendAsync(socket, sendLock, new { type = "device_command_ack", commandId = id.GetString(), action,
+                success = false, error = "本机演示不执行设备控制。" }, token);
+            return;
+        }
         if (action == "agent_control")
         {
             // Do not await: the receive loop must remain able to receive stop,

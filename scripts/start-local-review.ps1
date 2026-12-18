@@ -81,9 +81,14 @@ $launches = foreach ($name in $clients) {
 if ($NoLaunch) { return }
 
 $previousProfile = $env:ICECLASS_ACCEPTANCE_PROFILE
+$previousReview = $env:ICECLASS_LOCAL_REVIEW
 try {
     $env:ICECLASS_ACCEPTANCE_PROFILE = '1'
+    $env:ICECLASS_LOCAL_REVIEW = '1'
     foreach ($launch in $launches) {
         Start-Process -FilePath $reviewSdk -ArgumentList $launch.Arguments -WorkingDirectory $launch.Folder
     }
-} finally { $env:ICECLASS_ACCEPTANCE_PROFILE = $previousProfile }
+} finally {
+    $env:ICECLASS_LOCAL_REVIEW = $previousReview
+    $env:ICECLASS_ACCEPTANCE_PROFILE = $previousProfile
+}

@@ -32,6 +32,12 @@ public sealed class ReceiverConfig
     internal static bool FieldTrial => false;
 #endif
     internal static bool AllowsInstallIntegration => !UsesAcceptanceProfile && !FieldTrial;
+    internal const string LocalReviewEndpoint = "http://127.0.0.1:8838";
+    internal static bool LocalReview => UsesAcceptanceProfile && !FieldTrial &&
+        Environment.GetEnvironmentVariable("ICECLASS_LOCAL_REVIEW") == "1";
+    // Ordinary acceptance copies may carry a school binding. Never bring them online.
+    internal bool AllowsClassroomConnection => !UsesAcceptanceProfile ||
+        (LocalReview && NormalizeEndpoint(Endpoint) == LocalReviewEndpoint);
     internal static string InstallationProfileDirectory(string installation) => UsesAcceptanceProfile
         ? Path.Combine(installation, "AcceptanceProfile") : installation;
     private static ReceiverConfigStore Store => new(FieldTrial && !UsesAcceptanceProfile ? null : InstallationProfileDirectory(AppContext.BaseDirectory),
@@ -39,6 +45,7 @@ public sealed class ReceiverConfig
 
     public static string? TryLoadDefaultEndpoint()
     {
+        if (LocalReview) return LocalReviewEndpoint;
         foreach (var path in new[]
         {
             Path.Combine(AppContext.BaseDirectory, "Resources", "cloud-url.txt"),
@@ -120,6 +127,7 @@ public sealed class ReceiverConfig
             if (loaded is null || string.IsNullOrWhiteSpace(loaded.DeviceId) ||
                 !Uri.TryCreate(loaded.Endpoint, UriKind.Absolute, out var endpoint) ||
                 !(endpoint.Scheme == Uri.UriSchemeHttps || (endpoint.Scheme == Uri.UriSchemeHttp && endpoint.IsLoopback))) return false;
+            if (LocalReview && !loaded.AllowsClassroomConnection) return false;
             loaded.DeviceToken = UnprotectToken(loaded.DeviceToken);
             if (string.IsNullOrWhiteSpace(loaded.DeviceToken)) return false;
             config = loaded;

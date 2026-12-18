@@ -424,7 +424,7 @@ internal sealed class ClassroomIslandService : IDisposable, IShoutPresenter
             if (!shouting) _state.DismissNotice();
         }
         _lessonHidden = lessonHidden;
-        if (profile is not null && profile.Enabled && _ledger is not null)
+        if (profile is not null && profile.Enabled && _ledger is not null && !ReceiverConfig.LocalReview)
         {
             foreach (var e in IslandSchedule.Due(profile, _lastTick ?? now.AddMilliseconds(-1100), now))
             {

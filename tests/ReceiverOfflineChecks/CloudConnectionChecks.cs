@@ -13,6 +13,44 @@ using ICeClass.Receiver;
 // Real application heartbeat intervals against isolated loopback sockets. No binding is saved.
 internal static class CloudConnectionChecks
 {
+    internal static void RunReview() => AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect()
+        .AfterSetup(builder => Dispatcher.UIThread.Post(() => _ = CheckReview()))
+        .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);
+
+    // The test process has its own profile. Only read the launcher's fictional binding.
+    private static async Task CheckReview()
+    {
+        Environment.SetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE", "1");
+        Environment.SetEnvironmentVariable("ICECLASS_LOCAL_REVIEW", null);
+        using var speech = new SpeechService();
+        var receiver = new CloudReceiverService(speech);
+        try
+        {
+            const string binding = "dist/local-review-2.3.0/AcceptanceProfile/config.json";
+            if (!ReceiverConfig.TryRead(binding, out var demo) || demo.AllowsClassroomConnection)
+                throw new Exception("Expected an isolated acceptance profile with connections disabled.");
+            Environment.SetEnvironmentVariable("ICECLASS_LOCAL_REVIEW", "1");
+            if (!demo.AllowsClassroomConnection || ReceiverConfig.AllowsInstallIntegration ||
+                ReceiverConfig.TryLoadDefaultEndpoint() != "http://127.0.0.1:8838")
+                throw new Exception("Local review must use the isolated demonstration server.");
+            foreach (var address in new[] { ReceiverConfig.DefaultEndpoint, "http://127.0.0.1:8837", "http://localhost:8838" })
+                if (new ReceiverConfig { Endpoint = address }.AllowsClassroomConnection)
+                    throw new Exception("Unexpected review endpoint accepted.");
+            var connected = new TaskCompletionSource<ReceiverConfig>(TaskCreationOptions.RunContinuationsAsynchronously);
+            receiver.BindingChanged += (_, current) => connected.TrySetResult(current);
+            await receiver.StartAsync(demo);
+            var confirmed = await connected.Task.WaitAsync(TimeSpan.FromSeconds(12));
+            if (!confirmed.SameClassroom(demo)) throw new Exception("Unexpected classroom on the live socket.");
+            Console.WriteLine("PASS isolated classroom connection and matching server binding");
+        }
+        catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+        finally
+        {
+            await receiver.StopAsync();
+            ((IClassicDesktopStyleApplicationLifetime)Application.Current!.ApplicationLifetime!).Shutdown(Environment.ExitCode);
+        }
+    }
+
     internal static void Run() => AppBuilder.Configure<IslandCheckHost>().UsePlatformDetect()
         .AfterSetup(builder => Dispatcher.UIThread.Post(() => _ = Check()))
         .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);

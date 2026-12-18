@@ -107,16 +107,18 @@ jobs:
       - name: Run repository Python tests
         run: python -m unittest discover -s tests -p 'test_*.py'
 
-      - name: Check isolated preview and build both clients without opening windows
+      - name: Compile all .NET test projects and run unattended suites
+        run: ./scripts/test-windows.ps1 -Artifacts (Join-Path $env:RUNNER_TEMP 'iceclass-dotnet-tests')
+
+      - name: Build both clients and verify the classroom connection to the isolated preview
         run: |
           try {
             ./scripts/start-local-review.ps1 -Client All -NoLaunch -PythonPath (Get-Command python.exe).Source
+            dotnet (Join-Path $env:RUNNER_TEMP 'iceclass-dotnet-tests/bin/ReceiverOfflineChecks/release/ICeClass.ReceiverOfflineChecks.dll') --local-review-checks
+            if ($LASTEXITCODE -ne 0) { throw 'Local classroom connection failed.' }
           } finally {
             ./scripts/start-local-review.ps1 -Client Stop
           }
-
-      - name: Compile all .NET test projects and run unattended suites
-        run: ./scripts/test-windows.ps1 -Artifacts (Join-Path $env:RUNNER_TEMP 'iceclass-dotnet-tests')
 
   classroom:
     name: Exercise whiteboard and phone in Edge

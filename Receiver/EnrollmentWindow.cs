@@ -61,6 +61,7 @@ public sealed class EnrollmentWindow : Window
         DesktopStyle.KeepWindowInWorkingArea(this);
 
         _endpoint.Text = existing?.Endpoint ?? ReceiverConfig.TryLoadDefaultEndpoint() ?? "";
+        _endpoint.IsReadOnly = ReceiverConfig.LocalReview;
         _endpoint.Watermark = "https://iceclass.icecreamchat.top";
         _deviceName.Text = existing?.DeviceName ?? Environment.MachineName;
         _deviceName.MaxLength = 80;

@@ -10,6 +10,7 @@ if (args is ["--workshop-package-checks", var bundledWorkshopPackage, var boothR
 { WorkshopLifecycleChecks.Run(bundledWorkshopPackage, boothRuntimeCandidate); return; }
 if (args is ["--math-dialog-checks"]) { MathDialogChecks.Run(); return; }
 if (args is ["--connection-checks"]) { CloudConnectionChecks.Run(); return; }
+if (args is ["--local-review-checks"]) { CloudConnectionChecks.RunReview(); return; }
 if (args is ["--ribbon-rendering-checks"]) { RibbonRenderingChecks.Run(); return; }
 
 if (args is ["--self-study-checks"])
