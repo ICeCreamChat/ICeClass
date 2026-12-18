@@ -188,7 +188,7 @@ dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c
 ./scripts/test-windows.ps1
 ~~~
 
-[Windows 检查脚本](scripts/test-windows.ps1)编译所有 .NET 测试工程，执行纸卡存储、后台同步、教师端和更新回退四组检查。非系统 SDK 可用 `-DotNet` 指定 dotnet.exe 的绝对路径。摄像头、麦克风和交互窗口按[验收指南](docs/验收指南.md)另测。
+[Windows 检查脚本](scripts/test-windows.ps1)编译所有 .NET 测试工程，执行纸卡存储、后台同步、教师端、更新回退和班班取景框离屏测试。非系统 SDK 可用 `-DotNet` 指定 dotnet.exe 的绝对路径。实际摄像头、麦克风和交互窗口按[验收指南](docs/验收指南.md)另测。
 
 视频展台与宿主的聚焦回归：
 
