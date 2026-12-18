@@ -6,6 +6,8 @@
 
 由 ICeCreamChat 维护。项目采用[非商业学习参考许可](LICENSE)，运行、部署、修改和再分发等使用须另行取得书面授权。
 
+[第一次安装](#安装与首次使用) · [本地演示](#本地体验) · [开发与检查](#代码与开发) · [按任务查文档](#文档导航) · [发布记录](docs/releases/)
+
 ## 当前版本
 
 | 组件 | 源码版本 | 技术 |
@@ -69,7 +71,7 @@ flowchart LR
 
 ## 纸卡答题与学生课堂分析
 
-Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕边缘的班班，在圆环中点“开始课堂”。老师按课件选题型，学生举卡作答。开始收答时，班班上方即显示取景框。封存会关闭镜头，同一部手机可沿用连接收下一题。手机和白板各自联网时可通过展台中转取景。收答时点“待收”查缺号，也可切到“全班”核对所有卡号。点“结束收答”看匿名分布。单选和判断显示各项人数，多选显示学生实际选出的组合及人数。超过四组时，点图表可翻页查看。
+Windows 教室端支持在 PPT 放映时用班班收答。单击屏幕边缘的班班，在圆环中点“开始课堂”。老师按课件选题型，学生举卡作答。开始收答时，班班上方即显示取景框。封存会关闭镜头，同一部手机可沿用连接收下一题。手机和白板各自联网时可通过展台中转取景。收答时点“待收”查缺号，也可切到“全班”核对所有卡号。点“结束收答”看匿名分布。单选和判断显示各项人数，多选显示学生实际选出的组合及人数。超过四组时，点图表可翻页查看。
 
 单选和判断各收一轮。多选只在选中项举 A，改为不选可举 B。三种题型整题没举卡都在封存时记弃权。使用教室相机时，切到下一项会自动继续采集。收起班班会暂停，再次展开可从原项继续。教师可在工作台课前组题、课后查看学生作答。
 
@@ -89,7 +91,7 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 
 批量设置可以勾选内容同步，或明确选择整套复制。未勾选内容保留各班设置，应用前可预览，版本冲突时重新核对。浮岛提供日期、倒数日、课表、轮播及课前、上下课提醒，并承载班级通知。
 
-详见[课表与自动化](docs/教室岛课表与自动化.md)和[顶部浮岛](docs/教室端顶部悬浮岛.md)。
+详见[课表与自动化](docs/教室岛课表与自动化.md)和[顶部浮岛](docs/教室岛课表与自动化.md#顶部悬浮岛)。
 
 ## 通知、来音与教室控制
 
@@ -105,7 +107,7 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 
 超级管理员可设置教师和设备的默认及单独月度次数上限，按北京时间每月切换。晚自习管理复用浮岛课表和既有模型连接，本地筛选后限量复核，默认关闭，启用前完成告知授权。
 
-详见[班班智能交互](docs/班班智能交互说明.md)、[功能接入](docs/班班功能接入.md)、[桌宠与响应速度](docs/班班桌宠与响应速度.md)和[晚自习管理](docs/晚自习管理.md)。
+详见[班班智能交互](docs/班班操作与电脑控制.md)、[功能接入](docs/班班功能接入.md)、[桌宠与响应速度](docs/班班桌宠与响应速度.md)和[晚自习管理](docs/晚自习管理.md)。
 
 ## 完整包与语音资源
 
@@ -123,6 +125,8 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 
 ## 本地体验
 
+**Windows 三端联调**　安装 Python 3.12、.NET 8 SDK 和 WebView2 后，双击 [start-review.bat](start-review.bat)。教室端和教师端会使用独立的演示资料。网页工作台地址为 `http://127.0.0.1:8838/`。停止服务、模拟断网和逐端启动见[联调指南](docs/验收指南.md#本地演示)。
+
 运行 `.\start-preview.bat` 启动仅监听本机的演示服务，默认端口为 8837。新演示库带有虚构的名单、作业、早读、课表、纸卡报告、创意评审、通知和自习记录。后续启动补充当天样例并保留已有演示数据。
 
 | 演示角色 | 用户名 | 密码 |
@@ -131,14 +135,31 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 | 教师 | `teacher1` | `LocalTeacher2026` |
 | 学生（高一（1）班 01 号卡） | `2610101` | `260001` |
 
-这些账号仅用于演示库。教室端、网页和 Windows 教师端联调使用独立的 8838 演示服务，环境要求和启动入口见[三端本地演示](docs/验收指南.md#本地演示)。
+两套演示服务都使用表中的虚构账号，数据各自独立。请勿输入正式学校的账号和绑定码。
 
 ## 代码与开发
+
+先读[业务术语](CONTEXT.md)了解权限、绑定、纸卡与报告的含义。下图以纸卡为例，展示哪些状态由白板保存、哪些数据由学校服务分发。
+
+~~~mermaid
+flowchart LR
+    P[手机扫码] -->|提交作答| S[学校服务]
+    S -->|转发指令| W[教室白板]
+    W -->|先保存再计数| J[本地课堂记录]
+    J -->|确认与断网补传| S
+    S -->|确认结果| P
+    S -->|按学校和班级保存| DB[(SQLite)]
+    S -->|按授权查班级报告| T[网页与 Windows 教师端]
+    S -->|仅本人报告| U[学生]
+~~~
+
+沿着一次作答排查时，从[课堂控制](web_controller/card-quiz/classroom.js)进入[本机存储](Receiver/CardQuizStore.cs)，再看[同步服务](Receiver/CardQuizService.cs)与[学校端会话](server/card_quiz_sessions.py)。切班或重绑后要核对设备、绑定版本和班级。统计差异先看[封存规则](docs/纸卡答题.md#保存断线与恢复)和[教师报告](docs/纸卡答题.md#教师报告)。
 
 | 路径 | 职责 |
 | --- | --- |
 | `server/` | 完整学校服务、身份、业务、AI 与后台维护 |
 | `web_controller/` | 原生 JavaScript / CSS 教师工作台、教室嵌入页和早读 |
+| [微信教师端](miniprogram/teacher/) | 小程序页面、扫码与课堂控制 |
 | `Receiver/` | Windows 教室端与原生控件 |
 | `Desktop/`、`Shared/` | Windows 教师端与共享更新、资源逻辑 |
 | `plugins/VideoBooth/` | 独立视频展台工程、页面、传输内核及原生检查 |
@@ -148,12 +169,13 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 
 Windows 教室端、教师端和视频展台使用根目录 global.json 锁定的 .NET 8 SDK。完整学校平台运行 server/，cloud/src/ 是旧通知服务参考实现。服务端要求 Python 3.10+，语音准备脚本要求 Python 3.11+；GitHub 构建使用 Python 3.12 与 Node.js 22，运行 ESLint 需要 Node.js 22.13 或兼容版本。
 
-安装开发依赖并检查：
+按主题拆分提交。修改业务约束时同步更新对应指南和回归用例。运行检查前先安装开发依赖。
 
 ~~~powershell
 python -m pip install -r server/requirements.txt
 python -m pip install -r server/requirements-dev.txt
 python -m ruff check server scripts tests
+python scripts/check_docs.py
 python -m unittest discover -s server -p "test_*.py"
 python -m unittest discover -s tests -p "test_*.py"
 
@@ -163,9 +185,10 @@ npm run typecheck
 npm test
 
 dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release -p:EmbedVoiceResources=false
-dotnet run --project tests/DesktopChecks/DesktopChecks.csproj -c Release
-dotnet run --project tests/UpdateChecks -c Release
+./scripts/test-windows.ps1
 ~~~
+
+[Windows 检查脚本](scripts/test-windows.ps1)编译所有 .NET 测试工程，执行纸卡存储、后台同步、教师端和更新回退四组检查。非系统 SDK 可用 `-DotNet` 指定 dotnet.exe 的绝对路径。摄像头、麦克风和交互窗口按[验收指南](docs/验收指南.md)另测。
 
 视频展台与宿主的聚焦回归：
 
@@ -190,7 +213,7 @@ dotnet run --project tests/CardQuizServiceChecks -c Release
 dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release -p:EmbedVoiceResources=false -- --card-quiz-wheel-checks output/card-quiz-wheel-checks
 ~~~
 
-网页界面回归另需 Playwright 与 Microsoft Edge。插件构建、摄像头授权和共享 WebView2 的检查见[插件工程说明](plugins/VideoBooth/README.md)。合成图片、模拟设备和模型契约检查不能代替真实硬件与模型效果验收；完整检查选择见[验收指南](docs/验收指南.md)。
+网页界面回归通过 `npm ci` 安装 Playwright，Windows 还需 Microsoft Edge。插件构建、摄像头授权和共享 WebView2 的检查见[插件工程说明](plugins/VideoBooth/README.md)。合成图片、模拟设备和模型契约检查不能代替真实硬件与模型效果验收；完整检查选择见[验收指南](docs/验收指南.md)。
 
 ## 构建与打包
 
@@ -224,6 +247,8 @@ GitHub Actions 的 **Publish release** 在推送 v* 标签或手动运行时检�
 
 ## 文档导航
 
+按使用场景查阅。当前操作和约束维护在下列专题，历史变更见[版本归档](docs/releases/)。素材来源和许可保留在相应工程中。
+
 | 主题 | 文档 |
 | --- | --- |
 | 安装与验收 | [完整操作流程](docs/完整操作流程.md)、[三端本地演示](docs/验收指南.md#本地演示)、[验收指南](docs/验收指南.md#推荐验收顺序) |
@@ -231,9 +256,10 @@ GitHub Actions 的 **Publish release** 在推送 v* 标签或手动运行时检�
 | 视频展台 | [安装与维护](docs/视频展台插件.md)、[插件工程](plugins/VideoBooth/README.md)、[插件流程](workflows/video-booth-plugin.md)、[点评流程](workflows/math-classroom-review.md) |
 | 纸卡答题 | [纸卡打印、课堂收答和学生报告](docs/纸卡答题.md) |
 | 客户端与发布 | [教师端](docs/Windows教师端.md)、[客户端更新](docs/客户端更新说明.md)、[自动发布](docs/GitHub自动发布.md) |
-| 教学与班级 | [权限](docs/用户权限与管理.md)、[早读](docs/早读使用说明.md)、[作业](docs/作业统计.md)、[课表](docs/教室岛课表与自动化.md)、[值班](docs/循环值班方案.md)、[晚自习](docs/晚自习管理.md) |
-| 班班与反馈 | [语音助手](docs/班班语音助手.md)、[功能接入](docs/班班功能接入.md)、[创意计划](docs/千人创意计划.md)、[反馈邮件](docs/教师反馈邮件配置.md)、[致谢名单](docs/致谢名单维护.md) |
-| 界面与动效 | [教室端设计](DESIGN.md)、[教师端设计](docs/teacher-liquid-glass/DESIGN.md)、[原生动画检查](tests/NativeAnimationChecks/README.md) |
+| 教学与班级 | [权限](docs/用户权限与管理.md)、[早读](docs/早读使用说明.md)、[作业](docs/作业统计.md)、[课表](docs/教室岛课表与自动化.md)、[值班](docs/教室岛课表与自动化.md#午间与晚自习值班)、[晚自习](docs/晚自习管理.md) |
+| 班班 | [查询与电脑控制](docs/班班操作与电脑控制.md)、[桌宠与动作](docs/班班桌宠与响应速度.md)、[语音助手](docs/班班语音助手.md)、[功能接入](docs/班班功能接入.md) |
+| 反馈与维护 | [创意计划](docs/千人创意计划.md)、[反馈邮件](docs/Windows教师端.md#教师反馈邮件配置)、[致谢名单](docs/完整操作流程.md#致谢名单维护) |
+| 界面与动效 | [教室端设计](DESIGN.md)、[原生窗口](docs/教室端液态玻璃.md)、[教师端设计](docs/teacher-liquid-glass/DESIGN.md)、[原生动画检查](tests/NativeAnimationChecks/README.md) |
 
 ## 许可与第三方来源
 

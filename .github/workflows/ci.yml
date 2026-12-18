@@ -44,6 +44,7 @@ jobs:
 
       - name: Check Ruff, ESLint and TypeScript
         run: |
+          python scripts/check_docs.py
           python -m ruff check server scripts tests
           npm run lint
           npm run typecheck
