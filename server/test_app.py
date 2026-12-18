@@ -293,11 +293,11 @@ class ICeClassServerTest(ServerTestCase):
                 self.closed = True
 
             async def send_str(self, data):
-                if self.broken:
-                    raise ConnectionResetError()
                 if self.early:
                     room.delivery.record_ack(cid, {'message_id': json.loads(data)['message_id'],
                                            'status': self.early}, first['deviceId'])
+                if self.broken:
+                    raise ConnectionResetError()
 
         async def send(screens):
             room.sockets[cid] = screens
@@ -347,6 +347,13 @@ class ICeClassServerTest(ServerTestCase):
         room.delivery.record_ack(cid, {'message_id': mid, 'status': 'displayed'}, first['deviceId'])
         self.assertIn('2/2，失败 1 台', result(mid)['status_detail'])
         self.assertIsNone(result(mid)['audio_path'])
+
+        mid = await send({Screen(early='received', broken=True): first['deviceId'], Screen(): second['deviceId']})
+        room.delivery.record_ack(cid, {'message_id': mid, 'status': 'displayed'}, second['deviceId'])
+        self.assertIsNotNone(result(mid)['audio_path'])
+        room.delivery.record_ack(cid, {'message_id': mid, 'status': 'acknowledged'}, first['deviceId'])
+        self.assertIsNone(result(mid)['audio_path'])
+        self.assertIn('2/2，失败 0 台', result(mid)['status_detail'])
 
         for ack, status, failed in [('acknowledged', 'displayed', 1), ('failed', 'failed', 2)]:
             mid = await send({Screen(early=ack): first['deviceId'], Screen(broken=True): second['deviceId']})
@@ -404,6 +411,69 @@ class ICeClassServerTest(ServerTestCase):
         self.assertEqual(response.status, 200)
         self.assertTrue(deadline.cancelled())
         self.assertNotIn(mid, room.delivery.voice_deadlines)
+
+    async def test_receipt_before_socket_reset_wins_over_transport_failure(self):
+        device = await self.enroll_test_device()
+        cid, did = device['classId'], device['deviceId']
+        room, db = self.app[service.ROOMS_KEY], self.app[service.STORE_KEY]
+
+        class Screen:
+            closed = False
+
+            async def send_str(self, data):
+                message = json.loads(data)
+                room.delivery.record_ack(cid, {'message_id': message['message_id'], 'status': ack}, did)
+                # The frame reached the whiteboard, but the socket failed while draining.
+                raise ConnectionResetError()
+
+        for ack in ('received', 'acknowledged'):
+            for voice in (False, True):
+                with self.subTest(ack=ack, voice=voice):
+                    room.sockets[cid] = {Screen(): did}
+                    if voice:
+                        form = FormData()
+                        form.add_field('classId', cid)
+                        form.add_field('quietAcknowledged', 'true')
+                        form.add_field('audio', self.wav_bytes(), filename='voice.wav', content_type='audio/wav')
+                        response = await self.client.post('/api/shouts', data=form, headers=self.headers(csrf=True))
+                        result = await response.json()
+                    else:
+                        response, result = await self.json_request('POST', '/api/shouts', {
+                            'classId': cid, 'text': '请带好课本', 'quietAcknowledged': True,
+                        }, csrf=True)
+                    self.assertEqual(response.status, 202)
+                    mid = result['id']
+                    row = db.one('SELECT status, acknowledged_at, audio_path FROM shouts WHERE id=?', (mid,))
+                    self.assertEqual(row['status'], 'received' if ack == 'received' else 'displayed')
+                    self.assertEqual(row['acknowledged_at'] is not None, ack == 'acknowledged')
+                    self.assertNotEqual(result['status'], 'offline')
+                    if voice:
+                        self.assertEqual(bool(row['audio_path']), ack == 'received')
+                        self.assertEqual(mid in room.delivery.voice_deadlines, ack == 'received')
+
+    async def test_voice_timer_cleanup_batches_reads_and_keeps_live_messages(self):
+        device = await self.enroll_test_device()
+        cid = device['classId']
+        db, delivery = self.app[service.STORE_KEY], self.app[service.ROOMS_KEY].delivery
+        now = service.now_ms()
+        for i in range(1100):
+            delivery.schedule_voice_deadline(str(i), cid, now + 60_000)
+        for mid in ('0', '507', '1099', 'removed'):
+            db.run("""INSERT INTO shouts(id,class_id,sender_id,sender_name,text,status,created_at,expires_at,content_type,audio_path)
+                      SELECT ?,?,id,'教师','通知','sent',?,?,'audio',? FROM users LIMIT 1""",
+                   (mid, cid, now, now + 60_000, mid + '.wav'))
+        delivery.schedule_voice_deadline('removed', cid, now + 60_000)
+        db.run("UPDATE shouts SET audio_path=NULL WHERE id='removed'")
+        old = delivery.voice_deadlines.copy()
+        queries = []
+        db.db.set_trace_callback(queries.append)
+        try:
+            delivery.prune_voice_deadlines()
+        finally:
+            db.db.set_trace_callback(None)
+        self.assertEqual(set(delivery.voice_deadlines), {'0', '507', '1099'})
+        self.assertTrue(all(timer.cancelled() == (mid not in delivery.voice_deadlines) for mid, timer in old.items()))
+        self.assertLessEqual(len(queries), 4)
 
     async def test_pending_voice_deadline_restarts_until_last_ack(self):
         device = await self.enroll_test_device()

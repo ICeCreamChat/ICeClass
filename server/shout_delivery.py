@@ -5,6 +5,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -64,6 +65,7 @@ class ShoutDelivery:
         self.audio_root = audio_root
         self.clock = clock
         self.voice_deadlines: dict[str, asyncio.TimerHandle] = {}
+        self._broadcasts: dict[tuple[str, str], set[str]] = {}
 
     def restore_deadlines(self):
         for row in self.store.all("""SELECT id,class_id,expires_at FROM shouts
@@ -82,8 +84,13 @@ class ShoutDelivery:
 
     def prune_voice_deadlines(self):
         # A bulk cleanup or class deletion can retire a message before its timer fires.
-        for mid in list(self.voice_deadlines):
-            if not self.store.one("SELECT 1 FROM shouts WHERE id=? AND audio_path IS NOT NULL", (mid,)):
+        ids = list(self.voice_deadlines)
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset:offset + 500]
+            placeholders = ','.join('?' for _ in batch)
+            retained = self.store.all(
+                f"SELECT id FROM shouts WHERE id IN ({placeholders}) AND audio_path IS NOT NULL", tuple(batch))
+            for mid in set(batch).difference(row['id'] for row in retained):
                 self.cancel_voice_deadline(mid)
 
     def schedule_voice_deadline(self, message_id, class_id, expires_at):
@@ -116,6 +123,16 @@ class ShoutDelivery:
                   (message_id, class_id, relative)).rowcount:
             unlink_audio_files(db, self.audio_root, (relative,))
 
+    @contextmanager
+    def track_broadcast(self, message_id: str, class_id: str, unreached: set[str]):
+        # A receipt may arrive while send_str is still waiting for the socket to drain.
+        key = (class_id, message_id)
+        self._broadcasts[key] = unreached
+        try:
+            yield
+        finally:
+            self._broadcasts.pop(key, None)
+
     def finish_broadcast(self, message_id: str, class_id: str, delivered: int, unreached: set[str] | None) -> None:
         # Only voice notices have per-device targets. A transport failure is not a receipt.
         if delivered < 1:
@@ -136,6 +153,9 @@ class ShoutDelivery:
         status = message.get("status")
         if not isinstance(message_id, str) or status not in {"received", "displayed", "acknowledged", "failed"}:
             return
+        pending = self._broadcasts.get((class_id, message_id))
+        if pending is not None:
+            pending.discard(device_id)
         timestamp = self.clock()
         detail = message.get("detail")
         detail = detail[:300] if isinstance(detail, str) else None

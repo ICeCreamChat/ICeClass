@@ -104,8 +104,9 @@ def install_shouts(app, service):
         message_id = str(uuid.uuid4())
         expires_at = timestamp + 30_000
         # Freeze the recipients before broadcasting. A screen can reply during the next send.
-        unreached = room.online_device_ids(class_id) if is_audio else None
-        online = bool(unreached) if is_audio else room.online(class_id)
+        unreached = room.online_device_ids(class_id)
+        target_count = len(unreached)
+        online = bool(target_count)
         status = "sent" if online else "offline"
         content_type = "audio" if is_audio else "text"
         audio_path: str | None = None
@@ -127,7 +128,7 @@ def install_shouts(app, service):
                 )
                 if operation:
                     db.run('INSERT INTO shout_operations VALUES(?,?,?,?,?,?)', (*key, digest, message_id, timestamp))
-                if unreached:
+                if is_audio and unreached:
                     for did in unreached:
                         db.run('INSERT INTO shout_targets(message_id,device_id) VALUES(?,?)', (message_id, did))
         except sqlite3.Error:
@@ -149,8 +150,10 @@ def install_shouts(app, service):
         }
         if is_audio:
             room.delivery.schedule_voice_deadline(message_id, class_id, expires_at)
-        delivered = await room.broadcast(class_id, payload, unreached=unreached)
-        room.delivery.finish_broadcast(message_id, class_id, delivered, unreached)
+        with room.delivery.track_broadcast(message_id, class_id, unreached):
+            await room.broadcast(class_id, payload, unreached=unreached)
+        delivered = target_count - len(unreached)
+        room.delivery.finish_broadcast(message_id, class_id, delivered, unreached if is_audio else None)
         if delivered < 1:
             return reply({"id": message_id, "status": "offline", "detail": "教室连接刚刚断开。"}, 202)
         return reply({"id": message_id, "status": "sent"}, 202)
