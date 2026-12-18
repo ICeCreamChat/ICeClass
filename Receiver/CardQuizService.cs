@@ -11,14 +11,13 @@ using System.Text.Json.Nodes;
 namespace ICeClass.Receiver;
 
 /// <summary>Credentials stay native. The independent outbox keeps syncing when the classroom window is closed.</summary>
-internal sealed class CardQuizService : IDisposable
+internal sealed partial class CardQuizService : IDisposable
 {
     private static readonly object Registry = new();
     private static CardQuizService? _current;
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(25) };
     private static readonly TimeSpan HandoffTimeout = TimeSpan.FromSeconds(10);
     private const int ImageConcurrency = 4, MaxImageBytes = 2 * 1024 * 1024, MaxPublicationImageBytes = 32 * 1024 * 1024;
-    private const int ReceiptBatchSize = 128;
     private readonly ReceiverConfig _config;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Task _worker;
@@ -26,10 +25,7 @@ internal sealed class CardQuizService : IDisposable
     private TaskCompletionSource? _callsDrained;
     private int _activeCalls;
     private bool _stopping;
-    private readonly SemaphoreSlim _outbox = new(1, 1);
     private readonly SemaphoreSlim _wake = new(0, 1);
-    private readonly Dictionary<Guid, JournalGate> _journalSync = new();
-    private readonly object _receiptProgress = new();
     private readonly SemaphoreSlim _bootstrap = new(1, 1);
     private readonly SemaphoreSlim _imageDownloads = new(ImageConcurrency, ImageConcurrency);
     private readonly object _authorization = new();
@@ -359,180 +355,6 @@ internal sealed class CardQuizService : IDisposable
         }
         finally { _imageDownloads.Release(); }
     }
-    private string ReceiptClassName(string id)
-    {
-        lock (_receiptProgress)
-        {
-            var progress = Store.LoadCache("receipt-" + id) ?? new JsonObject { ["seq"] = 0 };
-            if (progress["className"] is null)
-            {
-                progress["className"] = _config.ClassName;
-                Store.SaveCache("receipt-" + id, progress);
-            }
-            return progress["className"]!.GetValue<string>();
-        }
-    }
-    private void SaveReceiptProgress(string id, int through)
-    {
-        lock (_receiptProgress)
-        {
-            var progress = Store.LoadCache("receipt-" + id) ?? new JsonObject();
-            progress["seq"] = through;
-            Store.SaveCache("receipt-" + id, progress);
-        }
-    }
-    internal async Task<JsonObject> SyncAsync(bool retry, CancellationToken token)
-    {
-        await SyncPendingAsync(retry, token);
-        return Status();
-    }
-    internal async Task SyncPendingAsync(bool retry, CancellationToken token)
-    {
-        using var call = BeginCall(token);
-        await SyncPendingCoreAsync(retry, call.Token);
-    }
-    private async Task SyncPendingCoreAsync(bool retry, CancellationToken token)
-    {
-        await _outbox.WaitAsync(token);
-        try
-        {
-            foreach (var id in Store.PendingSessionIds(retry))
-            {
-                try { await SyncJournalAsync(id, retry, token); }
-                catch (ApiFailure error) when (NeedsReview(error)) { /* Keep syncing other lessons. */ }
-            }
-        }
-        finally { _outbox.Release(); }
-    }
-    private static bool NeedsReview(ApiFailure error) =>
-        (int)error.Status is >= 400 and < 500 && error.Status is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests);
-
-    private sealed class JournalGate
-    {
-        internal readonly SemaphoreSlim Semaphore = new(1, 1);
-        internal int Users;
-    }
-    private async Task<int> SyncJournalAsync(string id, bool retry, CancellationToken token)
-    {
-        if (!Guid.TryParseExact(id, "D", out var key)) throw new InvalidDataException("课堂编号无效。");
-        JournalGate gate;
-        lock (_journalSync)
-        {
-            if (!_journalSync.TryGetValue(key, out gate!)) _journalSync.Add(key, gate = new());
-            gate.Users++;
-        }
-        try
-        {
-            await gate.Semaphore.WaitAsync(token);
-            try { return await SyncJournalCoreAsync(id, retry, token); }
-            finally { gate.Semaphore.Release(); }
-        }
-        finally
-        {
-            lock (_journalSync)
-            {
-                if (--gate.Users == 0)
-                {
-                    _journalSync.Remove(key);
-                    gate.Semaphore.Dispose();
-                }
-            }
-        }
-    }
-    private async Task<int> SyncJournalCoreAsync(string id, bool retry, CancellationToken token)
-    {
-        try
-        {
-            token.ThrowIfCancellationRequested();
-            var item = Store.ReadJournal(id);
-            var session = item["session"]!.AsObject();
-            var seq = session["seq"]!.GetValue<int>(); var synced = item["syncedSeq"]?.GetValue<int>() ?? 0;
-            if (!retry && !string.IsNullOrEmpty(item["reviewError"]?.GetValue<string>())) return synced;
-            var delivered = Store.LoadCache("receipt-" + id)?["seq"]?.GetValue<int>() ?? 0;
-            if (delivered < 0 || delivered > seq) throw new InvalidDataException("本机回执进度异常，原记录已保留待核对。");
-            var entries = item["events"]!.AsArray();
-            // Keep using this confirmed snapshot. Edits made during an upload belong to the next pass.
-            do
-            {
-                token.ThrowIfCancellationRequested();
-                var candidates = new List<string>();
-                var through = delivered;
-                while (through < seq && candidates.Count < ReceiptBatchSize)
-                {
-                    var entry = entries[through++]!;
-                    if (entry["sourceId"]?.GetValue<string>() != "board") candidates.Add(entry["id"]!.GetValue<string>());
-                }
-                var receipts = candidates.Count > 0
-                    ? await LookupReceiptsAsync(id, item["receipts"]!.AsObject(), candidates, token) : new JsonArray();
-                if (synced != seq || receipts.Count > 0)
-                {
-                    var events = new JsonArray(Enumerable.Range(synced, seq - synced).Select(index => entries[index]!.DeepClone()).ToArray());
-                    var response = await SendAsync("device/sync", new JsonObject
-                    {
-                        ["session"] = session.DeepClone(), ["publicationId"] = item["publicationId"]?.DeepClone(),
-                        ["events"] = events, ["fromSeq"] = synced + 1, ["receipts"] = receipts
-                    }, token);
-                    if (response["syncedSeq"]?.GetValue<int>() != seq) throw new InvalidDataException("同步回执不完整，记录已保留待核对。");
-                    if (receipts.Count > 0 && (response["receiptIds"] is not JsonArray ids ||
-                        !ids.Select(n => n!.GetValue<string>()).Order().SequenceEqual(receipts.Select(n => n!["id"]!.GetValue<string>()).Order())))
-                        throw new InvalidDataException("手机回执尚未完整确认，原结果将继续补传。");
-                    token.ThrowIfCancellationRequested();
-                    Store.MarkSynced(id, seq);
-                    synced = seq;
-                    _lastError = null;
-                }
-                token.ThrowIfCancellationRequested();
-                if (through > delivered) SaveReceiptProgress(id, through);
-                delivered = through;
-            } while (delivered < seq);
-            return seq;
-        }
-        catch (ApiFailure error) when (NeedsReview(error))
-        {
-            token.ThrowIfCancellationRequested();
-            Store.MarkReview(id, error.Message); _lastError = error.Message;
-            throw;
-        }
-    }
-    private async Task<JsonArray> LookupReceiptsAsync(string id, JsonObject originals, List<string> candidates, CancellationToken token)
-    {
-        // Only actual phone submissions need an original receipt, including in old journals.
-        var lookup = await SendAsync("device/receipt-ids", new JsonObject
-        {
-            ["sessionId"] = id, ["ids"] = new JsonArray(candidates.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray())
-        }, token);
-        if (lookup["commandIds"] is not JsonArray commandIds) throw new InvalidDataException("手机请求来源尚未核实，原记录将继续保留。");
-        var registeredIds = commandIds.Select(n => n!.GetValue<string>()).ToArray();
-        var wanted = candidates.ToHashSet(StringComparer.Ordinal);
-        if (registeredIds.Any(value => !wanted.Remove(value)))
-            throw new InvalidDataException("手机请求来源回执不匹配，原记录将继续保留。");
-        var receipts = new JsonArray();
-        if (registeredIds.Length == 0) return receipts;
-        token.ThrowIfCancellationRequested();
-        var receiptClassName = ReceiptClassName(id);
-        foreach (var requestId in registeredIds)
-        {
-            var original = originals[requestId]!.AsObject();
-            var result = original["result"]!.DeepClone().AsObject();
-            result["state"]!["className"] = receiptClassName;
-            var receipt = new JsonObject { ["id"] = requestId, ["fingerprint"] = original["fingerprint"]!.DeepClone(), ["result"] = result };
-            if (Encoding.UTF8.GetByteCount(receipt.ToJsonString()) > 16 * 1024) throw new InvalidDataException("手机原回执超过传输上限，已保留原记录，请核对后重试。");
-            receipts.Add(receipt);
-        }
-        return receipts;
-    }
-    internal async Task<JsonObject> SyncSessionAsync(string id, CancellationToken token)
-    {
-        using var call = BeginCall(token);
-        token = call.Token;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(HandoffTimeout);
-        try { return new JsonObject { ["syncedSeq"] = await SyncJournalAsync(id, true, deadline.Token) }; }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { throw new TimeoutException("本堂课同步超时。"); }
-        catch (HttpRequestException)
-        { throw new InvalidOperationException("暂时无法连接学校服务。"); }
-    }
     internal async Task<JsonObject> RelayAsync(JsonObject body, CancellationToken token)
     {
         using var call = BeginCall(token);
@@ -557,6 +379,7 @@ internal sealed class CardQuizService : IDisposable
     {
         using var call = BeginCall(token);
         token = call.Token;
+        var version = BeginSync();
         token.ThrowIfCancellationRequested();
         var journal = Store.Read(sessionId) ?? throw new InvalidDataException("请先在本机建立课堂。");
         var session = journal["session"]!;
@@ -570,12 +393,12 @@ internal sealed class CardQuizService : IDisposable
             // A just-saved return to the board must reach the school before issuing a new phone code.
             if (session["source"]?.GetValue<string>() == "board" && journal["events"]!.AsArray().OfType<JsonObject>()
                 .Any(e => e["seq"]!.GetValue<int>() > synced && e["action"]!.GetValue<string>() == "set_source"))
-                await SyncJournalAsync(sessionId, true, deadline.Token);
+                await SyncJournalAsync(sessionId, true, version, deadline.Token);
             JsonObject pair;
             try { pair = await SendAsync("device/pair", body, deadline.Token); }
             catch (ApiFailure error) when (error.Status == HttpStatusCode.NotFound && synced == 0 && session["seq"]!.GetValue<int>() > 0)
             {
-                await SyncJournalAsync(sessionId, true, deadline.Token);
+                await SyncJournalAsync(sessionId, true, version, deadline.Token);
                 pair = await SendAsync("device/pair", body, deadline.Token);
             }
             // The binding has the public origin, including HTTPS behind the school's reverse proxy.
@@ -603,7 +426,8 @@ internal sealed class CardQuizService : IDisposable
                 _wake.Wait(0);
                 if (DateTimeOffset.UtcNow >= _nextBootstrap)
                 { _nextBootstrap = DateTimeOffset.UtcNow.AddMinutes(1); await RefreshContextAsync(token); }
-                await SyncPendingCoreAsync(false, token); failures = 0;
+                if (!_revoked) await SyncPendingCoreAsync(false, token);
+                failures = 0;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
             catch (Exception error) when (error is not OutOfMemoryException)

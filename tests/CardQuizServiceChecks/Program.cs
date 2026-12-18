@@ -19,6 +19,7 @@ var bootstrap = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsy
 var received = new ConcurrentQueue<JsonObject>(); var loseReply = false; var failures = new ConcurrentQueue<string>(); var count = 0;
 var syncedSessions = new ConcurrentDictionary<string, byte>();
 string? heldSyncId = null, unregisteredSessionId = null, timedOutSyncId = null, incompleteReceiptBatchId = null;
+string? malformedReceiptId = null;
 TaskCompletionSource? heldSyncStarted = null, releaseSync = null;
 var bootstrapStatus = 503; var publications = new JsonArray(); var bootstrapCalls = 0; var activeBootstrap = 0; var maximumBootstrap = 0;
 TaskCompletionSource? holdBootstrap = null, bootstrapStarted = null; var relayStatus = 200;
@@ -107,6 +108,7 @@ async Task Handle(HttpListenerContext request) {
                 if (!loseReply) syncedSessions.TryAdd(syncedId, 0);
                 var ids = syncedId == incompleteReceiptBatchId && body["receipts"]!.AsArray().Count == 2
                     ? new JsonArray() : new JsonArray(body["receipts"]!.AsArray().Select(r => r!["id"]!.DeepClone()).ToArray());
+                if (syncedId == malformedReceiptId) ids = new JsonArray((JsonNode?)null);
                 response = new() { ["syncedSeq"] = body["session"]!["seq"]!.DeepClone(), ["receiptIds"] = ids };
             }
         }
@@ -592,6 +594,50 @@ try {
     Check(service.IsRevoked && service.Store.LoadCache("context")!["revoked"]!.GetValue<bool>(), "其他设备请求已撤权后迟到的旧200不能解除撤权");
 
     bootstrapStatus = 200; relayStatus = 200; await service.BootstrapAsync(lifetime.Token);
+    var delayedId = Guid.NewGuid().ToString();
+    var delayed = Initial(delayedId); service.Store.Commit(delayed);
+    delayed = Advance(delayed, "set_source", Guid.NewGuid().ToString()); service.Store.Commit(delayed);
+    delayed = Advance(delayed, "recover"); service.Store.Commit(delayed);
+    heldSyncId = delayedId;
+    heldSyncStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    releaseSync = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    var oldUpload = service.SyncSessionAsync(delayedId, lifetime.Token);
+    Task<JsonObject> queuedUpload;
+    try {
+        await heldSyncStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        queuedUpload = service.SyncSessionAsync(delayedId, lifetime.Token);
+        relayStatus = 401;
+        try { await service.RelayAsync(new JsonObject(), lifetime.Token); } catch (Exception) when (service.IsRevoked) { }
+        Check(service.IsRevoked && service.Store.Read(delayedId)!["reviewError"] is not null, "撤权将上传中的课堂保留为待核对");
+        try { await service.SyncAsync(true, lifetime.Token); throw new Exception("撤权期间仍接受手动重传"); }
+        catch (InvalidOperationException) { }
+        relayStatus = 200;
+        await service.BootstrapAsync(lifetime.Token);
+    } finally {
+        heldSyncId = null;
+        releaseSync.TrySetResult();
+    }
+    foreach (var upload in new[] { oldUpload, queuedUpload }) {
+        try { await upload; throw new Exception("新授权接受了上一轮设备授权的迟到回执或排队请求"); }
+        catch (InvalidOperationException) { }
+    }
+    var retained = service.Store.Read(delayedId)!;
+    Check(!service.IsRevoked && retained["reviewError"] is not null && retained["syncedSeq"]!.GetValue<int>() == 0 &&
+          service.Store.LoadCache("receipt-" + delayedId)!["seq"]!.GetValue<int>() == 0,
+          "旧授权回执不能抹去待核对标记或推进事件和手机回执进度");
+    malformedReceiptId = delayedId;
+    try { await service.SyncSessionAsync(delayedId, lifetime.Token); throw new Exception("空白手机回执被接受"); }
+    catch (InvalidDataException) { }
+    Check(service.Store.Read(delayedId)!["syncedSeq"]!.GetValue<int>() == 0 &&
+          service.Store.LoadCache("receipt-" + delayedId)!["seq"]!.GetValue<int>() == 0,
+          "数量相符但编号为空的手机回执不推进同步进度");
+    malformedReceiptId = null;
+    await service.SyncSessionAsync(delayedId, lifetime.Token);
+    var attempts = received.Where(body => body["session"]!["id"]!.GetValue<string>() == delayedId).ToArray();
+    Check(attempts.Length == 3 && attempts.All(body => JsonNode.DeepEquals(attempts[0], body)) &&
+          service.Store.Read(delayedId)!["reviewError"] is null && service.Store.LoadCache("receipt-" + delayedId)!["seq"]!.GetValue<int>() == 2,
+          "重新鉴权后按原批次重试，只在新确认到达后恢复进度");
+
     var multiId = Guid.NewGuid().ToString(); var multiQuestionId = Guid.NewGuid().ToString(); var multiRoundId = Guid.NewGuid().ToString();
     var multi = Initial(multiId); var multiSession = multi["session"]!;
     multiSession["cardVersion"] = "ice-v1"; multiSession["source"] = "phone"; multiSession["sourceId"] = Guid.NewGuid().ToString();
