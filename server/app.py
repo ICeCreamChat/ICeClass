@@ -16,13 +16,10 @@ import re
 import secrets
 import signal
 import sqlite3
-import stat
 import sys
 import time
 import uuid
-import wave
 from collections import defaultdict
-from collections.abc import Iterable
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
@@ -30,10 +27,13 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 from web_assets import SECURITY_HEADERS, prepare_static_etag, serve_asset
+from classroom_voice import cleanup_classroom_voice, install_classroom_voice
+from voice_media import (audio_response, read_multipart_audio, sweep_audio_files, unlink_audio_files,
+                         validate_wav, write_audio_file)
 from reading import SHANGHAI, install_reading
 from permissions import (GRADES, STAFF_ROLES, SCHOOL_ROLES, MANAGER_ROLES, scope_sql,
                          class_ids, can_manage_user, managed_roles, capabilities, class_grade, can_manage_grade,
-                         director_scope_sql, managed_class_grade, migrate_user_grades, normalize_grade as normalize_class_grade)
+                         managed_class_grade, migrate_user_grades, normalize_grade as normalize_class_grade)
 from management import install_management, check_enrollment_limit, check_school_code, record_computer_info, device_summary
 from banban import install_banban
 from banban_math_reviews import install_math_reviews
@@ -70,13 +70,7 @@ SESSION_DAYS = max(1, min(30, int(os.environ.get("ICECLASS_SESSION_DAYS", "14"))
 HISTORY_DAYS = max(0, min(3650, int(os.environ.get("ICECLASS_HISTORY_DAYS", "0"))))
 HOST = os.environ.get("ICECLASS_HOST", "127.0.0.1")
 PORT = int(os.environ.get("ICECLASS_PORT", "8865"))
-MAX_AUDIO_BYTES = 4 * 1024 * 1024
-MAX_AUDIO_DURATION_MS = 30_000
-MIN_AUDIO_DURATION_MS = 500
 AUDIO_TTL_MS = 30 * 60_000
-CLASSROOM_VOICE_TTL_MS = 30 * 60_000
-CLASSROOM_VOICE_RATE_WINDOW_MS = 60_000
-CLASSROOM_VOICE_RATE_LIMIT = 3
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 PASSWORD_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d).{10,128}$", re.DOTALL)
@@ -966,47 +960,6 @@ def can_access_class(db: Store, user: dict[str, Any], class_id: str, include_dis
     return bool(row)
 
 
-AUDIO_FILENAME = re.compile(r"(?:classroom/)?(?:preview-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.wav")
-
-
-def plain_media_path(path: Path, *, directory: bool = False) -> bool:
-    info = path.lstat()
-    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
-    return expected_type(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-
-
-def unlink_audio_files(db: Store, root: Path, paths: Iterable[str | None]) -> None:
-    candidates = {path for path in paths if isinstance(path, str) and AUDIO_FILENAME.fullmatch(path)}
-    if not candidates or db.db.in_transaction:
-        return
-    logger = logging.getLogger("iceclass")
-    try:
-        if not plain_media_path(root, directory=True):
-            return
-        rows = db.all("""SELECT audio_path FROM shouts WHERE audio_path IS NOT NULL
-                         UNION ALL SELECT audio_path FROM classroom_voice_messages WHERE audio_path IS NOT NULL""")
-        referenced = {os.path.normcase(os.path.abspath(root / row["audio_path"])) for row in rows
-                      if isinstance(row["audio_path"], str)}
-    except FileNotFoundError:
-        return
-    except (OSError, sqlite3.Error):
-        logger.exception("Could not check audio files for cleanup")
-        return
-    for relative in candidates:
-        target = root / relative
-        if os.path.normcase(os.path.abspath(target)) in referenced:
-            continue
-        try:
-            if target.parent != root and not plain_media_path(target.parent, directory=True):
-                continue
-            if plain_media_path(target):
-                target.unlink(missing_ok=True)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            logger.warning("Could not remove audio file: %s", target.name)
-
-
 def summarize_voice(db: Store, message_id: str, *, expired: bool) -> bool:
     """Return whether every target is settled. A timeout is not a playback failure."""
     if expired:
@@ -1043,70 +996,6 @@ def clear_shout_audio(room: Rooms, message_id: str, class_id: str, *, expired=Fa
     if db.run("UPDATE shouts SET audio_path=NULL WHERE id=? AND class_id=? AND audio_path=?",
               (message_id, class_id, relative)).rowcount:
         unlink_audio_files(db, room.audio_root, (relative,))
-
-
-def write_audio_file(db: Store, root: Path, relative: str, contents: bytes) -> None:
-    root.mkdir(parents=True, exist_ok=True)
-    if not plain_media_path(root, directory=True):
-        raise OSError("Invalid audio storage directory")
-    target = root / relative
-    if target.parent != root:
-        target.parent.mkdir(exist_ok=True)
-        if not plain_media_path(target.parent, directory=True):
-            raise OSError("Invalid classroom audio storage directory")
-    created = False
-    try:
-        with target.open("xb") as output:
-            created = True
-            output.write(contents)
-    except OSError:
-        if created:
-            unlink_audio_files(db, root, (relative,))
-        raise
-
-
-def validate_wav(data: bytes) -> tuple[int, int] | None:
-    if len(data) < 44 or len(data) > MAX_AUDIO_BYTES:
-        return None
-    try:
-        with wave.open(io.BytesIO(data), "rb") as wav:
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frames = wav.getnframes()
-            duration_ms = round(frames * 1000 / sample_rate) if sample_rate else 0
-            if channels != 1 or sample_width != 2 or sample_rate not in {8000, 16000, 22050, 44100, 48000}:
-                return None
-            if not MIN_AUDIO_DURATION_MS <= duration_ms <= MAX_AUDIO_DURATION_MS:
-                return None
-            return duration_ms, len(data)
-    except (wave.Error, EOFError, ValueError):
-        return None
-
-
-async def read_multipart_shout(request: web.Request) -> tuple[dict[str, str], bytes | None]:
-    fields: dict[str, str] = {}
-    audio: bytes | None = None
-    reader = await request.multipart()
-    while True:
-        part = await reader.next()
-        if part is None:
-            break
-        if part.name == "audio":
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = await part.read_chunk(size=64 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_AUDIO_BYTES:
-                    raise web.HTTPRequestEntityTooLarge(max_size=MAX_AUDIO_BYTES, actual_size=total)
-                chunks.append(chunk)
-            audio = b"".join(chunks)
-        elif part.name:
-            fields[part.name] = (await part.text()).strip()
-    return fields, audio
 
 
 async def bootstrap_status(request: web.Request) -> web.Response:
@@ -1799,7 +1688,7 @@ async def send_shout(request: web.Request) -> web.Response:
         return user
     is_multipart = request.headers.get("Content-Type", "").lower().startswith("multipart/form-data")
     if is_multipart:
-        fields, audio_bytes = await read_multipart_shout(request)
+        fields, audio_bytes = await read_multipart_audio(request)
         body: dict[str, Any] = fields
         body["audio"] = audio_bytes
     else:
@@ -1933,143 +1822,7 @@ async def shout_audio(request: web.Request) -> web.StreamResponse:
     )
     if not row or row["content_type"] != "audio" or not row["audio_path"]:
         return json_response({"error": "语音不存在或已经清理。"}, 404)
-    audio_root = request.app[AUDIO_ROOT_KEY]
-    target = (audio_root / str(row["audio_path"])).resolve()
-    if audio_root.resolve() not in target.parents or not target.is_file():
-        return json_response({"error": "语音文件不存在或已经清理。"}, 404)
-    return web.FileResponse(target, headers={"Content-Type": "audio/wav", "Cache-Control": "no-store"})
-
-
-@teacher_manual('教室来音需要设备凭证和现场录制的 WAV 音频，由教室端录音界面上传。')
-async def upload_classroom_voice(request: web.Request) -> web.Response:
-    device = bound_device(request)
-    if not device:
-        return json_response({"error": "班级绑定已变更或失效，请更新教室端、重连并核对班级后重新录音。"}, 401)
-    if not request.headers.get("Content-Type", "").lower().startswith("multipart/form-data"):
-        return json_response({"error": "请上传录音文件。"}, 400)
-    try:
-        fields, audio_bytes = await read_multipart_shout(request)
-    except web.HTTPRequestEntityTooLarge:
-        return json_response({"error": "录音文件不能超过 4 MB。"}, 413)
-    if audio_bytes is None:
-        return json_response({"error": "没有收到录音文件。"}, 400)
-    validation = validate_wav(audio_bytes)
-    if validation is None:
-        return json_response({"error": "录音格式不正确，请使用 0.5 至 30 秒的单声道 WAV 录音。"}, 400)
-    if authenticate_device(request) != device:
-        return json_response({"error": "教室身份验证失败。"}, 401)
-    db = store(request)
-    timestamp = now_ms()
-    recent = db.one(
-        "SELECT COUNT(*) count FROM classroom_voice_messages WHERE device_id=? AND created_at>?",
-        (device["id"], timestamp - CLASSROOM_VOICE_RATE_WINDOW_MS),
-    )
-    if int(recent["count"] if recent else 0) >= CLASSROOM_VOICE_RATE_LIMIT:
-        return json_response({"error": "发送太频繁，请稍后再试。"}, 429)
-    duration_ms, audio_size = validation
-    message_id = str(uuid.uuid4())
-    relative_path = f"classroom/{message_id}.wav"
-    audio_root = request.app[AUDIO_ROOT_KEY]
-    try:
-        write_audio_file(db, audio_root, relative_path, audio_bytes)
-    except OSError:
-        return json_response({"error": "录音暂存失败，请稍后重试。"}, 503)
-    try:
-        db.run(
-            """INSERT INTO classroom_voice_messages(id, class_id, device_id, audio_path, audio_size,
-               audio_duration_ms, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (message_id, device["class_id"], device["id"], relative_path, audio_size, duration_ms, timestamp, timestamp + CLASSROOM_VOICE_TTL_MS),
-        )
-    except sqlite3.Error:
-        unlink_audio_files(db, audio_root, (relative_path,))
-        raise
-    return json_response({"id": message_id, "status": "sent", "durationMs": duration_ms}, 202)
-
-
-@teacher_read('voice', '查看教室来音记录', fields='classId', head_only=True)
-async def list_classroom_voice(request: web.Request) -> web.Response:
-    user = require_user(request)
-    if isinstance(user, web.Response):
-        return user
-    class_id = request.query.get("classId", "")
-    db = store(request)
-    if class_id and not can_access_class(db, user, class_id, include_disabled=True, include_teaching=False):
-        return json_response({"error": "没有执行此操作的权限。"}, 403)
-    conditions = ["m.expires_at>?", "m.audio_path IS NOT NULL"]
-    params: list[Any] = [now_ms()]
-    if class_id:
-        conditions.append("m.class_id=?")
-        params.append(class_id)
-    clause, args = scope_sql(user, 'm.class_id', include_teaching=False)
-    conditions.append(clause)
-    params.extend(args)
-    where = " AND ".join(conditions)
-    rows = db.all(
-        f"""SELECT m.id, m.class_id, c.name class_name, m.audio_duration_ms, m.created_at,
-               EXISTS (SELECT 1 FROM classroom_voice_receipts r WHERE r.message_id=m.id AND r.user_id=?) played_by_me
-               FROM classroom_voice_messages m JOIN classes c ON c.id=m.class_id
-               WHERE {where} ORDER BY m.created_at DESC LIMIT 100""",
-        (user["id"], *params),
-    )
-    for row in rows:
-        row["played_by_me"] = bool(row["played_by_me"])
-        row["audio_url"] = f"/api/classroom-voice/{row['id']}/audio"
-    return json_response({"messages": rows})
-
-
-@teacher_manual('来音包含原始音频，需要有本班管理权限的本人在来音界面收听。')
-async def classroom_voice_audio(request: web.Request) -> web.StreamResponse:
-    user = require_user(request)
-    if isinstance(user, web.Response):
-        return user
-    message_id = request.match_info["message_id"]
-    db = store(request)
-    row = db.one(
-        "SELECT id, class_id, audio_path FROM classroom_voice_messages WHERE id=? AND expires_at>?",
-        (message_id, now_ms()),
-    )
-    if not row or not row["audio_path"] or not can_access_class(db, user, row["class_id"], include_disabled=True, include_teaching=False):
-        return json_response({"error": "语音不存在、已清理或无权播放。"}, 404)
-    target = (request.app[AUDIO_ROOT_KEY] / str(row["audio_path"])).resolve()
-    if request.app[AUDIO_ROOT_KEY].resolve() not in target.parents or not target.is_file():
-        return json_response({"error": "语音文件不存在或已经清理。"}, 404)
-    return web.FileResponse(target, headers={"Content-Type": "audio/wav", "Cache-Control": "no-store"})
-
-
-@teacher_manual('来音播放或转写成功后由收听端本人确认，不代为标记已听。')
-async def classroom_voice_played(request):
-    user = require_user(request)
-    if isinstance(user, web.Response):
-        return user
-    db = store(request)
-    message_id = request.match_info["message_id"]
-    row = db.one("SELECT class_id FROM classroom_voice_messages WHERE id=? AND expires_at>?",
-                 (message_id, now_ms()))
-    if not row or not can_access_class(db, user, row['class_id'], include_disabled=True, include_teaching=False):
-        return json_response({"error": "来音已过期或无权确认。"}, 404)
-    db.run("INSERT OR IGNORE INTO classroom_voice_receipts(message_id, user_id, played_at) VALUES (?, ?, ?)",
-           (message_id, user["id"], now_ms()))
-    return json_response({"ok": True})
-
-
-@teacher_action('voice.delete', '删除来音', target='voice', head_only=True,
-                impact='将删除指定来音和音频文件。')
-async def delete_classroom_voice(request: web.Request) -> web.Response:
-    user = require_user(request)
-    if isinstance(user, web.Response):
-        return user
-    message_id = request.match_info["message_id"]
-    db = store(request)
-    with db.transaction():
-        row = db.one("SELECT class_id, audio_path FROM classroom_voice_messages WHERE id=?", (message_id,))
-        if not row:
-            return json_response({"error": "语音留言不存在或已经删除。"}, 404)
-        if not can_access_class(db, user, row["class_id"], include_disabled=True, include_teaching=False):
-            return json_response({"error": "没有执行此操作的权限。"}, 403)
-        db.run("DELETE FROM classroom_voice_messages WHERE id=?", (message_id,))
-        audit(db, user["id"], "classroom_voice.delete", "classroom_voice", message_id, json.dumps({"classId": row["class_id"]}))
-    unlink_audio_files(db, request.app[AUDIO_ROOT_KEY], (row["audio_path"],))
-    return json_response({"deleted": True, "id": message_id})
+    return audio_response(request.app[AUDIO_ROOT_KEY], str(row["audio_path"]), json_response)
 
 
 def history_query(request: web.Request, export: bool = False) -> tuple[dict[str, Any], str, tuple[Any, ...]] | web.Response:
@@ -2272,40 +2025,7 @@ def cleanup_records(db: Store, timestamp: int) -> None:
         )
         if HISTORY_DAYS >= 30:
             db.run("DELETE FROM shouts WHERE created_at<?", (timestamp - HISTORY_DAYS * 86_400_000,))
-        db.run(
-            f"""UPDATE classroom_voice_messages AS m SET audio_path=NULL
-               WHERE m.audio_path IS NOT NULL AND (
-                   m.expires_at<=? OR NOT EXISTS (
-                       SELECT 1 FROM users u
-                       WHERE u.enabled=1 AND u.deleted_at IS NULL AND (u.role IN ('principal','superadmin')
-                         OR (u.role='director' AND {director_scope_sql('m.class_id')})
-                         OR (u.role='grade_leader' AND EXISTS (SELECT 1 FROM classes c JOIN user_grades ug ON ug.grade=managed_class_grade(c.name,c.grade) WHERE c.id=m.class_id AND ug.user_id=u.id))
-                         OR (u.role='teacher' AND EXISTS (
-                           SELECT 1 FROM teacher_classes tc WHERE tc.user_id=u.id AND tc.class_id=m.class_id)))
-                         AND NOT EXISTS (
-                             SELECT 1 FROM classroom_voice_receipts r
-                             WHERE r.message_id=m.id AND r.user_id=u.id
-                         )
-                   )
-               )""",
-            (timestamp,),
-        )
-        db.run("DELETE FROM classroom_voice_messages WHERE expires_at<=? AND audio_path IS NULL", (timestamp,))
-
-
-def sweep_audio_files(db: Store, root: Path) -> None:
-    # Uploads write and register audio without yielding to this sweep.
-    paths = []
-    try:
-        if not plain_media_path(root, directory=True):
-            return
-        paths.extend(path.name for path in root.iterdir())
-        classroom = root / "classroom"
-        if plain_media_path(classroom, directory=True):
-            paths.extend("classroom/" + path.name for path in classroom.iterdir())
-    except FileNotFoundError:
-        pass
-    unlink_audio_files(db, root, paths)
+        cleanup_classroom_voice(db, timestamp)
 
 
 async def cleanup(app: web.Application) -> None:
@@ -2423,11 +2143,7 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     app.router.add_patch("/api/devices/{device_id}", update_device)
     app.router.add_post("/api/shouts", send_shout)
     app.router.add_get("/api/shouts/{message_id}/audio", shout_audio)
-    app.router.add_post("/api/classroom-voice", upload_classroom_voice)
-    app.router.add_get("/api/classroom-voice", list_classroom_voice)
-    app.router.add_get("/api/classroom-voice/{message_id}/audio", classroom_voice_audio)
-    app.router.add_post("/api/classroom-voice/{message_id}/played", classroom_voice_played)
-    app.router.add_delete("/api/classroom-voice/{message_id}", delete_classroom_voice)
+    install_classroom_voice(app, sys.modules[__name__])
     app.router.add_get("/api/history", list_history)
     app.router.add_get("/api/history/export", export_history)
     app.router.add_delete("/api/history/{message_id}", delete_history)

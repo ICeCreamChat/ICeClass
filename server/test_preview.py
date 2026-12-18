@@ -15,6 +15,7 @@ import app as service
 import homework
 from preview import create_preview, demo_rooms, initialize_school
 from reading import local_day
+from voice_media import validate_wav
 
 
 class ReviewTest(unittest.IsolatedAsyncioTestCase):
@@ -135,7 +136,7 @@ class PreviewHttpTest(unittest.IsolatedAsyncioTestCase):
         unheard = next(m for m in messages if not m['played_by_me'])
         async with self.client.get(unheard['audio_url'], headers=self.staff) as response:
             self.assertEqual(response.status, 200)
-            self.assertEqual(service.validate_wav(await response.read())[0], unheard['audio_duration_ms'])
+            self.assertEqual(validate_wav(await response.read())[0], unheard['audio_duration_ms'])
         async with self.client.post(f"/api/classroom-voice/{unheard['id']}/played", headers=self.staff) as response:
             self.assertEqual(response.status, 200)
         self.assertTrue(all(m['played_by_me'] for m in (await self.get('/api/classroom-voice'))['messages']))

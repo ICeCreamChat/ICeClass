@@ -115,6 +115,47 @@ class AudioIntegrityTests(test_app.ServerTestCase):
         self.assertFalse(path.exists())
         self.assertIsNone(self.db.one('SELECT audio_path FROM shouts WHERE id=?', (message_id,))['audio_path'])
 
+    async def upload_voice(self, device, duration_ms=1000):
+        form = FormData()
+        form.add_field('audio', test_app.ICeClassServerTest.wav_bytes(duration_ms),
+                       filename='synthetic.wav', content_type='audio/wav')
+        response = await self.client.post('/api/classroom-voice?deviceId=' + device['deviceId'],
+                                          headers={'Authorization': 'Bearer ' + device['deviceToken']}, data=form)
+        return response.status, await response.json()
+
+    async def test_classroom_voice_rate_window_and_expiry_preserve_newer_recordings(self):
+        device = await self.enroll_test_device()
+        start = service.now_ms()
+        with patch.object(service, 'now_ms', return_value=start):
+            self.assertEqual((await self.upload_voice(device, 499))[0], 400)
+            for duration in (500, 1000, 30_000):
+                status, data = await self.upload_voice(device, duration)
+                self.assertEqual((status, data['durationMs']), (202, duration))
+        with patch.object(service, 'now_ms', return_value=start + 59_999):
+            self.assertEqual((await self.upload_voice(device))[0], 429)
+        root = self.app[service.AUDIO_ROOT_KEY] / 'classroom'
+        self.assertEqual(len(list(root.glob('*.wav'))), 3)
+        with patch.object(service, 'now_ms', return_value=start + 60_000):
+            status, newest = await self.upload_voice(device)
+            self.assertEqual(status, 202, newest)
+        with patch.object(service, 'now_ms', return_value=start + 30 * 60_000):
+            await service.cleanup(self.app)
+            response, inbox = await self.json_request('GET', '/api/classroom-voice')
+            self.assertEqual(response.status, 200, inbox)
+            self.assertEqual([m['id'] for m in inbox['messages']], [newest['id']])
+            self.assertEqual(list(root.glob('*.wav')), [root / (newest['id'] + '.wav')])
+
+    async def test_classroom_voice_insert_failure_removes_only_the_new_recording(self):
+        device = await self.enroll_test_device()
+        previous, path = self.seed_audio(device, voice=True)
+        self.db.run('''CREATE TRIGGER fail_voice BEFORE INSERT ON classroom_voice_messages BEGIN
+            SELECT RAISE(ABORT, 'test failed insert'); END''')
+        with self.assertLogs('iceclass', level='ERROR'):
+            status, _ = await self.upload_voice(device)
+        self.assertEqual(status, 500)
+        self.assertEqual(self.db.all('SELECT id FROM classroom_voice_messages'), [{'id': previous}])
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
     async def test_shout_insert_failure_cleans_new_recording(self):
         device = await self.enroll_test_device()
         form = FormData()

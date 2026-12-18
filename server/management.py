@@ -16,6 +16,7 @@ from reading import SHANGHAI
 from permissions import MANAGER_ROLES, SCHOOL_ROLES, managed_class_grade
 from schools import PLATFORM_KEY
 from teacher_capabilities import teacher_action, teacher_read
+from voice_media import unlink_audio_files
 
 
 ENROLLMENT_FAILURE_LIMIT = 5
@@ -229,7 +230,7 @@ class Management:
             self.service.audit(self.db, user['id'], 'class.delete', 'class', cid, json.dumps({'name': row['name']}, ensure_ascii=False))
         self.service.rooms(request).prune_voice_deadlines()
         ideas.unlink_media(attachments)
-        self.service.unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
+        unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
         await self.service.rooms(request).disconnect_all(cid)
         return self.service.json_response({'deleted': True})
 
@@ -296,7 +297,7 @@ class Management:
             self.db.run('DELETE FROM reading_browser_sessions WHERE device_id=?', (did,))
             self.db.run('DELETE FROM classroom_voice_messages WHERE device_id=? AND class_id=?', voice_scope)
             self.service.audit(self.db, user['id'], 'device.delete', 'device', did, json.dumps({'name': row['name'], 'classId': row['class_id']}, ensure_ascii=False))
-        self.service.unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
+        unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
         await self.service.rooms(request).disconnect_device(row['class_id'], did)
         return self.service.json_response({'deleted': True})
 
@@ -352,7 +353,7 @@ class Management:
                 if kind == 'voice':
                     self.db.run('DELETE FROM classroom_voice_totals WHERE class_id=? AND day BETWEEN ? AND ?', (cid, start, end))
             self.service.audit(self.db, user['id'], 'class.records_clear', 'class', cid, json.dumps({'kind': kind, 'start': start, 'end': end, 'count': count}))
-        self.service.unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
+        unlink_audio_files(self.db, self.app[self.service.AUDIO_ROOT_KEY], paths)
         return self.service.json_response({'cleared': True, 'count': count})
 
     @teacher_read('enrollment.school', '查看全校绑定码状态', roles=tuple(sorted(SCHOOL_ROLES)), workflow='private-result')

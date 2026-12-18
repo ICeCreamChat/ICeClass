@@ -21,6 +21,7 @@ from aiohttp.multipart import BodyPartReader
 
 from feedback import image_type, mail_settings, send_mail
 from teacher_capabilities import teacher_action, teacher_read, teacher_manual
+from voice_media import plain_media_path
 
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
@@ -278,7 +279,7 @@ class Ideas:
         if self.db.db.in_transaction or filenames == []:
             return
         try:
-            if not self.service.plain_media_path(self.media_root, directory=True):
+            if not plain_media_path(self.media_root, directory=True):
                 return
             names = filenames if filenames is not None else (path.name for path in self.media_root.iterdir())
             for name in names:
@@ -288,7 +289,7 @@ class Ideas:
                     continue
                 file = self.media_root / name
                 try:
-                    if self.service.plain_media_path(file):
+                    if plain_media_path(file):
                         file.unlink(missing_ok=True)
                 except FileNotFoundError:
                     continue
@@ -505,7 +506,7 @@ class Ideas:
                             (item_id, request_id, device['id'], device['class_id'], classroom['name'], title, text, name, timestamp, timestamp))
                 if media:
                     self.media_root.mkdir(parents=True, exist_ok=True)
-                    if not self.service.plain_media_path(self.media_root, directory=True):
+                    if not plain_media_path(self.media_root, directory=True):
                         raise OSError('Invalid ideas storage directory')
                 for index, value in enumerate(media):
                     media_id = str(uuid.uuid4())
@@ -593,8 +594,8 @@ class Ideas:
             return self.reply({'error': '附件暂不可用。'}, 404)
         path = self.media_root / filename
         try:
-            available = (self.service.plain_media_path(self.media_root, directory=True)
-                         and self.service.plain_media_path(path))
+            available = (plain_media_path(self.media_root, directory=True)
+                         and plain_media_path(path))
         except OSError:
             available = False
         if not available:
