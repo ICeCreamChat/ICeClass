@@ -180,7 +180,15 @@ window.ICeClassVoiceInbox = function createClassroomVoice(deps) {
       voiceReceipts.delete(item.id);
       if (!state.classroomVoice.some(message => message.id === item.id)) return;
       state.classroomVoice = state.classroomVoice.filter(message => message.id !== item.id);
-      renderClassroomVoice();
+      // A refresh may have replaced this row while the delete was in flight.
+      // Leave other players, their downloads and their receipt controls intact.
+      const container = $("classroomVoiceContainer");
+      const row = container.querySelector(`[data-voice-delete="${CSS.escape(item.id)}"]`)?.closest(".classroom-voice-item");
+      if (!row || !state.classroomVoice.length) renderClassroomVoice();
+      else window.ICeClassUI.preserveFocus(container, () => {
+        row.querySelectorAll("audio").forEach(releaseClassroomVoiceAudio);
+        row.remove();
+      }, () => $("refreshClassroomVoice"));
       toast("语音留言已删除");
     } catch (error) { if (currentVoice()) toast(error.message); }
   }

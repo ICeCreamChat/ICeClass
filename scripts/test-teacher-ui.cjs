@@ -1397,6 +1397,36 @@ if (require.main === module) {
     assert.equal(await list.locator('[data-voice-delete="remove"]').count(), 0);
   });
 
+  test('Deleting another classroom voice keeps the current download and keyboard focus', async t => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.after(() => release());
+    const messages = ['keep', 'remove'].map(id => ({
+      id, class_name:'合成班', audio_duration_ms:2000, created_at:1794000000000, audio_url:'/api/mock-' + id
+    }));
+    const {page} = await setup(t, {width:390, handle:async ({url, request}) => {
+      if (url.pathname === '/api/classroom-voice') return {json:{messages}};
+      if (url.pathname === '/api/classroom-voice/remove' && request.method() === 'DELETE') return {json:{ok:true}};
+      if (url.pathname === '/api/mock-keep') {
+        await gate;
+        return {body:'fixture-audio', contentType:'audio/wav'};
+      }
+    }});
+    await page.evaluate(() => { HTMLMediaElement.prototype.play = async function() {}; });
+    await navigate(page,'classroom-voice');
+    const play = page.locator('[data-voice-playing="keep"]');
+    await Promise.all([page.waitForRequest(origin + '/api/mock-keep'), play.click()]);
+    const remove = page.locator('[data-voice-delete="remove"]');
+    await remove.focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('dialog').getByRole('button',{name:'删除留言'}).click();
+    await remove.waitFor({state:'detached'});
+    release();
+    await page.getByRole('button',{name:'重新播放', exact:true}).waitFor({timeout:3000});
+    assert.deepEqual(await page.evaluate(() => ICeClass.state.classroomVoice.map(item => item.id)), ['keep']);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'refreshClassroomVoice');
+  });
+
   test('Refreshing classroom voice releases audio URLs and late downloads stay detached', async t => {
     let version=1,release; const gate=new Promise(resolve => {release=resolve;});
     const message=() => ({id:'voice-'+version,class_name:'高一（1）班',audio_duration_ms:2000,created_at:1794000000000,audio_url:'/api/review-audio?version='+version});
