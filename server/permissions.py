@@ -100,16 +100,17 @@ def managed_roles(user):
             'grade_leader': {'teacher', 'subject_teacher'}}.get(user['role'], set())
 
 
-def can_manage_user(db, actor, target):
+def can_manage_user(db, actor, target, *, scopes=None):
     if target['id'] == actor['id'] or target['role'] not in managed_roles(actor):
         return False
     if actor['role'] in SCHOOL_ROLES:
         return True
     if target['role'] == 'grade_leader':
-        grade = db.one('SELECT grade FROM user_grades WHERE user_id=?', (target['id'],))
+        grade = target if scopes is not None else db.one('SELECT grade FROM user_grades WHERE user_id=?', (target['id'],))
         return actor['role'] == 'director' and bool(grade and managed_class_grade('', grade['grade']))
-    assigned = class_ids(db, target)
-    return bool(assigned) and assigned.issubset(class_ids(db, actor))
+    assigned = scopes[target['id']] if scopes is not None else class_ids(db, target)
+    managed = scopes[actor['id']] if scopes is not None else class_ids(db, actor)
+    return bool(assigned) and assigned.issubset(managed)
 
 
 def capabilities(user):

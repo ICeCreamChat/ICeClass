@@ -568,11 +568,12 @@ test('native templates expose names, re-login and 44px controls, with no web-vie
 
 test('management transport matches the current backend forwarding routes and original authorization guards', () => {
   const app = fs.readFileSync(path.join(root, 'server/app.py'), 'utf8');
+  const staff = fs.readFileSync(path.join(root, 'server/staff_accounts.py'), 'utf8');
   const reading = fs.readFileSync(path.join(root, 'server/reading.py'), 'utf8');
   const operations = fs.readFileSync(path.join(root, 'server/banban_operations.py'), 'utf8');
-  assert.match(app, /add_put\("\/api\/teachers\/\{teacher_id\}\/classes", set_teacher_classes\)/);
-  assert.match(app, /async def set_teacher_classes\(request[^]*?return await update_teacher\(request\)/);
-  assert.match(app, /async def update_teacher\(request[^]*?can_manage_user\(db, user, existing\)/);
+  assert.match(staff, /add_put\("\/api\/teachers\/\{teacher_id\}\/classes", staff\.set_teacher_classes\)/);
+  assert.match(staff, /async def set_teacher_classes\(self, request[^]*?return await self\.update_teacher\(request\)/);
+  assert.match(staff, /async def update_teacher\(self, request[^]*?can_manage_user\(db, user, existing\)/);
   assert.match(app, /async def update_class\(request[^]*?require_manager\(request\)[^]*?can_access_class\(db, user, class_id, include_disabled=True\)/);
   assert.match(operations, /routes\.add_post\('\/api\/banban\/operations', self\.create_endpoint\)/);
   assert.match(operations, /fresh\['baseline'\] != args\.get\('baseline'\)/);

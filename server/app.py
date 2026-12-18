@@ -29,8 +29,9 @@ from voice_media import sweep_audio_files
 from shouts import install_shouts
 from shout_delivery import ShoutDelivery, cleanup_shouts
 from reading import install_reading
-from permissions import (GRADES, STAFF_ROLES, SCHOOL_ROLES, MANAGER_ROLES, scope_sql,
-                         class_ids, can_manage_user, managed_roles, capabilities, class_grade, can_manage_grade,
+from staff_accounts import install_staff_accounts
+from permissions import (GRADES, SCHOOL_ROLES, MANAGER_ROLES, scope_sql,
+                         can_manage_user as can_manage_user, capabilities, class_grade, can_manage_grade,
                          managed_class_grade, normalize_grade as normalize_class_grade)
 from school_store import Store
 from management import install_management, check_enrollment_limit, check_school_code, record_computer_info, device_summary
@@ -70,7 +71,6 @@ PORT = int(os.environ.get("ICECLASS_PORT", "8865"))
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 PASSWORD_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d).{10,128}$", re.DOTALL)
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{3,64}$")
 CLASS_NAME_RE = re.compile(r"^高([一二三])(?:（|\()(\d+)(?:）|\))班$")
 
 
@@ -975,201 +975,6 @@ async def enroll_device(request: web.Request) -> web.Response:
     return json_response({"deviceId": device_id, "deviceToken": token, "bindingVersion": version, "classId": row["class_id"], "className": row["class_name"]})
 
 
-@teacher_read('users', '查看账号与授权', roles=tuple(sorted(MANAGER_ROLES)))
-async def list_teachers(request: web.Request) -> web.Response:
-    user = require_manager(request)
-    if isinstance(user, web.Response):
-        return user
-    db = store(request)
-    teachers = db.all("SELECT id, username, display_name, role, enabled, created_at FROM users WHERE role!='superadmin' AND deleted_at IS NULL ORDER BY username")
-    visible = []
-    for teacher in teachers:
-        editable = can_manage_user(db, user, teacher)
-        if not editable and teacher['id'] != user['id']:
-            continue
-        clause, args = scope_sql(teacher)
-        teacher['classes'] = db.all(f'''SELECT c.id,c.name,c.enabled,c.grade,managed_class_grade(c.name,c.grade) AS managedGrade
-            FROM classes c WHERE {clause} ORDER BY c.name''', args)
-        teacher['classes'].sort(key=lambda c: class_sort_key(c['name']))
-        for key, table in (('headClasses', 'teacher_classes'), ('teachingClasses', 'teaching_classes')):
-            teacher[key] = db.all(f'''SELECT c.id,c.name,c.enabled FROM classes c
-                JOIN {table} assignment ON assignment.class_id=c.id WHERE assignment.user_id=?''', (teacher['id'],))
-            teacher[key].sort(key=lambda c: class_sort_key(c['name']))
-        teacher['grade'] = (db.one('SELECT grade FROM user_grades WHERE user_id=?', (teacher['id'],)) or {}).get('grade')
-        teacher['canManage'] = editable
-        visible.append(teacher)
-    return json_response({'teachers': visible, 'assignableRoles': capabilities(user)['assignableRoles']})
-
-
-def staff_assignment(db, actor, role, body, existing=None):
-    if role not in managed_roles(actor):
-        raise PermissionError('不能创建或授予此身份。')
-    if role == 'grade_leader':
-        grade = body.get('grade')
-        if grade is None and existing and existing['role'] == role:
-            grade = (db.one('SELECT grade FROM user_grades WHERE user_id=?', (existing['id'],)) or {}).get('grade')
-        grade = normalize_class_grade(grade)
-        if not grade:
-            raise ValueError('请为年级部选择负责年级。')
-        if not can_manage_grade(db, actor, grade):
-            raise PermissionError('不能授权其他年级。')
-        return [], [], grade
-    if role not in {'teacher', 'subject_teacher'}:
-        return [], [], None
-
-    def assignments(key, table, legacy=False, preserve=True):
-        requested = body.get(key, body.get('classIds') if legacy else None)
-        if requested is None:
-            requested = [r['class_id'] for r in db.all(f'SELECT class_id FROM {table} WHERE user_id=?', (existing['id'],))] if existing and preserve else []
-        if not isinstance(requested, list) or len(requested) > 200 or any(not isinstance(cid, str) for cid in requested):
-            raise ValueError('班级授权格式不正确。')
-        if key in body and legacy and 'classIds' in body and body['classIds'] != requested:
-            raise ValueError('班级授权字段不一致，请刷新后重试。')
-        return list(dict.fromkeys(requested))
-
-    heads = assignments('headClassIds', 'teacher_classes', legacy=role == 'teacher', preserve=role == 'teacher')
-    teaching = assignments('teachingClassIds', 'teaching_classes', legacy=role == 'subject_teacher')
-    if role == 'subject_teacher' and heads:
-        raise ValueError('任课老师不能分配带班班级。')
-    assigned = set(heads) | set(teaching)
-    if any(not db.one('SELECT id FROM classes WHERE id=?', (cid,)) for cid in assigned):
-        raise ValueError('有班级已不存在，请刷新后重试。')
-    if actor['role'] not in SCHOOL_ROLES and (not assigned or not assigned.issubset(class_ids(db, actor))):
-        raise PermissionError('只能授权本人管理范围内的班级。')
-    return heads, teaching, None
-
-
-def save_staff_assignment(db, teacher_id, heads, teaching, grade):
-    for table, assigned in (('teacher_classes', heads), ('teaching_classes', teaching)):
-        db.run(f'DELETE FROM {table} WHERE user_id=?', (teacher_id,))
-        for cid in assigned:
-            db.run(f'INSERT INTO {table}(user_id,class_id) VALUES(?,?)', (teacher_id, cid))
-    db.run('DELETE FROM user_grades WHERE user_id=?', (teacher_id,))
-    if grade:
-        db.run('INSERT INTO user_grades(user_id,grade) VALUES(?,?)', (teacher_id, grade))
-
-
-@teacher_action('user.create', '创建账号',
-                fields='username displayName role classIds headClassIds teachingClassIds grade',
-                roles=tuple(sorted(MANAGER_ROLES)), impact='请在确认时填写初始密码；密码不会交给班班。')
-async def create_teacher(request: web.Request) -> web.Response:
-    user = require_manager(request)
-    if isinstance(user, web.Response):
-        return user
-    body = await read_json(request) or {}
-    username = str(body.get("username", "")).strip()
-    display_name = str(body.get("displayName", "")).strip()
-    role = body.get("role", "teacher")
-    if not isinstance(role, str) or role not in STAFF_ROLES:
-        return json_response({"error": "请选择校长、主任、年级部、班主任或任课老师。"}, 400)
-    if not USERNAME_RE.match(username):
-        return json_response({"error": "用户名需为 3 至 64 位字母、数字或 ._@-。"}, 400)
-    if not 1 <= len(display_name) <= 40:
-        return json_response({"error": "姓名应为 1 至 40 个字符。"}, 400)
-    error = validate_password(body.get("password"))
-    if error:
-        return json_response({"error": error}, 400)
-    encoded = await asyncio.to_thread(hash_password, body["password"])
-    user = require_manager(request)
-    if isinstance(user, web.Response):
-        return user
-    teacher_id = str(uuid.uuid4())
-    timestamp = now_ms()
-    db = store(request)
-    try:
-        heads, teaching, grade = staff_assignment(db, user, role, body)
-    except (ValueError, PermissionError) as error:
-        return json_response({'error': str(error)}, 403 if isinstance(error, PermissionError) else 400)
-    try:
-        with db.transaction():
-            db.run(
-                "INSERT INTO users(id, username, display_name, role, password_hash, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                (teacher_id, username, display_name, role, encoded, timestamp, timestamp),
-            )
-            save_staff_assignment(db, teacher_id, heads, teaching, grade)
-            audit(db, user["id"], "teacher.create", "user", teacher_id, username)
-    except sqlite3.IntegrityError:
-        return json_response({"error": "用户名已经存在。"}, 409)
-    return json_response({"id": teacher_id, "username": username, "displayName": display_name, "role": role}, 201)
-
-
-@teacher_action('user.update', '修改账号与授权',
-                fields='displayName role enabled classIds headClassIds teachingClassIds grade', target='user',
-                roles=tuple(sorted(MANAGER_ROLES)), impact='停用或调整权限后，该账号需要重新登录。')
-async def update_teacher(request: web.Request) -> web.Response:
-    user = require_manager(request)
-    if isinstance(user, web.Response):
-        return user
-    teacher_id = request.match_info["teacher_id"]
-    db = store(request)
-    existing = db.one("SELECT id, display_name, role, enabled FROM users WHERE id=? AND role!='superadmin' AND deleted_at IS NULL", (teacher_id,))
-    if not existing:
-        return json_response({"error": "账号不存在。"}, 404)
-    if not can_manage_user(db, user, existing):
-        return json_response({'error': '不能修改本人、上级或其他范围的账号。'}, 403)
-    body = await read_json(request) or {}
-    display_name = str(body.get("displayName", existing["display_name"])).strip()
-    role = body.get("role", existing["role"])
-    if not isinstance(role, str) or role not in STAFF_ROLES:
-        return json_response({"error": "请选择校长、主任、年级部、班主任或任课老师。"}, 400)
-    if not 1 <= len(display_name) <= 40:
-        return json_response({"error": "姓名应为 1 至 40 个字符。"}, 400)
-    enabled = existing["enabled"] if "enabled" not in body else int(bool(body["enabled"]))
-    try:
-        heads, teaching, grade = staff_assignment(db, user, role, body, existing)
-    except (ValueError, PermissionError) as error:
-        return json_response({'error': str(error)}, 403 if isinstance(error, PermissionError) else 400)
-    with db.transaction():
-        db.run("UPDATE users SET display_name=?, role=?, enabled=?, updated_at=? WHERE id=?", (display_name, role, enabled, now_ms(), teacher_id))
-        assignment_changed = any(key in body for key in ('classIds', 'headClassIds', 'teachingClassIds', 'grade', 'role'))
-        if assignment_changed:
-            save_staff_assignment(db, teacher_id, heads, teaching, grade)
-        if not enabled or assignment_changed:
-            db.run("DELETE FROM sessions WHERE user_id=?", (teacher_id,))
-        audit(db, user["id"], "teacher.update", "user", teacher_id, json.dumps({"displayName": display_name, "role": role, "enabled": bool(enabled)}, ensure_ascii=False))
-    return json_response({"ok": True})
-
-
-@teacher_action('user.password', '重置账号密码', target='user', roles=tuple(sorted(MANAGER_ROLES)),
-                impact='请在确认时填写新密码；原有登录会失效，密码不会交给班班。')
-async def reset_teacher_password(request: web.Request) -> web.Response:
-    user = require_manager(request)
-    if isinstance(user, web.Response):
-        return user
-    body = await read_json(request) or {}
-    error = validate_password(body.get("password"))
-    if error:
-        return json_response({"error": error}, 400)
-    teacher_id = request.match_info["teacher_id"]
-    db = store(request)
-    target = db.one('SELECT id,role FROM users WHERE id=? AND deleted_at IS NULL', (teacher_id,))
-    if not target or not can_manage_user(db, user, target):
-        return json_response({'error': '没有此账号的管理权限。'}, 403)
-    encoded = await asyncio.to_thread(hash_password, body["password"])
-    user = require_manager(request)
-    if isinstance(user, web.Response):
-        return user
-    with db.transaction():
-        target = db.one('SELECT id,role FROM users WHERE id=? AND deleted_at IS NULL', (teacher_id,))
-        if not target or not can_manage_user(db, user, target):
-            return json_response({'error': '没有此账号的管理权限。'}, 403)
-        cursor = db.run(
-            "UPDATE users SET password_hash=?, updated_at=? WHERE id=? AND role!='superadmin' AND deleted_at IS NULL",
-            (encoded, now_ms(), teacher_id),
-        )
-        if cursor.rowcount != 1:
-            return json_response({"error": "账号不存在。"}, 404)
-        db.run("DELETE FROM sessions WHERE user_id=?", (teacher_id,))
-        audit(db, user["id"], "teacher.password_reset", "user", teacher_id, None)
-    return json_response({"ok": True})
-
-
-@teacher_action('user.classes', '修改账号班级授权', fields='classIds headClassIds teachingClassIds grade',
-                target='user', roles=tuple(sorted(MANAGER_ROLES)), impact='调整授权后，该账号需要重新登录。')
-async def set_teacher_classes(request: web.Request) -> web.Response:
-    return await update_teacher(request)
-
-
 @teacher_read('device.bindings', '查看设备绑定', roles=tuple(sorted(MANAGER_ROLES)))
 async def list_devices(request: web.Request) -> web.Response:
     user = require_manager(request)
@@ -1420,11 +1225,7 @@ def _create_school_app(resolved_database, receiver_release_root, desktop_release
     app.router.add_patch("/api/classes/{class_id}", update_class)
     app.router.add_get("/api/classes/{class_id}/status", class_status)
     app.router.add_post("/api/classes/{class_id}/enrollment-code", enrollment_code)
-    app.router.add_get("/api/teachers", list_teachers)
-    app.router.add_post("/api/teachers", create_teacher)
-    app.router.add_patch("/api/teachers/{teacher_id}", update_teacher)
-    app.router.add_put("/api/teachers/{teacher_id}/password", reset_teacher_password)
-    app.router.add_put("/api/teachers/{teacher_id}/classes", set_teacher_classes)
+    install_staff_accounts(app, sys.modules[__name__])
     app.router.add_get("/api/devices", list_devices)
     app.router.add_patch("/api/devices/{device_id}", update_device)
     install_shouts(app, sys.modules[__name__])

@@ -25,6 +25,7 @@ from banban_quota import QUOTA_WORK_SAVED, QuotaExceeded
 from card_quiz_models import validate_question
 from reading import SHANGHAI, valid_volume
 from schools import normalize_school_code
+from staff_accounts import staff_assignment
 
 
 KEY = web.AppKey('banban_operations', object)
@@ -459,7 +460,7 @@ class Operations:
             raise PermissionError('此项操作仅限该班班主任和上级。')
         if operation in {'user.create', 'user.update'}:
             existing = row if spec.target == 'user' else None
-            self.s.staff_assignment(self.db, user, body.get('role', existing['role'] if existing else 'teacher'), body, existing)
+            staff_assignment(self.db, user, body.get('role', existing['role'] if existing else 'teacher'), body, existing)
         if operation == 'device.update' and 'classId' in body:
             self.authorized_class(user, body['classId'], True)
         if operation == 'classroom.volume.save' and not valid_volume(body.get('volume')):

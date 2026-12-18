@@ -5,7 +5,7 @@ from pathlib import Path
 
 import app as service
 import school_store
-from permissions import ROLE_LABELS
+from permissions import ROLE_LABELS, can_manage_user, class_ids
 import test_app as app_tests
 import test_school_roles as role_tests
 
@@ -48,6 +48,61 @@ class SubjectTeachersTest(unittest.IsolatedAsyncioTestCase):
             for classroom in data['classes']:
                 self.assertEqual(classroom['canEditIsland'], classroom['id'] == self.head)
                 self.assertEqual(classroom['canReceiveVoice'], classroom['id'] == self.head)
+
+    async def test_staff_directory_matches_live_scope_for_each_manager_and_dual_assignment(self):
+        db = self.app[service.STORE_KEY]
+        db.run("UPDATE classes SET enabled=0 WHERE id=?", (self.taught,))
+        targets = db.all("SELECT id,role FROM users WHERE role!='superadmin' AND deleted_at IS NULL")
+        for name in ('principal', 'director', 'grade1', 'grade2'):
+            actor = await self.login(name)
+            expected = {t['id']: can_manage_user(db, actor, t) for t in targets}
+            response, result = await self.json_request('GET', '/api/teachers')
+            self.assertEqual(response.status, 200, result)
+            visible = {t['id']: t for t in result['teachers']}
+            self.assertEqual(set(visible), {tid for tid, allowed in expected.items() if allowed} | {actor['id']})
+            for tid, teacher in visible.items():
+                self.assertEqual(teacher['canManage'], expected[tid])
+                self.assertEqual({c['id'] for c in teacher['classes']}, class_ids(db, teacher))
+            if name in ('principal', 'director'):
+                dual = visible[self.accounts['teacher1']]
+                self.assertEqual([c['id'] for c in dual['headClasses']], [self.head])
+                self.assertEqual([c['id'] for c in dual['teachingClasses']], [self.taught])
+                self.assertFalse(dual['teachingClasses'][0]['enabled'])
+
+    async def test_more_teachers_do_not_add_per_account_directory_queries(self):
+        db = self.app[service.STORE_KEY]
+        await self.login('grade1')
+
+        async def directory_cost():
+            statements = []
+            db.db.set_trace_callback(lambda sql: statements.append(sql.strip().split()[0]))
+            try:
+                response, result = await self.json_request('GET', '/api/teachers')
+            finally:
+                db.db.set_trace_callback(None)
+            self.assertEqual(response.status, 200, result)
+            return len(result['teachers']), statements.count('SELECT')
+
+        count, queries = await directory_cost()
+        for n in range(12):
+            uid = f'fixture{n}'
+            db.run("""INSERT INTO users(id,username,display_name,role,password_hash,created_at,updated_at)
+                      VALUES(?,?,?,'teacher','!',1,1)""", (uid, uid, uid))
+            db.run('INSERT INTO teacher_classes VALUES(?,?)', (uid, self.head))
+        self.assertEqual(await directory_cost(), (count + 12, queries))
+
+    async def test_failed_dual_assignment_change_rolls_back_head_and_teaching_together(self):
+        db = self.app[service.STORE_KEY]
+        tid = self.accounts['teacher1']
+        db.run("""CREATE TRIGGER reject_fixture_assignment BEFORE INSERT ON teaching_classes BEGIN
+                     SELECT RAISE(ABORT, 'fixture failure'); END""")
+        with self.assertLogs('iceclass', level='ERROR'):
+            response, _ = await self.json_request('PUT', f'/api/teachers/{tid}/classes',
+                {'headClassIds': [self.outside], 'teachingClassIds': [self.head]}, csrf=True)
+        self.assertEqual(response.status, 500)
+        self.assertFalse(db.db.in_transaction)
+        self.assertEqual(db.all('SELECT class_id FROM teacher_classes WHERE user_id=?', (tid,)), [{'class_id': self.head}])
+        self.assertEqual(db.all('SELECT class_id FROM teaching_classes WHERE user_id=?', (tid,)), [{'class_id': self.taught}])
 
     async def test_subject_can_read_and_export_but_not_edit_or_import(self):
         await self.login('subject')

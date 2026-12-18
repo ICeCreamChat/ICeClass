@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app as service
+from staff_accounts import StaffAccounts
 from permissions import MANAGER_ROLES, SCHOOL_ROLES
 from teacher_capabilities import actions, reads, undeclared_routes
 
@@ -161,8 +162,9 @@ class TeacherRouteCoverageTest(unittest.TestCase):
                          if (route.method, route.resource.canonical) == (spec.method, spec.path))
             self.assertIs(spec.handler, route.handler)
         catalog = actions(self.app)
-        self.assertIs(catalog['user.update'].handler, service.update_teacher)
-        self.assertIs(catalog['user.classes'].handler, service.set_teacher_classes)
+        self.assertIs(catalog['user.update'].handler.__func__, StaffAccounts.update_teacher)
+        self.assertIs(catalog['user.classes'].handler.__func__, StaffAccounts.set_teacher_classes)
+        self.assertIs(catalog['user.update'].handler.__self__, catalog['user.classes'].handler.__self__)
         self.assertIsNot(catalog['user.update'].handler, catalog['user.classes'].handler)
         volume = catalog['classroom.volume.save']
         self.assertEqual((volume.method, volume.path, volume.target, volume.fields, volume.confirm),
