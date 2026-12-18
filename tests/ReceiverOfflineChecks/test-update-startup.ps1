@@ -15,11 +15,26 @@ New-Item -ItemType Directory -Path $updates | Out-Null
 Write-Host "Isolated Receiver fixture: $root"
 
 # Build the real entry point with separate Windows folder paths, mutex and activation pipe.
+# Inject test pages at build time. Startup verifies extracted resources and repairs changed files.
+$paperSource = Join-Path $PSScriptRoot '../../web_controller/card-quiz/classroom.js'
+$paper = [IO.File]::ReadAllText($paperSource)
+[IO.File]::WriteAllText((Join-Path $root 'delayed-paper.js'), "setTimeout(() => {`n$paper`n}, 5000);")
+[IO.File]::WriteAllText((Join-Path $root 'broken-home.js'), 'throw new Error("Broken local bridge fixture");')
 @'
 <Project>
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'Receiver'">
     <Compile Include="$(MSBuildThisFileDirectory)StartupIsolation.cs" />
   </ItemGroup>
+  <Target Name="SubstituteStartupPages" BeforeTargets="PrepareForBuild" Condition="'$(MSBuildProjectName)' == 'Receiver'">
+    <ItemGroup>
+      <EmbeddedResource Remove="..\web_controller\card-quiz\classroom.js" />
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)delayed-paper.js" LogicalName="ICeClass.Local/card-quiz/classroom.js" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(BrokenHome)' == 'true'">
+      <EmbeddedResource Remove="..\web_controller\homework\classroom\home.js" />
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)broken-home.js" LogicalName="ICeClass.Local/homework/classroom/home.js" />
+    </ItemGroup>
+  </Target>
 </Project>
 '@ | Set-Content -LiteralPath (Join-Path $root 'StartupIsolation.targets') -Encoding utf8
 @'
@@ -71,9 +86,13 @@ internal sealed class StartupMutex(bool owned, string name) : IDisposable
 }
 '@ | Set-Content -LiteralPath (Join-Path $root 'StartupIsolation.cs') -Encoding utf8
 
-& $Dotnet build $project -c Release -p:EmbedVoiceResources=false --artifacts-path (Join-Path $root 'build') `
-    -o $install "-p:CustomAfterMicrosoftCommonTargets=$(Join-Path $root 'StartupIsolation.targets')" --nologo
-if ($LASTEXITCODE -ne 0) { throw 'Isolated Receiver fixture did not build.' }
+function Build-ReceiverFixture([switch]$BrokenHome) {
+    $artifacts = if ($BrokenHome) { 'broken-build' } else { 'build' }
+    & $Dotnet build $project -c Release -p:EmbedVoiceResources=false --artifacts-path (Join-Path $root $artifacts) `
+        -o $install "-p:BrokenHome=$($BrokenHome.IsPresent)" "-p:CustomAfterMicrosoftCommonTargets=$(Join-Path $root 'StartupIsolation.targets')" --nologo
+    if ($LASTEXITCODE -ne 0) { throw 'Isolated Receiver fixture did not build.' }
+}
+Build-ReceiverFixture
 
 function Start-Receiver([string[]]$Launch, [switch]$WithoutRuntime) {
     $start = [Diagnostics.ProcessStartInfo]::new($Dotnet)
@@ -155,12 +174,6 @@ try {
 $binding.DeviceId = 'alternate'
 $paperBinding = Join-Path $root 'alternate binding.json'
 $binding | ConvertTo-Json | Set-Content -LiteralPath $paperBinding -Encoding utf8
-$assetRoot = Get-ChildItem -LiteralPath (Join-Path $root 'local/ICeClass/ReadingAssets') -Directory | Where-Object {
-    Test-Path -LiteralPath (Join-Path $_.FullName '.complete')
-} | Select-Object -ExpandProperty FullName -First 1
-$paperJs = Join-Path $assetRoot 'card-quiz/classroom.js'
-$originalPaper = [IO.File]::ReadAllText($paperJs)
-[IO.File]::WriteAllText($paperJs, "setTimeout(() => {`n$originalPaper`n}, 5000);")
 $attempt = [guid]::NewGuid().ToString('N')
 $client = Start-Receiver @('--paper-classroom', $paperBinding, '--incremental-update-started', "--update-marker=incremental-$attempt")
 try {
@@ -173,7 +186,7 @@ try {
     Wait-For $client 'Isolated paper classroom local bridge' { [IO.File]::ReadAllText($incremental) -ceq $current }
     Wait-For $client 'Isolated paper classroom local health' { (Test-Path -LiteralPath $healthy) -and ([IO.File]::ReadAllText($healthy) -ceq $current) }
     Write-Host 'PASS paper classroom reads local records and confirms startup and health offline'
-} finally { Stop-Receiver $client; [IO.File]::WriteAllText($paperJs, $originalPaper) }
+} finally { Stop-Receiver $client }
 
 $degraded = Join-Path $updates 'started-without-webview.ok'
 $client = Start-Receiver @("--update-marker=$degraded") -WithoutRuntime
@@ -183,7 +196,7 @@ try {
     Write-Host 'PASS missing optional WebView2 retains the native startup path'
 } finally { Stop-Receiver $client }
 
-'throw new Error("Broken local bridge fixture");' | Set-Content -LiteralPath (Join-Path $assetRoot 'homework/classroom/home.js') -Encoding utf8
+Build-ReceiverFixture -BrokenHome
 $failed = Join-Path $updates 'failed-fixture.ok'
 $client = Start-Receiver @("--update-marker=$failed")
 try {
