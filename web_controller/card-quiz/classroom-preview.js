@@ -140,9 +140,13 @@ window.CardQuizClassroomPreview = function ({session, previewScope, canFollow, s
     return true;
   }
   function display(view) {
-    const track = view?.phone ? (!previewPeer?.follow || previewPeer.liveKey === view.key ? previewPeer?.track : null) :
+    if (!view || view.folded) {
+      liveVideo.set(null, null);
+      return;
+    }
+    const track = view.phone ? (!previewPeer?.follow || previewPeer.liveKey === view.key ? previewPeer?.track : null) :
       scanner.stream?.getVideoTracks()[0];
-    liveVideo.set(view && !view.folded ? view.key : null, track);
+    liveVideo.set(view.key, track);
   }
   return {
     view:cameraPreview, signal:previewSignal, accept:acceptPreview, display, fold, stopPhone,

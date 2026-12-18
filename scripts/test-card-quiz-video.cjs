@@ -6,6 +6,22 @@ const path=require('node:path');
 const vm=require('node:vm');
 const code=name=>readFileSync(path.join(__dirname,'../web_controller/card-quiz',name),'utf8');
 
+test('圆盘取景收起或离开后不再查询本机轨道，重新展开时读取当前相机',()=>{
+  const window={}, frames=[];
+  let reads=0;
+  const scanner={stream:{getVideoTracks(){reads++;return ['camera-'+reads];}}};
+  const liveVideo={set:(key,track)=>frames.push([key,track])};
+  vm.runInNewContext(code('classroom-preview.js'),{window});
+  const lens=window.CardQuizClassroomPreview({scanner,liveVideo});
+  lens.display({key:'first'});
+  for(let i=0;i<100;i++)lens.display({key:'first',folded:true});
+  lens.display(null);
+  assert.equal(reads,1);
+  assert.deepEqual(frames.at(-1),[null,null]);
+  lens.display({key:'second'});
+  assert.deepEqual(frames.at(-1),['second','camera-2']);
+});
+
 function videoBridge(delay,{lost=0,late=0,duplicate=false,bufferAvailable=true}={}){
   let now=0,pixel=0,serial=0,renderer;
   const listeners={},tasks=[],visible=[],draws=[],fills=[],buffersByRun=new Map(),releases=new Set();
