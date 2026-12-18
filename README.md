@@ -12,14 +12,14 @@
 
 | 组件 | 源码版本 | 技术 |
 | --- | --- | --- |
-| Windows 教室端 | 2.5.46 | .NET 8 / Avalonia / WebView2 |
-| Windows 教师端 | 2.5.46 | .NET 8 / Avalonia / WebView2 |
-| 学校服务 | 2.5.46 | Python / aiohttp / SQLite / WebSocket |
+| Windows 教室端 | 2.5.47 | .NET 8 / Avalonia / WebView2 |
+| Windows 教师端 | 2.5.47 | .NET 8 / Avalonia / WebView2 |
+| 学校服务 | 2.5.47 | Python / aiohttp / SQLite / WebSocket |
 | 视频展台插件 | 1.2.1 | .NET 8 / Windows Forms / WebView2 |
 
 本仓库包含教室端创意工坊中的视频展台和纸卡答题。源码、Release 附件和学校服务器分别更新，公开下载入口以实际发布内容为准。
 
-升级前请先阅读 [2.5.46 变更与升级顺序](docs/releases/发布记录-2.5.46.md)，在学校服务和客户端都升级后再改班或重绑。
+升级前请先阅读 [2.5.47 变更与升级顺序](docs/releases/发布记录-2.5.47.md)，在学校服务和客户端都升级后再改班或重绑。
 
 ## 三端分工
 
