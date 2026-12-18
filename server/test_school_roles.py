@@ -142,6 +142,33 @@ class SchoolRolesTest(unittest.IsolatedAsyncioTestCase):
                       VALUES(?,?,?,?,?,'offline',?,?)''', (sid, cid, root, '测试', sid, timestamp, timestamp + 1800000))
         return db
 
+    async def test_device_directory_batches_scope_checks_and_counts_enabled_screens_per_class(self):
+        db = self.seed_scope_records()
+        await self.login('grade1')
+        cid = self.classes['高一（1）班']
+
+        async def directory():
+            statements = []
+            db.db.set_trace_callback(lambda sql: statements.append(sql.strip().split()[0]))
+            try:
+                response, result = await self.json_request('GET', '/api/devices')
+            finally:
+                db.db.set_trace_callback(None)
+            self.assertEqual(response.status, 200, result)
+            return result['devices'], statements.count('SELECT')
+
+        before, cost = await directory()
+        self.assertEqual([row['class_id'] for row in before], [cid])
+        for index in range(12):
+            did = f'more-{index}'
+            db.run("""INSERT INTO devices(id,class_id,name,token_hash,enabled,created_at,updated_at)
+                      VALUES(?,?,?,?,?,1,1)""", (did, cid, did, did, index % 2))
+        db.run('UPDATE classes SET enabled=0 WHERE id=?', (cid,))
+        devices, after_cost = await directory()
+        self.assertEqual(len(devices), 13)
+        self.assertEqual({(row['class_id'], row['class_device_count']) for row in devices}, {(cid, 7)})
+        self.assertEqual(after_cost, cost)
+
     async def test_scoped_lists_contain_only_real_authorized_records(self):
         self.seed_scope_records()
         expected = {'principal': set(self.classes.values()),

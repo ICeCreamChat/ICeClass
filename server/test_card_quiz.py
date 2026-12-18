@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
+from device_bindings import rotate_binding
 from card_quiz_events import public_state
 from card_quiz_sessions import SessionHandlers
 from homework import defaults
@@ -209,7 +210,7 @@ class CardQuizTests(CardQuizHttpCase):
         did = self.device['deviceId']
         with self.db.transaction():
             self.db.run('UPDATE devices SET class_id=? WHERE id=?', (other, did))
-            service.rotate_binding(self.db, did, service.now_ms())
+            rotate_binding(self.db, did, service.now_ms())
         await self.sync(pending, 401)
         new_headers = {**self.dh, 'X-ICeClass-Class-Id': other,
                        'X-ICeClass-Binding': str(self.device['bindingVersion'] + 1)}
@@ -224,7 +225,7 @@ class CardQuizTests(CardQuizHttpCase):
 
         async def rotate(quiz, request, *args):
             body = await read(quiz, request, *args)
-            service.rotate_binding(self.db, self.device['deviceId'], service.now_ms())
+            rotate_binding(self.db, self.device['deviceId'], service.now_ms())
             return body
 
         with patch.object(CardQuiz, 'body', rotate):

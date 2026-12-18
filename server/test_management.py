@@ -13,6 +13,31 @@ from test_app import ServerTestCase
 
 
 class ManagementTest(ServerTestCase):
+    async def test_rebind_database_failure_keeps_old_class_and_same_invite_can_retry(self):
+        device = await self.enroll_test_device()
+        db = self.app[service.STORE_KEY]
+        did = device['deviceId']
+        _, other = await self.json_request('POST', '/api/classes', {'name': '高二（2）班'}, csrf=True)
+        _, invite = await self.json_request('POST', f"/api/classes/{other['id']}/enrollment-code", {}, csrf=True)
+        body = {'code': invite['code'], 'replaceDeviceId': did, 'enrollmentProof': 'cd' * 32}
+        headers = {'Authorization': 'Bearer ' + device['deviceToken']}
+        db.run("""CREATE TRIGGER fail_rebind BEFORE UPDATE OF binding_version ON devices BEGIN
+                  SELECT RAISE(ABORT, 'fixture failure'); END""")
+        with self.assertLogs('iceclass', level='ERROR'):
+            result = await self.client.post('/api/device/enroll', headers=headers, json=body)
+        self.assertEqual(result.status, 500)
+        await result.read()
+        self.assertFalse(db.db.in_transaction)
+        self.assertEqual(db.one('SELECT class_id,binding_version FROM devices WHERE id=?', (did,)),
+                         {'class_id': device['classId'], 'binding_version': 0})
+        self.assertFalse(db.one('SELECT 1 FROM enrollment_receipts'))
+        db.run('DROP TRIGGER fail_rebind')
+        response = await self.client.post('/api/device/enroll', headers=headers, json=body)
+        data = await response.json()
+        self.assertEqual(response.status, 200, data)
+        self.assertEqual((data['deviceId'], data['classId'], data['bindingVersion']), (did, other['id'], 1))
+        self.assertEqual(db.one('SELECT count(*) n FROM devices')['n'], 1)
+
     async def test_grade_roster_can_grow_and_change_without_replacing_class_ids(self):
         device = await self.enroll_test_device()
         for grade, count in [('高一', 16), ('高二', 14), ('高三', 14)]:
