@@ -277,6 +277,112 @@ if (require.main === module) {
     assert.equal(await page.locator('#bbLauncher').count(), 0);
     assert.equal(requests.some(call => call.path.startsWith('/api/banban/')), false);
   });
+  test('班班切换对话后丢弃旧分页的结果，保留每段草稿和新对话的翻页入口', async t => {
+    const saved = id => ({id, messages:[{role:'assistant',content:id + '的消息'}],hasMore:true,beforeId:id + '-cursor'});
+    const threads = ['甲','乙'].map(id => ({id,title:id,updatedAt:1794000000000,messageCount:2}));
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.after(() => release());
+    const {page} = await setup(t, {width:390,handle:async ({url}) => {
+      if (url.pathname === '/api/banban/conversation') {
+        const id = url.searchParams.get('conversationId');
+        if (!id) return {json:saved('甲')};
+        assert.equal(url.searchParams.get('before'), id + '-cursor');
+        if (id === '甲') await gate;
+        return {json:{id,messages:[{role:'assistant',content:id + '的早期消息'}]}};
+      }
+      if (url.pathname === '/api/banban/conversations') return {json:{conversations:threads}};
+      if (url.pathname.endsWith('/open')) return {json:saved(decodeURIComponent(url.pathname.split('/').at(-2)))};
+    }});
+    await page.locator('#bbLauncher').click();
+    const input = page.locator('#bbInput'), older = page.locator('#bbOlder');
+    async function switchTo(id) {
+      await page.locator('#bbMore').click();
+      await page.locator('#bbHistoryToggle').click();
+      await page.locator('[data-conversation-id="' + id + '"]').click();
+      await page.locator('#bbMessages').getByText(id + '的消息',{exact:true}).waitFor({timeout:3000});
+    }
+    await older.waitFor();
+    await input.fill('甲的草稿');
+    await Promise.all([page.waitForRequest(r => r.url().includes('conversation?conversationId=')), older.click()]);
+    await switchTo('乙');
+    assert.equal(await input.inputValue(), '');
+    assert.equal(await older.textContent(), '查看更早的消息');
+    await input.fill('乙的草稿');
+    const response = page.waitForResponse(r => r.url().includes('conversation?conversationId='));
+    release();
+    await (await response).finished();
+    await older.click();
+    await page.locator('#bbMessages').getByText('乙的早期消息').waitFor({timeout:3000});
+    assert.doesNotMatch(await page.locator('#bbMessages').innerText(), /甲/);
+    await switchTo('甲');
+    assert.equal(await input.inputValue(), '甲的草稿');
+    await switchTo('乙');
+    assert.equal(await input.inputValue(), '乙的草稿');
+  });
+
+  test('班班加载更多对话失败后按原位置重试，删除失败仍能返回原列表', async t => {
+    let pages = 0;
+    const row = id => ({id,title:id,updatedAt:1794000000000,messageCount:2});
+    const {page} = await setup(t,{handle:({url,request}) => {
+      if (url.pathname === '/api/banban/conversation') return {json:{id:'a',messages:[]}};
+      if (url.pathname === '/api/banban/conversations') {
+        if (!url.search) return {json:{conversations:[row('a')],nextCursor:row('a')}};
+        assert.equal(url.searchParams.get('beforeId'),'a');
+        if (++pages === 1) return {status:503,json:{error:'暂时不可用'}};
+        return {json:{conversations:[row('a'),row('b')]}};
+      }
+      if (url.pathname.endsWith('/conversations/b') && request.method() === 'DELETE') return {status:503,json:{error:'请稍后再试'}};
+    }});
+    await page.locator('#bbLauncher').click();
+    await page.locator('#bbMore').click();
+    await page.locator('#bbHistoryToggle').click();
+    await page.locator('#bbHistoryMore').click();
+    await page.locator('#bbHistoryRetry').click();
+    await page.locator('#bbHistoryRetry').waitFor({state:'hidden'});
+    await page.locator('#bbHistoryList[aria-busy="false"]').waitFor();
+    assert.equal(pages, 2);
+    assert.equal(await page.locator('.bb-thread').count(), 2);
+    const remove = page.locator('[data-delete-id="b"]');
+    await remove.click();
+    await page.locator('#bbHistoryDeleteConfirm').click();
+    await page.locator('#bbHistoryDeleteStatus').getByText(/请稍后再试/).waitFor({timeout:3000});
+    await page.keyboard.press('Escape');
+    assert.equal(await remove.evaluate(el => el === document.activeElement), true);
+    assert.equal(await page.locator('.bb-thread').count(), 2);
+  });
+
+  test('班班保存清理周期后迟到的旧列表不会改回原设置，键盘焦点回到设置入口', async t => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.after(() => release());
+    const policy = {cycle:'monthly',nextCleanupAt:1794000000000};
+    const {page} = await setup(t,{handle:async ({url,request}) => {
+      if (url.pathname === '/api/banban/conversation') return {json:{id:'a',messages:[],policy}};
+      if (url.pathname === '/api/banban/conversations') {
+        await gate;
+        return {json:{conversations:[],policy}};
+      }
+      if (url.pathname === '/api/banban/history-policy') {
+        assert.equal(request.method(),'PUT');
+        assert.deepEqual(request.postDataJSON(),{cycle:'weekly'});
+        return {json:{...policy,cycle:'weekly'}};
+      }
+    }});
+    await page.locator('#bbLauncher').click();
+    await page.locator('#bbMore').click();
+    await page.locator('#bbHistoryToggle').click();
+    const admin = page.locator('#bbHistoryAdmin');
+    await admin.click();
+    await page.locator('#bbHistoryCycle').selectOption('weekly');
+    await page.locator('#bbHistoryPolicySave').press('Enter');
+    await admin.waitFor({timeout:3000});
+    assert.ok(await admin.evaluate(el => el === document.activeElement));
+    release();
+    await page.locator('#bbHistoryList[aria-busy="false"]').waitFor({state:'attached',timeout:3000});
+    assert.equal(await page.locator('#bbHistoryPolicy').textContent(), '每周一清理');
+  });
+
   test('班班桌面面板可移动、独立调整宽高和恢复大小，收起后保留草稿', async t => {
     const {page} = await setup(t, {handle:({url,request}) => {
       if (url.pathname === '/api/banban/conversation') return {json:{id:'thread',messages:[]}};

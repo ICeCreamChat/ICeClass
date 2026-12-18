@@ -1087,7 +1087,8 @@
         retry.setAttribute("aria-disabled", "true");
         try {
           const scripts = ["/banban-rig.js?v=2", "/banban-motion.js?v=4", "/banban-operations.js?v=13",
-            "/banban-voice.js?v=8", "/banban-messages.js?v=1", "/banban-stream.js?v=1", "/banban.js?v=72"];
+            "/banban-voice.js?v=8", "/banban-messages.js?v=1", "/banban-stream.js?v=1",
+            "/banban-history.js?v=1", "/banban.js?v=73"];
           if (window.ICeClassVoiceHost?.version !== 1 || !window.chrome?.webview) scripts.push("/banban-web-voice.js?v=4");
           await Promise.all([styles("banban"), ...scripts.map(script)]);
           if (!current()) return;

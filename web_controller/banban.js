@@ -12,14 +12,12 @@
   let panelPosition = null, settingsScroll = 0, settingsConfig = null, settingsBusy = false;
   let settingsTarget = 'account', settingsKeyAddress = '';
   let conversationReady = Promise.resolve(), lastIncomplete = null, changingConversation = false;
-  let conversationId = null, threads = [], threadCursor = null, threadLoading = false, threadRevision = 0;
-  let olderCursor = null, olderLoading = false, historyPolicy = null, historyPolicyBusy = false, conversationLoaded = false;
+  let conversationId = null, conversationLoaded = false, historyPanel;
   let accountGeneration = 0, navigationRevision = 0;
   let quotaRevision = 0, quotaBusy = false;
   let voice = null;
   let messages;
   let voiceDraft = false, draftRevision = 0, correction = null;
-  let deletingThread = null, deleteBusy = false;
   const drafts = new Map();
   let character = null;
   let reminder = null, reminderTimer = 0, lastActivity = Date.now(), reminderShown = false, disposed = false;
@@ -370,9 +368,7 @@
     history = saved.messages.map(m => ({role: m.role, content: m.content})); lastIncomplete = null;
     $('bbMessages').replaceChildren(messages.renderSaved(saved.messages));
     $('bbWelcome').hidden = Boolean(history.length);
-    olderCursor = saved.hasMore ? saved.beforeId : null;
-    olderLoading = false;
-    $('bbOlder').hidden = !olderCursor; $('bbOlder').disabled = false;
+    historyPanel.restore(saved);
     $('bbRestore').hidden = true; $('bbPresence').hidden = true; $('bbLiveStatus').hidden = true;
     if (saved.scope?.start) {
       scope = saved.scope; grades.clear(); (scope.grades || '').split(',').filter(Boolean).forEach(g => grades.add(g)); syncScope();
@@ -383,11 +379,11 @@
     draftChanged();
     $('bbTitle').title = saved.title || '班班';
     messages.followups(saved.messages.at(-1)?.cards); headerMascot(); composeState(); scrollBottom();
-    paintHistoryPolicy(saved.policy); renderThreads();
     $('bbHeaderStatus').textContent = history.length ? '上次聊到的还在，我们接着看' : '新对话';
   }
   async function restoreConversation() {
     const generation = accountGeneration;
+    $('bbRestore').hidden = true;
     try {
       const saved = await api('/api/banban/conversation');
       if (!disposed && generation === accountGeneration) applyConversation(saved);
@@ -397,144 +393,15 @@
       $('bbHeaderStatus').textContent = '历史对话暂未读取，请重新读取后继续';
     }
   }
-  function historyDate(timestamp, full = false) {
-    return new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', month:'numeric', day:'numeric',
-      ...(full ? {hour:'2-digit', minute:'2-digit', hour12:false} : {})}).format(new Date(timestamp));
-  }
-  function paintHistoryPolicy(policy) {
-    if (!policy) return;
-    historyPolicy = policy;
-    $('bbHistoryPolicy').textContent = policy.cycle === 'weekly' ? '每周一清理' : '每月1日清理';
-    $('bbHistoryNext').replaceChildren(node('span', `下次 ${historyDate(policy.nextCleanupAt, true)}`), node('span', '北京时间'));
-    $('bbHistoryPolicyPlan').textContent = `下次清理：${historyDate(policy.nextCleanupAt, true)}（北京时间）`;
-    if ($('bbHistoryPolicyEditor').hidden) $('bbHistoryCycle').value = policy.cycle;
-    historyPolicyControls();
-  }
-  function historyPolicyControls() {
-    $('bbHistoryAdmin').disabled = historyPolicyBusy || !historyPolicy;
-    $('bbHistoryPolicyBack').disabled = historyPolicyBusy;
-    $('bbHistoryCycle').disabled = historyPolicyBusy;
-    $('bbHistoryPolicySave').disabled = historyPolicyBusy || !historyPolicy || $('bbHistoryCycle').value === historyPolicy.cycle;
-    $('bbHistoryPolicySave').textContent = historyPolicyBusy ? '正在保存…' : '保存设置';
-  }
-  function showHistoryPolicy(show, focus = true) {
-    $('bbHistoryOverview').hidden = show; $('bbHistoryPolicyEditor').hidden = !show;
-    if (show) {
-      $('bbHistoryCycle').value = historyPolicy?.cycle || 'monthly';
-      $('bbHistoryPolicyStatus').textContent = '';
-      historyPolicyControls();
-      if (focus) $('bbHistoryPolicyBack').focus({preventScroll:true});
-    } else if (focus) $('bbHistoryAdmin').focus({preventScroll:true});
-  }
-  function renderThreads() {
-    const list = $('bbHistoryList'); list.replaceChildren();
-    let lastGroup = '';
-    threads.forEach(thread => {
-      const day = new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit'}).format(new Date(thread.updatedAt));
-      const group = day === localDay() ? '今天' : historyDate(thread.updatedAt);
-      if (group !== lastGroup) { list.append(node('h3', group, 'bb-history-day')); lastGroup = group; }
-      const item = button('', 'bb-thread', () => switchConversation(thread.id));
-      item.title = thread.title; item.dataset.conversationId = thread.id;
-      if (thread.id === conversationId) item.setAttribute('aria-current', 'true');
-      item.disabled = Boolean(pending) || changingConversation;
-      const heading = node('span', undefined, 'bb-thread-heading');
-      heading.append(node('strong', thread.title));
-      const time = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', hour12:false}).format(new Date(thread.updatedAt));
-      const meta = node('span', undefined, 'bb-thread-meta');
-      meta.append(node('small', `${time} · ${Math.floor(thread.messageCount / 2)}轮`));
-      if (thread.id === conversationId) meta.append(node('span', '当前', 'bb-thread-current'));
-      item.append(heading, meta);
-      const row = node('div', undefined, 'bb-thread-row');
-      const remove = button('', 'bb-tool bb-icon-button bb-thread-delete', () => showHistoryDelete(thread));
-      remove.dataset.deleteId = thread.id;
-      remove.setAttribute('aria-controls', 'bbHistoryDeleteEditor');
-      remove.setAttribute('aria-label', `删除对话：${thread.title}`); remove.title = '删除这段对话';
-      remove.disabled = item.disabled;
-      const trash = document.createElement('img'); trash.className = 'bb-icon'; trash.src = icon('trash-2'); trash.alt = '';
-      remove.append(trash); row.append(item, remove); list.append(row);
-    });
-    $('bbHistoryEmpty').hidden = threadLoading || Boolean(threads.length);
-    $('bbHistoryMore').hidden = !threadCursor;
-    $('bbHistoryMore').disabled = threadLoading;
-    $('bbHistoryNew').disabled = changingConversation || Boolean(pending) || !conversationLoaded;
-    $('bbNew').disabled = changingConversation || Boolean(pending) || !conversationLoaded;
-  }
-  async function loadThreads(more = false) {
-    if (threadLoading || disposed) return;
-    const rev = ++threadRevision;
-    threadLoading = true; $('bbHistoryStatus').textContent = '正在加载对话…'; $('bbHistoryRetry').hidden = true;
-    $('bbHistoryList').setAttribute('aria-busy', 'true'); renderThreads();
-    const params = more && threadCursor ? '?' + new URLSearchParams({beforeUpdated:threadCursor.updatedAt, beforeId:threadCursor.id}) : '';
-    try {
-      const data = await api('/api/banban/conversations' + params);
-      if (disposed || rev !== threadRevision) return;
-      const unique = new Map((more ? threads : []).map(t => [t.id, t]));
-      data.conversations.forEach(t => unique.set(t.id, t)); threads = [...unique.values()]; threadCursor = data.nextCursor;
-      paintHistoryPolicy(data.policy); $('bbHistoryStatus').textContent = '';
-    } catch (error) {
-      if (!disposed && rev === threadRevision) { $('bbHistoryStatus').textContent = '暂时无法加载对话，请重试。'; $('bbHistoryRetry').hidden = false; }
-    } finally {
-      if (rev === threadRevision) {
-        threadLoading = false;
-        if (!disposed) { $('bbHistoryList').setAttribute('aria-busy', 'false'); renderThreads(); }
-      }
-    }
-  }
-  function closeHistoryDelete(focus = false) {
-    const id = deletingThread?.id;
-    deletingThread = null; $('bbHistoryDeleteEditor').hidden = true; $('bbHistoryOverview').hidden = false;
-    if (focus) ($('bbHistoryList').querySelector(`[data-delete-id="${CSS.escape(id || '')}"]`) || $('bbHistoryClose')).focus({preventScroll:true});
-  }
-  function showHistoryDelete(thread) {
-    if (pending || changingConversation || deleteBusy) return;
-    deletingThread = thread; showHistoryPolicy(false, false);
-    $('bbHistoryOverview').hidden = true; $('bbHistoryDeleteEditor').hidden = false;
-    $('bbHistoryDeleteTitle').textContent = thread.title; $('bbHistoryDeleteStatus').textContent = '';
-    $('bbHistoryDeleteCancel').focus({preventScroll:true});
-  }
-  async function deleteConversation(e) {
-    e.preventDefault();
-    if (!deletingThread || deleteBusy || pending || changingConversation) return;
-    const target = deletingThread, generation = accountGeneration;
-    deleteBusy = true; changingConversation = true; composeState(); renderThreads();
-    $('bbHistoryDeleteCancel').disabled = true; $('bbHistoryDeleteConfirm').disabled = true;
-    $('bbHistoryDeleteConfirm').textContent = '删除中…'; $('bbHistoryDeleteStatus').textContent = '';
-    // A list request started before deletion must not restore its stale row.
-    threadRevision++; threadLoading = false;
-    if (conversationId === target.id) revision++;
-    try {
-      const result = await api(`/api/banban/conversations/${encodeURIComponent(target.id)}`, {method:'DELETE'});
-      if (disposed || generation !== accountGeneration) return;
-      drafts.delete(target.id); threads = threads.filter(t => t.id !== target.id);
-      if (conversationId === target.id) {
-        character.reset(); applyConversation(result.conversation); loadContext();
-      }
-      closeHistoryDelete(); $('bbHistoryClose').focus({preventScroll:true});
-      window.ICeClass.toast('对话已永久删除');
-      await loadThreads();
-    } catch (error) {
-      if (!disposed && generation === accountGeneration) {
-        $('bbHistoryDeleteStatus').textContent = error.message;
-        window.ICeClass.toast('对话未删除：' + error.message);
-      }
-    } finally {
-      if (!disposed && generation === accountGeneration) {
-        deleteBusy = false; changingConversation = false;
-        $('bbHistoryDeleteCancel').disabled = false; $('bbHistoryDeleteConfirm').disabled = false;
-        $('bbHistoryDeleteConfirm').textContent = '永久删除'; composeState(); renderThreads();
-      }
-    }
-  }
   function showHistory(show, focus = true) {
-    closeHistoryDelete();
-    showHistoryPolicy(false, false);
+    historyPanel.resetEditors();
     $('bbHistory').hidden = !show;
     $('bbHistoryToggle').setAttribute('aria-expanded', String(show));
     syncPanelLayout();
     if (show) {
       setScopeEditor(false, false); options(false);
       if (focus) $('bbHistoryClose').focus({preventScroll:true});
-      loadThreads();
+      void historyPanel.loadThreads();
     } else if (focus) $('bbMore').focus({preventScroll:true});
   }
   function syncHistoryLayout() {
@@ -552,13 +419,14 @@
     voice?.cancelRecording?.();
     const generation = accountGeneration;
     if (id && id === conversationId) { showHistory($('bbPanel').classList.contains('bb-history-docked'), false); $('bbInput').focus({preventScroll:true}); return; }
-    drafts.set(conversationId || 'new', {text: $('bbInput').value, voice: voiceDraft});
     draftChanged();
-    changingConversation = true; composeState(); renderThreads();
+    changingConversation = true; composeState(); historyPanel.refresh();
     $('bbHistoryStatus').textContent = id ? '正在打开对话…' : '正在新建对话…';
     try {
       const saved = await api(id ? `/api/banban/conversations/${encodeURIComponent(id)}/open` : '/api/banban/conversations', {method:'POST'});
       if (disposed || generation !== accountGeneration) return;
+      // The composer stays editable while the next conversation loads.
+      drafts.set(conversationId || 'new', {text: $('bbInput').value, voice: voiceDraft});
       if (!id) drafts.delete(saved.id);
       revision++; character.reset(); applyConversation(saved); showHistory($('bbPanel').classList.contains('bb-history-docked'), false); options(false);
       if (!$('bbSettings').hidden) closeSettings();
@@ -570,7 +438,7 @@
     } finally {
       if (generation === accountGeneration) {
         changingConversation = false;
-        if (!disposed) { composeState(); renderThreads(); }
+        if (!disposed) { composeState(); historyPanel.refresh(); }
       }
     }
   }
@@ -597,21 +465,6 @@
     } catch (error) {
       if (!disposed && generation === accountGeneration) window.ICeClass.toast(error.message);
     }
-  }
-  async function loadOlder() {
-    if (!olderCursor || olderLoading || changingConversation || pending) return;
-    olderLoading = true; $('bbOlder').disabled = true; $('bbOlder').textContent = '正在读取…';
-    const id = conversationId, scroller = $('bbScroll'), rev = revision;
-    try {
-      const saved = await api('/api/banban/conversation?' + new URLSearchParams({conversationId:id, before:olderCursor}));
-      if (disposed || id !== conversationId || rev !== revision) return;
-      const height = scroller.scrollHeight, top = scroller.scrollTop;
-      $('bbMessages').prepend(messages.renderSaved(saved.messages));
-      history.unshift(...saved.messages.map(m => ({role:m.role,content:m.content})));
-      olderCursor = saved.hasMore ? saved.beforeId : null; $('bbOlder').hidden = !olderCursor;
-      scroller.scrollTop = top + scroller.scrollHeight - height;
-    } catch (error) { if (!disposed) window.ICeClass.toast('历史消息未读取：' + error.message); }
-    finally { if (rev === revision) { olderLoading = false; if (!disposed) { $('bbOlder').disabled = false; $('bbOlder').textContent = '查看更早的消息'; } } }
   }
   function navigate(view, target = {}, anchor) {
     if (!['reading', 'history', 'console', 'classroom-voice', 'controls', 'classes', 'teachers', 'quiet', 'settings'].includes(view)) return;
@@ -661,7 +514,7 @@
     composeState();
     $('bbMessages').setAttribute('aria-busy', String(value));
     $('bbScopeToggle').disabled = value; $('bbSettingsOpen').disabled = value;
-    $('bbOlder').disabled = value; renderThreads();
+    historyPanel.refresh();
   }
   async function ask(text, {reuse = false, inputMode = 'text', valid = () => true, fromComposer = false} = {}) {
     await conversationReady;
@@ -1094,10 +947,8 @@
       <button id="bbQuotaRefresh" class="bb-tool" type="button" hidden>刷新次数</button>`;
     const inputCount = '<small id="bbInputCount" class="bb-input-note" hidden></small>';
     quotaRevision++; quotaBusy = false;
-    deletingThread = null; deleteBusy = false;
     settingsTarget = 'account'; settingsConfig = null; settingsBusy = false;
-    history = []; conversationId = null; threads = []; threadCursor = null; threadLoading = false;
-    historyPolicy = null; historyPolicyBusy = false; olderCursor = null; olderLoading = false; conversationLoaded = false;
+    history = []; conversationId = null; conversationLoaded = false;
     changingConversation = false; pending = null; lastIncomplete = null; voiceDraft = false; drafts.clear();
     analysisClasses = null; schoolAnalysis = false; panelPosition = null; settingsConfig = null; settingsBusy = false; reminderShown = false;
     const root = node('div', undefined, 'banban-root'); root.id = 'banbanRoot';
@@ -1267,6 +1118,23 @@
       </section>`;
     document.body.append(root); $('bbLauncher').prepend(mascot()); $('bbSayHello').append(mascot()); $('bbHeaderMascot').append(mascot());
     const scroller = $('bbScroll');
+    const account = accountGeneration;
+    historyPanel = window.ICeClassBanbanHistory({node, button, icon, localDay}, {
+      api, switchConversation, showHistory,
+      current: () => !disposed && account === accountGeneration && !window.ICeClass.state.sessionExpired,
+      state: () => ({conversationId, conversationLoaded, busy: changingConversation || Boolean(pending)}),
+      setChanging(value) { changingConversation = value; composeState(); },
+      onDeleted(id, saved) {
+        drafts.delete(id);
+        if (conversationId === id) {
+          revision++; character.reset(); applyConversation(saved); loadContext();
+        }
+      },
+      prepend(items) {
+        $('bbMessages').prepend(messages.renderSaved(items));
+        history.unshift(...items.map(m => ({role:m.role,content:m.content})));
+      }
+    });
     let viewportHeight = scroller.clientHeight;
     const scrollResize = new ResizeObserver(() => {
       const height = scroller.clientHeight;
@@ -1353,30 +1221,7 @@
       sendDraft();
     };
     $('bbNew').onclick = () => { options(false, true); void switchConversation(); };
-    $('bbHistoryNew').onclick = () => switchConversation();
-    $('bbHistoryToggle').onclick = () => showHistory(true);
-    $('bbHistoryClose').onclick = () => showHistory(false);
-    $('bbHistoryScrim').onclick = () => showHistory(false);
-    $('bbHistoryMore').onclick = () => loadThreads(true);
-    $('bbHistoryRetry').onclick = () => loadThreads();
-    $('bbHistoryDeleteCancel').onclick = () => closeHistoryDelete(true);
-    $('bbHistoryDeleteEditor').onsubmit = deleteConversation;
-    $('bbOlder').onclick = loadOlder;
     $('bbRestore').onclick = () => { conversationReady = restoreConversation(); };
-    $('bbHistoryAdmin').onclick = () => showHistoryPolicy(true);
-    $('bbHistoryPolicyBack').onclick = () => showHistoryPolicy(false);
-    $('bbHistoryCycle').onchange = () => { $('bbHistoryPolicyStatus').textContent = ''; historyPolicyControls(); };
-    $('bbHistoryPolicyEditor').onsubmit = async e => {
-      e.preventDefault();
-      if ($('bbHistoryPolicySave').disabled) return;
-      const generation = accountGeneration;
-      historyPolicyBusy = true; historyPolicyControls(); $('bbHistoryPolicyStatus').textContent = '正在保存…';
-      try {
-        const policy = await api('/api/banban/history-policy', {method:'PUT', body:JSON.stringify({cycle:$('bbHistoryCycle').value})});
-        if (!disposed && generation === accountGeneration) { paintHistoryPolicy(policy); showHistoryPolicy(false); window.ICeClass.toast('清理周期已保存'); }
-      } catch (error) { if (!disposed && generation === accountGeneration) $('bbHistoryPolicyStatus').textContent = '未保存：' + error.message; }
-      finally { if (!disposed && generation === accountGeneration) { historyPolicyBusy = false; historyPolicyControls(); } }
-    };
     $('bbScopeToggle').onclick = () => {
       const show = $('bbScopeEditor').hidden;
       if (show) { grades.clear(); (scope.grades || '').split(',').filter(Boolean).forEach(g => grades.add(g)); syncScope(); }
@@ -1457,9 +1302,7 @@
       e.stopPropagation();
       if (voice?.cancelRecording?.()) { e.preventDefault(); return; }
       if (!$('bbHistory').hidden) {
-        if (!$('bbHistoryDeleteEditor').hidden) { if (!deleteBusy) closeHistoryDelete(true); }
-        else if (!$('bbHistoryPolicyEditor').hidden) showHistoryPolicy(false);
-        else showHistory(false);
+        historyPanel.back();
       } else if (!$('bbOptions').hidden) options(false, true);
       else if (!$('bbScopeEditor').hidden) setScopeEditor(false);
       else close();
@@ -1469,7 +1312,7 @@
     }
     window.addEventListener('resize', resizeViewport);
     compactPanel.addEventListener('change', resizeViewport);
-    function dispose() { if (disposed) return; voice?.dispose(); voice = null; window.ICeClassBanbanOperations?.dispose(); disposed = true; initialized = false; accountGeneration++; revision++; contextRevision++; threadRevision++; pending?.abort(); correction?.abort(); correction = null; clearTimeout(reminder); hideReminder(); scrollResize.disconnect(); motionPreference.removeEventListener('change', motion); window.removeEventListener('pagehide', dispose); window.removeEventListener('resize', resizeViewport); compactPanel.removeEventListener('change', resizeViewport); $('mainNav').removeEventListener('click', pageNavigation); document.removeEventListener('pointerdown', activity); document.removeEventListener('keydown', activity); document.removeEventListener('pointerdown', dismissOptions); character.dispose(); history = []; drafts.clear(); analysisClasses = null; schoolAnalysis = false; }
+    function dispose() { if (disposed) return; voice?.dispose(); voice = null; window.ICeClassBanbanOperations?.dispose(); disposed = true; initialized = false; accountGeneration++; revision++; contextRevision++; pending?.abort(); correction?.abort(); correction = null; clearTimeout(reminder); hideReminder(); scrollResize.disconnect(); motionPreference.removeEventListener('change', motion); window.removeEventListener('pagehide', dispose); window.removeEventListener('resize', resizeViewport); compactPanel.removeEventListener('change', resizeViewport); $('mainNav').removeEventListener('click', pageNavigation); document.removeEventListener('pointerdown', activity); document.removeEventListener('keydown', activity); document.removeEventListener('pointerdown', dismissOptions); character.dispose(); history = []; drafts.clear(); analysisClasses = null; schoolAnalysis = false; }
     window.addEventListener('iceclass-logout', () => { dispose(); root.remove(); }, {once:true});
     window.addEventListener('pagehide', dispose, {once: true});
     composeState(); dragLauncher(); if (floating) dragPanel(); fromPage(); conversationReady = restoreConversation();
