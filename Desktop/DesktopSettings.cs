@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -62,7 +63,19 @@ internal sealed record LaunchOptions(string DataDirectory, string? Endpoint, boo
     internal static string DefaultDataDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ICeClass", "Desktop");
 
-    internal string InstanceName => "ICeClass.Desktop." + Environment.UserName + (Review ? ".Review" : "");
+    internal string InstanceName
+    {
+        get
+        {
+            var name = "ICeClass.Desktop." + Environment.UserName;
+            if (!Review) return name;
+            // The mutex and activation pipe must select the same data directory.
+            var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(DataDirectory));
+            if (string.Equals(directory, DefaultDataDirectory, StringComparison.OrdinalIgnoreCase)) return name;
+            var key = SHA256.HashData(Encoding.UTF8.GetBytes(directory.ToUpperInvariant()));
+            return name + ".Review." + Convert.ToHexString(key)[..24];
+        }
+    }
 
     internal string RestartArguments(bool preserveEndpoint = true)
     {

@@ -99,6 +99,14 @@ try
 }
 finally { if (Directory.Exists(temporary)) Directory.Delete(temporary, true); }
 var options = LaunchOptions.Parse(["--server", "http://127.0.0.1:8838", "--data-dir", "C:\\Users\\A B\\预览"]);
+Assert(options.InstanceName != LaunchOptions.Parse(["--data-dir", @"C:\Users\A B\另一份预览"]).InstanceName,
+    "A second review profile cannot activate a window using another profile");
+Assert(options.InstanceName == LaunchOptions.Parse(["--data-dir", @"c:\users\A B\预览\"]).InstanceName,
+    "Case and a trailing separator still identify the same review profile");
+Assert(LaunchOptions.Parse([]).InstanceName == "ICeClass.Desktop." + Environment.UserName,
+    "The installed teacher app keeps its existing single-instance name");
+Assert(LaunchOptions.Parse(["--data-dir", LaunchOptions.DefaultDataDirectory]).InstanceName == LaunchOptions.Parse([]).InstanceName,
+    "An explicit default directory must not open the same profile twice");
 Assert(options.RestartArguments().Contains("\"C:\\Users\\A B\\预览\""), "Restart keeps quoted review profile");
 Assert(options.RestartArguments().Contains("http://127.0.0.1:8838"), "Update keeps review server");
 Assert(!options.RestartArguments(preserveEndpoint: false).Contains("--server"), "Settings restart uses saved server");

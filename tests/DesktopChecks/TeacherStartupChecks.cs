@@ -13,15 +13,16 @@ internal static class TeacherStartupChecks
 
     internal static async Task RunAsync(string healthyClient, string brokenClient, string root)
     {
-        if (Mutex.TryOpenExisting(@"Local\ICeClass.Desktop." + Environment.UserName + ".Review", out var existing))
+        var data = Path.Combine(root, "existing teacher data 教师");
+        var profile = LaunchOptions.Parse(["--data-dir", data]);
+        if (Mutex.TryOpenExisting(@"Local\" + profile.InstanceName, out var existing))
         {
             existing.Dispose();
-            throw new InvalidOperationException("Close the separate desktop review instance before running the startup checks.");
+            throw new InvalidOperationException("The teacher startup test profile is already in use.");
         }
 
         var install = Path.Combine(root, "installed");
         var updates = Path.Combine(install, ".updates");
-        var data = Path.Combine(root, "existing teacher data 教师");
         var settings = Path.Combine(data, "settings.json");
         var executable = Path.Combine(install, Executable);
         Directory.CreateDirectory(updates);
