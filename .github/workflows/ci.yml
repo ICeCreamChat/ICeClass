@@ -64,7 +64,7 @@ jobs:
             fi
           done
           node --test --test-concurrency=2 "${wechat[@]}" \
-            scripts/test-ideas-*.cjs \
+            scripts/test-ideas-*.cjs scripts/test-banban-steward.cjs scripts/test-banban-voice.cjs \
             scripts/test-card-quiz-model.cjs scripts/test-card-quiz-results.cjs scripts/test-card-quiz-journal.cjs \
             scripts/test-card-quiz-scanner.cjs scripts/test-card-quiz-video.cjs \
             scripts/test-card-quiz-print-origin.cjs scripts/test-island-schedule.cjs \
@@ -121,7 +121,7 @@ jobs:
           }
 
   classroom:
-    name: Exercise whiteboard and phone in Edge
+    name: Exercise whiteboard, phone and teacher workbench in Edge
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
@@ -134,3 +134,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --test --test-concurrency=2 scripts/test-card-quiz-classroom.cjs scripts/test-card-quiz-phone.cjs
+      - run: node --test scripts/test-teacher-ui.cjs

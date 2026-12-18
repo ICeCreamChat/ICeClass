@@ -399,6 +399,43 @@ if (require.main === module) {
     await page.waitForFunction(() => document.activeElement.id === 'bbInput' && !document.activeElement.value);
   });
 
+  test('班班历史只恢复消息，长回复按文本展示，折叠、强调和新提问各自独立', async t => {
+    const first = '今天各班早读记录均已核对完成。';
+    const text = first + '补充说明。'.repeat(50) + '**最后一条** <i>原样展示</i>';
+    const {page,requests} = await setup(t, {handle:({url}) => {
+      if (url.pathname === '/api/banban/conversation') return {json:{id:'thread',messages:[
+        {role:'user',content:'**情况**如何？'},
+        {role:'assistant',content:text+'\n当时的数据来源（追问时须重新查询）：旧依据',mode:'local',operations:[{id:'saved'}]}
+      ]}};
+      if (url.pathname === '/api/banban/operations/saved') return {json:{id:'saved',kind:'teacher',
+        action:'teacher.page.reading',title:'查看早读记录',status:'succeeded',updatedAt:1,result:{detail:'已查看'}}};
+      if (url.pathname === '/api/banban/chat/stream') return {contentType:'application/x-ndjson',
+        body:[{type:'delta',text:'暂存回答'},{type:'answer_reset'},{type:'delta',text:first},
+          {type:'done',conversationId:'thread',message:{content:text,detailRequested:true,mode:'local',cards:[]}}]
+          .map(event => JSON.stringify(event)+'\n').join('')};
+    }});
+    await page.locator('#bbLauncher').click();
+    const replies = page.locator('#bbMessages .bb-message-assistant');
+    const history = replies.first(), details = history.locator('.bb-answer-extra');
+    await details.waitFor();
+    await history.getByRole('article',{name:'查看早读记录'}).waitFor();
+    assert.equal(await page.locator('#bbMessages .bb-message-user strong').textContent(),'情况');
+    assert.equal(await history.locator('.bb-answer-lead').textContent(),first);
+    assert.equal(await details.getAttribute('open'),null);
+    await details.locator('summary').press('Enter');
+    await details.getByText('最后一条',{exact:true}).waitFor();
+    assert.doesNotMatch(await history.textContent(),/旧依据/);
+    assert.equal(await history.locator('i').count(),0);
+    await page.locator('#bbInput').fill('请详细说明');
+    await page.locator('#bbComposer').evaluate(form => form.requestSubmit());
+    await replies.nth(1).getByText('最后一条',{exact:true}).waitFor();
+    assert.equal(await replies.nth(1).locator('.bb-answer-extra').count(),0);
+    assert.doesNotMatch(await replies.nth(1).textContent(),/暂存回答/);
+    assert.equal(await details.evaluate(node => node.open),true);
+    assert.deepEqual(requests.filter(r => r.path.startsWith('/api/banban/operations/')).map(r => [r.method,r.path]),
+      [['GET','/api/banban/operations/saved']]);
+  });
+
   test('触屏横屏和窄屏自适应，查看依据整行可点击和用键盘切换', async t => {
     const scope = {start:'2026-12-02',end:'2026-12-02'};
     const {page} = await setup(t, {width:850,height:400,touch:true,handle:({url}) => {

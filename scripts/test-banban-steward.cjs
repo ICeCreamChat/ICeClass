@@ -8,6 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../web_controller/banban-operations.js'), 'utf8');
 const chatSource = fs.readFileSync(path.join(__dirname, '../web_controller/banban.js'), 'utf8');
+const streamSource = fs.readFileSync(path.join(__dirname, '../web_controller/banban-stream.js'), 'utf8');
 const clone = value => structuredClone(value);
 const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
 const defer = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return {promise, resolve, reject}; };
@@ -428,8 +429,6 @@ test('voice confirmation and cancellation support the new states without dispatc
 });
 
 test('chat sends only the fresh client catalog and an aborted catalog continuation never submits chat', async () => {
-  const start = chatSource.indexOf('  async function streamQuestion('), end = chatSource.indexOf('  function navigate(', start);
-  const streamSource = chatSource.slice(start, end) + '\nwindow.streamQuestion = streamQuestion;';
   for (const legacy of [false, true]) for (const abort of [false, true]) {
     const gate = defer(), requests = [];
     const h = setup({native:false, intercept:({url, settings}) => {
@@ -441,11 +440,12 @@ test('chat sends only the fresh client catalog and an aborted catalog continuati
     }});
     h.page('ideas', '创意计划');
     h.window.ICeClassBanbanOperations.clientCatalog = () => gate.promise;
-    Object.assign(h.context, {scope:{}, conversationId:'local-conversation', navigationRevision:0, disposed:false, voice:null, TextDecoder, DOMException});
+    Object.assign(h.context, {TextDecoder, DOMException});
     vm.runInContext(streamSource, h.context);
     const controller = new AbortController();
     if (legacy) Object.defineProperties(controller.signal, {throwIfAborted:{value:undefined}, reason:{value:undefined}});
-    const pending = h.window.streamQuestion('打开创意计划', controller.signal, () => {});
+    const pending = h.window.ICeClassBanbanStream('打开创意计划', controller.signal,
+      () => ({scope:{}, conversationId:'local-conversation'}), () => {});
     if (abort) {
       const reason = new Error('教师已停止');
       controller.abort(reason);
@@ -457,4 +457,62 @@ test('chat sends only the fresh client catalog and an aborted catalog continuati
     if (!abort) assert.equal(JSON.parse(requests[0].settings.body).teacherClient.actions[0].id, 'teacher.page.ideas');
   }
   assert.equal((chatSource.match(/\.live\(event\.operation/g) || []).length, 1, 'only the live operation event calls the executor');
+});
+
+function streamFixture(chunks, {onEvent, contentType = 'application/x-ndjson; charset=utf-8'} = {}) {
+  const calls = [], events = [], controller = new AbortController();
+  const reader = {
+    async read() { return chunks.length ? {done:false, value:chunks.shift()} : {done:true}; },
+    async cancel() { calls.push('cancel'); },
+    releaseLock() { calls.push('release'); }
+  };
+  const window = {ICeClass:{api:async () => ({headers:{get:() => contentType},body:{getReader:() => reader}})}};
+  vm.runInNewContext(streamSource, {window, document:{querySelector:() => null}, TextDecoder, DOMException});
+  const run = () => window.ICeClassBanbanStream('你好',controller.signal,() => ({scope:{},conversationId:'thread'}), event => {
+    events.push(event);
+    onEvent?.(controller);
+  });
+  return {run, calls, events};
+}
+
+const encode = text => new TextEncoder().encode(text);
+
+test('班班按字节接收中文、表情与多行事件，结束后释放读取器', async () => {
+  const bytes = encode('{"type":"delta","text":"你好，班班☀️"}\r\n\n{"type":"done"}\n');
+  const stream = streamFixture(Array.from(bytes, byte => Uint8Array.of(byte)));
+  await stream.run();
+  assert.equal(stream.events[0].text,'你好，班班☀️');
+  assert.deepEqual(stream.events.map(e => e.type),['delta','done']);
+  assert.deepEqual(stream.calls,['cancel','release']);
+});
+
+test('班班保留断线前的有效内容，区分未封口、服务报错、错误格式和超过字节上限', async () => {
+  for (const [tail, error] of [
+    ['',/中途断开/],
+    ['{"type":"done"}',/中途断开/],
+    ['{"type":"done"}\n{"type":',/中途断开/],
+    ['{"type":"error","error":"请稍后重试"}\n',/请稍后重试/],
+    ['{"type":}\n',{name:'SyntaxError'}],
+    ['中'.repeat(666667),/回复过长/]
+  ]) {
+    const stream = streamFixture([encode('{"type":"delta","text":"已收到"}\n'), encode(tail)]);
+    await assert.rejects(stream.run(),error);
+    assert.equal(stream.events[0].text,'已收到');
+    assert.deepEqual(stream.calls,['cancel','release']);
+  }
+  const invalid = streamFixture([],{contentType:'text/html'});
+  await assert.rejects(invalid.run(),/连接未返回完整回复/);
+  assert.deepEqual(invalid.calls,[]);
+});
+
+test('停止或结束后的同一批数据不能再派发操作', async () => {
+  for (const abort of [true,false]) {
+    const first = abort ? 'delta' : 'done';
+    const stream = streamFixture([encode(JSON.stringify({type:first})+'\n{"type":"operation"}\n')], {
+      onEvent:controller => { if (abort) controller.abort(new Error('停止接收')); }
+    });
+    await assert.rejects(stream.run(), abort ? /停止接收/ : /回复已结束/);
+    assert.deepEqual(stream.events.map(e => e.type),[first]);
+    assert.deepEqual(stream.calls,['cancel','release']);
+  }
 });
