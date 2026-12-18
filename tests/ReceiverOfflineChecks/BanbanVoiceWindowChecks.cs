@@ -61,6 +61,13 @@ public sealed class BanbanWindowCheckApp : Application
     }
     private static Button Retry(BanbanVoiceWindow window) => Field<Border>(window, "_notice")
         .GetVisualDescendants().OfType<Button>().Single();
+
+    // The error state can change before Avalonia lays out the notice and hides
+    // the native browser. Require both states within the original deadline.
+    private static bool RetryExposed(BanbanVoiceWindow window) =>
+        window.IsVisible && window.WindowState != WindowState.Minimized && Field<bool>(window, "_connectionFailed") &&
+        Retry(window) is { IsEnabled: true, Bounds.Width: > 0, Bounds.Height: > 0 } && NoticeExposed(window);
+
     private static bool NoticeExposed(BanbanVoiceWindow window)
     {
         var retry = Retry(window);
@@ -99,6 +106,8 @@ public sealed class BanbanWindowCheckApp : Application
                 if (window is not null)
                 {
                     Console.WriteLine("Native status: " + Field<TextBlock>(window, "_status").Text);
+                    Console.WriteLine($"Window: {window.WindowState}, visible={window.IsVisible}, notice={Field<Border>(window, "_notice").IsVisible}, " +
+                        $"browser={Field<ReadingBrowser>(window, "_browser").IsVisible}");
                     try
                     {
                         var core = Field<ReadingBrowser>(window, "_browser").Core;
@@ -151,9 +160,8 @@ public sealed class BanbanWindowCheckApp : Application
             {
                 server.Mode = "identity";
                 await Open();
-                await Until(() => Task.FromResult(Field<bool>(window!, "_connectionFailed")), "identity error not received");
-                await Task.Delay(200);
-                Assert(NoticeExposed(window!), "identity error and reconnect action are visible over the native host");
+                await Until(() => Task.FromResult(RetryExposed(window!)), "identity error did not expose retry");
+                Assert(RetryExposed(window!), "identity error and reconnect action are visible over the native host");
                 server.Mode = "healthy";
                 Assert(!window!.RetryFailedNavigation(), "a device reconnect does not retry an identity failure");
                 Retry(window!).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -165,9 +173,8 @@ public sealed class BanbanWindowCheckApp : Application
             {
                 server.Mode = "unassigned";
                 await Open();
-                await Until(() => Task.FromResult(Field<bool>(window!, "_connectionFailed")), "unassigned teacher identity error not received");
-                await Task.Delay(100);
-                Assert(NoticeExposed(window!) && Retry(window!).IsEnabled
+                await Until(() => Task.FromResult(RetryExposed(window!)), "unassigned teacher error did not expose retry");
+                Assert(RetryExposed(window!)
                     && Field<TextBlock>(window!, "_status").Text == FixtureServer.UnassignedMessage,
                     "a classroom without an assigned teacher exposes the exact assignment error and reconnect action");
                 Assert(!Field<bool>(window!, "_authorized") && await Script("window.ICeClass.state.user === null && document.getElementById('authPage').classList.contains('hidden') && document.getElementById('appShell').classList.contains('hidden')"),
@@ -200,9 +207,8 @@ public sealed class BanbanWindowCheckApp : Application
             {
                 server.Mode = "navigation-error";
                 await Open();
-                await Until(() => Task.FromResult(Field<bool>(window!, "_connectionFailed")), "failed navigation not reported");
-                await Task.Delay(100);
-                Assert(NoticeExposed(window!), "failed navigation exposes the network failure and reconnect button");
+                await Until(() => Task.FromResult(RetryExposed(window!)), "failed navigation did not expose retry");
+                Assert(RetryExposed(window!), "failed navigation exposes the network failure and reconnect button");
                 server.Mode = "healthy";
                 Retry(window!).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await Until(Authorized, "navigation retry did not authorize");
@@ -224,8 +230,14 @@ public sealed class BanbanWindowCheckApp : Application
                 server.Mode = "no-bridge";
                 await Open();
                 await Until(() => Task.FromResult(Field<ReadingBrowser>(window!, "_browser").Core!.Source == server.Endpoint + "/"), "bootstrap navigation");
-                await Until(() => Task.FromResult(Field<bool>(window!, "_connectionFailed")), "successful navigation without a ready bridge stayed pending", 37);
-                Assert(NoticeExposed(window!), "missing page initialization reaches a visible bounded failure");
+                // A minimized HWND has no usable screen coordinates. Exercise the
+                // timeout there, then restore this fixture before the native hit test.
+                window!.WindowState = WindowState.Minimized;
+                await Until(() => Task.FromResult(Field<bool>(window, "_connectionFailed") && Retry(window).IsEnabled),
+                    "missing bridge did not enable retry", 35);
+                window.WindowState = WindowState.Normal;
+                await Until(() => Task.FromResult(RetryExposed(window)), "retry not exposed after restoring the window", 2);
+                Assert(RetryExposed(window), "missing page initialization exposes retry after restoring the window");
                 server.Mode = "healthy";
                 Retry(window!).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await Until(Authorized, "bootstrap retry did not authorize");
