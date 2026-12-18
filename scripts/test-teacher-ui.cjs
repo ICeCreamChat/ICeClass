@@ -1207,13 +1207,19 @@ if (require.main === module) {
     assert.equal(assignment.role, 'grade_leader');
   });
   for (const width of [390, 1280]) test(`Voice receipt failure survives playback and retries without replay at ${width}px`, async t => {
-    let attempts = 0, refreshed = false;
+    let attempts = 0, refreshed = false, releaseReceipt;
+    const receipt = new Promise(resolve => { releaseReceipt = resolve; });
+    t.after(() => releaseReceipt());
     const {page} = await setup(t, {width, handle:async ({url}) => {
       if (url.pathname === '/api/classroom-voice') return {json:{messages:[{
         id:'receipt', class_name:refreshed ? '合成班（更名）' : '合成班', audio_duration_ms:2000, created_at:1794000000000, audio_url:'/api/mock-voice'
       }]}};
       if (url.pathname === '/api/mock-voice') return {body:'fixture-audio',contentType:'audio/wav'};
-      if (url.pathname.endsWith('/played')) return ++attempts === 1 ? {status:503,json:{error:'未同步'}} : {json:{ok:true}};
+      if (url.pathname.endsWith('/played')) {
+        if (++attempts > 1) return {json:{ok:true}};
+        await receipt;
+        return {status:503,json:{error:'未同步'}};
+      }
     }});
     await page.evaluate(() => {
       window.plays = 0;
@@ -1227,8 +1233,18 @@ if (require.main === module) {
     const play = page.locator('[data-voice-playing="receipt"]');
     await play.click();
     const player = page.locator('.classroom-voice-player');
-    if (width === 390) await player.getByText(/已听状态未同步/).waitFor({timeout:3000});
+    // The click starts an asynchronous download. End playback only after play() resolves.
+    await player.getByText('正在播放',{exact:true}).waitFor({timeout:3000});
+    if (width === 390) {
+      releaseReceipt();
+      await player.getByText(/已听状态未同步/).waitFor({timeout:3000});
+    }
     await player.locator('audio').dispatchEvent('ended');
+    if (width === 1280) {
+      assert.match(await player.innerText(), /播放完成/);
+      assert.doesNotMatch(await player.innerText(), /已听状态未同步/);
+      releaseReceipt();
+    }
     const retry = player.getByRole('button',{name:'重试同步已听'});
     await retry.waitFor({timeout:3000});
     assert.match(await player.innerText(), /播放完成/);
