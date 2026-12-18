@@ -59,6 +59,18 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.validate_source(self.source, "v2.4.0")
 
+    def test_release_archive_is_used_for_validation_and_publication(self):
+        archive = self.source / "docs/releases"
+        archive.mkdir()
+        note = archive / "发布记录-2.4.0.md"
+        note.write_text("归档版本说明", encoding="utf-8")
+        self.prepare()
+        text = (self.directory / "release-notes.md").read_text("utf-8")
+        self.assertTrue(text.endswith("归档版本说明"))
+        note.write_text("  ", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            release.validate_source(self.source, "v2.4.0")
+
     def test_checkout_must_match_tag(self):
         with patch.object(release.subprocess, "check_output", side_effect=["a" * 40, "b" * 40]):
             with self.assertRaises(ValueError):

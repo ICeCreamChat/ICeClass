@@ -41,6 +41,13 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def release_notes(source, version):
+    name = f"发布记录-{version}.md"
+    archived = source / "docs/releases" / name
+    # The current workflow can still prepare an older, unmodified tag.
+    return archived if archived.exists() else source / "docs" / name
+
+
 def validate_source(source, tag):
     version = version_from_tag(tag)
     versions = {}
@@ -60,7 +67,7 @@ def validate_source(source, tag):
     for name, actual in versions.items():
         if actual != version:
             raise ValueError(f"{tag} does not match {name}: {actual!r}.")
-    notes = source / "docs" / f"发布记录-{version}.md"
+    notes = release_notes(source, version)
     if not notes.is_file() or not notes.read_text("utf-8-sig").strip():
         raise ValueError(f"Missing release notes: {notes}")
     return version
@@ -99,7 +106,7 @@ def prepare(source, tag, directory, require_archive_signatures=False):
         "".join(f"{sha256(directory / name)}  {name}\n" for name in names[:-1]),
         encoding="utf-8", newline="\n"
     )
-    notes = (source / "docs" / f"发布记录-{version}.md").read_text("utf-8-sig")
+    notes = release_notes(source, version).read_text("utf-8-sig")
     introduction = (
         f"{MARKER}\nGitHub Actions 从 `{tag}`（`{commit}`）自动构建并验证。"
         "安装包和 Ubuntu 更新脚本见附件。可用 `SHA256SUMS` 核对下载文件。\n\n"

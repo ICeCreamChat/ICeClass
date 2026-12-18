@@ -5,7 +5,7 @@
 ## 发布新版本
 
 1. 将 `Receiver/Receiver.csproj`、`Desktop/ICeClass.Desktop.csproj`、`server/version.py`、`package.json` 和 `package-lock.json` 的版本保持一致。学校服务的 `/api/bootstrap` 会返回实际运行版本。
-2. 编写对应的 `docs/发布记录-版本号.md`，提交源码。
+2. 编写对应的 `docs/releases/发布记录-版本号.md`，提交源码。 旧标签沿用各自树内的原路径，无需回写历史版本。
 3. 创建并推送版本标签，例如：
 
 ```powershell
