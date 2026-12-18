@@ -211,7 +211,7 @@
     const progress = s ? `第 ${lesson.number} 题 · ` + (captureControls && q?.type === 'multiple' && lesson.participantCount !== undefined
       ? `本项已收 ${lesson.received} 人` : `已收 ${tally(summary)}`) : setup?.roster || '正在读取纸卡课堂…';
     const inDisc = companion && document.body.classList.contains('in-disc');
-    const preview = cameraPreview();
+    const preview = lens.view();
     currentDiscPage = !inDisc ? null : dialog?.id === 'editor' ? discEditor.describe() :
       disc.describe({pane,dialog,s,q,r,summary,lesson,recordIndex,operation,frozen,revoked:Boolean(data?.context?.revoked),renderDistribution:distributionRows,paintDistribution,images:deck?.images,
         saved:pane === 'history' ? savedJournals() : [],nextQuestion:pane === 'next' ? nextFromDeck() : null});
@@ -237,9 +237,7 @@
       multiple,multiEnabled:multiple && !$('multi-next').disabled,multiLabel:nextOption ? `下一项 ${nextOption}` : '',
       cameraRunning:scanner.running,feedback:notice.textContent,error:notice.classList.contains('error')
     });
-    const displayTrack = preview?.phone ? (!previewPeer?.follow || previewPeer.liveKey === preview.key ? previewPeer?.track : null) :
-      scanner.stream?.getVideoTracks()[0];
-    liveVideo.set(preview && !preview.folded ? preview.key : null, displayTrack);
+    lens.display(preview);
   }
   function activateWheel(id) {
     if (id === 'back' || id === 'dismiss') { back(id === 'dismiss'); return; }
@@ -273,7 +271,6 @@
   const active = () => Boolean(session() && session().endedAt === null);
   const canCapture = () => hostVisible && !document.hidden && !suspension && !disposed && !data?.context?.revoked && !frozen;
   const liveVideo = new CardQuizClassroomVideo(native);
-  let previewPeer = null, previewSetup = null, phoneLens = null, foldedPreview = '', nextPeerAt = 0, unsupportedScope = '';
   let cancelBoardOpen, lastBoardDeviceId, pendingLens = false, failedCameraRound;
   function canChangeSource() {
     // The round is already saved while waiting for the physical camera.
@@ -289,145 +286,17 @@
     return companion && document.body.classList.contains('in-disc') && canCapture() && active() && round()?.status === 'collecting'
       ? [s.id,s.currentRoundId,s.sourceId,question()?.type==='multiple' ? 'multiple' : s.generation].join('/') : '';
   }
-  function closePreviewPeer() {
-    const peer = previewPeer;
-    previewPeer = null; previewSetup = null;
-    peer?.close();
-  }
-  function cameraPreview() {
-    const scope = previewScope(), s = session(), phone = s?.source === 'phone';
-    const peer = previewPeer;
-    const samePhone = phone && active() && canCapture() && document.body.classList.contains('in-disc') &&
-      peer?.sessionId === s.id && peer.sourceId === s.sourceId;
-    if (previewSetup?.scope !== scope) previewSetup = null;
-    if (peer && (!samePhone || peer.scope !== scope)) {
-      if (!samePhone || !peer.follow) closePreviewPeer();
-      else {
-        clearTimeout(peer.viewTimer);
-        peer.scope = scope; peer.liveKey = ''; peer.viewSent = '';
-        if (!scope) peer.send('rest');
-      }
-    }
-    if (phoneLens?.scope !== scope) phoneLens = null;
-    if (!scope) { foldedPreview = ''; return null; }
-    let key;
-    if (phone) {
-      if (typeof RTCPeerConnection !== 'function' || scope === unsupportedScope) return null;
-      phoneLens ??= {scope,key:scope+'/'+crypto.randomUUID(),hidden:false};
-      if (phoneLens.hidden) return null;
-      key = phoneLens.key;
-      if (peer?.follow && samePhone) {
-        const visible = foldedPreview !== key, stamp = key + '/' + visible;
-        if (peer.viewSent !== stamp) {
-          peer.viewSent = stamp; peer.liveKey = '';
-          peer.send(JSON.stringify({view:key,round:s.currentRoundId,generation:s.generation,visible}));
-          clearTimeout(peer.viewTimer);
-          peer.viewTimer=setTimeout(()=>peer.close(),CardQuizPreview.channelTimeout);
-        }
-      }
-    } else {
-      if (!scanner.running && !(scanner.starting && pendingLens)) { foldedPreview = ''; return null; }
-      key = scope + '/board-' + scanner.opening;
-    }
-    return {key,phone,folded:foldedPreview === key};
-  }
-  function postPreview(view,frame) {
-    if (view && !view.folded && CardQuizPreview.validFrame(frame))
-      native?.postMessage({type:'preview-frame',key:view.key,frame});
-  }
-  function previewSignal() {
-    const scope = previewScope();
-    if (!scope || session().source !== 'phone' || typeof RTCPeerConnection !== 'function' || scope === unsupportedScope) return;
-    if (!previewPeer && performance.now() >= nextPeerAt) {
-      if (previewSetup?.scope !== scope) previewSetup = {scope, id:crypto.randomUUID()};
-      return {id:previewSetup.id, prepare:true};
-    }
-    if (!previewPeer?.offer) return;
-    // Carry the existing connection's offer when the board authorizes the next option.
-    return {id:previewPeer.id, ...(previewPeer.offeredGeneration===session().generation ? {} : {offer:previewPeer.offer}), answered:Boolean(previewPeer.pc.remoteDescription)};
-  }
-  function openPreviewPeer({id, scope}, iceServers, video) {
-    let peer;
-    try {
-      peer = new CardQuizPreview.Peer(id, {
-        gatherAll: nextPeerAt > 0 && !phoneLens?.hidden,
-        onOpen: () => {
-          if (previewPeer !== peer || previewScope() !== scope) return peer.close();
-          nextPeerAt = 0;
-          if (phoneLens?.hidden) phoneLens = null;
-          const view = cameraPreview();
-          if (video) peer.send('follow-rounds?');
-          peer.send('wide'); peer.send(view?.folded ? 'hide' : 'show'); renderWheel();
-        },
-        onTrack: track => {
-          if (previewPeer !== peer) return;
-          peer.track = track; renderWheel();
-        },
-        onMessage: frame => {
-          if (previewPeer !== peer) return;
-          if (frame === 'follow-rounds' && video) { peer.follow = true; renderWheel(); return; }
-          if (!peer.scope || previewScope() !== peer.scope) return;
-          if (frame === 'camera-off') {
-            if (phoneLens) phoneLens.hidden = true;
-            renderWheel(); return;
-          }
-          if (CardQuizPreview.validFrame(frame)) postPreview(cameraPreview(),frame);
-          else if (typeof frame === 'string' && frame.length <= 65536 && frame[0] === '{') {
-            try {
-              const message = JSON.parse(frame);
-              if (peer.follow && message.seen && message.seen === phoneLens?.key) clearTimeout(peer.viewTimer);
-              else if (peer.follow && message.live && message.live === phoneLens?.key && !phoneLens.hidden && foldedPreview !== message.live) {
-                peer.liveKey = message.live; renderWheel();
-              } else if (message.corners) liveVideo.markers(message.corners);
-            } catch { /* Ignore incomplete overlays. */ }
-          }
-        },
-        onClose: () => {
-          clearTimeout(peer.viewTimer);
-          if (previewPeer !== peer) return;
-          if (phoneLens?.scope === peer.scope && !phoneLens.hidden && foldedPreview !== phoneLens.key) phoneLens = null;
-          previewPeer = null; nextPeerAt = performance.now()+1500; renderWheel();
-        }
-      }, iceServers);
-      peer.scope = scope; peer.sessionId = session().id; peer.sourceId = session().sourceId; previewPeer = peer;
-      void peer.describe('offer',undefined,video).then(sdp => { peer.offer = sdp; }).catch(() => peer.close());
-    } catch { nextPeerAt = performance.now()+5000; }
-  }
-  function acceptPreview(signal, sent, generation) {
-    if (sent?.prepare) {
-      if (sent.id !== previewSetup?.id || previewSetup.scope !== previewScope() || signal?.preparing) return;
-      // Older schools reply with needOffer or no preview capability. Try the original LAN offer.
-      openPreviewPeer(previewSetup, signal?.iceServers || [], signal?.video === true);
-      previewSetup = null;
-      return;
-    }
-    const peer = previewPeer;
-    if (!peer || !sent || peer.id !== sent.id || peer.scope !== previewScope()) return;
-    if (signal === undefined) { unsupportedScope = peer.scope; closePreviewPeer(); renderWheel(); return; }
-    if (signal?.id !== peer.id) return;
-    if (signal.needOffer) peer.offeredGeneration = null;
-    else if (sent.offer) peer.offeredGeneration = generation;
-    if (signal.answer && !peer.applying && !peer.pc.remoteDescription) {
-      peer.applying = true;
-      void peer.pc.setRemoteDescription({type:'answer',sdp:signal.answer})
-        .then(() => peer.waitForChannel()).catch(() => peer.close());
-    }
-  }
   function previewAction(action,key) {
-    const view = cameraPreview();
+    const view = lens.view();
     if (!view || key !== view.key) return;
     if (action === 'preview-stop' && !view.phone && cancelBoardOpen) {
       stopBoardCamera(); renderWheel(); return;
     }
     if (action === 'preview-fold' || action === 'preview-open') {
-      foldedPreview = action === 'preview-fold' ? key : '';
-      if (!previewPeer?.follow) previewPeer?.send(foldedPreview ? 'hide' : 'show');
-      renderWheel();
+      lens.fold(key, action === 'preview-fold');
     } else if (!operation && action === 'preview-stop') {
       if (view.phone) {
-        if (previewPeer?.channel?.readyState === 'open') {
-          phoneLens.hidden = true; previewPeer.send('stop'); renderWheel();
-        } else void run(pauseRound);
+        if (!lens.stopPhone()) void run(pauseRound);
       }
       else $('camera-toggle').click();
     } else if (action === (view.phone ? 'preview-board' : 'preview-phone')) {
@@ -457,6 +326,10 @@
     }
     if (kind === 'error') feedback(message,'error');
   }});
+  const lens = CardQuizClassroomPreview({
+    session, previewScope, scanner, native, liveVideo, renderWheel, pendingLens:() => pendingLens,
+    canFollow:() => active() && canCapture() && document.body.classList.contains('in-disc')
+  });
   function newController(journal) {
     return new Journal.Controller(journal,next => request('commit',{journal:next}));
   }
@@ -872,7 +745,7 @@
     try {
       await current.queue;
       if (!isCurrent()) return;
-      const preview = previewSignal();
+      const preview = lens.signal();
       const state = Model.publicState(session(),data.className);
       const value = await request('relay',{sessionId:session().id,state,receipts:sent,preview,retrySuperseded:true});
       lastRelayResponseAt = performance.now();
@@ -888,7 +761,7 @@
       if (relayFailures && $('feedback').textContent === relayUnavailable) feedback('');
       relayFailures = 0;
       if (!isCurrent()) return;
-      acceptPreview(value.preview,preview,state.generation);
+      lens.accept(value.preview,preview,state.generation);
       if (pair?.pairId && $('pair-dialog').open) {
         const ready = value.pairings?.find(p=>p.pairId === pair.pairId)?.claimed === true;
         if (!pairMatches(pair)) showPairError('课堂已变化，请返回后重新扫码。');
@@ -1245,7 +1118,7 @@
     visibilityRevision++;
     failedCameraRound = null;
     if ($('pair-dialog').open) closePhoneInvite();
-    closePreviewPeer(); foldedPreview = '';
+    lens.close();
     stopBoardCamera(); clearTimeout(relayTimer);
     clearTimeout(syncTimer); syncPoll = null;
     suspension ??= savePause(retryPause).finally(() => { suspension = null; render(); });
@@ -1752,7 +1625,7 @@
     button.dataset.dismiss === 'pair-dialog' ? closePhoneInvite() : $(button.dataset.dismiss).close());
   document.addEventListener('visibilitychange',updateVisibility);
   window.addEventListener('pagehide',()=>{
-    disposed=true;releasePair();liveVideo.stop();closePreviewPeer();stopBoardCamera();clearTimeout(relayTimer);clearTimeout(syncTimer);
+    disposed=true;releasePair();liveVideo.stop();lens.close();stopBoardCamera();clearTimeout(relayTimer);clearTimeout(syncTimer);
     if (renderFrame !== undefined) cancelAnimationFrame(renderFrame);
   });
   if (native) native.addEventListener('message',event=>{
