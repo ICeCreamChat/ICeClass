@@ -1265,6 +1265,32 @@ if (require.main === module) {
     assert.equal(await page.evaluate(() => window.plays), 1);
   });
 
+  test('A delayed refresh cannot bring back a deleted classroom voice or hide newer messages', async t => {
+    const message = id => ({id, class_name:'高一（1）班', created_at:1794000000000, audio_duration_ms:1000});
+    let hold = false, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.after(() => release());
+    const {page} = await setup(t, {handle:async ({url,request}) => {
+      if (url.pathname === '/api/classroom-voice/remove' && request.method() === 'DELETE') return {json:{ok:true}};
+      if (url.pathname !== '/api/classroom-voice') return;
+      if (!hold) return {json:{messages:[message('remove')]}};
+      await gate;
+      return {json:{messages:[message('new'),message('remove')]}};
+    }});
+    await navigate(page,'classroom-voice');
+    const list = page.locator('#classroomVoiceContainer[aria-busy="false"]');
+    await list.locator('[data-voice-delete="remove"]').waitFor();
+    hold = true;
+    await Promise.all([page.waitForRequest(origin + '/api/classroom-voice'), page.locator('#refreshClassroomVoice').click()]);
+    await page.locator('[data-voice-delete="remove"]').click();
+    await page.getByRole('dialog').getByRole('button',{name:'删除留言'}).click();
+    await page.locator('[data-voice-delete="remove"]').waitFor({state:'detached'});
+    release();
+    await list.locator('[data-voice-delete="new"]').waitFor({timeout:3000});
+    assert.deepEqual(await page.evaluate(() => ICeClass.state.classroomVoice.map(item => item.id)), ['new']);
+    assert.equal(await list.locator('[data-voice-delete="remove"]').count(), 0);
+  });
+
   test('Refreshing classroom voice releases audio URLs and late downloads stay detached', async t => {
     let version=1,release; const gate=new Promise(resolve => {release=resolve;});
     const message=() => ({id:'voice-'+version,class_name:'高一（1）班',audio_duration_ms:2000,created_at:1794000000000,audio_url:'/api/review-audio?version='+version});
