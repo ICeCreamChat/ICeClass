@@ -180,7 +180,7 @@ needs_question_selection 的字段固定为 state 和 reason，reason 为不超�
 - ../server/banban_agent.py、../server/banban_operations.py：模型请求、取消及人工续办方式。
 - ../Receiver/ClassroomAgentWindows.Vision.cs、../Receiver/ClassroomAgentService.cs：目标窗口取图与查看权限。
 - ../docs/班班功能接入.md、../docs/晚自习管理.md：能力声明、用量及功能边界。
-- D:/ICeCoding/VideoBooth/src/VideoBooth.Core/Site/desktop.js、orientation.js：当前视频流、新鲜帧及方向。
+- [展台画面](../plugins/VideoBooth/Site/desktop.js)与[方向处理](../plugins/VideoBooth/Site/orientation.js)负责视频流、帧时效与方向。
 - [Penmentor 评价规则](https://github.com/AbdullahAlhariri/penmentor/blob/main/src/penmentor/prompts.py)：参考结构化结论、首个错误及不确定状态。
 - [gemini-math-grader](https://github.com/MarwaneF98/gemini-math-grader/blob/main/grader.py)：参考错误分类，不采用其忽略页底等固定裁切假设。
 - [用户指定数学分类](https://github.com/xiaoyang111222/cn-math-taxonomy)：参考知识点组织，不把目录当作已验证批改引擎。

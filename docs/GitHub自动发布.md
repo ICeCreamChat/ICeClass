@@ -35,11 +35,13 @@ dotnet run --project scripts/UpdateSigning -c Release -- verify-archive ICeClass
 
 ### 核验学校平台的安装包
 
-学校平台按同一份发布内容生成四种客户端 ZIP。下载所需 ZIP，再从同一学校平台的 `/api/client/download/manifest` 和 `/api/client/download/signature` 取得 `ICeClass-school-downloads.json` 与 `ICeClass-school-downloads.sig`。用独立核验过的发布公钥和期望版本，在 PowerShell 中运行下面的命令。通过后用 `Expand-Archive` 解压到空目录，再运行安装入口。
+从 2.5.46 起，学校平台提供教室端 `ICeClass-classroom-offline.zip` 和教师端 `ICeClass-teacher-offline.zip` 两份完整版。旧版下载地址也返回对应的完整版。下载所需 ZIP，再从同一学校平台的 `/api/client/download/manifest` 和 `/api/client/download/signature` 取得 `ICeClass-school-downloads.json` 与 `ICeClass-school-downloads.sig`。使用独立核验过的发布公钥，将 `VERSION` 换成期望版本。下面以教室端为例。
 
 ```powershell
 dotnet run --project scripts/UpdateSigning -c Release -- verify-school-archive ICeClass-school-downloads.json ICeClass-school-downloads.sig VERSION ICeClass-classroom-offline.zip
 ```
+
+校验通过后用 `Expand-Archive` 解压到空目录，保留 `Resources`。教室端打开 `ICeClass.exe`，教师端打开 `ICeClass.Desktop.exe`。
 
 学校下载清单签名覆盖 ZIP 内所有文件的路径、大小和 SHA256。每台学校服务重新压缩时可以使用本机的压缩库，文件内容必须和签名清单一致。GitHub 发布清单校验附件 ZIP 的完整字节。
 

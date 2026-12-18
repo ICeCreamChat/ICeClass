@@ -30,7 +30,7 @@
 
 | 当前实现 | 规格要求 |
 | --- | --- |
-| ICeClass 教室端为 .NET 8 / Avalonia，新插件为 .NET 10 WinForms | 独立进程，不把 .NET 10 程序集直接装载进教室端 |
+| 教室端使用 .NET 8 / Avalonia，[展台插件](../plugins/VideoBooth/ICeClass.VideoBooth.csproj)使用 .NET 8 / Windows Forms | 展台在独立进程中运行，教室端通过管道与其通信 |
 | plugins/VideoBooth 为独立工程 | 不引用旧工作区工程、不启动旧桌面壳；必要传输源码的来源见 NOTICE.md |
 | x64 / x86 自包含发布及固定 WebView2 | 按架构分包，不要求使用者另装 .NET |
 | 工作台和浮窗共用一个 WebView2 采集页面 | 切换窗口模式及宿主取帧不新开摄像头或接收页面 |

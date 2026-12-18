@@ -35,7 +35,7 @@ Windows x64 完整包自带 .NET、固定版 WebView2 和各端所需语音资�
 
 **教师端**：打开完整包的 `ICeClass.Desktop.exe`，使用学校账号登录。操作范围与网页权限一致，本机选项与语音资源在“桌面设置”管理。
 
-两端关闭窗口后收起到托盘，托盘“退出”才结束程序。正常升级保留原有绑定、登录资料和设置。详见[完整操作流程](docs/完整操作流程.md)、[Windows 教师端](docs/Windows教师端.md)和[三端本地验收](docs/三端本地验收.md)。
+两端关闭窗口后收起到托盘，托盘“退出”才结束程序。正常升级保留原有绑定、登录资料和设置。详见[完整操作流程](docs/完整操作流程.md)和[Windows 教师端](docs/Windows教师端.md)。
 
 ## 视频展台与 AI 点评
 
@@ -131,7 +131,7 @@ Windows 教室端 2.5.24 支持在 PPT 放映时用班班收答。单击屏幕�
 | 教师 | `teacher1` | `LocalTeacher2026` |
 | 学生（高一（1）班 01 号卡） | `2610101` | `260001` |
 
-这些账号仅用于演示库。需要在 Windows 教师端验收时，详见[三端本地验收](docs/三端本地验收.md)。
+这些账号仅用于演示库。教室端、网页和 Windows 教师端联调使用独立的 8838 演示服务，环境要求和启动入口见[三端本地演示](docs/验收指南.md#本地演示)。
 
 ## 代码与开发
 
@@ -226,14 +226,14 @@ GitHub Actions 的 **Publish release** 在推送 v* 标签或手动运行时检�
 
 | 主题 | 文档 |
 | --- | --- |
-| 安装与验收 | [完整操作流程](docs/完整操作流程.md)、[验收指南](docs/验收指南.md)、[三端本地验收](docs/三端本地验收.md) |
+| 安装与验收 | [完整操作流程](docs/完整操作流程.md)、[三端本地演示](docs/验收指南.md#本地演示)、[验收指南](docs/验收指南.md#推荐验收顺序) |
 | 微信教师端 | [小程序导入与上线](docs/微信教师端.md) |
 | 视频展台 | [安装与维护](docs/视频展台插件.md)、[插件工程](plugins/VideoBooth/README.md)、[插件流程](workflows/video-booth-plugin.md)、[点评流程](workflows/math-classroom-review.md) |
 | 纸卡答题 | [纸卡打印、课堂收答和学生报告](docs/纸卡答题.md) |
 | 客户端与发布 | [教师端](docs/Windows教师端.md)、[客户端更新](docs/客户端更新说明.md)、[自动发布](docs/GitHub自动发布.md) |
 | 教学与班级 | [权限](docs/用户权限与管理.md)、[早读](docs/早读使用说明.md)、[作业](docs/作业统计.md)、[课表](docs/教室岛课表与自动化.md)、[值班](docs/循环值班方案.md)、[晚自习](docs/晚自习管理.md) |
 | 班班与反馈 | [语音助手](docs/班班语音助手.md)、[功能接入](docs/班班功能接入.md)、[创意计划](docs/千人创意计划.md)、[反馈邮件](docs/教师反馈邮件配置.md)、[致谢名单](docs/致谢名单维护.md) |
-| 界面与历史 | [教室端设计](DESIGN.md)、[教师端设计](docs/teacher-liquid-glass/DESIGN.md)、[2.5.9 发布记录](docs/发布记录-2.5.9.md)、[动画记录](docs/动画检查记录-2026-11-03.md) |
+| 界面与动效 | [教室端设计](DESIGN.md)、[教师端设计](docs/teacher-liquid-glass/DESIGN.md)、[原生动画检查](tests/NativeAnimationChecks/README.md) |
 
 ## 许可与第三方来源
 
