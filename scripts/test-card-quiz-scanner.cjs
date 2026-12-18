@@ -338,8 +338,31 @@ test('后排小纸卡轻度失焦时，60 人的卡号和四向均能确认，�
     board.width = 960;
     board.height = 540;
     const camera = board.cloneNode();
-    const pen = board.getContext('2d'), frame = camera.getContext('2d', {willReadFrequently:true});
+    const pen = board.getContext('2d', {willReadFrequently:true}), frame = camera.getContext('2d', {willReadFrequently:true});
     const detector = new ICeCardAR.Detector({maxHammingDistance:2});
+    // Canvas blur(2px) varies between Edge backends. Apply the same 2 px
+    // Gaussian to this grayscale scene on both platforms before camera shake.
+    function defocus() {
+      const {width, height} = board;
+      const image = pen.getImageData(0, 0, width, height);
+      const sigma = 2, radius = 3 * sigma;
+      const weights = Array.from({length:2*radius+1}, (_,i) => Math.exp(-0.5 * ((i-radius)/sigma)**2));
+      const sum = weights.reduce((a,b) => a+b);
+      const horizontal = new Float32Array(width * height);
+      for (let y = 0; y < height; y++) for (let x = radius; x < width-radius; x++) {
+        const p = y * width + x;
+        let value = 0;
+        for (let k = -radius; k <= radius; k++) value += image.data[4*(p+k)] * weights[k+radius];
+        horizontal[p] = value / sum;
+      }
+      for (let y = radius; y < height-radius; y++) for (let x = radius; x < width-radius; x++) {
+        const p = y * width + x;
+        let value = 0;
+        for (let k = -radius; k <= radius; k++) value += horizontal[p+k*width] * weights[k+radius];
+        image.data[4*p] = image.data[4*p+1] = image.data[4*p+2] = value / sum;
+      }
+      pen.putImageData(image, 0, 0);
+    }
     function collect(lowerSome) {
       const stable = new CardQuizScanner.Stabilizer(), reads = [];
       pen.fillStyle = '#ececec';
@@ -366,7 +389,7 @@ test('后排小纸卡轻度失焦时，60 人的卡号和四向均能确认，�
         }
         pen.restore();
       }
-      frame.filter = 'blur(2px)';
+      defocus();
       for (let f = 0; f < 8; f++) {
         frame.drawImage(board, [0,1,-1][f % 3], 0);
         const markers = detector.detect(frame.getImageData(0, 0, camera.width, camera.height));
