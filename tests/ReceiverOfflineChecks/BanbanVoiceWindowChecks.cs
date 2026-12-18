@@ -155,6 +155,7 @@ public sealed class BanbanWindowCheckApp : Application
                 await Task.Delay(200);
                 Assert(NoticeExposed(window!), "identity error and reconnect action are visible over the native host");
                 server.Mode = "healthy";
+                Assert(!window!.RetryFailedNavigation(), "a device reconnect does not retry an identity failure");
                 Retry(window!).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await Until(Authorized, "identity retry did not authorize");
                 Assert(!Field<Border>(window!, "_notice").IsVisible && Field<ReadingBrowser>(window!, "_browser").IsVisible,
@@ -206,6 +207,17 @@ public sealed class BanbanWindowCheckApp : Application
                 Retry(window!).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await Until(Authorized, "navigation retry did not authorize");
                 Assert(await Script("!document.getElementById('bbPanel').hidden"), "navigation retry restores the authorized voice panel");
+            });
+            await Run("network-recovery", async () =>
+            {
+                server.Mode = "navigation-error";
+                await Open(background: true);
+                await Until(() => Task.FromResult(Field<bool>(window!, "_connectionFailed")), "offline page not reported");
+                server.Mode = "healthy";
+                Assert(window!.RetryFailedNavigation(), "a matching reconnect restores a failed background page");
+                Assert(!window.RetryFailedNavigation(), "duplicate binding events cannot restart an in-flight retry");
+                await Until(Authorized, "the recovered page did not authorize");
+                Assert(!window.IsVisible && !window.RetryFailedNavigation(), "a healthy background conversation stays hidden and loaded");
             });
             await Run("bootstrap", async () =>
             {

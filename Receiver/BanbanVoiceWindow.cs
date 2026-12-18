@@ -25,6 +25,7 @@ internal sealed class BanbanVoiceWindow : Window
     private readonly Button _retry = ClassroomStyle.Button("重新连接", true);
     private readonly DispatcherTimer _connectionTimeout = new() { Interval = TimeSpan.FromSeconds(30) };
     private bool _canClose, _started, _pageReady, _authorized, _suspended, _pendingConversation, _connectionFailed, _browserFailed;
+    private bool _navigationFailed;
     internal event Action<string>? VoiceStatusChanged;
 
     internal BanbanVoiceWindow(ReceiverConfig binding, Action stopComputer, bool? enabled = null, string? petPreferencePath = null,
@@ -55,7 +56,7 @@ internal sealed class BanbanVoiceWindow : Window
             try
             {
                 if (!_started) await StartAsync();
-                else if (_browser.Core is { } core) { BeginConnection(); core.Navigate(_origin.AbsoluteUri); }
+                else NavigateToClassroom();
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
@@ -112,10 +113,33 @@ internal sealed class BanbanVoiceWindow : Window
 
     private void BeginConnection()
     {
+        _navigationFailed = false;
         _connectionFailed = _pageReady = _authorized = false;
         _voice.SetReady(false); _stopComputer(); _retry.IsEnabled = false;
         ShowNotice("正在关联班主任账号…");
         _connectionTimeout.Stop(); _connectionTimeout.Start();
+    }
+
+    private void NavigateToClassroom()
+    {
+        if (_browser.Core is not { } core) return;
+        BeginConnection();
+        core.Navigate(_origin.AbsoluteUri);
+    }
+
+    // Only a failed page load can be retried on a matching device reconnect.
+    // Leave identity errors, pending work and manual sign-out alone.
+    internal bool RetryFailedNavigation()
+    {
+        if (!_navigationFailed || !_connectionFailed || _canClose || _suspended || _browserFailed ||
+            _pageReady || _authorized || _browser.Core is null) return false;
+        try { NavigateToClassroom(); return true; }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            AppLog.Error("Restore Banban page after reconnect failed", error);
+            FailConnection("班班窗口无法重新连接，请重试。", recreateBrowser: true);
+            return false;
+        }
     }
 
     private void FailConnection(string message, bool recreateBrowser = false)
@@ -207,7 +231,8 @@ internal sealed class BanbanVoiceWindow : Window
             {
                 if (!Current()) return;
                 AppLog.Info($"Banban voice navigation: success={e.IsSuccess}; status={e.WebErrorStatus}; pageReady={_pageReady}; authorized={_authorized}");
-                if (!e.IsSuccess) FailConnection("班班暂时连不上，请检查网络后重新连接。");
+                _navigationFailed = !e.IsSuccess;
+                if (_navigationFailed) FailConnection("班班暂时连不上，请检查网络后重新连接。");
             };
             core.ProcessFailed += (_, e) =>
             {
@@ -218,8 +243,7 @@ internal sealed class BanbanVoiceWindow : Window
             stage = "voice bridge injection";
             await core.AddScriptToExecuteOnDocumentCreatedAsync("Object.defineProperty(window, 'ICeClassVoiceHost', {value:Object.freeze({version:1,classroomAccount:true}),writable:false});document.addEventListener('DOMContentLoaded',()=>document.documentElement.classList.add('bb-native-voice-page'),{once:true});").WaitAsync(initialize.Token);
             if (!Current()) return;
-            BeginConnection();
-            core.Navigate(_origin.AbsoluteUri);
+            NavigateToClassroom();
         }
         catch (Exception error)
         {

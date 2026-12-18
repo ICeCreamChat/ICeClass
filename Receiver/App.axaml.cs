@@ -132,6 +132,7 @@ public sealed partial class App : Application
             ReadingExperience.BindingChanged(binding); _island?.SetBinding(binding);
             _selfStudy?.SetBinding(binding);
             if (_banbanVoiceWindow is null || !_banbanVoiceWindow.Matches(binding)) StartBanbanVoice(binding, _banbanVoiceWindow?.IsVisible != true);
+            else _banbanVoiceWindow.RetryFailedNavigation();
         });
         CreateTray();
         InitializeVoiceResources();
