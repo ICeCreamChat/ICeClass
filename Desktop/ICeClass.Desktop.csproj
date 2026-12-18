@@ -31,6 +31,7 @@
     <EmbeddedResource Include="..\web_controller\acknowledgements-default.json" LogicalName="ICeClass.About.acknowledgements.json" />
     <EmbeddedResource Include="desktop-diagnostics.js" LogicalName="ICeClass.Desktop.diagnostics.js" />
     <EmbeddedResource Include="teacher-actions.js" LogicalName="ICeClass.Desktop.teacher-actions.js" />
+    <EmbeddedResource Include="update-work.js" LogicalName="ICeClass.Desktop.update-work.js" />
     <Compile Include="..\Receiver\ReadingBrowser.cs" Link="Shared\ReadingBrowser.cs" />
     <Compile Include="..\Receiver\ClassroomWebViewPackage.cs" Link="Shared\ClassroomWebViewPackage.cs" />
     <Compile Include="..\Receiver\RuntimeFileLease.cs" Link="Shared\RuntimeFileLease.cs" />

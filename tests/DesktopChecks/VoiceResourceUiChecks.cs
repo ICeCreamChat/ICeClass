@@ -106,7 +106,9 @@ public sealed class VoiceResourceUiApp : Application
             // Force only in-memory readiness to missing, then block on actual recording.
             // This exercises the real child-to-main handler without downloading any model.
             Set(ClassroomVoiceTranscriber.Resources, "_ready", false);
-            Field<HashSet<Guid>>(main, "_recordingFrames").Add(Guid.NewGuid());
+            Assert(Field<DesktopPageActivity>(main, "_pageActivity").TryApply(
+                """{"type":"iceclass-update-work","id":"dc5e1bfa-3892-494a-9583-851bea205614","busy":true}"""),
+                "The WebView recording report reaches the main window");
             view.SetState(new("语音资源待准备"));
             view.GetVisualDescendants().OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await Task.Delay(100);

@@ -57,6 +57,21 @@ if (args is ["--voice-transcription-review", var audioPath, var modelFolder, var
 
 var checks = 0;
 void Assert(bool condition, string message) { if (!condition) throw new Exception(message); checks++; }
+using (var embedded = typeof(DesktopPageActivity).Assembly.GetManifestResourceStream(DesktopPageActivity.ScriptResource))
+    Assert(embedded is { Length: > 0 }, "The teacher package includes the WebView activity script");
+var activity = new DesktopPageActivity();
+string Report(Guid id, bool busy) => System.Text.Json.JsonSerializer.Serialize(new { type = "iceclass-update-work", id, busy });
+var firstFrame = Guid.NewGuid();
+var secondFrame = Guid.NewGuid();
+Assert(activity.TryApply(Report(firstFrame, true)) && activity.Busy, "Recording blocks updates and voice downloads");
+Assert(activity.TryApply(Report(secondFrame, true)) && activity.TryApply(Report(firstFrame, false)) && activity.Busy,
+    "Releasing one frame preserves the other active frame");
+Assert(!activity.TryApply("[]") && !activity.TryApply("{") && !activity.TryApply(Report(secondFrame, false).Replace("false", "null"))
+    && activity.Busy, "Incomplete messages cannot clear activity");
+Assert(activity.TryApply(Report(secondFrame, false)) && !activity.Busy, "The last idle report unblocks downloads");
+activity.TryApply(Report(secondFrame, true));
+activity.Reset();
+Assert(!activity.Busy, "Navigation discards the previous document's activity");
 void Reject(string address)
 {
     try { DesktopSettings.NormalizeEndpoint(address); throw new Exception("Accepted unsafe address: " + address); }

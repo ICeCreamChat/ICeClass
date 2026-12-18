@@ -52,7 +52,7 @@ internal sealed partial class DesktopWindow : Window
     private DesktopUpdate? _offeredUpdate;
     private PreparedUpdate? _readyUpdate;
     private bool _automaticDownload, _pickingFile;
-    private readonly HashSet<Guid> _recordingFrames = [];
+    private readonly DesktopPageActivity _pageActivity = new();
     private readonly HashSet<CoreWebView2DownloadOperation> _pageDownloads = [];
     private readonly TeacherActions _teacherActions;
     private bool _teacherDocumentActive, _unifiedHeader, _refreshing;
@@ -192,6 +192,7 @@ internal sealed partial class DesktopWindow : Window
             core.Settings.IsBuiltInErrorPageEnabled = false;
             var actionsScript = await ReadEmbeddedScriptAsync("ICeClass.Desktop.teacher-actions.js");
             var diagnosticsScript = await ReadEmbeddedScriptAsync("ICeClass.Desktop.diagnostics.js");
+            var activityScript = await ReadEmbeddedScriptAsync(DesktopPageActivity.ScriptResource);
             if (confirmingUpdate) await VerifyUpdateBridgeAsync(core, actionsScript, _lifetime.Token);
             if (_disposed) return;
             core.WebMessageReceived += (_, args) =>
@@ -205,11 +206,15 @@ internal sealed partial class DesktopWindow : Window
                 if (!_disposed && DesktopSettings.SameOrigin(_endpoint, args.Source))
                 {
                     if (ReadWorkbenchHeader(args.WebMessageAsJson)) return;
-                    if (ReadUpdateWork(args.WebMessageAsJson)) return;
+                    if (_pageActivity.TryApply(args.WebMessageAsJson))
+                    {
+                        if (_pageActivity.Busy) _updateDownload?.Cancel();
+                        return;
+                    }
                     _app.Diagnostics.RecordBrowser(args.WebMessageAsJson, _endpoint);
                 }
             };
-            await core.AddScriptToExecuteOnDocumentCreatedAsync(UpdateWorkScript);
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(activityScript);
             var origin = new Uri(_endpoint).GetLeftPart(UriPartial.Authority);
             await RegisterSchoolScriptAsync(core, actionsScript, origin);
             core.IsDocumentPlayingAudioChanged += (_, _) => { if (core.IsDocumentPlayingAudio) _updateDownload?.Cancel(); };
@@ -224,7 +229,7 @@ internal sealed partial class DesktopWindow : Window
                 { args.Cancel = true; if (args.IsUserInitiated) OpenExternal(args.Uri); return; }
                 _teacherDocumentActive = false; _teacherActions.InvalidateDocument();
                 _unifiedHeader = false; _toolbar.IsVisible = WindowState != WindowState.FullScreen;
-                _updateDownload?.Cancel(); _recordingFrames.Clear();
+                _updateDownload?.Cancel(); _pageActivity.Reset();
                 _navigated = false; ShowLoading(); SetStatus("正在连接…");
                 _navigationWatch.Restart();
                 _app.Diagnostics.Record("navigation", "开始加载", args.Uri);
@@ -934,7 +939,7 @@ internal sealed partial class DesktopWindow : Window
     }
 
     internal void CancelBackgroundUpdate() { if (_automaticDownload) _updateDownload?.Cancel(); }
-    private bool UpdateBusy(bool automatic) => _disposed || !_navigated || _voicePreparation?.IsDownloading == true || _recordingFrames.Count > 0 || _pickingFile
+    private bool UpdateBusy(bool automatic) => _disposed || !_navigated || _voicePreparation?.IsDownloading == true || _pageActivity.Busy || _pickingFile
         || _openingFeedback || _pageDownloads.Count > 0 || _browser.Core?.IsDocumentPlayingAudio == true || _app.UpdateBusy(automatic);
 
     private async Task<DesktopUpdateActivity> ReadUpdateActivityAsync(CancellationToken token)
@@ -1013,66 +1018,6 @@ internal sealed partial class DesktopWindow : Window
         catch (Exception error) { if (!_disposed) DesktopLog.Write(error); }
     }
 
-    private bool ReadUpdateWork(string message)
-    {
-        try
-        {
-            using var document = System.Text.Json.JsonDocument.Parse(message);
-            var root = document.RootElement;
-            if (!root.TryGetProperty("type", out var type) || type.GetString() != "iceclass-update-work") return false;
-            if (!Guid.TryParse(root.GetProperty("id").GetString(), out var frame)) return false;
-            if (root.GetProperty("busy").GetBoolean()) { _recordingFrames.Add(frame); _updateDownload?.Cancel(); }
-            else _recordingFrames.Remove(frame);
-            return true;
-        }
-        catch (Exception error) when (error is System.Text.Json.JsonException or InvalidOperationException or KeyNotFoundException) { return false; }
-    }
-
-    private const string UpdateWorkScript = """
-(() => {
-  const tracks = new Set(), recorders = new Set(), pending = new Set();
-  const id = crypto.randomUUID();
-  let previous;
-  const emit = busy => {
-    if (busy === previous) return;
-    previous = busy;
-    window.chrome.webview.postMessage({type: "iceclass-update-work", id, busy});
-  };
-  const report = () => emit(tracks.size + recorders.size + pending.size > 0 ||
-    [...document.querySelectorAll('dialog[open], [role="dialog"]:not([hidden])')].some(dialog => dialog.getClientRects().length > 0));
-  new MutationObserver(report).observe(document, {subtree: true, childList: true, attributes: true,
-    attributeFilter: ["open", "hidden", "class", "style", "role"]});
-  window.addEventListener("pagehide", () => emit(false), {once: true});
-  const devices = navigator.mediaDevices;
-  if (devices?.getUserMedia) {
-    const original = devices.getUserMedia;
-    devices.getUserMedia = async function(...args) {
-      const request = {}; pending.add(request); report();
-      try {
-        const stream = await original.apply(this, args);
-        for (const track of stream.getTracks()) {
-          tracks.add(track);
-          const clear = () => { tracks.delete(track); report(); };
-          track.addEventListener("ended", clear, {once: true});
-          const stop = track.stop;
-          track.stop = function() { try { return stop.call(this); } finally { clear(); } };
-        }
-        return stream;
-      } finally { pending.delete(request); report(); }
-    };
-  }
-  if (typeof MediaRecorder !== "undefined") {
-    const start = MediaRecorder.prototype.start;
-    MediaRecorder.prototype.start = function(...args) {
-      const clear = () => { recorders.delete(this); report(); };
-      this.addEventListener("stop", clear, {once: true});
-      this.addEventListener("error", clear, {once: true});
-      recorders.add(this); report();
-      try { return start.apply(this, args); } catch (error) { clear(); throw error; }
-    };
-  }
-})();
-""";
     internal void DisposePage()
     {
         if (_disposed) return; _disposed = true; _teacherDocumentActive = false; _teacherActions.InvalidateDocument(closed: true);

@@ -3,12 +3,14 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
 
-const source = fs.readFileSync(require('node:path').join(__dirname, '../Desktop/DesktopWindow.cs'), 'utf8');
-const script = source.match(/private const string UpdateWorkScript = """\r?\n([\s\S]*?)\r?\n""";/)[1];
+const script = fs.readFileSync(require('node:path').join(__dirname, '../Desktop/update-work.js'), 'utf8');
 function frame() {
   const messages = [], requests = [], mutations = [], events = {};
   const state = { dialog: false };
-  class Recorder extends EventTarget { start() {} stop() { this.dispatchEvent(new Event('stop')); } }
+  class Recorder extends EventTarget {
+    start() { if (this.active) throw new Error('Already recording'); this.active = true; }
+    stop() { this.active = false; this.dispatchEvent(new Event('stop')); }
+  }
   const context = {
     crypto: webcrypto, MediaRecorder: Recorder,
     MutationObserver: class { constructor(callback) { mutations.push(callback); } observe() {} },
@@ -36,6 +38,8 @@ function frame() {
   assert.equal(first.messages.at(-1).busy, false, 'Permission failure cannot leave a permanent busy flag');
   const recorder = new first.context.MediaRecorder(); recorder.start();
   assert.equal(first.messages.at(-1).busy, true, 'Recording existing media also pauses downloading');
+  assert.throws(() => recorder.start(), /Already recording/);
+  assert.equal(first.messages.at(-1).busy, true, 'A rejected duplicate start cannot release the first recording');
   recorder.stop();
   assert.equal(first.messages.at(-1).busy, false);
   first.state.dialog = true; first.mutations.forEach(callback => callback());
@@ -46,5 +50,14 @@ function frame() {
   assert.notEqual(first.messages.at(-1).id, second.messages.at(-1).id, 'An idle frame cannot clear another frame recording');
   second.events.pagehide();
   assert.equal(second.messages.at(-1).busy, false, 'Removing a frame releases its work state');
-  console.log('Teacher update media, dialog and frame work checks passed: 12');
+  second.state.dialog = true;
+  second.mutations.forEach(callback => callback());
+  assert.equal(second.messages.at(-1).busy, false, 'Late activity cannot re-register a hidden document');
+  second.events.pageshow();
+  assert.equal(second.messages.at(-1).busy, true, 'A restored document reports existing work again');
+  secondRecording.stop();
+  assert.equal(second.messages.at(-1).busy, true, 'The restored dialog remains active after media stops');
+  second.events.pagehide();
+  assert.equal(second.messages.at(-1).busy, false, 'A second pagehide releases the same frame');
+  console.log('Teacher update media, dialog and frame work checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

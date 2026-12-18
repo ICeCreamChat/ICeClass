@@ -10,7 +10,7 @@ internal sealed partial class DesktopWindow
 
     internal VoicePreparationState? VoiceStatus => _voicePreparation?.Current;
 
-    private bool VoiceActivityBusy => _disposed || _recordingFrames.Count > 0 || _pickingFile || _openingFeedback
+    private bool VoiceActivityBusy => _disposed || _pageActivity.Busy || _pickingFile || _openingFeedback
         || _pageDownloads.Count > 0 || _browser.Core?.IsDocumentPlayingAudio == true || _voiceNotice?.IsBusy == true
         || _updateDownload is not null || _children.Any(child => child.VoiceActivityBusy);
 
