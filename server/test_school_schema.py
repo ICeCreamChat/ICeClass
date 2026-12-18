@@ -12,6 +12,7 @@ from unittest.mock import patch
 from aiohttp import web
 
 import app as service
+import school_store
 import student_accounts
 from banban_quota import BanbanQuota
 from database_backup import copy_database, verify_upgrade
@@ -55,7 +56,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path, isolation_level=None)) as db:
             if version == 0:
-                db.executescript(service.SCHEMA_PATH.read_text(encoding='utf-8'))
+                db.executescript(school_store.SCHEMA_PATH.read_text(encoding='utf-8'))
             else:
                 # Finish just the registered core upgrade to reproduce installations with no module DDL.
                 core = service.Store.__new__(service.Store)
@@ -77,10 +78,33 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(path)) as db:
             return db.execute('PRAGMA user_version').fetchone()[0], list(db.iterdump())
 
+    def test_v5_existing_device_and_dual_assignments_survive_upgrade_and_reopen(self):
+        for code in (service.DEFAULT_SCHOOL, 'school2'):
+            path = self.root / f'{code}.db'
+            with patch.object(school_store, 'CORE_SCHEMA_VERSION', 5), closing(service.Store(path, code)) as db:
+                self.seed(db.db)
+                db.run("INSERT INTO classes(id,name,created_at,updated_at) VALUES('other','Other',1,1)")
+                db.run("""INSERT INTO users(id,username,display_name,role,password_hash,created_at,updated_at)
+                          VALUES('teacher','teacher','Teacher','teacher','!',1,1)""")
+                db.run("INSERT INTO teacher_classes VALUES('teacher','class')")
+                db.run("INSERT INTO teaching_classes VALUES('teacher','other')")
+                db.run("""INSERT INTO devices(id,class_id,name,token_hash,created_at,updated_at)
+                          VALUES('screen','class','Board','fixture',1,1)""")
+                self.assertNotIn('binding_version', db.one("SELECT * FROM devices"))
+            for version in (0, 1):
+                with closing(service.Store(path, code)) as db:
+                    self.check_schema(db, platform=code == service.DEFAULT_SCHOOL)
+                    self.assertEqual(db.one("SELECT class_id,token_hash,binding_version FROM devices WHERE id='screen'"),
+                                     {'class_id': 'class', 'token_hash': 'fixture', 'binding_version': version})
+                    for table, cid in (('teacher_classes', 'class'), ('teaching_classes', 'other')):
+                        self.assertEqual(db.all(f"SELECT class_id FROM {table} WHERE user_id='teacher'"), [{'class_id': cid}])
+                    if version == 0:
+                        db.run("UPDATE devices SET binding_version=1 WHERE id='screen'")
+
     async def test_v6_existing_lessons_stay_visible_in_main_and_child_school(self):
         for code in (service.DEFAULT_SCHOOL, 'school2'):
             path = self.root / f'{code}.db'
-            with patch.object(service, 'CORE_SCHEMA_VERSION', 6), closing(service.Store(path, code)) as db:
+            with patch.object(school_store, 'CORE_SCHEMA_VERSION', 6), closing(service.Store(path, code)) as db:
                 self.seed(db.db)
                 db.run("""INSERT INTO devices(id,class_id,name,token_hash,created_at,updated_at)
                     VALUES('board','class','Fixture','hash',1,1)""")
@@ -100,7 +124,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
     async def test_v4_school_settings_are_preserved_and_get_independent_revisions(self):
         for code in (service.DEFAULT_SCHOOL, 'school2'):
             path = self.root / f'{code}.db'
-            with patch.object(service, 'CORE_SCHEMA_VERSION', 4), closing(service.Store(path, code)) as db:
+            with patch.object(school_store, 'CORE_SCHEMA_VERSION', 4), closing(service.Store(path, code)) as db:
                 previous = json.loads(db.one('SELECT value FROM reading_settings WHERE id=1')['value'])
                 previous['threshold'] = 35
                 db.run('UPDATE reading_settings SET value=? WHERE id=1', (json.dumps(previous),))
@@ -116,7 +140,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_v3_upgrade_backfills_history_columns_and_image_references(self):
         path = self.root / 'v3.db'
-        with patch.object(service, 'CORE_SCHEMA_VERSION', 3), closing(service.Store(path)) as db:
+        with patch.object(school_store, 'CORE_SCHEMA_VERSION', 3), closing(service.Store(path)) as db:
             self.seed(db.db)
             db.run("""INSERT INTO devices(id,class_id,name,token_hash,created_at,updated_at)
                 VALUES('board','class','Fixture','hash',1,1)""")
@@ -240,7 +264,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
             return {table: db.all(f'SELECT * FROM {table} ORDER BY 1,2') for table in tables}
 
         old_rows = {}
-        with patch.object(service, 'CORE_SCHEMA_VERSION', 2):
+        with patch.object(school_store, 'CORE_SCHEMA_VERSION', 2):
             for filename, code in ((path, service.DEFAULT_SCHOOL), (child, 'child')):
                 with closing(service.Store(filename, code)) as db:
                     self.assertEqual(db.db.execute('PRAGMA user_version').fetchone()[0], 2)
@@ -290,7 +314,7 @@ class SchoolSchemaTests(unittest.IsolatedAsyncioTestCase):
         with patch('builtins.print'):
             verify_upgrade(path, backup)
 
-        with patch.object(service, 'CORE_SCHEMA_VERSION', 2):
+        with patch.object(school_store, 'CORE_SCHEMA_VERSION', 2):
             for filename in (path, child):
                 with self.assertRaisesRegex(RuntimeError, '数据库的结构版本为 7'), closing(service.Store(filename)):
                     pass

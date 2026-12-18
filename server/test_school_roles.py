@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app as service
+import school_store
 from test_app import ServerTestCase as _Base
 
 
@@ -215,7 +216,7 @@ class SchoolRolesTest(unittest.IsolatedAsyncioTestCase):
     async def test_upgrade_existing_four_role_database_preserves_deleted_column_and_relations(self):
         path = Path(self.temp.name) / 'production-shape.db'
         db = sqlite3.connect(path)
-        schema = service.SCHEMA_PATH.read_text('utf-8').replace(
+        schema = school_store.SCHEMA_PATH.read_text('utf-8').replace(
             "'principal', 'grade_leader'", "'principal'")
         db.executescript(schema)
         db.execute('ALTER TABLE users ADD COLUMN deleted_at INTEGER')
@@ -236,7 +237,7 @@ class SchoolRolesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_v4_grade_scope_rebuild_retains_legacy_rows_and_cascade(self):
         path = Path(self.temp.name) / 'legacy-grades.db'
-        with patch.object(service, 'CORE_SCHEMA_VERSION', 4), closing(service.Store(path)) as db:
+        with patch.object(school_store, 'CORE_SCHEMA_VERSION', 4), closing(service.Store(path)) as db:
             db.run("""INSERT INTO users(id,username,display_name,role,password_hash,created_at,updated_at)
                       VALUES('leader','leader','年级部','grade_leader','fixture',1,1)""")
             db.run("INSERT INTO user_grades VALUES('leader','高一')")

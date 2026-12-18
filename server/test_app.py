@@ -19,6 +19,7 @@ from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
 import app as service
+import school_store
 from login_security import request_scheme
 
 
@@ -741,7 +742,7 @@ class ICeClassServerTest(ServerTestCase):
     async def test_existing_database_is_upgraded_without_losing_history(self) -> None:
         legacy_path = Path(self.temp.name) / "legacy.db"
         connection = sqlite3.connect(legacy_path)
-        legacy_schema = service.SCHEMA_PATH.read_text(encoding="utf-8").replace(
+        legacy_schema = school_store.SCHEMA_PATH.read_text(encoding="utf-8").replace(
             "('superadmin', 'teacher', 'director', 'principal', 'grade_leader')", "('superadmin', 'teacher')")
         connection.executescript(legacy_schema)
         connection.execute(
@@ -775,7 +776,7 @@ class ICeClassServerTest(ServerTestCase):
 
         upgraded = service.Store(legacy_path)
         try:
-            self.assertEqual(upgraded.db.execute('PRAGMA user_version').fetchone()[0], service.CORE_SCHEMA_VERSION)
+            self.assertEqual(upgraded.db.execute('PRAGMA user_version').fetchone()[0], school_store.CORE_SCHEMA_VERSION)
             existing = upgraded.one("SELECT text, quiet_override, content_type FROM shouts WHERE id=?", ("shout-1",))
             self.assertEqual(existing, {"text": "原有历史", "quiet_override": 0, "content_type": "text"})
             self.assertEqual(upgraded.one("SELECT password_hash FROM users WHERE id='user-1'")["password_hash"], "unused")
@@ -809,7 +810,7 @@ class ICeClassServerTest(ServerTestCase):
         with closing(service.Store(path)) as upgraded:
             upgraded.run('PRAGMA user_version=0')
 
-        future_version = service.CORE_SCHEMA_VERSION + 1
+        future_version = school_store.CORE_SCHEMA_VERSION + 1
         transaction = service.Store.transaction
         with closing(sqlite3.connect(path, isolation_level=None)) as writer:
             writer.execute('BEGIN IMMEDIATE')

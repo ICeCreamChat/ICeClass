@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 import app as service
+import school_store
 from permissions import ROLE_LABELS
 import test_app as app_tests
 import test_school_roles as role_tests
@@ -198,7 +199,7 @@ class SubjectTeachersTest(unittest.IsolatedAsyncioTestCase):
     def test_upgrade_preserves_existing_rows_and_is_repeatable(self):
         path = Path(self.temp.name) / 'five-role-upgrade.db'
         old = sqlite3.connect(path)
-        old.executescript(service.SCHEMA_PATH.read_text('utf-8'))
+        old.executescript(school_store.SCHEMA_PATH.read_text('utf-8'))
         old.execute("INSERT INTO users VALUES('old','old','原班主任','teacher','original-hash',1,1,1)")
         old.execute("INSERT INTO classes VALUES('class','高一（1）班',1,1,1)")
         old.execute("INSERT INTO teacher_classes VALUES('old','class')")

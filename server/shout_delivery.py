@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from voice_media import unlink_audio_files
 
 if TYPE_CHECKING:
-    from app import Store
+    from school_store import Store
 
 
 AUDIO_TTL_MS = 30 * 60_000

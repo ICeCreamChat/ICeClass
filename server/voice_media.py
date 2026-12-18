@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 
 if TYPE_CHECKING:
-    from app import Store
+    from school_store import Store
 
 
 MAX_AUDIO_BYTES = 4 * 1024 * 1024
