@@ -106,7 +106,7 @@ class AudioIntegrityTests(test_app.ServerTestCase):
     async def test_shout_ack_only_clears_the_receiving_class_audio(self):
         device = await self.enroll_test_device()
         message_id, path = self.seed_audio(device)
-        record_ack = self.app[service.ROOMS_KEY]._record_ack
+        record_ack = self.app[service.ROOMS_KEY].delivery.record_ack
         for status in ('displayed', 'failed', 'acknowledged'):
             record_ack('another-class', {'message_id': message_id, 'status': status})
         self.assertTrue(path.is_file())

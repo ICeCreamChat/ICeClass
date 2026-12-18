@@ -335,6 +335,45 @@ class SchoolPlatformTest(ServerTestCase):
         self.assertIn(extra['id'], {row['id'] for row in await self.class_list()})
         self.assertEqual(len(await self.class_list()), 45)
 
+    async def test_switch_school_keeps_notice_receipts_history_and_export_with_the_sending_school(self):
+        original = await self.enroll_test_device()
+        body = {'classId': original['classId'], 'text': '原校通知', 'quietAcknowledged': True,
+                'operationId': 'same-request-number'}
+        response, first = await self.json_request('POST', '/api/shouts', body, csrf=True)
+        self.assertEqual(response.status, 202, first)
+        self.assertEqual(first['status'], 'offline')
+        await self.create_school()
+        await self.switch('maslg')
+        other = await self.create_class('高一（1）班')
+        _, invite = await self.json_request('POST', f"/api/classes/{other['id']}/enrollment-code", {}, csrf=True)
+        _, board = await self.json_request('POST', '/api/device/enroll', {'code': invite['code']})
+        async with self.client.ws_connect('/ws/device?deviceId=' + board['deviceId'],
+                                          headers={'Authorization': 'Bearer ' + board['deviceToken']}) as screen:
+            self.assertEqual((await screen.receive_json(timeout=2))['classId'], other['id'])
+            response, second = await self.json_request('POST', '/api/shouts',
+                {**body, 'classId': other['id'], 'text': '分校通知'}, csrf=True)
+            self.assertEqual(response.status, 202, second)
+            self.assertEqual((await screen.receive_json(timeout=2))['message_id'], second['id'])
+            await self.switch('mas22')
+            await screen.send_json({'type': 'ack', 'message_id': second['id'], 'status': 'acknowledged'})
+            await screen.send_json({'type': 'heartbeat'})
+            self.assertEqual((await screen.receive_json(timeout=2))['type'], 'heartbeat_ack')
+
+        async def check_history(expected_id, text, excluded, acknowledged):
+            response, data = await self.json_request('GET', '/api/history')
+            self.assertEqual(response.status, 200, data)
+            self.assertEqual([item['id'] for item in data['history']], [expected_id])
+            self.assertEqual(bool(data['history'][0]['acknowledged_at']), acknowledged)
+            async with self.client.get('/api/history/export', headers=self.headers()) as export:
+                self.assertEqual(export.status, 200)
+                contents = await export.text()
+                self.assertIn(text, contents)
+                self.assertNotIn(excluded, contents)
+
+        await check_history(first['id'], '原校通知', '分校通知', False)
+        await self.switch('maslg')
+        await check_history(second['id'], '分校通知', '原校通知', True)
+
     async def test_staff_and_student_login_are_school_scoped(self):
         await self.bootstrap_and_login()
         school = await self.create_school()
