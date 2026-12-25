@@ -4,9 +4,11 @@
   <Target Name="Check">
     <Error Condition="'$(ChecksRoot)' == '' Or Exists('$(ChecksRoot)')" Text="Specify a fresh ChecksRoot directory." />
     <MakeDir Directories="$(ChecksRoot)" />
+    <!-- Match both clients' UTF-8 process code page for Chinese WScript shortcut paths. -->
     <Csc Sources="@(_MaintenanceSource);MaintenanceChecks.cs" References="@(_MaintenanceReference)" Resources="@(_MaintenanceIcon)" NoConfig="true"
          OutputAssembly="$(ChecksRoot)\ICeClass.dll" MainEntryPoint="MaintenanceChecks"
-         Win32Icon="..\branding\app.ico" TargetType="exe" NoStandardLib="true" LangVersion="latest" />
+         Win32Icon="..\branding\app.ico" Win32Manifest="..\Receiver\app.manifest"
+         TargetType="exe" NoStandardLib="true" LangVersion="latest" />
     <!-- Preserve the OriginalFilename metadata a real apphost carries for discovery. -->
     <Copy SourceFiles="$(ChecksRoot)\ICeClass.dll" DestinationFiles="$(ChecksRoot)\MaintenanceChecks.exe" />
     <Exec Command="&quot;$(ChecksRoot)\MaintenanceChecks.exe&quot;" />
