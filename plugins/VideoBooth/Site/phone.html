@@ -32,7 +32,11 @@
     <div class="phone-controls">
       <section id="mobileFeedback" hidden aria-label="大屏点评">
         <h2 id="mobileVerdict"></h2>
-        <div id="mobileDetails"><p id="mobileText" role="status"></p><p id="mobileTopics"></p></div>
+        <div id="mobileDetails">
+          <p id="mobileText" role="status"></p>
+          <p id="mobileTopics"></p>
+          <button id="mobileTopicsToggle" type="button" class="secondary" aria-controls="mobileTopics" aria-expanded="false" hidden></button>
+        </div>
         <button type="button" id="selectQuestion" class="secondary" hidden>框选题目</button>
         <button type="button" id="dismissReview" class="secondary">收起点评</button>
       </section>

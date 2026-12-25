@@ -686,10 +686,83 @@ class MathReviewTest(ServerTestCase):
             self.assertEqual(response.status, 400, data)
         self.assertEqual(self.reviews().records[prepared['reviewId']].state, 'prepared')
 
+    async def test_review_topics_are_compatible_without_repeating_the_model_call(self):
+        for i, (extended, topics, expected) in enumerate([
+                (False, ['集合', '量词', '函数'], ['集合', '量词']),
+                (True, ['集合', '量词', '函数'], ['集合', '量词', '函数']),
+                (True, [' 集合 ', '量词', '集合', '函数', '分式'], ['集合', '量词', '函数', '分式']),
+                (True, [], []), (True, None, []),
+                (True, [str(k) for k in range(15)], [str(k) for k in range(12)])]):
+            prepared = await self.prepare(f'topics-{i}')
+            result = self.complete()
+            if topics is None:
+                del result['knowledgePoints']
+            else:
+                result['knowledgePoints'] = topics
+            headers = dict(self.device_headers)
+            if extended:
+                headers['X-ICeClass-Review-Format'] = '2'
+            with patch.object(self.reviews(), 'infer', return_value=result) as infer:
+                response, data = await self.post('/' + prepared['reviewId'] + '/analyse',
+                    {'mode': 'single', 'answer': self.images()['answer']}, headers=headers)
+            self.assertEqual(response.status, 200, data)
+            self.assertEqual(data['result']['knowledgePoints'], expected)
+            self.assertEqual(data['quota']['used'], i + 1)
+            self.assertEqual(infer.await_count, 1)
+
+    async def test_extended_review_enforces_limits_evidence_and_all_topic_types(self):
+        headers = {**self.device_headers, 'X-ICeClass-Review-Format': '2'}
+        for i, change in enumerate([dict(observations=[]), dict(knowledgePoints='集合'),
+                dict(knowledgePoints=['甲', '乙', '丙', None]), dict(knowledgePoints=['甲'] * 12 + ['字' * 25]),
+                dict(knowledgePoints=[' ']), dict(strength='字' * 161), dict(strength='甲。乙。丙。丁。'),
+                dict(extra='不可上屏')]):
+            prepared = await self.prepare(f'invalid-topic-{i}')
+            self.assertEqual(prepared['quota']['used'], 0)
+            with patch.object(self.reviews(), 'infer', return_value=dict(self.complete(), **change)):
+                response, data = await self.post('/' + prepared['reviewId'] + '/analyse', self.images(), headers=headers)
+            self.assertEqual(response.status, 502)
+            self.assertEqual(data['code'], 'math_review_invalid_reply')
+            self.assertNotIn('支持图片', data['error'])
+        for i, process in enumerate((False, True)):
+            prepared = await self.prepare(f'extended-length-{i}')
+            body = self.images()
+            if process:
+                body['process'] = self.writing_process(body['answer'])
+            with patch.object(self.reviews(), 'infer', return_value=dict(self.complete(), strength='字' * (200 if process else 160))):
+                response, data = await self.post('/' + prepared['reviewId'] + '/analyse', body, headers=headers)
+            self.assertEqual(response.status, 200, data)
+
+    async def test_single_json_fence_and_provider_errors_are_distinguished(self):
+        value = json.dumps(dict(self.complete(), knowledgePoints=['集合', '函数', '不等式']))
+        fenced = '```json\n' + value + '\n```'
+        async def upstream(_):
+            if status != 200:
+                return web.Response(status=status, text='private model error')
+            return web.json_response({'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]})
+        app = web.Application()
+        app.router.add_post('/chat/completions', upstream)
+        async with TestServer(app) as model:
+            with patch('banban_math_reviews.completion_url', return_value=str(model.make_url('/chat/completions'))), \
+                    patch('banban_math_reviews.upstream_connector', side_effect=TCPConnector):
+                for i, (status, content, expected) in enumerate([(200, fenced, None), (200, '前言' + fenced, 'math_review_invalid_reply'),
+                        (200, fenced + fenced, 'math_review_invalid_reply'),
+                        (200, value.replace('{', '{"state":"complete",', 1), 'math_review_invalid_reply'),
+                        (401, '', 'math_review_provider_auth'), (402, '', 'math_review_provider_payment'),
+                        (429, '', 'math_review_provider_busy')]):
+                    prepared = await self.prepare(f'wrapped-{i}')
+                    response, data = await self.post('/' + prepared['reviewId'] + '/analyse', self.images(),
+                        headers={**self.device_headers, 'X-ICeClass-Review-Format': '2'})
+                    if expected:
+                        self.assertEqual((response.status, data['code']), (502, expected))
+                        self.assertNotIn('private', str(data))
+                    else:
+                        self.assertEqual(response.status, 200, data)
+                        self.assertEqual(data['result']['knowledgePoints'], ['集合', '函数', '不等式'])
+
     async def test_model_output_contract_rejects_unknown_fields_bad_types_lengths_and_missing_evidence(self):
         invalid = [dict(self.complete(), observations=[]), dict(self.complete(), knowledgePoints=[]),
             dict(self.complete(), strength='字' * 121), dict(self.complete(), nextStep=True),
-            dict(self.complete(), knowledgePoints=['字' * 25]), dict(self.complete(), knowledgePoints=['甲', '乙', '丙']),
+            dict(self.complete(), knowledgePoints=['字' * 25]), dict(self.complete(), knowledgePoints=['甲', '乙', '字' * 25]),
             dict(self.complete(), verdict='incorrect', nextStep=''), dict(self.complete(), observations=['字' * 101]),
             dict(self.complete(), strength='一。二。三。'), {'state': 'needs_question_selection', 'reason': '', 'verdict': 'correct'}]
         for index, result in enumerate(invalid):

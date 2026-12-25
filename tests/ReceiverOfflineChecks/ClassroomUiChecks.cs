@@ -113,7 +113,12 @@ internal static class ClassroomUiChecks
             foreach (var width in new[] {760d,640d})
             {
                 var enrollment = new EnrollmentWindow(binding);
-                await Render(enrollment,"enrollment",width,600); enrollment.Close();
+                await Render(enrollment,"enrollment",width,600);
+                var maintain = enrollment.GetVisualDescendants().OfType<Button>().Single(b => b.Content as string == "重置与卸载");
+                maintain.BringIntoView(); await Task.Delay(80);
+                Assert(maintain.Focusable && maintain.IsEnabled && maintain.Bounds.Width > 80, $"Classroom maintenance reachable at {width}");
+                await MaintenancePanelChecks.Run(enrollment, maintain, false, output, Assert);
+                enrollment.Close();
             }
             var about = new AboutWindow(_ => Task.FromResult("隔离诊断"), acknowledgementsEndpoint:"http://127.0.0.1:1");
             await Render(about,"about",600,500); about.Close();

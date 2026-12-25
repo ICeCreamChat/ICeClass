@@ -30,24 +30,33 @@
 <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
 <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></symbol>
 <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+<symbol id="i-expand" viewBox="0 0 24 24"><path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/></symbol>
+<symbol id="i-shrink" viewBox="0 0 24 24"><path d="M14 10h6m-6 0V4m0 6 6-6M10 14H4m6 0v6m0-6-6 6"/></symbol>
+<symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 15.5l.8 2.2L22 18.5l-2.2.8L19 21.5l-.8-2.2L16 18.5l2.2-.8z"/></symbol>
+<symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></symbol>
+<symbol id="i-ppt" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M10 8l5 2.5-5 2.5zM12 16v4m-4 0h8"/></symbol>
 </defs></svg>
 <main class="workspace">
   <header class="topbar">
     <div class="movement-tools">
-      <div id="dragHandle" class="brand" title="拖动窗口"><svg aria-hidden="true" class="float-grip"><use href="#i-grip"/></svg><h1 class="sr-only">视频展台</h1></div>
+      <div id="dragHandle" class="brand" title="拖动窗口"><svg aria-hidden="true" class="float-grip"><use href="#i-grip"/></svg><span class="stage-emblem" aria-hidden="true"><svg><use href="#i-camera"/></svg></span><span class="stage-brand-name" aria-hidden="true">视频展台</span><h1 class="sr-only">视频展台</h1></div>
       <button id="toggleControls" class="icon-button" type="button" aria-label="隐藏工具栏" title="隐藏工具栏" aria-expanded="true" aria-controls="dragHandle sourceButton windowControls toolbar zoomBadge" hidden><svg aria-hidden="true"><use href="#i-hide-tools"/></svg></button>
       <button id="zoomBadge" class="zoom-badge" type="button" title="还原画面" aria-label="还原画面，当前 100%" hidden>100%</button>
       <button id="openWorkshopEmpty" class="icon-button" type="button" aria-label="打开创意工坊" title="打开创意工坊" hidden><svg aria-hidden="true"><use href="#i-workshop"/></svg></button>
     </div>
     <div class="source-and-window">
-      <button id="sourceButton" class="source-button" type="button" aria-label="选择画面来源" aria-expanded="false" aria-controls="sourcePanel" title="选择画面来源" hidden><span id="sourceName">选择来源</span><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+      <button id="sourceButton" class="source-button" type="button" aria-label="选择画面来源" aria-expanded="false" aria-controls="sourcePanel" title="选择画面来源" hidden><svg class="source-kind-icon" aria-hidden="true"><use href="#i-camera"/></svg><span id="sourceName">选择来源</span><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+      <button id="toggleReviewStage" class="stage-size-button" type="button" aria-pressed="false" title="展开讲评视图" aria-label="展开讲评视图" hidden><svg aria-hidden="true"><use href="#i-expand"/></svg><span>展开讲评</span></button>
       <div id="windowControls" class="window-controls"><button id="minimizeWindow" class="icon-button" type="button" aria-label="收起展台" title="收起展台"><svg aria-hidden="true"><use href="#i-minus"/></svg></button><button id="closeWindow" class="icon-button close-window" type="button" aria-label="关闭视频展台" title="关闭视频展台"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
     </div>
   </header>
   <section id="stage" class="stage" aria-label="展示画面" aria-keyshortcuts="+ - 0 ArrowLeft ArrowRight ArrowUp ArrowDown">
-    <div id="mediaPlane" class="media-plane">
-      <video id="video" autoplay muted playsinline></video>
-      <img id="frozenFrame" class="frozen-frame" alt="已固定的本次作答" draggable="false" hidden>
+    <div id="mediaFrame" class="media-frame">
+      <div id="mediaPlane" class="media-plane">
+        <video id="video" autoplay muted playsinline></video>
+        <img id="frozenFrame" class="frozen-frame" alt="已固定的本次作答" draggable="false" hidden>
+      </div>
+      <div id="liveProcess" class="live-process" aria-live="polite" hidden><span class="live-process-dot" aria-hidden="true"></span><span id="liveProcessText"></span></div>
     </div>
     <p id="status" class="stage-status routine" role="status" aria-live="polite">尚未开始展示</p>
     <div id="empty" class="empty-state">
@@ -65,18 +74,35 @@
       <label id="questionConsent" class="question-consent"><input id="shareQuestion" type="checkbox" autocomplete="off">本次允许手机查看并框选课件题图</label>
       <div class="pair-actions"><button type="button" id="authorizePpt" class="secondary">允许对照 PPT</button><button type="button" id="rejectPhones" class="secondary">拒绝</button></div>
     </dialog>
+    <section id="processTimeline" class="process-timeline" data-view="line" aria-label="做题过程" hidden>
+      <div class="process-timeline-main">
+        <button id="playProcess" type="button" class="play-process" aria-pressed="false" title="回放做题过程" aria-label="回放做题过程"><span class="play-process-circle" aria-hidden="true"><svg><use href="#i-play"/></svg></span><span class="play-process-label">回放过程</span></button>
+        <div id="processFrames" class="process-frames" role="group" aria-label="书写节点"></div>
+        <div id="processPreviewTools" class="process-preview-tools" hidden>
+          <span id="processFrameCaption" class="process-frame-caption"></span>
+          <button id="processReturnFinal" type="button" class="secondary">回到终稿</button>
+        </div>
+        <button id="toggleTimelineGrid" type="button" class="icon-button timeline-grid-toggle" aria-expanded="false" aria-pressed="false" aria-controls="processFrames" title="切换到缩略图视图" aria-label="切换到缩略图视图"><svg aria-hidden="true"><use href="#i-grid"/></svg></button>
+      </div>
+      <div id="processTimelineMeta" class="process-timeline-meta" hidden>
+        <span id="processTimelineDuration" class="process-timeline-duration"></span>
+        <ul id="processPauses" class="process-pauses" aria-label="停顿区间"></ul>
+      </div>
+    </section>
     <section id="reviewPanel" class="review-panel" aria-label="AI 点评" hidden>
+      <div id="reviewStageHead" class="review-stage-head" aria-hidden="true"><svg><use href="#i-sparkle"/></svg><span>AI 点评</span></div>
       <div id="reviewDetails" class="review-details">
         <div id="reviewCopy" class="review-copy" role="region" aria-label="点评内容" aria-live="polite" tabindex="-1">
           <div id="reviewVerdict" class="review-verdict" hidden><svg aria-hidden="true"><use href="#i-clock"/></svg><h2 id="reviewTitle"></h2><span id="reviewPhase"></span></div>
-          <p id="reviewMessage"></p><ul id="reviewKnowledge" class="knowledge" aria-label="知识点"></ul>
+          <div id="reviewProgress" class="review-progress" aria-hidden="true" hidden><span></span></div>
+          <div id="reviewMessage" class="review-message"></div><ul id="reviewKnowledge" class="knowledge" aria-label="知识点"></ul>
         </div>
       </div>
       <div class="review-actions">
         <button id="toggleReview" type="button" class="secondary" title="收起点评" aria-label="收起点评" aria-expanded="true" aria-controls="reviewDetails reviewQuestion reviewRetry reviewCompare"><svg aria-hidden="true"><use href="#i-down"/></svg><span>收起</span></button>
-        <button id="reviewQuestion" type="button" class="secondary" title="查看本次题目" aria-label="本次题目" hidden disabled><svg aria-hidden="true"><use href="#i-question"/></svg>题目</button>
-        <button id="reviewRetry" type="button" class="secondary" hidden>重试</button>
-        <button id="reviewCompare" type="button" class="secondary" title="对照 PPT 题目点评" aria-label="对照 PPT 题目点评" hidden>对照 PPT</button>
+        <button id="reviewQuestion" type="button" class="secondary" title="查看本次题目" aria-label="本次题目" hidden disabled><svg aria-hidden="true"><use href="#i-question"/></svg><span>题目</span></button>
+        <button id="reviewRetry" type="button" class="secondary" title="重试点评" aria-label="重试" hidden><svg aria-hidden="true"><use href="#i-rotate"/></svg><span>重试</span></button>
+        <button id="reviewCompare" type="button" class="secondary" title="对照 PPT 题目点评" aria-label="对照 PPT 题目点评" hidden><svg aria-hidden="true"><use href="#i-ppt"/></svg><span>对照 PPT</span></button>
       </div>
     </section>
   </section>

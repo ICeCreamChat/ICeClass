@@ -44,7 +44,7 @@ internal sealed class ClassroomMathReview : IDisposable
         internal long? SingleFrameCapturedAt;
         internal ClassroomMathAnswer? FrozenAnswer;
         internal ClassroomMathTranscript[]? Transcript;
-        internal bool SupportsProcess, SupportsSpeech, Relative, SpeechSent, AllowPhoneQuestion;
+        internal bool SupportsProcess, SupportsSpeech, Relative, SpeechSent, AllowPhoneQuestion, ExtendedFeedback;
         internal long ActionTick = Environment.TickCount64;
         internal long AnswerTick, QuestionTick;
         internal bool ConfirmedPinned;
@@ -391,7 +391,9 @@ internal sealed class ClassroomMathReview : IDisposable
             if (!Current(previous)) return;
             previous.QuestionDialog = null;
             var held = new { capturedAt, selectedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
-            await StartReviewAsync(pluginGeneration, JsonSerializer.SerializeToElement(new { heldAnswer = held, allowPhoneQuestion = previous.AllowPhoneQuestion }), compare: true);
+            await StartReviewAsync(pluginGeneration, JsonSerializer.SerializeToElement(new {
+                heldAnswer = held, allowPhoneQuestion = previous.AllowPhoneQuestion,
+                reviewFormat = previous.ExtendedFeedback ? 2 : 1 }), compare: true);
         }
         catch (Exception error) when (error is not OutOfMemoryException) { await ReportError(previous, error); }
         finally { previous.QuestionDialog = null; }
@@ -417,6 +419,8 @@ internal sealed class ClassroomMathReview : IDisposable
         try
         {
             review.AllowPhoneQuestion = request is { } original && original.TryGetProperty("allowPhoneQuestion", out var allow) && allow.ValueKind == JsonValueKind.True;
+            review.ExtendedFeedback = request is { } source && source.TryGetProperty("reviewFormat", out var format)
+                && format.ValueKind == JsonValueKind.Number && format.TryGetInt32(out var revision) && revision == 2;
             var held = ClassroomMathHeldAnswer.FromRequest(request);
             held?.RequireRecentSelection(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             if (held is { } fixedAnswer && _held is { } work && work.CapturedAt == fixedAnswer.CapturedAt)
@@ -501,11 +505,16 @@ internal sealed class ClassroomMathReview : IDisposable
             var strength = completed.GetProperty("strength").GetString() ?? "";
             var nextStep = completed.GetProperty("nextStep").GetString() ?? "";
             var knowledge = completed.GetProperty("knowledgePoints").EnumerateArray().Select(point => point.GetString() ?? "").ToArray();
+            var detailed = review.ProcessSent || review.SpeechSent;
+            var characterLimit = (detailed ? 160 : 120) + (review.ExtendedFeedback ? 40 : 0);
+            var sentenceLimit = (detailed ? 3 : 2) + (review.ExtendedFeedback ? 1 : 0);
             if (completed.GetProperty("state").GetString() != "complete" || verdict is not ("correct" or "incorrect" or "incomplete" or "uncertain") ||
-                (strength + nextStep).EnumerateRunes().Count() > (review.ProcessSent || review.SpeechSent ? 160 : 120) ||
+                (strength + nextStep).EnumerateRunes().Count() > characterLimit ||
                 new[] { strength, nextStep }.Sum(text => Regex.Split(text, @"[。！？!?]+|(?<!\d)\.+|\.+(?!\d)")
-                    .Count(part => !string.IsNullOrWhiteSpace(part))) > (review.ProcessSent || review.SpeechSent ? 3 : 2) ||
-                knowledge.Length > 2 || knowledge.Any(point => point.EnumerateRunes().Count() > 24))
+                    .Count(part => !string.IsNullOrWhiteSpace(part))) > sentenceLimit ||
+                knowledge.Length > (review.ExtendedFeedback ? 12 : 2) ||
+                (!review.ExtendedFeedback && verdict != "uncertain" && knowledge.Length == 0) ||
+                knowledge.Any(point => string.IsNullOrWhiteSpace(point) || point.EnumerateRunes().Count() > 24))
                 throw new InvalidDataException("点评结果格式无效，请重试。");
             var completedState = new Dictionary<string, object> { ["state"] = "complete", ["verdict"] = verdict,
                 ["strength"] = strength, ["nextStep"] = nextStep, ["knowledgePoints"] = knowledge, ["hasQuestion"] = hasQuestion };
@@ -701,6 +710,8 @@ internal sealed class ClassroomMathReview : IDisposable
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", review.Binding.DeviceToken);
         request.Headers.Add("X-ICeClass-Device", review.Binding.DeviceId); request.Headers.Add("X-ICeClass-Class", review.Binding.ClassId);
         request.Headers.Add("X-ICeClass-Binding", review.Binding.VersionHeader);
+        if (review.ExtendedFeedback && (path.EndsWith("/analyse", StringComparison.Ordinal) || path.EndsWith("/selection", StringComparison.Ordinal)))
+            request.Headers.Add("X-ICeClass-Review-Format", "2");
         var session = review.Session;
         if (session is not null) request.Headers.Add("X-CSRF-Token", session.Csrf);
         if (body is not null) request.Content = JsonContent.Create(body, options: RequestJson);

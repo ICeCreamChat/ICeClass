@@ -54,6 +54,14 @@ public sealed partial class App : Application
         }
 
         _desktop = desktop;
+        if (ReceiverConfig.UsesAcceptanceProfile && Maintenance.MaintenancePanel.PreviewRequested)
+        {
+            desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
+            desktop.MainWindow = new EnrollmentWindow(new ReceiverConfig { ClassName = "示例班级", Endpoint = ReceiverConfig.DefaultEndpoint })
+                { Title = "班伴 · 教室设置（只读预览）" };
+            base.OnFrameworkInitializationCompleted();
+            return;
+        }
         desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
         desktop.Exit += async (_, _) =>
         {
@@ -137,6 +145,8 @@ public sealed partial class App : Application
         CreateTray();
         InitializeVoiceResources();
         if (ReceiverConfig.AllowsInstallIntegration) DesktopShortcut.EnsureCreated();
+        if (!workshopPreview)
+            Maintenance.ClientMaintenance.Register(error => AppLog.Error("Register classroom maintenance", error));
         InstanceActivation.Listen(() => Dispatcher.UIThread.Post(ShowStudentVoice),
             () => Dispatcher.UIThread.Post(() => _island?.PlayDemo()), () => Dispatcher.UIThread.Post(PreviewShout), OpenPaperClassroom);
 
@@ -390,6 +400,7 @@ public sealed partial class App : Application
         _enrollmentWindow.PreviewRequested += level => _ = _receiver?.ShowTestAsync(level);
         _enrollmentWindow.AudioTestRequested += async (_, _) => await TestAudioAsync();
         _enrollmentWindow.ComputerSettingsRequested += (_, _) => ShowComputerSettings();
+        _enrollmentWindow.ExitForMaintenance = prepare => ExitAsync(prepare);
         _enrollmentWindow.Saved += async (_, saved) =>
         {
             _workshop?.SetBinding(saved);
@@ -506,7 +517,7 @@ public sealed partial class App : Application
         catch (Exception error) { AppLog.Error("Receiver exit failed", error); }
     }
 
-    private async Task ExitAsync()
+    private async Task ExitAsync(Func<Task>? prepareMaintenance = null)
     {
         if (_exitRequested) return;
         if (_studentVoiceWindow is { } home)
@@ -522,6 +533,13 @@ public sealed partial class App : Application
             catch (Exception error) when (error is not OutOfMemoryException) { AppLog.Error("Stop classroom plugin before exit", error); ShowStudentVoice(); _studentVoiceWindow?.OpenWorkshop(); return; }
         }
         if (_exitRequested) return;
+        if (prepareMaintenance != null)
+        {
+            if (!ReceiverConfig.AllowsInstallIntegration) return;
+            if (_updateInProgress != 0 || _voicePreparation?.IsDownloading == true)
+                throw new IOException("请等更新或资源下载完成后再试。");
+            await prepareMaintenance();
+        }
         _exitRequested = true;
         await ShutdownDesktopAsync();
     }

@@ -73,6 +73,7 @@ try {
     $outputDirectory = Join-Path $classroomDistributionRoot 'receiver'
     New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
     Copy-Item -LiteralPath $program -Destination (Join-Path $outputDirectory 'ICeClass.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $publishDirectory 'ICeClass.Maintenance.exe') -Destination $outputDirectory -Force
     Write-Host (Join-Path $outputDirectory 'ICeClass.exe')
     if ($videoBoothArguments.Count) {
         $resources = Join-Path $outputDirectory 'VoiceResources'

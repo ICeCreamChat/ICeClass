@@ -58,9 +58,14 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
     private Rectangle? resizeArea;
     private MouseGesture? queuedMouseGesture, captureRetry, sizingGesture;
     private PicturePlacement? referencePicture;
+    private SavedPlacement? preReviewRestore, normalFloatBounds;
+    private PendingActivation? pendingActivation;
     private double pictureAspect, nativeAspect;
-    private bool refitAfterResize;
-    private bool nativeGestureRunning, sourcePanelOpen;
+    private int placementEpoch, nativeGestureEpoch;
+    private bool refitAfterResize, nativeGestureFromStage;
+    private bool nativeGestureRunning, sourcePanelOpen, reviewStageOpen;
+    private bool pageLoaded;
+    private bool? pendingReviewStageSync;
     private bool closing, closingAllowed, preparingPhone, initializing;
     private Task phoneSummaryWrite = Task.CompletedTask;
     private BoothServer Server => serverStartup.Result; // Used only after startup completes.
@@ -217,7 +222,12 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
                 e.State = IsCameraPermissionAllowed(e.Uri, e.PermissionKind)
                     ? CoreWebView2PermissionState.Allow : CoreWebView2PermissionState.Deny;
             };
-            core.NavigationStarting += (_, e) => { if (!IsTrustedDesktop(e.Uri)) e.Cancel = true; };
+            core.NavigationStarting += (_, e) =>
+            {
+                if (!IsTrustedDesktop(e.Uri)) { e.Cancel = true; return; }
+                if (pageLoaded) ResetPagePlacement();
+                pageLoaded = false;
+            };
             core.FrameNavigationStarting += (_, e) => e.Cancel = true;
             core.NewWindowRequested += (_, e) => e.Handled = true;
             core.DownloadStarting += (_, e) => e.Cancel = true;
@@ -232,6 +242,8 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
                 {
                     try
                     {
+                        pageLoaded = false;
+                        ResetPagePlacement();
                         if (client is not null) _ = client.Send("page_reset", new { });
                         core.Reload();
                     }
@@ -254,7 +266,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             if (!await navigation.Task.WaitAsync(TimeSpan.FromSeconds(20), lifetime.Token)) throw new InvalidOperationException("展台页面未能加载。");
             await pageReady.Task.WaitAsync(TimeSpan.FromSeconds(10), lifetime.Token);
             lifetime.Token.ThrowIfCancellationRequested();
-            if (await core.ExecuteScriptAsync("window.booth?.ready === true && ['freezeFrame','resumeReview','setReviewState','stop','setNativeStatus','releaseLocalCamera','cameraAccess','cameraDevices','restoreCameraPreference','focusStart'].every(name=>typeof window.booth[name]==='function') && Array.from(document.styleSheets).some(sheet=>sheet.href?.endsWith('/assets/styles.css') && sheet.cssRules.length>0)") != "true")
+            if (await core.ExecuteScriptAsync("window.booth?.ready === true && ['freezeFrame','resumeReview','setReviewState','setReviewStage','stop','setNativeStatus','releaseLocalCamera','cameraAccess','cameraDevices','restoreCameraPreference','focusStart'].every(name=>typeof window.booth[name]==='function') && Array.from(document.styleSheets).some(sheet=>sheet.href?.endsWith('/assets/styles.css') && sheet.cssRules.length>0)") != "true")
                 throw new InvalidOperationException("展台页面尚未准备完成。");
             lifetime.Token.ThrowIfCancellationRequested();
             loading?.Hide();
@@ -327,7 +339,17 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             if (closing) return;
             switch (type)
             {
-                case "ready": pageReady.TrySetResult(); break;
+                case "ready":
+                    pageLoaded = true;
+                    pageReady.TrySetResult();
+                    if (pendingReviewStageSync is { } pendingStage) _ = SyncReviewStage(pendingStage);
+                    else if (reviewStageOpen)
+                    {
+                        InvalidateActiveGestures();
+                        reviewStageOpen = false;
+                        RefitWindow();
+                    }
+                    break;
                 case "lesson_audio_state":
                     if (client is not null)
                     {
@@ -402,10 +424,26 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
                         case "close": Close(); break;
                         case "source_panel":
                             if (payload.TryGetProperty("open", out var open) &&
-                                open.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                                open.ValueKind is JsonValueKind.True or JsonValueKind.False && sourcePanelOpen != open.GetBoolean())
                             {
+                                InvalidateActiveGestures();
                                 sourcePanelOpen = open.GetBoolean();
                                 RefitWindow();
+                            }
+                            break;
+                        case "review_stage":
+                            if (payload.TryGetProperty("open", out var stageOpen) &&
+                                stageOpen.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            {
+                                var next = stageOpen.GetBoolean();
+                                pendingReviewStageSync = null;
+                                if (reviewStageOpen != next)
+                                {
+                                    if (next && pendingActivation is null) preReviewRestore ??= CapturePreReviewPlacement();
+                                    InvalidateActiveGestures();
+                                    reviewStageOpen = next;
+                                    RefitWindow();
+                                }
                             }
                             break;
                         case "picture_aspect":
@@ -415,7 +453,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
                             {
                                 pictureAspect = value;
                                 if (value == 0) referencePicture = null;
-                                if (!sourcePanelOpen) RefitWindow();
+                                if (!sourcePanelOpen && !reviewStageOpen) RefitWindow();
                             }
                             break;
                         case "drag": QueueNativeGesture(new MouseGesture(HtCaption, Cursor.Position)); break;
@@ -508,12 +546,99 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
     }
 
-    private void PositionBooth(Rectangle? selection)
+    internal readonly record struct MonitorArea(string DeviceName, Rectangle Bounds, Rectangle WorkingArea);
+    internal readonly record struct SavedPlacement(Rectangle Bounds, string DeviceName, int Dpi);
+    private readonly record struct PendingActivation(Rectangle? Selection);
+
+    private void ResetPagePlacement()
     {
-        floatingGesture = null;
+        InvalidateActiveGestures();
+        pendingReviewStageSync = null;
+        sourcePanelOpen = reviewStageOpen = false;
+        pictureAspect = 0;
         referencePicture = null;
+        RefitWindow();
+    }
+
+    private void InvalidateActiveGestures()
+    {
+        placementEpoch++;
+        queuedMouseGesture = null;
+        captureRetry = null;
+        floatingGesture = null;
+    }
+
+    private SavedPlacement CaptureNormalPlacement(Rectangle bounds) =>
+        new(bounds, Screen.FromRectangle(bounds).DeviceName, DeviceDpi);
+
+    private SavedPlacement CapturePreReviewPlacement()
+    {
+        if (referencePicture is { } reference)
+        {
+            var screen = Screen.FromPoint(new Point((int)Math.Round(reference.Center.X), (int)Math.Round(reference.Center.Y)));
+            return new(reference.Fit(screen.Bounds, LiveMinimum, reference.Aspect, DeviceDpi), screen.DeviceName, DeviceDpi);
+        }
+        if (normalFloatBounds is { } saved) return saved;
+        return CaptureNormalPlacement(Bounds);
+    }
+
+    internal static MonitorArea ResolveMonitor(SavedPlacement saved, IReadOnlyList<MonitorArea> monitors, MonitorArea fallback)
+    {
+        foreach (var monitor in monitors)
+            if (string.Equals(monitor.DeviceName, saved.DeviceName, StringComparison.OrdinalIgnoreCase))
+                return monitor;
+        MonitorArea? best = null;
+        long bestArea = 0;
+        foreach (var monitor in monitors)
+        {
+            var overlap = Rectangle.Intersect(monitor.Bounds, saved.Bounds);
+            var area = overlap.IsEmpty ? 0L : (long)overlap.Width * overlap.Height;
+            if (area > bestArea) { bestArea = area; best = monitor; }
+        }
+        return best ?? fallback;
+    }
+
+    internal static Rectangle RestorePlacementBounds(SavedPlacement saved, PicturePlacement? reference, double activeAspect,
+        MonitorArea target, Size liveMinimum, Size idleMinimum, int targetDpi)
+    {
+        if (activeAspect > 0)
+        {
+            if (reference is { } pic) return pic.Fit(target.Bounds, liveMinimum, activeAspect, targetDpi);
+            var scale = saved.Dpi > 0 && saved.Dpi != targetDpi ? targetDpi / (double)saved.Dpi : 1d;
+            var size = AspectSize(saved.Bounds.Width * scale, target.Bounds, liveMinimum, activeAspect);
+            var anchor = CenterOf(saved.Bounds);
+            return FitToArea(new Rectangle((int)Math.Round(anchor.X - size.Width / 2d),
+                (int)Math.Round(anchor.Y - size.Height / 2d), size.Width, size.Height), target.Bounds);
+        }
+        var ratio = saved.Dpi > 0 && saved.Dpi != targetDpi ? targetDpi / (double)saved.Dpi : 1d;
+        var width = Math.Max(idleMinimum.Width, (int)Math.Round(saved.Bounds.Width * ratio));
+        var height = Math.Max(idleMinimum.Height, (int)Math.Round(saved.Bounds.Height * ratio));
+        var center = CenterOf(saved.Bounds);
+        var bounds = new Rectangle((int)Math.Round(center.X - width / 2d), (int)Math.Round(center.Y - height / 2d), width, height);
+        return FitToArea(bounds, target.WorkingArea);
+    }
+
+    private bool PositionBooth(Rectangle? selection)
+    {
+        var wasReviewStage = reviewStageOpen;
+        InvalidateActiveGestures();
+        referencePicture = null;
+        preReviewRestore = null;
+        normalFloatBounds = null;
+        reviewStageOpen = false;
+        pendingReviewStageSync = null;
+        // Windows may still apply the old move/size rectangle after an activation.
+        // Apply only the last selection once the native loop has actually returned.
+        pendingActivation = new(selection);
         refitAfterResize = false;
         WindowState = FormWindowState.Normal;
+        RefitWindow();
+        TopMost = true;
+        return wasReviewStage;
+    }
+
+    private void ApplyActivation(Rectangle? selection)
+    {
         var screen = selection is { } target ? Screen.FromRectangle(target) : Screen.FromHandle(Handle);
         var area = selection.HasValue ? screen.Bounds : screen.WorkingArea;
         MinimumSize = Size.Empty;
@@ -522,11 +647,27 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         var size = SizeWithin(LogicalSize(580, 440), area);
         var bounds = selection ?? new Rectangle(area.Left + (area.Width - size.Width) / 2,
             area.Top + (area.Height - size.Height) / 2, size.Width, size.Height);
+        // A new review/source panel may have opened while the last selection was queued.
+        if (reviewStageOpen || sourcePanelOpen) preReviewRestore = new(bounds, screen.DeviceName, DeviceDpi);
         ApplyPictureBounds(bounds, area);
-        TopMost = true;
     }
 
-    private double ActiveAspect => sourcePanelOpen ? 0 : pictureAspect;
+    private async Task SyncReviewStage(bool open)
+    {
+        pendingReviewStageSync = open;
+        if (Browser.CoreWebView2 is null || closing || !pageLoaded ||
+            Browser.Source is not { } source || !IsTrustedDesktop(source.AbsoluteUri)) return;
+        try
+        {
+            var result = await Browser.CoreWebView2.ExecuteScriptAsync(
+                "(typeof window.booth?.setReviewStage==='function'?(window.booth.setReviewStage(" + (open ? "true" : "false") + "),'ok'):'missing')");
+            if (result == "\"ok\"" && pendingReviewStageSync == open)
+                pendingReviewStageSync = null;
+        }
+        catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException or COMException) { }
+    }
+
+    private double ActiveAspect => sourcePanelOpen || reviewStageOpen ? 0 : pictureAspect;
 
     private void RefitWindow()
     {
@@ -537,12 +678,54 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         }
 
         refitAfterResize = false;
+        if (pendingActivation is { } activation)
+        {
+            pendingActivation = null;
+            ApplyActivation(activation.Selection);
+            return;
+        }
         ApplyPictureBounds(Bounds, Screen.FromHandle(Handle).Bounds);
+    }
+
+    internal static Rectangle ReviewStageBounds(Rectangle area, int dpi)
+    {
+        var scale = dpi / 96d;
+        var margin = (int)Math.Round(24 * scale);
+        var maxWidth = Math.Max(1, area.Width - margin * 2);
+        var maxHeight = Math.Max(1, area.Height - margin * 2);
+        var minWidth = Math.Min(maxWidth, (int)Math.Round(960 * scale));
+        var minHeight = Math.Min(maxHeight, (int)Math.Round(580 * scale));
+        var width = Math.Clamp((int)Math.Round(area.Width * 0.86), minWidth, Math.Max(minWidth, maxWidth));
+        var height = Math.Clamp((int)Math.Round(area.Height * 0.84), minHeight, Math.Max(minHeight, maxHeight));
+        return FitToArea(new Rectangle(area.Left + (area.Width - width) / 2, area.Top + (area.Height - height) / 2, width, height), area);
     }
 
     private void ApplyPictureBounds(Rectangle bounds, Rectangle area)
     {
+        if (reviewStageOpen)
+        {
+            var work = Screen.FromHandle(Handle).WorkingArea;
+            MinimumSize = MinimumFor(work);
+            Bounds = ReviewStageBounds(work, DeviceDpi);
+            return;
+        }
+        var restored = preReviewRestore;
+        if (!sourcePanelOpen) preReviewRestore = null;
         var picture = ActiveAspect;
+        if (restored is { } saved)
+        {
+            var currentScreen = Screen.FromHandle(Handle);
+            var monitors = Screen.AllScreens.Select(s => new MonitorArea(s.DeviceName, s.Bounds, s.WorkingArea)).ToArray();
+            var target = ResolveMonitor(saved, monitors, new MonitorArea(currentScreen.DeviceName, currentScreen.Bounds, currentScreen.WorkingArea));
+            if (!string.Equals(target.DeviceName, currentScreen.DeviceName, StringComparison.OrdinalIgnoreCase))
+                Bounds = new Rectangle(target.Bounds.Location, new Size(1, 1));
+            var targetMin = MinimumFor(target.WorkingArea);
+            MinimumSize = picture > 0 ? Size.Empty : targetMin;
+            Bounds = RestorePlacementBounds(saved, referencePicture, picture, target, LiveMinimum, targetMin, DeviceDpi);
+            if (picture > 0 && referencePicture is null) referencePicture = new PicturePlacement(Bounds, picture, DeviceDpi);
+            if (!sourcePanelOpen) normalFloatBounds = CaptureNormalPlacement(Bounds);
+            return;
+        }
         var minimum = MinimumFor(area);
         if (picture > 0)
         {
@@ -559,6 +742,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
                     bounds.Y + (bounds.Height - size.Height) / 2, size.Width, size.Height);
                 referencePicture = new PicturePlacement(Bounds, picture, DeviceDpi);
             }
+            normalFloatBounds = CaptureNormalPlacement(Bounds);
         }
         else
         {
@@ -566,6 +750,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             Bounds = FitToArea(new Rectangle(bounds.X + (bounds.Width - normal.Width) / 2,
                 bounds.Y + (bounds.Height - normal.Height) / 2, normal.Width, normal.Height), area);
             MinimumSize = minimum;
+            if (!sourcePanelOpen) normalFloatBounds = CaptureNormalPlacement(Bounds);
         }
     }
 
@@ -576,8 +761,9 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
 
         internal Rectangle Fit(Rectangle area, Size minimum, double aspect, int dpi)
         {
-            var referenceArea = (double)Size.Width * Size.Height;
-            // Keep both rounded dimensions when returning to the original aspect.
+            var dpiScale = Dpi > 0 && dpi != Dpi ? dpi / (double)Dpi : 1d;
+            var referenceArea = (double)Size.Width * Size.Height * dpiScale * dpiScale;
+            // Keep both rounded dimensions when returning to the original aspect and DPI.
             var size = aspect == Aspect && dpi == Dpi && Size.Width <= area.Width && Size.Height <= area.Height
                 ? Size : AspectSize(Math.Sqrt(referenceArea * aspect), area, minimum, aspect);
             return FitToArea(new Rectangle((int)Math.Round(Center.X - size.Width / 2d),
@@ -589,23 +775,27 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
 
     private void CommitPlacement(Rectangle origin, bool resize, double aspect)
     {
-        if (referencePicture is not { } reference) return;
-        if (resize && Bounds.Size != origin.Size)
-            referencePicture = new PicturePlacement(Bounds, aspect, DeviceDpi);
-        else if (Bounds.Location != origin.Location)
-            referencePicture = reference with { Center = CenterOf(Bounds) };
+        if (reviewStageOpen || sourcePanelOpen) return;
+        if (aspect > 0 && referencePicture is { } reference)
+        {
+            if (resize && Bounds.Size != origin.Size)
+                referencePicture = new PicturePlacement(Bounds, aspect, DeviceDpi);
+            else if (Bounds.Location != origin.Location)
+                referencePicture = reference with { Center = CenterOf(Bounds) };
+        }
+        normalFloatBounds = CaptureNormalPlacement(Bounds);
     }
 
     private readonly record struct FloatingGesture(bool Resize, Rectangle Origin, Rectangle Area, double Scale,
-        double Aspect, int? PointerId);
+        double Aspect, int? PointerId, int Epoch, bool FromReviewStage);
     private readonly record struct PointerContact(int Id, Point Origin, Point Position, bool Released);
-    private readonly record struct MouseGesture(int Hit, Point Press, bool CanRetry = true, Rectangle? StartBounds = null);
+    private readonly record struct MouseGesture(int Hit, Point Press, bool CanRetry = true, Rectangle? StartBounds = null, int Epoch = 0);
 
     private void QueueNativeGesture(MouseGesture gesture)
     {
         if (queuedMouseGesture.HasValue || floatingGesture.HasValue || closing || !IsHandleCreated || !PrimaryMouseDown()) return;
         if (nativeGestureRunning && gesture.CanRetry) return; // An edge press may also arrive from the page.
-        queuedMouseGesture = gesture;
+        queuedMouseGesture = gesture with { Epoch = placementEpoch };
         // Leave the child input dispatch before entering the modal move/size loop.
         if (!nativeGestureRunning) BeginInvoke(RunNativeGesture);
     }
@@ -614,6 +804,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
     {
         if (queuedMouseGesture is not { } gesture) return;
         queuedMouseGesture = null;
+        if (gesture.Epoch != placementEpoch) return;
         nativeGestureRunning = true;
         try { BeginNativeGesture(gesture); }
         finally
@@ -626,9 +817,9 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
 
     private void BeginNativeGesture(MouseGesture gesture)
     {
-        if (closing || !IsHandleCreated || !Visible || WindowState != FormWindowState.Normal || !PrimaryMouseDown()) return;
+        if (closing || gesture.Epoch != placementEpoch || !IsHandleCreated || !Visible || WindowState != FormWindowState.Normal || !PrimaryMouseDown()) return;
         if (GetForegroundWindow() != Handle) Activate();
-        if (GetForegroundWindow() != Handle || !PrimaryMouseDown()) return;
+        if (GetForegroundWindow() != Handle || !PrimaryMouseDown() || gesture.Epoch != placementEpoch) return;
         ReleaseCapture();
         gesture = gesture with { StartBounds = gesture.StartBounds ?? Bounds };
         captureRetry = gesture.CanRetry ? gesture with { CanRetry = false } : null;
@@ -657,7 +848,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             var direct = !step && payload.TryGetProperty("direct", out var input) && input.ValueKind == JsonValueKind.True;
             var physical = direct ? pointerContact : null;
             floatingGesture = new FloatingGesture(resize, Bounds, Screen.FromHandle(Handle).Bounds,
-                DeviceDpi / 96d, ActiveAspect, physical?.Id);
+                DeviceDpi / 96d, ActiveAspect, physical?.Id, placementEpoch, reviewStageOpen || sourcePanelOpen);
             if (!step)
             {
                 if (physical.HasValue) QueuePointerUpdate();
@@ -665,7 +856,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             }
         }
         if (floatingGesture is not { } gesture || gesture.Resize != resize || (!step && action is not ("move" or "end"))) return;
-        if (normal && valid)
+        if (normal && valid && gesture.Epoch == placementEpoch)
         {
             if (!gesture.PointerId.HasValue)
                 ApplyGestureDelta(gesture, (int)Math.Round(dx * gesture.Scale), (int)Math.Round(dy * gesture.Scale), step);
@@ -697,7 +888,9 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
 
     private void FinishFloatingGesture(FloatingGesture gesture)
     {
-        if (WindowState == FormWindowState.Normal) CommitPlacement(gesture.Origin, gesture.Resize, gesture.Aspect);
+        if (!gesture.FromReviewStage && gesture.Epoch == placementEpoch &&
+            !reviewStageOpen && !sourcePanelOpen && WindowState == FormWindowState.Normal)
+            CommitPlacement(gesture.Origin, gesture.Resize, gesture.Aspect);
         floatingGesture = null;
         if (refitAfterResize) RefitWindow();
     }
@@ -733,7 +926,7 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         {
             pointerUpdateQueued = false;
             if (floatingGesture is not { PointerId: { } id } gesture || pointerContact is not { } contact || contact.Id != id) return;
-            if (WindowState == FormWindowState.Normal)
+            if (WindowState == FormWindowState.Normal && gesture.Epoch == placementEpoch)
                 ApplyContactDelta(gesture, contact);
             if (contact.Released) FinishFloatingGesture(gesture);
         });
@@ -803,15 +996,16 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
     private static string CameraLabel(JsonElement payload) => payload.GetProperty("label").GetString() is { Length: <= 256 } label
         ? label.Trim() : throw new InvalidDataException("摄像头名称无效。");
 
-    private async Task ActivateWindow(JsonElement placement)
+    internal async Task ActivateWindow(JsonElement placement)
     {
         Rectangle? bounds = placement.EnumerateObject().MoveNext()
             ? StartupOptions.ValidateBounds(placement.GetProperty("x").GetInt32(), placement.GetProperty("y").GetInt32(),
                 placement.GetProperty("width").GetInt32(), placement.GetProperty("height").GetInt32()) : null;
-        PositionBooth(bounds);
+        var wasReviewStage = PositionBooth(bounds);
         Show(); Activate();
         // The first show can reset the hidden WinForms window's native Z order.
         TopMost = true;
+        if (wasReviewStage) await SyncReviewStage(false);
         Browser.Focus();
         await InvokePage("focusStart");
         if (hostCamera) await InvokePage("restoreCameraPreference");
@@ -989,7 +1183,9 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         {
             // This can arrive after the native loop has exited. The browser has now
             // processed the press, so queue one handoff outside this notification.
-            if (message.LParam != 0 && Browser.IsHandleCreated && IsChild(Browser.Handle, message.LParam))
+            if (gesture.Epoch != placementEpoch)
+                captureRetry = null;
+            else if (message.LParam != 0 && Browser.IsHandleCreated && IsChild(Browser.Handle, message.LParam))
             {
                 captureRetry = null;
                 QueueNativeGesture(gesture);
@@ -1001,9 +1197,18 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
         {
             nativeOrigin = Bounds;
             nativeAspect = ActiveAspect;
+            nativeGestureEpoch = placementEpoch;
+            nativeGestureFromStage = reviewStageOpen || sourcePanelOpen;
         }
         if (message.Msg == WmSizing && message.LParam != 0)
         {
+            if (nativeOrigin.HasValue && nativeGestureEpoch != placementEpoch)
+            {
+                Marshal.StructureToPtr(new NativeRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom },
+                    message.LParam, false);
+                message.Result = 1;
+                return;
+            }
             var area = resizeArea ??= Screen.FromRectangle(Bounds).Bounds;
             var proposed = Marshal.PtrToStructure<NativeRect>(message.LParam);
             var edge = (int)message.WParam;
@@ -1030,12 +1235,14 @@ internal sealed class WorkbenchForm : Form, IMessageFilter
             if (nativeOrigin is { } origin && WindowState == FormWindowState.Normal)
             {
                 var resized = resizeArea.HasValue;
-                if (!resized && Bounds.Location != origin.Location)
+                var validNormal = !nativeGestureFromStage && nativeGestureEpoch == placementEpoch && !reviewStageOpen && !sourcePanelOpen;
+                if (!resized && Bounds.Location != origin.Location && validNormal)
                     Bounds = FitToArea(Bounds, Screen.FromHandle(Handle).Bounds);
-                CommitPlacement(origin, resized, nativeAspect);
+                if (validNormal) CommitPlacement(origin, resized, nativeAspect);
             }
             nativeOrigin = null;
             resizeArea = null;
+            nativeGestureFromStage = false;
             if (refitAfterResize && !nativeGestureRunning) RefitWindow();
         }
 

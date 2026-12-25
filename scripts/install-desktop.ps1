@@ -32,39 +32,7 @@ foreach ($desktopShortcutFolder in @([Environment]::GetFolderPath('DesktopDirect
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($desktopShortcut)
 }
 [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($desktopShell)
-$desktopUninstaller = @'
-$ErrorActionPreference='Stop'
-$desktopInstall=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\ICeClassDesktop'
-if([IO.Path]::GetFullPath($PSScriptRoot) -ne [IO.Path]::GetFullPath($desktopInstall)){throw 'Uninstall path does not match the installed application.'}
-$desktopAnswer=Read-Host '卸载 ICeClass 班伴 · 教师端？将保留本机登录资料。输入 Y 确认'
-if($desktopAnswer -ne 'Y'){exit}
-$desktopTarget=Join-Path $desktopInstall 'ICeClass.Desktop.exe'
-Get-CimInstance Win32_Process -Filter "Name='ICeClass.Desktop.exe'" | Where-Object {$_.ExecutablePath -eq $desktopTarget} | ForEach-Object {Stop-Process -Id $_.ProcessId -Force}
-$desktopShell=New-Object -ComObject WScript.Shell
-foreach($desktopFolder in @([Environment]::GetFolderPath('DesktopDirectory'),(Join-Path ([Environment]::GetFolderPath('Programs')) 'ICeClass'))){
-  foreach($desktopLinkName in @('班伴工作台.lnk','班伴教师端.lnk','ICeClass 班伴 教师端.lnk')){
-    $desktopLink=Join-Path $desktopFolder $desktopLinkName
-    if(Test-Path -LiteralPath $desktopLink){
-      $desktopShortcut=$desktopShell.CreateShortcut($desktopLink)
-      if($desktopShortcut.TargetPath -eq $desktopTarget){Remove-Item -LiteralPath $desktopLink -Force}
-      [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($desktopShortcut)
-    }
-  }
-}
-[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($desktopShell)
-Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ICeClassDesktop' -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $desktopInstall -Recurse -Force
-Write-Host 'ICeClass 班伴 · 教师端已卸载。'
-'@
-Set-Content -LiteralPath (Join-Path $desktopInstall 'Uninstall.ps1') -Value $desktopUninstaller -Encoding utf8
-$desktopUninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ICeClassDesktop'
-New-Item -Path $desktopUninstallKey -Force | Out-Null
-$desktopVersion = (Get-Item -LiteralPath $desktopTarget).VersionInfo.ProductVersion
-foreach ($desktopProperty in @{
-    DisplayName='ICeClass 班伴 · 教师端'; DisplayVersion=$desktopVersion; Publisher='ICeCreamChat'; InstallLocation=$desktopInstall;
-    DisplayIcon=($desktopTarget+',0'); UninstallString=('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "'+(Join-Path $desktopInstall 'Uninstall.ps1')+'"')
-}.GetEnumerator()) { New-ItemProperty -LiteralPath $desktopUninstallKey -Name $desktopProperty.Key -Value $desktopProperty.Value -PropertyType String -Force | Out-Null }
-New-ItemProperty -LiteralPath $desktopUninstallKey -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
-New-ItemProperty -LiteralPath $desktopUninstallKey -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
+& $desktopTarget '--register-maintenance' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw '教师端已复制，但未能登记重置与卸载工具。请检查程序目录权限。' }
 Write-Host 'ICeClass 班伴 · 教师端安装完成，桌面图标已创建。'
 if (-not $NoLaunch) { Start-Process -FilePath $desktopTarget -WindowStyle Hidden }

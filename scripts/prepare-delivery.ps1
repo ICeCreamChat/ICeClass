@@ -60,6 +60,8 @@ $classroom = Join-Path $classroomFolder 'Resources'
 $resources = Join-Path $classroom 'VoiceResources'
 New-Item -ItemType Directory -Path $resources -Force | Out-Null
 Copy-Item -LiteralPath $receiver -Destination (Join-Path $classroomFolder 'ICeClass.exe')
+$maintenance = Join-Path $classroom '重置与卸载.exe'
+Copy-Item -LiteralPath (Join-Path $distributionRoot 'receiver\ICeClass.Maintenance.exe') -Destination $maintenance
 $voiceSource = Join-Path (Get-Location) 'Receiver\Assets\Voice'
 # Never distribute extra files from a development model directory.
 foreach ($group in @('', 'Asr', 'Tts', 'Vad', 'Speaker')) {
@@ -84,6 +86,7 @@ $classroomProgram = [ordered]@{
     sha256 = (Get-FileHash -LiteralPath $receiver -Algorithm SHA256).Hash.ToLowerInvariant()
     offlineVoice = $true
     directLaunch = $true
+    maintenance = [ordered]@{ size = (Get-Item -LiteralPath $maintenance).Length; sha256 = (Get-FileHash -LiteralPath $maintenance -Algorithm SHA256).Hash.ToLowerInvariant() }
     webView2 = [ordered]@{ version = $runtime.version; size = $runtime.size; sha256 = $runtime.sha256 }
 }
 if ($VideoBoothArchive -or $VideoBoothManifest) {
@@ -113,6 +116,10 @@ if (Test-Path -LiteralPath $desktopExecutable) {
     New-Item -ItemType Directory -Force -Path $desktopFolder | Out-Null
     Copy-Item -LiteralPath $desktopExecutable -Destination $desktopFolder -Force
     Copy-TeacherResources $desktopFolder $runtimeDestination
+    if ((Get-FileHash -LiteralPath (Join-Path $distributionRoot 'desktop\ICeClass.Maintenance.exe')).Hash -ine $classroomProgram.maintenance.sha256) {
+        throw '两端的维护工具不一致，请用同一份源码重新构建。'
+    }
+    Copy-Item -LiteralPath $maintenance -Destination (Join-Path $desktopFolder 'Resources')
 }
 if ($Endpoint -and $Endpoint -ne 'https://iceclass.icecreamchat.top') {
     Set-Content -LiteralPath (Join-Path $classroom 'cloud-url.txt') -Value $Endpoint -Encoding utf8
@@ -130,6 +137,8 @@ Set-Content -LiteralPath (Join-Path $delivery '网页端.url') -Value $shortcut 
 
 $classroomReadme = @'
 教室电脑一步使用
+
+更换学校或交还电脑前，请先同步资料。在“教室设置 → 本机维护 → 重置与卸载”中核对所选客户端。重置和彻底卸载会清除本机绑定和未同步记录。也可从 Windows“已安装的应用”进入。
 
 1. 完整解压安装包。已有教室端时，先从托盘菜单“退出”，然后双击 ICeClass.exe；请把整个文件夹放在本机固定位置，保留 Resources。沿用当前用户的绑定和设置。
 2. 打开后自动准备固定网页组件、语音资源和随包视频展台，不用运行脚本。
@@ -193,6 +202,8 @@ Set-Content -LiteralPath (Join-Path $delivery '网页端使用说明.txt') -Valu
 
 $adminReadme = @'
 ICeClass 班伴 交付包
+
+正常升级无需卸载。更换学校或交还电脑前，请先同步或备份未上传记录。在“教室设置”或“桌面设置”中打开“本机维护 → 重置与卸载”。勾选后点“彻底卸载”或“清除残留”，核对后确认。想保留程序，请选“其他操作 → 重置，保留程序”。客户端打不开时，可从 Windows“已安装的应用”进入。
 
 教室端：把完整的“教室端”文件夹复制到教室电脑，双击 ICeClass.exe。首次安装时输入全校绑定码并选择本班。升级沿用已有绑定。首次运行创建桌面快捷图标，关闭窗口后常驻托盘接收通知。
 网页端：打开管理员提供的网址或“网页端.url”，在浏览器中登录。

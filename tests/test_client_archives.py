@@ -77,6 +77,29 @@ def make_external_release(root):
 
 
 class ClientArchiveTests(unittest.TestCase):
+    def test_maintenance_tool_verified_and_reproduced_for_both_clients(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receiver, _, _ = make_external_release(root)
+            tool = receiver / '重置与卸载.exe'
+            tool.write_bytes(b'MZ maintenance')
+            install = receiver / 'program-manifest.json'
+            metadata = {'size': tool.stat().st_size, 'sha256': hashlib.sha256(tool.read_bytes()).hexdigest()}
+            install.write_text(json.dumps({**json.loads(install.read_bytes()), 'directLaunch': True, 'maintenance': metadata}))
+            generator.create_archives(root, root / 'original', write_manifest=True)
+            (receiver / generator.SCHOOL_SIGNATURE).write_bytes(b'fixture')
+            generator.create_archives(root, root / 'regenerated')
+            for kind, prefix in [('classroom', 'ICeClass/教室端/'), ('teacher', 'Windows教师端/')]:
+                with zipfile.ZipFile(root / 'regenerated' / f'ICeClass-{kind}-offline.zip') as archive:
+                    self.assertEqual(archive.read(prefix + 'Resources/' + tool.name), tool.read_bytes())
+                    instructions = archive.read(prefix + 'Resources/一步使用说明.txt').decode('utf-8-sig')
+                    self.assertNotIn(prefix + tool.name, archive.namelist())
+                    self.assertIn('本机维护', instructions)
+                    self.assertIn('自动检测', instructions)
+            tool.write_bytes(b'MZ invalidated')
+            with self.assertRaisesRegex(ValueError, '重置与卸载'):
+                generator.create_archives(root, root / 'mismatch')
+
     def test_direct_launch_packages_are_independent_and_full_only(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

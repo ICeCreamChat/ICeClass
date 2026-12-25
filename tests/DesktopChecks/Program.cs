@@ -89,6 +89,11 @@ try
 {
     var settings = new DesktopSettings { Endpoint = "http://127.0.0.1:8838", CloseToTray = true };
     settings.Save(temporary);
+    var tools = Directory.CreateDirectory(Path.Combine(temporary, "Resources"));
+    var maintenance = ICeClass.Maintenance.ClientMaintenance.InstallTool(temporary);
+    Assert(Path.GetDirectoryName(maintenance) == tools.FullName && File.Exists(maintenance) &&
+        System.Diagnostics.FileVersionInfo.GetVersionInfo(maintenance).ProductName == "ICeClass Maintenance",
+        "Teacher core update restores the independent tool under Resources");
     var restored = DesktopSettings.Load(temporary);
     Assert(restored.Endpoint == settings.Endpoint && restored.CloseToTray, "Settings survive restart");
     restored.CloseToTray = false; restored.Save(temporary);

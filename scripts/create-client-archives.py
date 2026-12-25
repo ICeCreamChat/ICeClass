@@ -147,6 +147,9 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
             item = entries[path]
             models.append((item, voice.get(path) or payload(receiver, item)))
     direct_launch = install.get('directLaunch') is True
+    maintenance = None
+    if direct_launch and 'maintenance' in install:
+        maintenance = verified(receiver / '重置与卸载.exe', install['maintenance'])
     if direct_launch:
         kinds = tuple(kind for kind in kinds if kind.endswith('-offline'))
     if direct_launch and (not external_voice or runtime_item is None):
@@ -179,6 +182,8 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
                                       compress_type=zipfile.ZIP_STORED)
                         if direct:
                             program['directLaunch'] = True
+                            if maintenance:
+                                program['maintenance'] = install['maintenance']
                         program['webView2'] = runtime_metadata
                     if external_voice:
                         if offline:
@@ -214,10 +219,15 @@ def create_archives(root: Path, output: Path, *, write_manifest: bool = False):
                         ]}, ensure_ascii=False))
                 if direct:
                     executable = 'ICeClass.exe' if classroom else 'ICeClass.Desktop.exe'
+                    instructions = []
+                    if maintenance:
+                        archive.write(maintenance, prefix + maintenance.name)
+                        instructions.append('先同步资料，再在设置的“本机维护”中打开“重置与卸载”。自动检测后核对所选客户端再确认。也可从 Windows“已安装的应用”进入。')
                     archive.writestr(prefix + '一步使用说明.txt', '\ufeff' + '\r\n'.join([
                         f'完整解压到本机固定文件夹，保留 Resources，双击 {executable}。无需安装或运行脚本。',
                         '已有程序先从托盘退出，绑定、账号资料和设置会保留。首次绑定、登录及学校同步仍需联网。',
                         '首次使用自动准备随包网页组件，离线语音资源已包含在本文件夹内。',
+                        *instructions,
                     ]))
                 else:
                     preparation = ('已包含本客户端所需的全部离线语音资源。' if offline else

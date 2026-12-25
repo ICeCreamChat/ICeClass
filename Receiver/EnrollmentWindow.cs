@@ -26,6 +26,7 @@ public sealed class EnrollmentWindow : Window
     private readonly UpdateProgressView _updateProgress = new();
     private readonly VoiceResourcesView _voiceResources = new();
     internal event Action? VoiceDownloadRequested;
+    internal Func<Func<Task>, Task>? ExitForMaintenance { get; set; }
     internal string ResourceEndpoint => ReceiverConfig.NormalizeEndpoint(_endpoint.Text ?? ReceiverConfig.DefaultEndpoint);
     internal void SetVoiceResourceState(VoicePreparationState state) => _voiceResources.SetState(state);
     internal void RevealVoiceResources() => Dispatcher.UIThread.Post(() => _voiceResources.BringIntoView(), DispatcherPriority.Loaded);
@@ -178,6 +179,18 @@ public sealed class EnrollmentWindow : Window
         var maintenance = new StackPanel { Spacing = 12, Children = {
             _voiceResources, Divider(), SettingRow("客户端更新", _updateProgress, _checkUpdate), Divider(), BuildPreviewPanel() } };
         body.Children.Add(Section("更新与测试", maintenance));
+        var manage = ClassroomStyle.Button("重置与卸载");
+        CompactAction(manage);
+        var preview = !ReceiverConfig.AllowsInstallIntegration || existing is not null && ReceiverConfig.IsPreview(existing);
+        body.Children.Add(Section("本机维护", SettingRow("教室端", ClassroomStyle.Caption(preview
+            ? "只读预览，不会更改本机资料。"
+            : "正常更新无需卸载。"), manage)));
+        bool CanMaintain()
+        {
+            if (!_saving && !_loadingClasses && _checkUpdate.IsEnabled) return true;
+            _error.Text = "请等绑定、班级读取或更新完成后再试。";
+            return false;
+        }
         var root = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
         root.Children.Add(new ScrollViewer {
             Content = new Border { Padding = new Thickness(28, 20), Child = body },
@@ -196,7 +209,14 @@ public sealed class EnrollmentWindow : Window
         var footer = new StackPanel { Spacing = 8, MaxWidth = 656, HorizontalAlignment = HorizontalAlignment.Stretch,
             Children = { errorBox, actions } };
         var footerBox = DesktopStyle.DialogFooter(footer, 28);
-        Grid.SetRow(footerBox, 1); root.Children.Add(footerBox); Content = root;
+        Grid.SetRow(footerBox, 1); root.Children.Add(footerBox);
+        if (preview && Maintenance.MaintenancePanel.PreviewRequested)
+        {
+            foreach (var section in body.Children.SkipLast(1)) section.IsEnabled = false;
+            _save.IsEnabled = _discard.IsEnabled = false;
+        }
+        Content = Maintenance.MaintenancePanel.Attach(this, root, manage, preview,
+            prepare => ExitForMaintenance?.Invoke(prepare) ?? Task.CompletedTask, CanMaintain);
     }
 
     public event EventHandler<ReceiverConfig>? Saved;

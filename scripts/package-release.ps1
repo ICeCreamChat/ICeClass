@@ -131,7 +131,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-desktop.ps1') -Destination (Join-Path $desktopFolder 'install.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-voice-resources.ps1') -Destination $desktopFolder -Force
     [IO.File]::WriteAllText((Join-Path $desktopFolder '安装到本机.cmd'), "@echo off`r`ncd /d `"%~dp0`"`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0install.ps1`"`r`nif errorlevel 1 pause`r`n", [Text.Encoding]::ASCII)
-    foreach ($name in @('program-manifest.json', '一步使用说明.txt')) {
+    foreach ($name in @('program-manifest.json', '一步使用说明.txt', '重置与卸载.exe')) {
         Copy-Item -LiteralPath (Join-Path $windowsRoot "教室端\Resources\$name") -Destination $classroom
     }
     $receiverPayloadArguments = @(

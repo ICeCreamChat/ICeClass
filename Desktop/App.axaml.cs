@@ -34,9 +34,20 @@ public sealed class App : Application
     {
         if (ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop) { base.OnFrameworkInitializationCompleted(); return; }
         _desktop = desktop; desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        if (Program.Options.Review && Maintenance.MaintenancePanel.PreviewRequested)
+        {
+            var resources = new VoicePreparation(ClassroomVoiceTranscriber.Resources,
+                () => new Uri(DesktopSettings.DefaultEndpoint), (_, _) => Task.FromResult(false));
+            desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
+            desktop.MainWindow = new SettingsWindow(new DesktopSettings(), resources) { Title = "班伴 · 桌面设置（只读预览）" };
+            desktop.Exit += (_, _) => resources.Dispose();
+            base.OnFrameworkInitializationCompleted();
+            return;
+        }
         Settings = DesktopSettings.Load(DataDirectory);
         if (Program.Options.Endpoint is not null) Settings.Endpoint = Program.Options.Endpoint;
         Directory.CreateDirectory(DataDirectory);
+        if (!Program.Options.Review) Maintenance.ClientMaintenance.Register(DesktopLog.Write);
         Diagnostics.Record("application", "启动", detail: "version=" + DesktopUpdates.CurrentVersion);
         _window = new DesktopWindow(this, Settings.Endpoint, main: true);
         desktop.MainWindow = _window;
@@ -116,6 +127,12 @@ public sealed class App : Application
             return;
         }
         var editor = _settingsWindow = _window.CreateSettingsWindow(Settings);
+        editor.ExitForMaintenance = async prepare =>
+        {
+            if (_exiting || Program.Options.Review) return;
+            await prepare();
+            Exit();
+        };
         DesktopSettings? updated;
         try
         {

@@ -1,6 +1,12 @@
 const verdicts = { correct: '作答正确', incorrect: '有需修正的地方', incomplete: '还差一步', uncertain: '暂无法判断' };
 const states = { awaiting_selection: '请框选本次题目', error: '点评未完成，请重试。' };
 
+export function formatDurationText(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60), seconds = total % 60;
+  return `${minutes ? `${minutes}分` : ''}${seconds || !minutes ? `${seconds}秒` : ''}`;
+}
+
 export function drawOrientedFrame(context, canvas, video, rotation, mirrored) {
   context.setTransform(1, 0, 0, 1, 0, 0);
   context.translate(canvas.width / 2, canvas.height / 2);
@@ -55,7 +61,7 @@ export class ManagedReview {
     if (!Number.isSafeInteger(payload?.generation) || payload.generation < 0 || payload.generation !== this.generation || requireActive && !this.active)
       throw new Error('本次点评已失效，请重新点击AI 点评。');
   }
-  clear() { this.active = false; this.state = null; this.hasQuestion = false; this.frame = null; this.render({ frame: null, title: '', message: '', knowledgePoints: [], busy: false, active: false }); }
+  clear() { this.active = false; this.state = null; this.hasQuestion = false; this.frame = null; this.render({ frame: null, title: '', message: '', strength: '', nextStep: '', knowledgePoints: [], busy: false, active: false }); }
   request(heldAnswer) {
     if (this.active) return;
     this.begin(heldAnswer);
@@ -70,10 +76,10 @@ export class ManagedReview {
     this.active = true;
     this.state = 'preparing';
     this.hasQuestion = false;
-    this.render({ frame: this.frame, state: 'preparing', title: '', message: '', knowledgePoints: [], busy: true, active: true });
-    this.send('review_requested', heldAnswer ? { generation: this.generation, heldAnswer } : { generation: this.generation });
+    this.render({ frame: this.frame, state: 'preparing', title: '', message: '', strength: '', nextStep: '', knowledgePoints: [], busy: true, active: true });
+    this.send('review_requested', { generation: this.generation, reviewFormat: 2, ...(heldAnswer ? { heldAnswer } : {}) });
   }
-  freeze(frame, payload) { this.requireCurrent(payload); this.frame = { ...frame, generation: this.generation }; this.render({ frame: this.frame, state: 'analysing', title: '', message: '', knowledgePoints: [], busy: true, active: true }); return this.frame; }
+  freeze(frame, payload) { this.requireCurrent(payload); this.frame = { ...frame, generation: this.generation }; this.render({ frame: this.frame, state: 'analysing', title: '', message: '', strength: '', nextStep: '', knowledgePoints: [], busy: true, active: true }); return this.frame; }
   invalidate(reason) { this.advance(); this.clear(); this.send('review_invalidated', { reason, generation: this.generation }); }
   resume() { this.advance(); this.clear(); this.send('resume_requested', { generation: this.generation }); }
   hostResume(payload) { this.requireCurrent(payload, false); if (this.active) { this.advance(); this.clear(); } }
@@ -86,7 +92,7 @@ export class ManagedReview {
     if (payload?.state === 'cancelled') { this.requireCurrent(payload); this.clear(); return; }
     if (!payload || !['preparing', 'analysing', 'awaiting_selection', 'complete', 'error'].includes(payload.state)) throw new Error('点评状态无效。');
     this.requireCurrent(payload);
-    let title = '', message = payload.message || states[payload.state] || '', knowledgePoints = [];
+    let title = '', message = payload.message || states[payload.state] || '', strength = '', nextStep = '', knowledgePoints = [];
     let processLabel = '';
     if (typeof message !== 'string' || [...message].length > 120) throw new Error('点评正文不能超过120字。');
     if (payload.state === 'complete') {
@@ -95,23 +101,23 @@ export class ManagedReview {
       if (!Object.hasOwn(verdicts, payload.verdict)) throw new Error('点评结论无效。');
       title = verdicts[payload.verdict];
       if (![payload.strength, payload.nextStep].every(value => value == null || typeof value === 'string')) throw new Error('点评正文无效。');
-      message = [payload.strength, payload.nextStep].filter(Boolean).join('');
+      strength = payload.strength || '';
+      nextStep = payload.nextStep || '';
+      message = [strength, nextStep].filter(Boolean).join('');
       if (payload.hasTranscript === true) processLabel = '含讲题';
       if (payload.processDurationMs !== undefined) {
         if (!Number.isInteger(payload.processDurationMs) || payload.processDurationMs < 8000 || payload.processDurationMs > 300000 ||
             typeof payload.hasTranscript !== 'boolean') throw new Error('点评过程标记无效。');
-        const seconds = Math.floor(payload.processDurationMs / 1000);
-        const minutes = Math.floor(seconds / 60), rest = seconds % 60;
-        processLabel = payload.hasTranscript ? '全程含讲题' : `全程 · ${minutes ? `${minutes}分` : ''}${rest || !minutes ? `${rest}秒` : ''}`;
+        processLabel = payload.hasTranscript ? '全程含讲题' : `全程 · ${formatDurationText(payload.processDurationMs)}`;
       }
-      if ([...message].length > (processLabel ? 160 : 120)) throw new Error('点评正文过长。');
+      if ([...message].length > (processLabel ? 200 : 160)) throw new Error('点评正文过长。');
       knowledgePoints = payload.knowledgePoints;
-      if (!Array.isArray(knowledgePoints) || knowledgePoints.length > 2 || (payload.verdict !== 'uncertain' && knowledgePoints.length < 1)
+      if (!Array.isArray(knowledgePoints) || knowledgePoints.length > 12
           || knowledgePoints.some(point => typeof point !== 'string' || !point.trim() || [...point].length > 24)) throw new Error('点评知识点无效。');
     }
     this.state = payload.state;
     this.hasQuestion = this.state === 'complete' && payload.hasQuestion !== false;
-    this.render({ frame: this.frame, state: this.state, verdict: title ? payload.verdict : undefined, title, message, knowledgePoints, processLabel,
+    this.render({ frame: this.frame, state: this.state, verdict: title ? payload.verdict : undefined, title, message, strength, nextStep, knowledgePoints, processLabel,
       hasQuestion: this.hasQuestion, busy: this.state !== 'complete' && this.state !== 'error', active: true });
   }
 }

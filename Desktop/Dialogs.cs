@@ -54,6 +54,7 @@ internal static class Dialogs
 
 internal sealed class SettingsWindow : Window
 {
+    internal Func<Func<Task>, Task>? ExitForMaintenance { get; set; }
     private readonly Control _voiceResources;
     internal void RevealVoiceResources() => Dispatcher.UIThread.Post(() => _voiceResources.BringIntoView(), DispatcherPriority.Loaded);
 
@@ -92,7 +93,16 @@ internal sealed class SettingsWindow : Window
         preparation.Changed += updateVoiceStatus;
         Closed += (_, _) => preparation.Changed -= updateVoiceStatus;
         var voice = new StackPanel { Spacing = 6, Children = { DesktopStyle.Text("语音资源", 14, true), _voiceResources } };
-        var form = new StackPanel { Spacing = 14, Children = { DesktopStyle.Card(platform, 14), DesktopStyle.Card(voice, 14), DesktopStyle.Card(behavior, 14) } };
+        var manage = Dialogs.Button("重置与卸载");
+        manage.HorizontalAlignment = HorizontalAlignment.Left;
+        var preview = Program.Options?.Review != false || Environment.GetEnvironmentVariable("ICECLASS_ACCEPTANCE_PROFILE") == "1";
+        var maintenance = new StackPanel { Spacing = 8, Children = {
+            DesktopStyle.Text("本机维护", 14, true),
+            DesktopStyle.Text(preview ? "只读预览，不会更改本机资料。" : "正常更新无需卸载。", 13, muted: true), manage } };
+        var form = new StackPanel { Spacing = 14, Children = { DesktopStyle.Card(platform, 14), DesktopStyle.Card(voice, 14),
+            DesktopStyle.Card(behavior, 14), DesktopStyle.Card(maintenance, 14) } };
+        if (preview && Maintenance.MaintenancePanel.PreviewRequested)
+            platform.IsEnabled = voice.IsEnabled = behavior.IsEnabled = save.IsEnabled = false;
         var heading = new StackPanel { Spacing = 4, Children = { DesktopStyle.Text("桌面设置", 20, true), DesktopStyle.Text("仅影响这台电脑上的教师端。", 13, muted: true) } };
         var layout = new Grid { Margin = new Thickness(24, 20), RowDefinitions = new RowDefinitions("Auto,14,*") };
         layout.Children.Add(heading);
@@ -101,6 +111,8 @@ internal sealed class SettingsWindow : Window
         var root = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
         root.Children.Add(layout);
         var footer = DesktopStyle.DialogFooter(buttons);
-        Grid.SetRow(footer, 1); root.Children.Add(footer); Content = root;
+        Grid.SetRow(footer, 1); root.Children.Add(footer);
+        Content = Maintenance.MaintenancePanel.Attach(this, root, manage, preview,
+            prepare => ExitForMaintenance?.Invoke(prepare) ?? Task.CompletedTask);
     }
 }

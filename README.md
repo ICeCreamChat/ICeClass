@@ -12,14 +12,14 @@
 
 | 组件 | 源码版本 | 技术 |
 | --- | --- | --- |
-| Windows 教室端 | 2.5.47 | .NET 8 / Avalonia / WebView2 |
-| Windows 教师端 | 2.5.47 | .NET 8 / Avalonia / WebView2 |
-| 学校服务 | 2.5.47 | Python / aiohttp / SQLite / WebSocket |
-| 视频展台插件 | 1.2.1 | .NET 8 / Windows Forms / WebView2 |
+| Windows 教室端 | 2.5.49 | .NET 8 / Avalonia / WebView2 |
+| Windows 教师端 | 2.5.49 | .NET 8 / Avalonia / WebView2 |
+| 学校服务 | 2.5.49 | Python / aiohttp / SQLite / WebSocket |
+| 视频展台插件 | 1.2.2 | .NET 8 / Windows Forms / WebView2 |
 
 本仓库包含教室端创意工坊中的视频展台和纸卡答题。源码、Release 附件和学校服务器分别更新，公开下载入口以实际发布内容为准。
 
-升级前请先阅读 [2.5.47 变更与升级顺序](docs/releases/发布记录-2.5.47.md)，在学校服务和客户端都升级后再改班或重绑。
+升级前请先阅读 [2.5.49 变更与升级顺序](docs/releases/发布记录-2.5.49.md)，在学校服务和客户端都升级后再改班或重绑。
 
 ## 三端分工
 
@@ -38,6 +38,8 @@ Windows x64 完整包自带 .NET、固定版 WebView2 和各端所需语音资�
 **教师端**：打开完整包的 `ICeClass.Desktop.exe`，使用学校账号登录。操作范围与网页权限一致，本机选项与语音资源在“桌面设置”管理。
 
 两端关闭窗口后收起到托盘，托盘“退出”才结束程序。正常升级保留原有绑定、登录资料和设置。详见[完整操作流程](docs/完整操作流程.md)和[Windows 教师端](docs/Windows教师端.md)。
+
+**重置与卸载**　在“教室设置”或“桌面设置”里进入“本机维护 → 重置与卸载”。自动检测后，核对所选客户端和资料，再确认操作。换校或重新登录可选“其他操作 → 重置，保留程序”。交还电脑可选“彻底卸载”。请先同步或备份未上传记录。详见[范围和操作步骤](docs/客户端更新说明.md#重置与卸载)。
 
 ## 视频展台与 AI 点评
 

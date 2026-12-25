@@ -379,6 +379,7 @@ class UpdatePayloadTests(unittest.TestCase):
         for folder in ("receiver", "desktop"):
             (distribution / folder).mkdir(parents=True)
             (distribution / folder / "config.json").write_bytes(private)
+            (distribution / folder / "ICeClass.Maintenance.exe").write_bytes(b"MZ shared maintenance")
         (distribution / "desktop/ICeClass.Desktop.exe").write_bytes(b"MZ teacher application")
         # The delivery script validates the offline install through the receiver's catalog entry point.
         source = workspace / "ReceiverFixture.cs"
@@ -461,14 +462,19 @@ class Program {
         self.assertFalse((distribution / 'release/ICeClass-9.8.7-classroom.zip').exists())
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-classroom-offline.zip') as archive:
             self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), receiver_bytes)
+            self.assertEqual(archive.read('ICeClass/教室端/Resources/重置与卸载.exe'), b'MZ shared maintenance')
             self.assertEqual(archive.read('ICeClass/教室端/Resources/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-windows-x64.zip') as archive:
+            self.assertNotIn('ICeClass/重置与卸载.exe', archive.namelist())
+            self.assertEqual(sorted(n for n in archive.namelist() if n.endswith('/重置与卸载.exe')),
+                             ['ICeClass/Windows教师端/Resources/重置与卸载.exe', 'ICeClass/教室端/Resources/重置与卸载.exe'])
             self.assertEqual(archive.read('ICeClass/教室端/ICeClass.exe'), receiver_bytes)
             self.assertEqual(archive.read('ICeClass/Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher application')
             self.assertIn('ICeClass/Windows教师端/Resources/VoiceResources/Asr/model.int8.onnx', archive.namelist())
             self.assertEqual(archive.read('ICeClass/教室端/Resources/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
         with zipfile.ZipFile(distribution / 'release/ICeClass-9.8.7-desktop-windows-x64-offline.zip') as archive:
             self.assertEqual(archive.read('Windows教师端/ICeClass.Desktop.exe'), b'MZ teacher application')
+            self.assertEqual(archive.read('Windows教师端/Resources/重置与卸载.exe'), b'MZ shared maintenance')
             self.assertEqual(archive.read('Windows教师端/Resources/VoiceResources/Asr/model.int8.onnx'), b'fixture model.int8.onnx')
         self.assertFalse((distribution / 'release/ICeClass-9.8.7-desktop-windows-x64.zip').exists())
 
@@ -507,6 +513,7 @@ $outputIndex = [Array]::IndexOf($args, '-o')
 $output = $args[$outputIndex + 1]
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $output 'ICeClass.exe'), 'MZ CLASSROOM')
+[IO.File]::WriteAllText((Join-Path $output 'ICeClass.Maintenance.exe'), 'MZ TOOL')
 [IO.File]::AppendAllText($env:ICECLASS_BUILD_TRACE, (ConvertTo-Json -InputObject @($args) -Compress) + "`n")
 exit 0
 ''', encoding="utf-8-sig")
@@ -528,6 +535,7 @@ exit 0
         result = self.run_build()
         self.assertEqual(result.returncode, 0, (result.stdout + result.stderr).decode(errors="replace"))
         self.assertEqual((self.root / "dist/receiver/ICeClass.exe").read_text(), "MZ CLASSROOM")
+        self.assertEqual((self.root / "dist/receiver/ICeClass.Maintenance.exe").read_text(), "MZ TOOL")
         self.assertFalse((self.root / "dist/receiver-core").exists())
         self.assertEqual(sentinel.read_text(), "existing local binding")
         invocations = [json.loads(line) for line in self.trace.read_text("utf-8-sig").splitlines()]

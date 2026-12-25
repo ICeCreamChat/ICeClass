@@ -10,7 +10,7 @@
     <RootNamespace>ICeClass.Receiver</RootNamespace>
     <DefineConstants>$(DefineConstants);ICECLASS_RECEIVER</DefineConstants>
     <DefineConstants Condition="'$(ClassroomFieldTrial)' == 'true'">$(DefineConstants);ICECLASS_FIELD_TRIAL</DefineConstants>
-    <Version>2.5.47</Version>
+    <Version>2.5.49</Version>
     <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
     <EmbedVoiceResources Condition="'$(EmbedVoiceResources)' == ''">false</EmbedVoiceResources>
     <Product>ICeClass 班伴</Product>
@@ -81,4 +81,5 @@
   </ItemGroup>
   <Import Project="..\plugins\VideoBooth\WinFormsRuntime.targets" />
   <Import Project="ClassroomPluginTrust.targets" />
+  <Import Project="..\Shared\Maintenance\Maintenance.targets" />
 </Project>

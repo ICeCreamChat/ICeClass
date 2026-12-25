@@ -37,6 +37,26 @@ await using (var fixture = new Fixture())
     Check(fixture.Cancellations.Single() == fixture.PreparedKeys.Single(), "continue cancels the exact prepared request key");
 }
 
+await using (var fixture = new Fixture { Topics = ["集合", "函数", "分配律", "不等式"] })
+{
+    await fixture.Review.StartAsync(1, JsonSerializer.SerializeToElement(new { reviewFormat = 2 }));
+    var state = fixture.Workshop.States.Last();
+    Check(fixture.Format == "2" && state.GetProperty("state").GetString() == "complete" &&
+        state.GetProperty("knowledgePoints").GetArrayLength() == 4 && !state.TryGetProperty("observations", out _),
+        "a supporting booth receives all four topics without the internal evidence");
+    await fixture.Review.ContinueAsync();
+    await fixture.Review.StartAsync(2);
+    Check(fixture.Format is null && fixture.Workshop.States.Last().GetProperty("state").GetString() == "error",
+        "a legacy booth never receives oversized feedback");
+}
+
+await using (var fixture = new Fixture { Topics = [], Feedback = new string('字', 160) })
+{
+    await fixture.Review.StartAsync(1, JsonSerializer.SerializeToElement(new { reviewFormat = 2 }));
+    Check(fixture.Workshop.States.Last().GetProperty("state").GetString() == "complete",
+        "valid long feedback without optional topics survives the new review path");
+}
+
 await using (var fixture = new Fixture { WrongResultId = true })
 {
     await fixture.StartAsync();
@@ -410,6 +430,9 @@ internal sealed class Fixture : IAsyncDisposable
     internal bool WrongResultId, RequireSelection, HoldAnalysis, RequestedHeldSupport;
     internal bool AcceptsHeldAnswer = true, SupportsSingleImage = true;
     internal bool SupportsProcess, Modern;
+    internal string[] Topics = ["等价变形"];
+    internal string Feedback = "等价变形正确。";
+    internal string? Format;
     internal string? ErrorCode;
     internal int TranscriptCalls;
     internal string IssuedProof = "synthetic-csrf";
@@ -490,11 +513,12 @@ internal sealed class Fixture : IAsyncDisposable
                 else
                 {
                     var id = _id;
+                    Format = context.Request.Headers["X-ICeClass-Review-Format"];
                     if (path.EndsWith("/selection")) SelectionBody = body.Clone();
                     if (path.EndsWith("/analyse")) AnalysisBody = body.Clone();
                     if (HoldAnalysis && path.EndsWith("/analyse")) await ReleaseAnalysis.Task;
                     object result = RequireSelection && path.EndsWith("/analyse") ? new { state = "needs_question_selection", reason = "同页多题" }
-                        : new { state = "complete", verdict = "correct", strength = "等价变形正确。", nextStep = "", knowledgePoints = new[] { "等价变形" }, observations = new[] { "两边同时减去相同数。" } };
+                        : new { state = "complete", verdict = "correct", strength = Feedback, nextStep = "", knowledgePoints = Topics, observations = new[] { "两边同时减去相同数。" } };
                     response = new { reviewId = WrongResultId ? Guid.NewGuid().ToString("N") : id, result, quota = new { used = 1 } };
                 }
             }

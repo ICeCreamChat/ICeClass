@@ -12,6 +12,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../UpdateChecks/UpdateSigningFixture.cs" Link="UpdateSigningFixture.cs" />
+    <Compile Include="../MaintenancePanelChecks.cs" Link="MaintenancePanelChecks.cs" />
     <EmbeddedResource Include="../fixtures/ni-hao-banban.wav" LogicalName="ICeClass.ReceiverOfflineChecks.WakePhrase.wav" />
   </ItemGroup>
   <ItemGroup>

@@ -161,8 +161,14 @@ public sealed class TeacherUiCheckApp : Application
             foreach(var width in new[]{520d,380d})
             {
                 var settings=new SettingsWindow(new(){Endpoint=endpoint},preparation);await Render(settings,"desktop-settings",width,480);
+                var maintain = settings.GetVisualDescendants().OfType<Button>().Single(b => b.Content as string == "重置与卸载");
+                maintain.BringIntoView(); await Task.Delay(80);
+                Assert(maintain.Focusable && maintain.IsEnabled && maintain.Bounds.Width > 80 && !settings.GetVisualDescendants().OfType<ICeClass.Maintenance.MaintenancePanel>().Any(),
+                    $"Teacher maintenance reachable and inactive at {width}");
                 Assert(settings.GetVisualDescendants().OfType<Button>().Single(b=>b.Content as string=="取消").IsCancel,"Settings cancellation keeps the native cancel action");
                 var field=settings.GetVisualDescendants().OfType<TextBox>().First();field.Text="http://school.example";
+                await MaintenancePanelChecks.Run(settings, maintain, true, TeacherUiChecks.Output, Assert);
+                Assert(field.Text == "http://school.example", $"Maintenance preserves the draft endpoint at {width}");
                 settings.GetVisualDescendants().OfType<Button>().Single(b=>b.Content as string=="保存设置").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 var error=settings.GetVisualDescendants().OfType<TextBlock>().First(t=>t.Text?.Contains("HTTPS")==true);
                 Assert(AutomationProperties.GetLiveSetting(error)==AutomationLiveSetting.Polite,"Invalid endpoint has an accessible error notification");settings.Close();

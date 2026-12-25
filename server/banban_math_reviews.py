@@ -15,7 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import wraps
 
-from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 from PIL import Image, UnidentifiedImageError
 
 from banban_connections import completion_url, provider_options, upstream_connector
@@ -29,6 +29,7 @@ MAX_CONTROL_BODY = 4096
 MAX_IMAGE = 2 * 1024 * 1024
 MAX_PROCESS_IMAGE = 256 * 1024
 MAX_PROCESS_TEXT = 8 * 1024
+MAX_TOPICS = 12
 MAX_UPLOADS = 8
 CPU_WORKERS = 2
 AUTH_CHECK_INTERVAL = 1.5
@@ -51,7 +52,8 @@ RULES = '''你是中学课堂作业与试卷点评助手。只分析本次明确
 state 必须为 complete；verdict 仅 correct、incorrect、incomplete、uncertain。
 strength、nextStep 均为字符串，合计最多120字、至多两句；strength 无可确认优点时为空；
 correct 的 nextStep 可为空，其余 nextStep 必须说明关键问题或最小缺失信息。
-knowledgePoints 为1-2个通用知识点字符串，每个最多24字，uncertain 可为空列表。
+同一画面有多题时，综合点评能核实的作答，优先提示最值得讲解的一个问题，不逐题罗列答案。
+knowledgePoints 为通用知识点字符串列表，按讲解重要性排列、去重，每个最多24字。单题通常1-3个，多题可列更多，最多12个，uncertain 可为空列表。
 observations 是0-3条可见作答依据，每条非空且最多100字；correct、incorrect 至少1条。
 observations 仅供内部核验，不是向全班复述标准解答。不得返回未知字段。'''
 
@@ -379,9 +381,10 @@ def review_time(ms):
     return f'{minutes:02}:{seconds:02}'
 
 
-def validate_result(result, selected=False, single=False, process=False):
+def validate_result(result, selected=False, single=False, process=False, extended=False):
     def text(value, limit, empty=False):
-        return isinstance(value, str) and len(value) <= limit and (empty or bool(value.strip()))
+        return (isinstance(value, str) and len(value) <= limit and (empty or bool(value.strip()))
+                and not re.search(r'[\ud800-\udfff]', value))
     if not isinstance(result, dict):
         raise ValueError()
     if result.get('state') == 'needs_question_selection':
@@ -392,21 +395,24 @@ def validate_result(result, selected=False, single=False, process=False):
         return {'state': 'complete', 'verdict': 'uncertain', 'strength': '',
                 'nextStep': MISSING_QUESTION if single else '框选后仍无法确定题目，请补充完整题干或清晰作答后重新开始。',
                 'knowledgePoints': [], 'observations': []}
+    if extended and 'knowledgePoints' not in result:
+        result = {**result, 'knowledgePoints': []}
     if set(result) != {'state', 'verdict', 'strength', 'nextStep', 'knowledgePoints', 'observations'}:
         raise ValueError()
     if result['state'] != 'complete' or result['verdict'] not in {'correct', 'incorrect', 'incomplete', 'uncertain'}:
         raise ValueError()
-    limit = 160 if process else 120
+    # Keep asking for short copy. New displays can accommodate a little extra without truncating a sentence.
+    limit = (160 if process else 120) + (40 if extended else 0)
     if not text(result['strength'], limit, True) or not text(result['nextStep'], limit, result['verdict'] == 'correct'):
         raise ValueError()
     public = result['strength'] + result['nextStep']
     # Periods inside decimal numbers are part of the expression, not sentence breaks.
     breaks = r'[。！？!?]+|(?<!\d)\.+|\.+(?!\d)'
     sentences = sum(bool(part.strip()) for field in ('strength', 'nextStep') for part in re.split(breaks, result[field]))
-    if len(public) > limit or sentences > (3 if process else 2):
+    if len(public) > limit or sentences > (3 if process else 2) + int(extended):
         raise ValueError()
     points, observations = result['knowledgePoints'], result['observations']
-    if not isinstance(points, list) or not (0 if result['verdict'] == 'uncertain' else 1) <= len(points) <= 2:
+    if not isinstance(points, list) or (not extended and not points and result['verdict'] != 'uncertain'):
         raise ValueError()
     if not all(text(point, 24) for point in points):
         raise ValueError()
@@ -414,7 +420,9 @@ def validate_result(result, selected=False, single=False, process=False):
         raise ValueError()
     if not all(text(observation, 100) for observation in observations):
         raise ValueError()
-    return result
+    # Validate even the overflow before reducing to the receiving display's capacity.
+    topics = list(dict.fromkeys(point.strip() for point in points))
+    return {**result, 'knowledgePoints': topics[:MAX_TOPICS if extended else 2]}
 
 
 @dataclass
@@ -438,6 +446,7 @@ class Review:
     result: dict | None = None
     task: asyncio.Task | None = None
     delivery_cancelled: bool = False
+    extended_feedback: bool = False
 
 
 class MathReviews:
@@ -751,6 +760,7 @@ class MathReviews:
             # Production does not cancel handlers automatically on disconnect.
             # Check after decoding, inside the same atomic admission as consume.
             self.check_connection(request, record)
+            extended = request.headers.get('X-ICeClass-Review-Format') == '2'
             if record.state == 'prepared':
                 if freshness and not 0 <= received_tick - record.prepared_at <= 60_000:
                     raise ReviewError(400, '本次点评准备已超时，请重新点评。')
@@ -766,10 +776,12 @@ class MathReviews:
                 record.quota_month = quota['month']
                 record.question, record.answer, record.fingerprint = question, answer, fingerprint
                 record.process, record.speech = process, speech
+                record.extended_feedback = extended
                 record.state = 'analysing'
                 record.task = asyncio.create_task(self.run(record, cfg, False))
                 record.task.add_done_callback(self.consume_exception)
-            elif record.state not in {'analysing', 'awaiting_selection'} or record.fingerprint != fingerprint:
+            elif (record.state not in {'analysing', 'awaiting_selection'} or record.fingerprint != fingerprint
+                  or record.extended_feedback != extended):
                 raise ReviewError(409, '本次点评的输入或处理阶段已变化。')
             if record.state == 'awaiting_selection':
                 return ResultResponse(self, record, record.result, user)
@@ -805,6 +817,8 @@ class MathReviews:
             self.check_connection(request, record)
             if record.state not in {'awaiting_selection', 'analysing_selection'}:
                 raise ReviewError(409, '当前点评不接受题目框选。')
+            if record.extended_feedback != (request.headers.get('X-ICeClass-Review-Format') == '2'):
+                raise ReviewError(409, '点评显示方式已变化，请重新开始。')
             x, y, width, height = selection
             if min(x, y) < 0 or min(width, height) <= 0 or x + width > record.question.width or y + height > record.question.height:
                 raise ReviewError(400, '选区须完整位于原题图内。')
@@ -870,7 +884,8 @@ class MathReviews:
             if selected:
                 question = await self.cpu(crop_question, question, record.selection)
             result = await self.infer(cfg, question, answer, selected, record)
-            result = validate_result(result, selected, single=question is None, process=record.process is not None or record.speech is not None)
+            result = validate_result(result, selected, single=question is None,
+                process=record.process is not None or record.speech is not None, extended=record.extended_feedback)
             async with self.lock:
                 if self.lookup(record.id, record.owner) is not record or record.state != expected:
                     raise invalid()
@@ -893,7 +908,9 @@ class MathReviews:
                 raise ReviewError(504, '班班模型连接超时，本次未完成，请检查原连接后重新开始。') from None
             # Even malformed provider envelope types must release the images.
             # Never forward/log exception text, which can contain upstream data.
-            raise ReviewError(502, '班班模型连接或回复格式异常，本次未完成，请检查原连接是否支持图片。') from None
+            if isinstance(error, (ClientError, OSError)):
+                raise ReviewError(502, '暂时无法连接班班模型服务，请稍后重试。', 'math_review_connection') from None
+            raise ReviewError(502, '模型返回的点评不完整或格式有误，请重试。', 'math_review_invalid_reply') from None
 
     async def infer(self, cfg, question, answer, selected, record):
         has_process = record.process is not None
@@ -906,6 +923,12 @@ class MathReviews:
         async with self.client.post(completion_url(cfg), headers={'Authorization': 'Bearer ' + cfg['apiKey'],
                                     'Content-Type': 'application/json'}, data=body, allow_redirects=False) as response:
             if response.status != 200:
+                if response.status in {401, 403}:
+                    raise ReviewError(502, '模型服务未授权，请检查班班连接和模型权限。', 'math_review_provider_auth')
+                if response.status == 402:
+                    raise ReviewError(502, '模型服务要求付费，请检查账户余额和计费状态。', 'math_review_provider_payment')
+                if response.status == 429:
+                    raise ReviewError(502, '模型服务已限流或额度不足，请稍后重试或检查用量。', 'math_review_provider_busy')
                 if has_process and response.status in {400, 422, 502}:
                     raise ReviewError(502, '模型未接受过程图片，请在班班连接中检查模型是否支持多图输入。',
                                       'math_review_process_unsupported')
@@ -922,7 +945,14 @@ class MathReviews:
             message = choices[0]['message']
             if message.get('tool_calls') or not isinstance(message.get('content'), str):
                 raise ValueError()
-            return json.loads(message['content'], object_pairs_hook=unique_object)
+            content = message['content'].strip()
+            # Accept one complete JSON fence only. Never search prose for an embedded object.
+            if content.startswith('```'):
+                fence = re.fullmatch(r'```(?:json)?[ \t]*\r?\n(.*)\r?\n[ \t]*```', content, re.I | re.S)
+                if not fence:
+                    raise ValueError()
+                content = fence[1]
+            return json.loads(content, object_pairs_hook=unique_object)
 
 
 def install_math_reviews(app, feature):

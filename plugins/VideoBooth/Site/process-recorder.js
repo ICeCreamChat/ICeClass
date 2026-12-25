@@ -86,26 +86,45 @@ export class WritingTimeline {
     }
   }
   importance(node) { return Math.min(300, node.ink) + (node.gap >= pauseMs ? 160 : 0); }
+  evaluate(at, terminal = null) {
+    const earliest = at - windowMs;
+    const nodes = this.nodes.filter(node => node.at >= earliest);
+    const changes = this.changes.filter(change => change.from >= earliest);
+    const effectiveChanges = changes.length + (terminal?.advance ? 1 : 0);
+    if (!Number.isFinite(at) || terminal?.scene || nodes.length < 2 || effectiveChanges < 2 || !changes.length) {
+      return { nodes, changes, ready: false, start: 0, durationMs: 0, history: [] };
+    }
+    const start = Math.min(nodes[0].at, changes[0].from);
+    const durationMs = at - start;
+    if (durationMs < pauseMs || durationMs > windowMs) {
+      return { nodes, changes, ready: false, start, durationMs, history: [] };
+    }
+    if (!terminal?.advance && changes.at(-1).at - changes[0].from < pauseMs) {
+      return { nodes, changes, ready: false, start, durationMs, history: [] };
+    }
+    const history = nodes.filter(node => node.at < at);
+    if (history.length > 1 && terminal && !terminal.advance && terminal.marks < 110) history.pop();
+    return { nodes, changes, ready: history.length > 0, start, durationMs, history };
+  }
+  status(at = Date.now()) {
+    const plan = this.evaluate(at);
+    const spanMs = plan.changes.length ? Math.max(0, plan.changes.at(-1).at - plan.changes[0].from) : 0;
+    return { nodes: plan.nodes.length, changes: plan.changes.length, durationMs: plan.ready ? plan.durationMs : spanMs, ready: plan.ready };
+  }
   snapshot(at, finalGray) {
     this.trim(at);
     const terminal = finalGray && this.reference && compare(this.reference.gray, finalGray, this.tiles);
     // A fresh page can reach the freeze button before the next stable sample.
     if (terminal?.scene) { this.reset(); this.onReset?.(); return undefined; }
-    const effectiveChanges = this.changes.length + (terminal?.advance ? 1 : 0);
-    if (this.nodes.length < 2 || effectiveChanges < 2) return undefined;
-    const start = Math.min(this.nodes[0].at, this.changes[0].from);
-    const durationMs = at - start;
-    if (durationMs < pauseMs || durationMs > windowMs) return undefined;
-    if (!terminal?.advance && this.changes.at(-1).at - this.changes[0].from < pauseMs) return undefined;
-    const history = this.nodes.filter(node => node.at < at);
-    if (history.length > 1 && terminal && !terminal.advance && terminal.marks < 110) history.pop();
-    if (!history.length) return undefined;
+    const plan = this.evaluate(at, terminal);
+    if (!plan.ready) return undefined;
+    const { start, durationMs, history, changes } = plan;
     const first = history.shift();
     const frames = [first, ...history.sort((a, b) => this.importance(b) - this.importance(a)).slice(0, 4)]
       .sort((a, b) => a.at - b.at).map(node => node.frame);
     const intervals = [];
     let previous = start;
-    for (const end of [...this.changes.map(change => change.at), at]) {
+    for (const end of [...changes.map(change => change.at), at]) {
       if (end - previous >= pauseMs) intervals.push({ startMs: previous - start, endMs: end - start });
       previous = end;
     }
@@ -162,6 +181,7 @@ export class ProcessRecorder {
   }
   reset() { this.timeline.reset(); }
   pause() { this.timeline.pause(); }
+  status(at = Date.now()) { return this.timeline.status(at); }
   snapshot(video, frame) {
     try { return this.timeline.snapshot(frame.capturedAt, this.gray(video, frame.rotation, frame.mirrored)); }
     catch { return undefined; }

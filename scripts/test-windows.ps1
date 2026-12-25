@@ -34,4 +34,6 @@ foreach ($name in $suites.Keys) {
     if ($LASTEXITCODE -ne 0) { $failed += $name }
 }
 if ($failed.Count) { throw "Failed Windows suites: $($failed -join ', ')" }
+& $DotNet msbuild (Join-Path $root 'tests/MaintenanceChecks.proj') "-p:ChecksRoot=$Artifacts\maintenance" -nologo
+if ($LASTEXITCODE -ne 0) { throw 'Failed isolated maintenance checks.' }
 Write-Host "Passed $($suites.Count) Windows suites."

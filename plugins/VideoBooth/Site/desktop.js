@@ -2,7 +2,7 @@ import { readJson, cameraError, stopTracks, requireCamera, Signal, MediaPeer, RE
 import { PublicReceiver } from '/assets/public-peer.js';
 import { PictureViewport, VideoOrientation, orientationState } from '/assets/orientation.js';
 import { mediaChannel, snapshot } from '/assets/booth-media.js';
-import { captureFrame, drawOrientedFrame, encodeFramePng, ManagedReview } from '/assets/managed-review.js';
+import { captureFrame, drawOrientedFrame, encodeFramePng, formatDurationText, ManagedReview } from '/assets/managed-review.js';
 import { ProcessRecorder, processSampleMs } from '/assets/process-recorder.js';
 import { PhoneLessonAudio } from '/assets/lesson-audio.js';
 
@@ -10,7 +10,7 @@ const $ = id => document.getElementById(id);
 const query = new URLSearchParams(location.search), managed = query.get('managed') === '1';
 const api = path => path + (path.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(query.get('key') || '');
 let video = $('video');
-const stage = $('stage'), mediaPlane = $('mediaPlane');
+const stage = $('stage'), mediaFrame = $('mediaFrame'), mediaPlane = $('mediaPlane');
 const sourceStats = $('sourceStats');
 const view = new PictureViewport(mediaPlane);
 let config, selected = 'local', stream = null, signal = null, remote = null, operation = 0, connecting = false;
@@ -21,7 +21,11 @@ let phoneFrameId = null, phoneFrameTimer = null, phoneMediaError = '', phoneReco
 let phoneAutoAttempted = false, configRevision = 0;
 let phonePreparationError = '', qrIdentity, qrRevision = 0;
 const failedQr = new Set();
-let reviewView = { active: false, frame: null, title: '', message: '', knowledgePoints: [] };
+let reviewView = { active: false, frame: null, title: '', message: '', strength: '', nextStep: '', knowledgePoints: [] };
+let reviewStageExpanded = false, reviewStageSent = false;
+let previewProcessIndex = null, processPlayTimer = null, processPlaybackToken = 0, processTimelineKey = '';
+let timelineViewMode = 'line', lastLiveProcessText = '', lastTimelineHeight = -1;
+let lastMediaBoxWidth = -1, lastMediaBoxHeight = -1;
 let disposed = false;
 let localCameraAccess;
 let hostedCamera, preparedHostedPeer, hostedDevices = [], hostedDeviceList;
@@ -42,7 +46,7 @@ const controlsDelay = 3500;
 const reviewPhases = { preparing: '准备中…', analysing: '分析中…', awaiting_selection: '待框选' };
 const reviewIcons = { correct: '#i-check', incorrect: '#i-alert', incomplete: '#i-alert', uncertain: '#i-question' };
 const phoneFailureStages = new Set(['camera-error', 'transport-error', 'error']);
-let listenLesson = false, phoneAudioEnabled = false, audioStatus = null;
+let listenLesson = false, phoneAudioEnabled = false, audioStatus = null, audioNotice = false;
 let processTimer = null, processEpoch = Date.now(), lessonState = '';
 let controller = false, controlConnected = false, displayRequested = false, pendingResume = null;
 let phoneShare = false, questionPreview = null, sendPicture = null, highQuality = null;
@@ -74,14 +78,17 @@ function syncLessonAudio() {
     : phoneEnabled ? (phoneAudio.active ? 'phone' : 'paused') : listenLesson ? 'local' : 'paused';
   if (!lessonState && source === 'paused' && !window.booth?.ready) return;
   const key = `${processEpoch}:${source}:${!!pausedFrame}`;
-  if (key === lessonState) { publishBoard(); return; }
+  if (key === lessonState) { renderLiveProcess(); publishBoard(); return; }
   lessonState = key;
   audioStatus = null;
+  clearAudioNotice();
+  renderLiveProcess();
   send('lesson_audio_state', { epoch: processEpoch, source, frozen: !!pausedFrame });
   publishBoard();
 }
 function resetProcess() {
   if (managed) send('frame_released', { generation: review.generation });
+  clearWorkProcessUI();
   questionPreview = highQuality = null;
   recorder.reset();
   listenLesson = phoneAudioEnabled = false;
@@ -89,17 +96,21 @@ function resetProcess() {
   audioStatus = null;
   if (managed) send('lesson_audio_state', { epoch: processEpoch, source: 'reset' });
   syncLessonAudio();
+  renderLiveProcess();
 }
 function syncProcess() {
   if (managed && !disposed && !document.hidden && hasVideo() && !pausedFrame && !reviewView.active) {
     processTimer ??= setInterval(() => {
-      if (hasVideo()) recorder.sample(video, orientation.angle, orientation.mirror);
-      else recorder.pause();
+      if (hasVideo()) {
+        recorder.sample(video, orientation.angle, orientation.mirror);
+        renderLiveProcess();
+      } else recorder.pause();
     }, processSampleMs);
   } else if (processTimer !== null) {
     clearInterval(processTimer); processTimer = null; recorder.pause();
   }
   syncLessonAudio();
+  renderLiveProcess();
 }
 function desktopCameraError(error) {
   if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError')
@@ -108,13 +119,53 @@ function desktopCameraError(error) {
     return '当前视频展台无法调用摄像头，请重新打开视频展台后重试。';
   return cameraError(error);
 }
-function status(message, kind = '') {
+function clearAudioNotice() {
+  if (audioNotice) status(pausedFrame ? '画面已定格' : hasVideo() ? '正在展示' : '', 'routine');
+}
+function status(message, kind = '', fromAudio = false) {
+  audioNotice = fromAudio;
   const label = $('status');
   label.textContent = message;
   label.classList.toggle('error', kind === 'error');
   label.classList.toggle('routine', kind === 'routine');
   if (kind === 'error' && document.body.classList.contains('controls-collapsed')) setControlsCollapsed(false);
   else scheduleControlsHide();
+  renderLiveProcess();
+}
+function formatClock(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+function isLessonAudioActive() {
+  if (!managed || disposed || document.hidden || !hasVideo() || pausedFrame || reviewView.active || pendingResume) return false;
+  if (!audioStatus || audioStatus.epoch !== processEpoch) return false;
+  if (audioStatus.state !== 'recording' && audioStatus.state !== 'partial') return false;
+  return phoneLessonEnabled() ? phoneAudio.active : listenLesson;
+}
+function renderLiveProcess() {
+  const pill = $('liveProcess');
+  if (!pill) return;
+  const visible = managed && !disposed && hasVideo() && !pausedFrame && !reviewView.active && !pendingResume &&
+    $('status').classList.contains('routine') && !document.body.classList.contains('controls-collapsed');
+  if (!visible) {
+    pill.hidden = true;
+    lastLiveProcessText = '';
+    return;
+  }
+  const info = recorder.status(), listening = isLessonAudioActive();
+  const parts = [];
+  if (info.ready) parts.push(`过程已记录 · ${info.nodes} 节点`);
+  else if (info.changes >= 1) parts.push(`记录笔迹 · ${info.nodes} 节点`);
+  if (listening) parts.push('听讲题中');
+  pill.hidden = !parts.length;
+  if (!parts.length) { lastLiveProcessText = ''; return; }
+  pill.dataset.ready = String(info.ready);
+  const text = parts.join(' · ');
+  if (text !== lastLiveProcessText) {
+    lastLiveProcessText = text;
+    const textNode = $('liveProcessText');
+    if (textNode.textContent !== text) textNode.textContent = text;
+  }
 }
 function hasVideo() { return !!(stream && framesReady && performance.now() - Math.max(lastFrameAt, visibleSince) <= 2000 && video.videoWidth && stream.getVideoTracks().some(track => track.readyState === 'live')); }
 function retainsPhonePicture() {
@@ -148,6 +199,342 @@ function useLocalCamera(id, label) {
   orientation.set({ locked: false, rotation: preference?.rotation ?? 0, baseAngle: 0, sourceAngle: 0 });
   $('mirrorVideo').setAttribute('aria-pressed', String(orientation.mirror));
 }
+function activeFrozenFrame() { return reviewView.frame || pausedFrame; }
+function activeProcess() {
+  const frozen = activeFrozenFrame();
+  return reviewView.active && frozen?.process?.frames?.length ? frozen.process : null;
+}
+function processNodes() {
+  const frozen = activeFrozenFrame(), process = activeProcess();
+  if (!frozen || !process) return [];
+  const start = frozen.capturedAt - process.durationMs;
+  const nodes = process.frames.map((item, index) => ({
+    dataUrl: item.dataUrl, width: item.width, height: item.height,
+    label: `节点 ${index + 1}`, relMs: Math.max(0, item.capturedAt - start),
+    time: formatClock(item.capturedAt - start), pauseMs: 0, pauseDetail: '', isFinal: false
+  }));
+  nodes.push({
+    dataUrl: frozen.dataUrl, width: frozen.width, height: frozen.height,
+    label: '终稿', relMs: process.durationMs, time: formatClock(process.durationMs),
+    pauseMs: 0, pauseDetail: '', isFinal: true
+  });
+  for (const pause of process.pauses || []) {
+    const duration = pause.endMs - pause.startMs;
+    const target = nodes.find(node => node.relMs >= pause.endMs - 500) || nodes.at(-1);
+    if (target && duration > target.pauseMs) {
+      target.pauseMs = duration;
+      target.pauseDetail = `${formatClock(pause.startMs)}–${formatClock(pause.endMs)} 停顿 ${formatDurationText(duration)}`;
+    }
+  }
+  return nodes;
+}
+function restoreFocusFrom(container) {
+  const active = document.activeElement;
+  if (!active || !container?.contains(active)) return;
+  const timeline = $('processTimeline');
+  const target = [
+    $('processFrames').querySelector('button[data-final="true"]'), $('playProcess'),
+    $('toggleReviewStage'), $('toggleReview'), $('resumeReview'), $('stopVideo'), $('startCamera')
+  ].find(el => el && !container.contains(el) && !el.disabled && el.getClientRects().length);
+  target?.focus({ preventScroll: true });
+}
+function stopProcessPlayback() {
+  ++processPlaybackToken;
+  if (processPlayTimer !== null) { clearInterval(processPlayTimer); processPlayTimer = null; }
+  const button = $('playProcess');
+  if (button) {
+    button.setAttribute('aria-pressed', 'false');
+    button.title = '回放做题过程';
+    button.setAttribute('aria-label', button.title);
+    button.querySelector('.play-process-label').textContent = '回放过程';
+    button.querySelector('use').setAttribute('href', '#i-play');
+  }
+}
+function clearProcessPreview({ restoreFocus = false } = {}) {
+  const hadPreview = previewProcessIndex !== null;
+  const wasPlaying = processPlayTimer !== null;
+  stopProcessPlayback();
+  previewProcessIndex = null;
+  if (restoreFocus || $('processPreviewTools').contains(document.activeElement)) {
+    restoreFocusFrom($('processPreviewTools'));
+  }
+  renderFrozenImage();
+  syncProcessTimelineSelection(true);
+  if (hadPreview || wasPlaying) updatePicture();
+}
+function applyTimelineViewMode(mode, { preserveFocus = false } = {}) {
+  timelineViewMode = mode === 'thumbs' ? 'thumbs' : 'line';
+  const timeline = $('processTimeline');
+  const gridBtn = $('toggleTimelineGrid');
+  const meta = $('processTimelineMeta');
+  const isThumbs = timelineViewMode === 'thumbs';
+  timeline.dataset.view = timelineViewMode;
+  gridBtn.setAttribute('aria-expanded', String(isThumbs));
+  gridBtn.setAttribute('aria-pressed', String(isThumbs));
+  const label = isThumbs ? '切换到时间线视图' : '切换到缩略图视图';
+  gridBtn.title = label;
+  gridBtn.setAttribute('aria-label', label);
+  const process = activeProcess();
+  const hasDensePauses = (process?.pauses?.length || 0) > 2;
+  meta.hidden = !process || (!isThumbs && !hasDensePauses);
+  syncProcessTimelineSelection(true);
+  syncTimelineHeight();
+  if (preserveFocus && !gridBtn.hidden) gridBtn.focus({ preventScroll: true });
+}
+function clearWorkProcessUI() {
+  restoreFocusFrom($('processTimeline'));
+  clearProcessPreview();
+  processTimelineKey = '';
+  timelineViewMode = 'line';
+  const timeline = $('processTimeline');
+  timeline.hidden = true;
+  timeline.dataset.view = 'line';
+  const gridBtn = $('toggleTimelineGrid');
+  gridBtn.setAttribute('aria-expanded', 'false');
+  gridBtn.setAttribute('aria-pressed', 'false');
+  gridBtn.title = '切换到缩略图视图';
+  gridBtn.setAttribute('aria-label', '切换到缩略图视图');
+  $('processTimelineMeta').hidden = true;
+  $('processTimelineDuration').textContent = '';
+  $('processFrames').replaceChildren();
+  $('processPauses').replaceChildren();
+  if (lastTimelineHeight !== 0) {
+    lastTimelineHeight = 0;
+    stage.style.setProperty('--timeline-height', '0px');
+  }
+}
+function selectProcessNode(index, { keepVisible = true } = {}) {
+  if (pendingResume || disposed || !canUseReviewStageLayout()) {
+    previewProcessIndex = null;
+    renderFrozenImage();
+    syncProcessTimelineSelection();
+    return;
+  }
+  const nodes = processNodes();
+  const nextIndex = index !== null && index >= 0 && index < nodes.length - 1 ? index : null;
+  if (nextIndex === null && $('processPreviewTools').contains(document.activeElement)) {
+    restoreFocusFrom($('processPreviewTools'));
+  }
+  previewProcessIndex = nextIndex;
+  renderFrozenImage();
+  syncProcessTimelineSelection(keepVisible);
+  updatePicture();
+}
+function toggleProcessPlayback() {
+  if (processPlayTimer !== null) { stopProcessPlayback(); return; }
+  if (pendingResume || disposed || !canUseReviewStageLayout()) return;
+  const nodes = processNodes();
+  if (nodes.length < 2) return;
+  const token = ++processPlaybackToken;
+  const button = $('playProcess');
+  button.setAttribute('aria-pressed', 'true');
+  button.title = '停止回放';
+  button.setAttribute('aria-label', button.title);
+  button.querySelector('.play-process-label').textContent = '停止回放';
+  button.querySelector('use').setAttribute('href', '#i-pause');
+  let step = 0;
+  selectProcessNode(step);
+  processPlayTimer = setInterval(() => {
+    if (token !== processPlaybackToken || pendingResume || disposed || !canUseReviewStageLayout()) {
+      clearProcessPreview();
+      return;
+    }
+    const currentNodes = processNodes();
+    step++;
+    if (step >= currentNodes.length - 1) {
+      clearProcessPreview();
+      return;
+    }
+    selectProcessNode(step);
+  }, 1300);
+}
+function canUseReviewStageLayout() {
+  return reviewView.active && reviewStageExpanded && innerWidth >= 780 && innerHeight >= 460;
+}
+function syncReviewStageWindow() {
+  const open = reviewView.active && reviewStageExpanded;
+  if (open !== reviewStageSent) {
+    reviewStageSent = open;
+    send('window', { action: 'review_stage', open });
+  }
+}
+function syncProcessTimelineSelection(keepVisible = false) {
+  const nodes = processNodes();
+  const activeIndex = previewProcessIndex === null ? nodes.length - 1 : previewProcessIndex;
+  const waiting = !!pendingResume;
+  $('playProcess').disabled = waiting || nodes.length < 2;
+  $('processReturnFinal').disabled = waiting;
+  for (const button of $('processFrames').querySelectorAll('button[data-node-index]')) {
+    const active = Number(button.dataset.nodeIndex) === activeIndex;
+    button.disabled = waiting;
+    button.setAttribute('aria-pressed', String(active));
+    if (active && keepVisible) button.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  }
+}
+function renderProcessTimeline(showTimeline) {
+  const timeline = $('processTimeline');
+  const process = showTimeline ? activeProcess() : null;
+  if (!process) {
+    const wasVisible = !timeline.hidden;
+    if (wasVisible) restoreFocusFrom(timeline);
+    timeline.hidden = true;
+    if (previewProcessIndex !== null || processPlayTimer !== null) {
+      clearProcessPreview();
+    }
+    if (processTimelineKey) {
+      processTimelineKey = '';
+      $('processFrames').replaceChildren();
+      $('processPauses').replaceChildren();
+      $('processTimelineMeta').hidden = true;
+    }
+    if (lastTimelineHeight !== 0) {
+      lastTimelineHeight = 0;
+      stage.style.setProperty('--timeline-height', '0px');
+    }
+    return;
+  }
+  timeline.hidden = false;
+  const nodes = processNodes();
+  const frozen = activeFrozenFrame();
+  const key = `${frozen.capturedAt}:${process.durationMs}:${nodes.length}:${(process.pauses || []).map(p => `${p.startMs}-${p.endMs}`).join(',')}`;
+  const rebuilt = key !== processTimelineKey;
+  if (rebuilt) {
+    processTimelineKey = key;
+    stopProcessPlayback();
+    previewProcessIndex = null;
+    $('processTimelineDuration').textContent = `总用时 ${formatDurationText(process.durationMs)}`;
+    $('processPauses').replaceChildren(...(process.pauses || []).map(pause => {
+      const item = document.createElement('li');
+      item.textContent = `${formatClock(pause.startMs)}–${formatClock(pause.endMs)} 停顿 ${formatDurationText(pause.endMs - pause.startMs)}`;
+      return item;
+    }));
+    $('processFrames').replaceChildren(...nodes.map((node, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'process-frame-btn';
+      button.dataset.nodeIndex = String(index);
+      button.dataset.final = String(node.isFinal);
+      button.setAttribute('aria-pressed', String(node.isFinal));
+      const fullLabel = node.pauseDetail ? `${node.label} ${node.time}（${node.pauseDetail}）` : `${node.label} ${node.time}`;
+      button.title = fullLabel;
+      button.setAttribute('aria-label', fullLabel);
+      const pauseNote = document.createElement('span');
+      pauseNote.className = 'process-frame-pause-note';
+      pauseNote.textContent = node.pauseMs ? `停顿 ${formatDurationText(node.pauseMs)}` : '';
+      const dot = document.createElement('span');
+      dot.className = 'process-frame-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      const thumb = document.createElement('span');
+      thumb.className = 'process-frame-thumb';
+      const img = document.createElement('img');
+      img.src = node.dataUrl;
+      img.alt = '';
+      img.draggable = false;
+      thumb.appendChild(img);
+      const meta = document.createElement('span');
+      meta.className = 'process-frame-meta';
+      const label = document.createElement('span');
+      label.className = 'process-frame-label';
+      label.textContent = node.label;
+      const time = document.createElement('span');
+      time.className = 'process-frame-time';
+      time.textContent = node.time;
+      meta.append(label, time);
+      button.append(pauseNote, dot, thumb, meta);
+      button.onclick = () => {
+        if (pendingResume) return;
+        stopProcessPlayback();
+        selectProcessNode(index);
+      };
+      button.onkeydown = event => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        const buttons = [...$('processFrames').querySelectorAll('button[data-node-index]:not(:disabled)')];
+        const current = buttons.indexOf(button);
+        if (current < 0) return;
+        let targetIndex = -1;
+        if (event.key === 'ArrowRight') targetIndex = Math.min(buttons.length - 1, current + 1);
+        else if (event.key === 'ArrowLeft') targetIndex = Math.max(0, current - 1);
+        else if (event.key === 'Home') targetIndex = 0;
+        else if (event.key === 'End') targetIndex = buttons.length - 1;
+        if (targetIndex < 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        buttons[targetIndex].focus();
+      };
+      return button;
+    }));
+    applyTimelineViewMode(timelineViewMode);
+  } else syncProcessTimelineSelection();
+}
+function renderFrozenImage() {
+  const frozen = activeFrozenFrame();
+  const img = $('frozenFrame'), tools = $('processPreviewTools');
+  if (!frozen) {
+    img.hidden = true;
+    img.removeAttribute('src');
+    img.alt = '已固定的本次作答';
+    tools.hidden = true;
+    return;
+  }
+  const nodes = canUseReviewStageLayout() ? processNodes() : [];
+  const selectedNode = previewProcessIndex !== null ? nodes[previewProcessIndex] : null;
+  const src = selectedNode ? selectedNode.dataUrl : frozen.dataUrl;
+  img.hidden = false;
+  if (img.getAttribute('src') !== src) img.src = src;
+  if (selectedNode) {
+    const caption = `${selectedNode.label} · ${selectedNode.time}${selectedNode.pauseMs ? ` · 停顿 ${formatDurationText(selectedNode.pauseMs)}` : ''}`;
+    $('processFrameCaption').textContent = caption;
+    img.alt = `做题过程预览：${caption}`;
+    tools.hidden = false;
+  } else {
+    img.alt = '已固定的本次作答';
+    tools.hidden = true;
+  }
+}
+function updateReviewStageLayout() {
+  const collapsed = $('reviewPanel').classList.contains('is-collapsed');
+  const inStage = canUseReviewStageLayout();
+  const split = inStage && !collapsed;
+  const showTimeline = inStage && !!activeProcess();
+  const changed = document.body.classList.contains('review-stage') !== inStage ||
+    document.body.classList.contains('review-stage-split') !== split ||
+    document.body.classList.contains('has-process-timeline') !== showTimeline;
+  document.body.classList.toggle('review-stage', inStage);
+  document.body.classList.toggle('review-stage-split', split);
+  document.body.classList.toggle('has-process-timeline', showTimeline);
+  const stageToggle = $('toggleReviewStage');
+  // Keep the same toggle (and keyboard focus) when the full-width picture takes its row.
+  const panel = $('reviewPanel');
+  const dock = inStage && collapsed ? stageToggle.parentElement : stage;
+  if (panel.parentElement !== dock) {
+    const focused = document.activeElement;
+    dock.insertBefore(panel, dock === stage ? null : stageToggle);
+    if (panel.contains(focused)) focused.focus({ preventScroll: true });
+  }
+  const expanded = reviewView.active && reviewStageExpanded;
+  stageToggle.hidden = !reviewView.active;
+  stageToggle.setAttribute('aria-pressed', String(expanded));
+  const stageLabel = expanded ? '缩回浮窗' : '展开讲评';
+  stageToggle.title = expanded ? '缩回浮窗' : '展开讲评视图';
+  stageToggle.setAttribute('aria-label', stageToggle.title);
+  stageToggle.querySelector('span').textContent = stageLabel;
+  stageToggle.querySelector('use').setAttribute('href', expanded ? '#i-shrink' : '#i-expand');
+  renderProcessTimeline(showTimeline);
+  syncTimelineHeight();
+  renderFrozenImage();
+  if (changed) {
+    updatePicture();
+    updateReviewScroll();
+  }
+}
+function syncTimelineHeight() {
+  const timeline = $('processTimeline');
+  const height = !timeline.hidden ? Math.ceil(timeline.getBoundingClientRect().height) : 0;
+  if (height === lastTimelineHeight) return;
+  lastTimelineHeight = height;
+  stage.style.setProperty('--timeline-height', height + 'px');
+  updatePicture();
+}
 function updateReviewScroll() {
   const copy = $('reviewCopy');
   const end = copy.scrollHeight - copy.clientHeight;
@@ -156,8 +543,10 @@ function updateReviewScroll() {
   $('reviewDetails').classList.toggle('has-more', scrollable && copy.scrollTop < end - 1);
 }
 function setReviewCollapsed(collapsed) {
+  if (collapsed) clearProcessPreview();
   const toggle = $('toggleReview');
   const focused = document.activeElement;
+  if (collapsed && $('reviewDetails').contains(focused)) toggle.focus({ preventScroll: true });
   $('reviewPanel').classList.toggle('is-collapsed', collapsed);
   $('reviewDetails').hidden = collapsed;
   $('reviewQuestion').hidden = collapsed || !reviewView.hasQuestion;
@@ -169,12 +558,59 @@ function setReviewCollapsed(collapsed) {
   toggle.setAttribute('aria-label', toggle.title);
   toggle.querySelector('span').textContent = collapsed ? '展开' : '收起';
   toggle.querySelector('use').setAttribute('href', collapsed ? '#i-up' : '#i-down');
+  updateReviewStageLayout();
   updateReviewScroll();
+}
+function renderKnowledge(points) {
+  const list = $('reviewKnowledge');
+  if (list.contains(document.activeElement)) $('toggleReview').focus({ preventScroll: true });
+  const items = points.map(point => {
+    const item = document.createElement('li');
+    item.textContent = point;
+    return item;
+  });
+  list.replaceChildren(...items);
+  const extra = items.slice(3);
+  if (!extra.length) return;
+  const control = document.createElement('li');
+  control.className = 'knowledge-more';
+  control.setAttribute('role', 'presentation');
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.id = 'toggleKnowledge';
+  toggle.setAttribute('aria-controls', list.id);
+  function showAll(expanded) {
+    for (const item of extra) item.hidden = !expanded;
+    toggle.setAttribute('aria-expanded', String(expanded));
+    toggle.setAttribute('aria-label', expanded ? '收起更多知识点' : `展开其余 ${extra.length} 个知识点`);
+    toggle.textContent = expanded ? '收起' : `+${extra.length}`;
+  }
+  showAll(false);
+  toggle.onclick = () => {
+    showAll(toggle.getAttribute('aria-expanded') !== 'true');
+    updateReviewScroll();
+  };
+  control.append(toggle);
+  // Keep the focused control in place when the remaining tags appear below it.
+  list.insertBefore(control, extra[0]);
 }
 function renderReview(view) {
   const wasActive = reviewView.active;
   if (view.state !== 'awaiting_selection') questionPreview = null;
   reviewView = view;
+  if (!wasActive && view.active) {
+    reviewStageExpanded = true;
+    timelineViewMode = 'line';
+  } else if (wasActive && !view.active) {
+    if (document.activeElement?.closest('#reviewPanel, #processTimeline, #toggleReviewStage, #resumeReview'))
+      $('stopVideo').focus({ preventScroll: true });
+    reviewStageExpanded = false;
+    clearWorkProcessUI();
+  }
+  if (view.active && (view.state === 'preparing' || view.state === 'analysing' || view.state === 'awaiting_selection')) {
+    clearProcessPreview();
+  }
+  syncReviewStageWindow();
   $('reviewPanel').hidden = !view.active;
   const verdict = $('reviewVerdict'), phase = view.processLabel || reviewPhases[view.state] || '';
   verdict.hidden = !view.title && !phase;
@@ -184,9 +620,34 @@ function renderReview(view) {
   $('reviewTitle').hidden = !view.title;
   $('reviewPhase').textContent = phase;
   $('reviewPhase').hidden = !phase;
-  $('reviewMessage').textContent = view.message;
-  $('reviewKnowledge').replaceChildren(...view.knowledgePoints.map(point => { const item = document.createElement('li'); item.textContent = point; return item; }));
-  $('reviewQuestion').disabled = !view.hasQuestion;
+  const busy = view.state === 'preparing' || view.state === 'analysing';
+  $('reviewProgress').hidden = !busy;
+  const messageNode = $('reviewMessage');
+  if (view.state === 'complete' && (view.strength || view.nextStep)) {
+    const blocks = [];
+    if (view.strength) {
+      const block = document.createElement('p');
+      block.className = 'review-block';
+      block.dataset.kind = 'strength';
+      block.textContent = view.strength;
+      blocks.push(block);
+    }
+    if (view.nextStep) {
+      const block = document.createElement('p');
+      block.className = 'review-block';
+      block.dataset.kind = 'next-step';
+      const chars = [...view.nextStep].length;
+      block.dataset.length = chars <= 28 ? 'short' : chars <= 64 ? 'medium' : 'long';
+      if (view.verdict) block.dataset.verdict = view.verdict;
+      block.textContent = view.nextStep;
+      blocks.push(block);
+    }
+    messageNode.replaceChildren(...blocks);
+  } else {
+    const process = activeProcess();
+    messageNode.textContent = view.message || (busy && process ? `已固定终稿与 ${process.frames.length} 个过程节点。` : '');
+  }
+  renderKnowledge(view.knowledgePoints);
   $('reviewCopy').scrollTop = 0;
   setReviewCollapsed(wasActive && view.active && $('reviewPanel').classList.contains('is-collapsed'));
   if (view.active) status(view.frame ? '画面已固定' : '正在准备点评…', 'routine');
@@ -205,14 +666,14 @@ function render() {
   const hadPicture = stage.matches('.has-video, .is-frozen');
   stage.classList.toggle('has-video', picture);
   stage.classList.toggle('is-frozen', !!frozen);
-  $('frozenFrame').hidden = !frozen;
-  if (frozen) { if ($('frozenFrame').getAttribute('src') !== frozen.dataUrl) $('frozenFrame').src = frozen.dataUrl; }
-  else $('frozenFrame').removeAttribute('src');
+  updateReviewStageLayout();
   $('empty').hidden = picture || !!frozen;
   $('requestReview').hidden = reviewView.active;
   $('requestReview').disabled = !!pendingResume || !live && !pausedFrame;
   $('resumeReview').hidden = !reviewView.active;
   $('resumeReview').disabled = !!pendingResume;
+  $('reviewQuestion').disabled = !!pendingResume || !reviewView.hasQuestion;
+  $('reviewRetry').disabled = $('reviewCompare').disabled = !!pendingResume;
   const dismiss = reviewView.active && !!pausedFrame;
   const pauseLabel = dismiss ? (reviewView.busy ? '取消点评，保留定格' : '关闭点评，保留定格') : pausedFrame ? '取消定格' : '定格画面';
   $('pauseVideo').disabled = !!pendingResume || (!live && !pausedFrame) || (reviewView.active && !dismiss);
@@ -239,6 +700,7 @@ function render() {
   if (!canHideControls && document.body.classList.contains('controls-collapsed')) setControlsCollapsed(false);
   else if (!hadPicture && visible) showCleanPicture();
   else scheduleControlsHide();
+  renderLiveProcess();
   syncStageFocus();
   publishBoard();
 }
@@ -310,7 +772,7 @@ async function sendPreview(kind, value) {
 }
 async function receiveHQ(header, blob) {
   const target = pausedFrame, request = highQuality;
-  const valid = () => request && controller && controlConnected && pausedFrame === target && target && !reviewView.active &&
+  const valid = () => request && !request.completed && controller && controlConnected && pausedFrame === target && target && !reviewView.active &&
     header.workItemId === processEpoch && header.cmdId === request.id && highQuality === request && performance.now() <= request.until;
   if (!valid()) return;
   const bitmap = await createImageBitmap(blob);
@@ -330,7 +792,10 @@ async function receiveHQ(header, blob) {
     if (!valid()) return;
     const png = encodeFramePng(bitmap, w, h, rotation, mirrored, document.createElement('canvas'), target);
     if (!png || !valid()) return;
-    pausedFrame = { ...target, ...png }; highQuality = null;
+    // This is still the same freeze. Keep its hqId stable for an in-flight review tap,
+    // but never apply a second still to it.
+    pausedFrame = { ...target, ...png };
+    request.completed = true;
     render(); void sendPreview('freeze_thumb', pausedFrame);
   } finally { bitmap.close(); }
 }
@@ -357,7 +822,7 @@ function control(command) {
   const { cmdId, action, workItemId, baseStateVersion, payload } = command;
   if (commands.has(cmdId)) { signal.send('cmd_ack', commands.get(cmdId)); publishBoard(true); return; }
   let ok = false;
-  if (workItemId === processEpoch && baseStateVersion === stateVersion) {
+  if (workItemId === processEpoch && baseStateVersion === stateVersion && (!pendingResume || action === 'stop_display')) {
     try {
       switch (action) {
         case 'start_display': if (!displayRequested && !pausedFrame) { displayRequested = true; ok = true; } break;
@@ -559,6 +1024,8 @@ function setSourceName(name = '') {
   $('sourceName').textContent = name || '选择来源';
   button.title = name ? '选择画面来源：' + name : '选择画面来源';
   button.setAttribute('aria-label', name ? name + '，选择画面来源' : button.title);
+  const icon = button.querySelector('.source-kind-icon use');
+  if (icon) icon.setAttribute('href', selected === 'phone' ? '#i-phone' : '#i-camera');
 }
 function selectLocal() {
   if (selected !== 'local') {
@@ -768,6 +1235,10 @@ function phoneLost(message, reason = 'disconnect') {
   if (selected !== 'phone') return;
   clearPhoneFrameWait();
   phoneAudioEnabled = false;
+  if (pendingResume) {
+    clearTimeout(pendingResume.timer);
+    pendingResume = null;
+  }
   if (!pausedFrame && !reviewView.frame) invalidate('手机画面已中断');
   clearStream(reason); status(message, 'error');
 }
@@ -1165,6 +1636,7 @@ function freezeFrame(payload) {
   return review.freeze(captureAnswer(), payload);
 }
 function resume() {
+  clearProcessPreview();
   if (pausedFrame && (controller || !hasVideo())) {
     if (pendingResume) return;
     if (!controller && !stream) { status('还没有新画面，已保留原作业。请检查摄像头。', 'error'); return; }
@@ -1264,6 +1736,7 @@ function setControlsCollapsed(collapsed) {
   toggle.setAttribute('aria-expanded', String(!collapsed));
   toggle.querySelector('use').setAttribute('href', collapsed ? '#i-show-tools' : '#i-hide-tools');
   if (collapsed && focusedTool) toggle.focus();
+  renderLiveProcess();
   scheduleControlsHide();
 }
 $('sourceButton').onclick = () => {
@@ -1331,16 +1804,58 @@ $('requestReview').onclick = () => {
   review.request();
 };
 $('resumeReview').onclick = resume;
-$('reviewQuestion').onclick = () => review.question();
-$('reviewRetry').onclick = () => review.retry(pausedFrame ? { capturedAt: pausedFrame.capturedAt, selectedAt: Date.now() } : undefined);
-$('reviewCompare').onclick = () => review.compare();
+$('reviewQuestion').onclick = () => { if (!pendingResume) review.question(); };
+$('reviewRetry').onclick = () => {
+  if (pendingResume) return;
+  clearProcessPreview();
+  review.retry(pausedFrame ? { capturedAt: pausedFrame.capturedAt, selectedAt: Date.now() } : undefined);
+};
+$('reviewCompare').onclick = () => {
+  if (pendingResume) return;
+  clearProcessPreview();
+  review.compare();
+};
 $('toggleReview').onclick = () => {
   setReviewCollapsed(!$('reviewPanel').classList.contains('is-collapsed'));
   publishBoard();
 };
+$('toggleReviewStage').onclick = () => {
+  if (!reviewView.active) return;
+  const next = !reviewStageExpanded;
+  reviewStageExpanded = next;
+  reviewStageSent = next;
+  if (!next) clearProcessPreview();
+  send('window', { action: 'review_stage', open: next });
+  updateReviewStageLayout();
+};
+$('playProcess').onclick = toggleProcessPlayback;
+$('processReturnFinal').onclick = () => clearProcessPreview({ restoreFocus: true });
+$('toggleTimelineGrid').onclick = () => {
+  if ($('processTimeline').hidden) return;
+  applyTimelineViewMode(timelineViewMode === 'line' ? 'thumbs' : 'line', { preserveFocus: true });
+};
+const onWindowResize = () => {
+  if (reviewView.active) {
+    updateReviewStageLayout();
+    if (!$('processTimeline').hidden) syncProcessTimelineSelection(true);
+  }
+};
+window.addEventListener('resize', onWindowResize);
 $('reviewCopy').addEventListener('scroll', updateReviewScroll);
 const reviewObserver = new ResizeObserver(updateReviewScroll);
 reviewObserver.observe($('reviewCopy'));
+const timelineObserver = new ResizeObserver(syncTimelineHeight);
+timelineObserver.observe($('processTimeline'));
+const mediaFrameObserver = new ResizeObserver(entries => {
+  const rect = entries[0]?.contentRect;
+  if (!rect) return;
+  const w = Math.round(rect.width), h = Math.round(rect.height);
+  if (w === lastMediaBoxWidth && h === lastMediaBoxHeight) return;
+  lastMediaBoxWidth = w;
+  lastMediaBoxHeight = h;
+  updatePicture();
+});
+mediaFrameObserver.observe(mediaFrame);
 $('stopVideo').onclick = () => { stop(); $('startCamera').focus(); };
 $('openWorkshop').onclick = $('openWorkshopEmpty').onclick = () => { send('open_workshop'); closePanel('more', true); };
 $('toggleControls').onclick = () => {
@@ -1349,9 +1864,9 @@ $('toggleControls').onclick = () => {
 };
 function updatePicture(scale = view.scale, x = view.x, y = view.y) {
   const available = stage.matches('.has-video, .is-frozen');
-  const size = pictureSize();
+  const size = displayedPictureSize();
   const fills = view.update(available ? scale : 1, available ? x : 0, available ? y : 0, size);
-  stage.classList.toggle('fills-picture', available && fills);
+  stage.classList.toggle('fills-picture', available && fills && !document.body.classList.contains('review-stage'));
   const zoomed = view.scale > 1;
   mediaPlane.classList.toggle('zoomed', zoomed);
   $('pictureZoom').hidden = !available;
@@ -1369,9 +1884,16 @@ function updatePicture(scale = view.scale, x = view.x, y = view.y) {
     control.setAttribute('aria-label', '还原画面，当前 ' + percent);
   }
 }
-function pictureSize() { return reviewView.frame || pausedFrame || orientation.dimensions(); }
+function sourcePictureSize() { return reviewView.frame || pausedFrame || orientation.dimensions(); }
+function displayedPictureSize() {
+  if (previewProcessIndex !== null && canUseReviewStageLayout()) {
+    const node = processNodes()[previewProcessIndex];
+    if (node?.width && node?.height) return { width: node.width, height: node.height };
+  }
+  return sourcePictureSize();
+}
 function syncPictureAspect() {
-  const size = pictureSize();
+  const size = sourcePictureSize();
   const ratio = size.width && size.height && stage.matches('.has-video, .is-frozen') ? size.width / size.height : 0;
   // A live connection can briefly stop presenting frames. Keep its last window size until the source changes.
   if (!ratio && pictureAspect && stream?.getVideoTracks().some(track => track.readyState === 'live')) return;
@@ -1395,7 +1917,9 @@ function zoomAt(scale, x = 0, y = 0, fromX = x, fromY = y) {
 $('zoomIn').onclick = () => zoomAt(view.scale * 1.25);
 $('zoomOut').onclick = () => zoomAt(view.scale / 1.25);
 $('zoomReset').onclick = $('zoomBadge').onclick = () => updatePicture(1, 0, 0);
-function isPictureTarget(target) { return target === stage || mediaPlane.contains(target); }
+function isPictureTarget(target) {
+  return (target === stage || mediaFrame.contains(target)) && !target.closest('.process-timeline, .review-panel');
+}
 function isCanvasTarget(target) {
   return isPictureTarget(target) || ($('empty').contains(target) &&
     !target.closest('button, select, input, textarea, a, label, [contenteditable], .popover'));
@@ -1465,9 +1989,9 @@ stage.addEventListener('pointermove', event => {
   if (picturePointers.size === 2) {
     const before = pinch();
     picturePointers.set(event.pointerId, next);
-    const after = pinch(), bounds = stage.getBoundingClientRect();
-    const x = next.x - event.clientX + bounds.left + bounds.width / 2;
-    const y = next.y - event.clientY + bounds.top + bounds.height / 2;
+    const after = pinch(), bounds = mediaFrame.getBoundingClientRect();
+    const x = next.x - event.clientX + bounds.left + mediaFrame.clientLeft + mediaFrame.clientWidth / 2;
+    const y = next.y - event.clientY + bounds.top + mediaFrame.clientTop + mediaFrame.clientHeight / 2;
     if (before.distance >= 1) zoomAt(view.scale * after.distance / before.distance, after.x - x, after.y - y, before.x - x, before.y - y);
   } else if (canMovePicture && view.scale === 1) {
     if (Math.hypot(next.x - previous.x, next.y - previous.y) < 8) return;
@@ -1493,11 +2017,13 @@ stage.addEventListener('wheel', event => {
   const { deltaMode, deltaY } = event;
   if (!deltaY) return;
   event.preventDefault();
-  const bounds = stage.getBoundingClientRect();
+  const bounds = mediaFrame.getBoundingClientRect();
   const magnitude = Math.abs(deltaY);
   const step = Math.min(Math.log(1.25), deltaMode === WheelEvent.DOM_DELTA_PIXEL
     ? magnitude / (event.ctrlKey ? 120 : 280) : magnitude * Math.log(1.11));
-  zoomAt(view.scale * Math.exp(-Math.sign(deltaY) * step), event.clientX - bounds.left - bounds.width / 2, event.clientY - bounds.top - bounds.height / 2);
+  zoomAt(view.scale * Math.exp(-Math.sign(deltaY) * step),
+    event.clientX - bounds.left - mediaFrame.clientLeft - mediaFrame.clientWidth / 2,
+    event.clientY - bounds.top - mediaFrame.clientTop - mediaFrame.clientHeight / 2);
 }, { passive: false });
 const pictureSteps = { ArrowLeft: [24, 0], ArrowRight: [-24, 0], ArrowUp: [0, 24], ArrowDown: [0, -24] };
 stage.addEventListener('keydown', event => {
@@ -1532,7 +2058,7 @@ const dragHandle = $('dragHandle'), resizeGrip = $('resizeGrip');
 const resizeCursor = { 10: 'ew-resize', 11: 'ew-resize', 12: 'ns-resize', 13: 'nwse-resize',
   14: 'nesw-resize', 15: 'ns-resize', 16: 'nesw-resize', 17: 'nwse-resize' };
 function edgeHit(event) {
-  if (!window.chrome?.webview || event.target.closest('button, select, input, .popover')) return 0;
+  if (!window.chrome?.webview || event.target.closest('button, select, input, .popover, .process-timeline')) return 0;
   const { clientX: x, clientY: y } = event, edge = 6;
   const left = x < edge, right = x >= innerWidth - edge;
   if (y < edge) return left ? 13 : right ? 14 : 12;
@@ -1558,9 +2084,11 @@ document.addEventListener('pointerdown', event => {
   event.stopPropagation();
   send('window', { action: 'resize_mouse', hit });
 }, true);
-for (const [handle, action] of [[dragHandle, 'move'], [resizeGrip, 'resize']]) {
+const topbar = document.querySelector('.topbar');
+for (const [handle, action] of [[dragHandle, 'move'], [topbar, 'move'], [resizeGrip, 'resize']]) {
   handle.addEventListener('pointerdown', event => {
     if (!event.isPrimary || event.button !== 0 || windowPointer || picturePointers.size) return;
+    if (handle === topbar && (!document.body.classList.contains('review-stage') || event.target.closest('button, select, input, #dragHandle'))) return;
     if (event.pointerType === 'mouse') {
       if (action === 'move') send('window', { action: 'drag' });
       else {
@@ -1870,8 +2398,27 @@ window.booth = {
   audioStatus(payload) {
     if (payload.epoch !== processEpoch) return {};
     audioStatus = payload;
-    if ((listenLesson || phoneAudioEnabled) && payload.message) status(payload.message, payload.state === 'unavailable' ? 'error' : '');
+    if ((listenLesson || phoneAudioEnabled) && payload.message) {
+      if (audioNotice || !$('status').classList.contains('error'))
+        status(payload.message, payload.state === 'unavailable' ? 'error' : '', true);
+    } else clearAudioNotice();
+    renderLiveProcess();
     publishBoard(); return {};
+  },
+  setReviewStage(open) {
+    const requested = open === true;
+    if (requested && !reviewView.active) {
+      reviewStageExpanded = false;
+      reviewStageSent = false;
+      send('window', { action: 'review_stage', open: false });
+      updateReviewStageLayout();
+      return {};
+    }
+    reviewStageExpanded = requested;
+    reviewStageSent = requested;
+    if (!requested) clearProcessPreview();
+    updateReviewStageLayout();
+    return {};
   },
   setReviewState(payload) {
     review.update(payload);
@@ -1924,18 +2471,28 @@ window.booth = {
     return {};
   }
 };
+const onDeviceChange = () => {
+  if (!window.nativeBooth?.hostCamera) listDevices();
+};
 window.addEventListener('pagehide', () => {
   disposed = true;
   preparedHostedPeer?.close();
   picturePointers.clear();
   if (windowPointer) endWindowPointer();
-  stop({ reason: 'close' }); syncTimers(); orientation.dispose(); reviewObserver.disconnect(); sourceStatsObserver.disconnect();
+  stop({ reason: 'close' });
+  clearWorkProcessUI();
+  syncTimers();
+  orientation.dispose();
+  window.removeEventListener('resize', onWindowResize);
+  navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
+  reviewObserver.disconnect();
+  timelineObserver.disconnect();
+  mediaFrameObserver.disconnect();
+  sourceStatsObserver.disconnect();
   phoneAudio.dispose();
   clearTimeout(controlsTimer);
 });
-navigator.mediaDevices?.addEventListener?.('devicechange', () => {
-  if (!window.nativeBooth?.hostCamera) listDevices();
-});
+navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
 render();
 focusStart();
 refreshConfig();

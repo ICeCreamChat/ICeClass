@@ -124,14 +124,27 @@ async function environment(t, { width = 580, height = 440, managed = true, force
       }
       ++window.__cameraCalls;
       if (window.__cameraError) throw new DOMException('合成摄像头错误', window.__cameraError);
-      const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 480;
+      const canvas = document.createElement('canvas');
+      [canvas.width, canvas.height] = window.__cameraSize || [640, 480];
       window.__cameraCanvas = canvas;
       const ctx = canvas.getContext('2d'); let counter = 0;
       const draw = () => {
         if (!window.__synthRunning) return;
-        ctx.fillStyle = '#fffefa'; ctx.fillRect(0, 0, 640, 480);
+        const w = canvas.width, h = canvas.height;
+        ctx.fillStyle = '#fffefa'; ctx.fillRect(0, 0, w, h);
         const sheet = window.__writingSheet;
         if (sheet !== undefined) {
+          if (sheet >= 10) {
+            ctx.fillStyle = '#1f2833'; ctx.font = 'bold 28px "Microsoft YaHei UI", sans-serif';
+            ctx.fillText('解不等式：-2x + 6 > 0', 64, 88);
+            ctx.font = '28px "Microsoft YaHei UI", sans-serif';
+            if (sheet >= 11) ctx.fillText('解：-2x + 6 > 0', 64, 152);
+            if (sheet >= 12) ctx.fillText('移项：-2x > -6', 64, 212);
+            if (sheet >= 13) ctx.fillText('两边同除以 -2：', 64, 272);
+            if (sheet >= 14) ctx.fillText('得：x > 3', 64, 332);
+            if (sheet >= 15) ctx.fillText('答：不等式的解集为 x > 3', 64, 396);
+            return;
+          }
           ctx.fillStyle = '#252b34'; ctx.font = '30px sans-serif';
           ctx.fillText('x² - 5x + 6 = 0', 90, 95);
           if (sheet >= 1) ctx.fillText('(x - 2)(x - 3) = 0', 90, 155);
@@ -1724,6 +1737,46 @@ test('review retry keeps the current frozen frame and rejects replies from the f
   assert.equal(await page.evaluate(() => window.__messages.some(message => message.type === 'resume_requested')), false);
 });
 
+test('multiple knowledge points unfold locally without another request, losing focus or changing the frozen frame', async t => {
+  for (const [width, height] of [[1200, 700], [580, 440], [360, 200]]) {
+    const { page } = await environment(t, { width, height });
+    await start(page);
+    const generation = await request(page);
+    const frame = await freeze(page, generation);
+    const complete = (points, strength = '代入正确。') => page.evaluate(payload => window.booth.setReviewState(payload),
+      { generation, state: 'complete', verdict: 'correct', strength, nextStep: '', knowledgePoints: points });
+    const topics = ['集合', '全称量词', '分式不等式', '函数求值', '<b>去括号</b>'];
+    await complete(topics);
+    assert.equal(await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload.reviewFormat), 2);
+    const button = page.locator('#toggleKnowledge');
+    const visible = page.locator('#reviewKnowledge li:not([role="presentation"]):visible');
+    assert.deepEqual(await visible.allTextContents(), topics.slice(0, 3));
+    assert.equal(await button.textContent(), '+2');
+    assert.equal(await button.getAttribute('aria-expanded'), 'false');
+    await button.focus();
+    await button.press('Enter');
+    assert.deepEqual(await visible.allTextContents(), topics);
+    assert.equal(await page.locator('#reviewKnowledge b').count(), 0);
+    assert.equal(await button.getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('#toggleKnowledge:focus').count(), 1);
+    const box = await button.boundingBox();
+    assert.ok(box.width >= 44 && box.height >= 44);
+    assert.equal(await page.locator('#reviewCopy').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+    await button.click();
+    assert.equal(await visible.count(), 3);
+    assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.dataUrl);
+    assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'review_requested').length), 1);
+    await complete(topics.slice(0, 3));
+    assert.equal(await button.isVisible(), false);
+    assert.equal(await visible.count(), 3);
+    await complete([], '字'.repeat(160));
+    assert.equal(await visible.count(), 0);
+    assert.equal(await page.locator('#reviewMessage').textContent(), '字'.repeat(160));
+    await assert.rejects(complete(Array(13).fill('集合')), /知识点/);
+    await assert.rejects(complete(['集合', '函数', '量词', '字'.repeat(25)]), /知识点/);
+  }
+});
+
 test('single-image review hides the question and sends an explicit PPT comparison for the current generation', async t => {
   const { page } = await environment(t, { width: 360, height: 280 });
   await start(page);
@@ -2635,7 +2688,13 @@ test('a detailed 1080p phone still upgrades a downscaled live freeze within the 
   const liveWidth = await image.evaluate(img => img.naturalWidth);
   assert.equal(liveWidth, 1174);
   const held = await page.evaluate(() => window.__messages.findLast(m => m.type === 'frame_held').payload);
+  // A tap already in flight must still address this same frozen sheet after the HQ replacement.
+  const beforeHQ = signalMessages.findLast(m => m.type === 'board_state').payload;
+  assert.equal(beforeHQ.phase, 'frozen');
+  assert.ok(beforeHQ.hqId);
   await page.waitForFunction(w => document.querySelector('#frozenFrame').naturalWidth > w, liveWidth, { timeout: 4500 });
+  assert.equal(signalMessages.findLast(m => m.type === 'board_state').payload.stateVersion, beforeHQ.stateVersion,
+    'upgrading the same held frame must not invalidate the pending AI review command');
   await phone.locator('#mobileReview').click();
   await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
   const frame = await freeze(page, signalMessages.findLast(m => m.type === 'board_state').payload.generation, true);
@@ -2748,9 +2807,17 @@ test('approved teacher previews privately, freezes, explains, selects a PPT ques
   const choice = await page.evaluate(() => window.__messages.findLast(m => m.type === 'remote_selection').payload);
   assert.deepEqual(choice, { generation, reviewId: 'synthetic-review', x: 0, y: 0, width: 632, height: 480 });
   await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete', verdict: 'correct',
-    strength: '讲解清楚。', nextStep: '', knowledgePoints: ['等价变形'], hasTranscript: true }), generation);
+    strength: '讲解清楚。', nextStep: '', knowledgePoints: ['等价变形', '移项', '合并同类项', '分配律'], hasTranscript: true }), generation);
   await phone.getByText('讲解清楚。').waitFor();
   const beforeFold = await page.evaluate(() => window.__messages.length);
+  const topicsToggle = phone.locator('#mobileTopicsToggle');
+  assert.equal(await phone.locator('#mobileTopics').textContent(), '含讲题 · 等价变形 · 移项 · 合并同类项');
+  assert.equal(await topicsToggle.textContent(), '+1');
+  await topicsToggle.press('Enter');
+  assert.equal(await topicsToggle.getAttribute('aria-expanded'), 'true');
+  assert.match(await phone.locator('#mobileTopics').textContent(), /合并同类项 · 分配律$/);
+  await topicsToggle.press('Space');
+  assert.equal(await topicsToggle.getAttribute('aria-expanded'), 'false');
   const toggle = phone.locator('#dismissReview');
   await toggle.press('Enter');
   await page.locator('#reviewDetails').waitFor({ state: 'hidden' });
@@ -2802,4 +2869,709 @@ test('approved teacher previews privately, freezes, explains, selects a PPT ques
   assert.equal(await page.locator('#frozenFrame').isVisible(), false);
   assert.notEqual(signalMessages.findLast(m => m.type === 'board_state').payload.workItemId, frozen.processEpoch);
   assert.ok(!signalMessages.some(msg => JSON.stringify(msg).includes('data:image/')));
+});
+
+test('wide classroom review stage displays live writing status, process timeline dual views, unobstructed answer and Design D feedback', async t => {
+  const { page } = await environment(t, { width: 1200, height: 700 });
+  const showSheet = phase => page.evaluate(value => { window.__writingSheet = value; }, phase);
+  await showSheet(10);
+  await start(page);
+  await page.waitForTimeout(2200);
+  await showSheet(11);
+  await page.waitForFunction(() => !document.getElementById('liveProcess').hidden &&
+    /记录笔迹/.test(document.getElementById('liveProcessText').textContent), null, { timeout: 6000 });
+  await page.waitForTimeout(3000);
+  await showSheet(12);
+  await page.waitForTimeout(5400);
+  await showSheet(14);
+  await page.waitForFunction(() => document.getElementById('liveProcess').dataset.ready === 'true' &&
+    /过程已记录/.test(document.getElementById('liveProcessText').textContent), null, { timeout: 6000 });
+
+  const generation = await request(page);
+  assert.equal(await page.evaluate(() => window.__messages.findLast(
+    m => m.type === 'window' && m.payload.action === 'review_stage')?.payload.open), true);
+  const frame = await freeze(page, generation);
+  assert.ok(frame.process?.frames?.length >= 2);
+  assert.equal(await page.evaluate(() =>
+    document.body.classList.contains('review-stage') &&
+    document.body.classList.contains('review-stage-split') &&
+    document.body.classList.contains('has-process-timeline')), true);
+  assert.equal(await page.locator('#reviewProgress').isVisible(), true);
+  assert.equal(await page.locator('#processTimeline').isVisible(), true);
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'line');
+  assert.equal(await page.locator('#processFrames button').count(), frame.process.frames.length + 1);
+  const mediaBox = await page.locator('#mediaFrame').boundingBox();
+  const panelBox = await page.locator('#reviewPanel').boundingBox();
+  const timelineBox = await page.locator('#processTimeline').boundingBox();
+  const toolbarBox = await page.locator('#toolbar').boundingBox();
+  const leftRatio = mediaBox.width / (mediaBox.width + panelBox.width);
+  assert.ok(leftRatio >= 0.62 && leftRatio <= 0.66, `expected Design D ~62-66% left column, got ${(leftRatio * 100).toFixed(1)}%`);
+  assert.ok(Math.abs(mediaBox.y - panelBox.y) <= 2 && Math.abs((mediaBox.y + mediaBox.height) - (panelBox.y + panelBox.height)) <= 2,
+    'left answer frame and right review sheet align top and bottom');
+  assert.ok(mediaBox.x + mediaBox.width <= panelBox.x + 1, 'review panel must not occlude student work');
+  assert.ok(mediaBox.y + mediaBox.height <= timelineBox.y + 1, 'process timeline must sit below student work');
+  assert.ok(panelBox.y + panelBox.height <= toolbarBox.y + 1, 'bottom action bar sits cleanly below review sheet');
+  if (process.env.BOOTH_SCREENSHOTS === '1') {
+    await page.screenshot({ path: path.join(shots, 'classroom-stage-analysing.png') });
+  }
+
+  const strength = '你已经正确移项并将常数项整理到不等式右侧。';
+  const nextStep = '两边同除以 −2 时不等号要变向，结果应为 x < 3。';
+  await page.evaluate(({ generation, durationMs, strength, nextStep }) => window.booth.setReviewState({
+    generation, state: 'complete', verdict: 'incorrect', strength, nextStep,
+    hasQuestion: true, knowledgePoints: ['不等式基本性质', '一元一次不等式'],
+    processDurationMs: durationMs, hasTranscript: true
+  }), { generation, durationMs: frame.process.durationMs, strength, nextStep });
+
+  assert.equal(await page.locator('#reviewProgress').isVisible(), false);
+  assert.equal(await page.locator('#reviewTitle').textContent(), '有需修正的地方');
+  assert.equal(await page.locator('#reviewPhase').textContent(), '全程含讲题');
+  assert.equal(await page.locator('#reviewMessage').textContent(), strength + nextStep);
+  assert.equal(await page.locator('#reviewMessage .review-block[data-kind="strength"]').textContent(), strength);
+  assert.equal(await page.locator('#reviewMessage .review-block[data-kind="next-step"][data-verdict="incorrect"]').textContent(), nextStep);
+  assert.equal(await page.locator('#reviewMessage .review-block[data-kind="next-step"]').getAttribute('data-length'), 'short');
+  assert.equal(await page.locator('#toggleReviewStage').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#toggleReviewStage span').textContent(), '缩回浮窗');
+  const typography = await page.evaluate(() => ({
+    title: parseFloat(getComputedStyle(document.getElementById('reviewTitle')).fontSize),
+    body: parseFloat(getComputedStyle(document.querySelector('#reviewMessage .review-block[data-kind="strength"]')).fontSize),
+    hero: parseFloat(getComputedStyle(document.querySelector('#reviewMessage .review-block[data-kind="next-step"]')).fontSize),
+    overflowX: document.documentElement.scrollWidth > innerWidth
+  }));
+  assert.ok(typography.title >= 19, `expected large verdict heading, got ${typography.title}`);
+  assert.ok(typography.body >= 18, `expected back-row readable copy, got ${typography.body}`);
+  assert.ok(typography.hero >= 28, `expected Design D hero nextStep >= 28px, got ${typography.hero}`);
+  assert.equal(typography.overflowX, false);
+  if (process.env.BOOTH_SCREENSHOTS === '1') {
+    await page.screenshot({ path: path.join(shots, 'classroom-stage-review.png') });
+  }
+
+  // Click historical node -> verify preview tools inside timeline and accurate img alt
+  await page.locator('#processFrames button').first().click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.process.frames[0].dataUrl);
+  assert.match(await page.locator('#frozenFrame').getAttribute('alt'), /做题过程预览：节点 1/);
+  assert.equal(await page.locator('#processPreviewTools').isVisible(), true);
+  if (process.env.BOOTH_SCREENSHOTS === '1') {
+    await page.screenshot({ path: path.join(shots, 'classroom-stage-step.png') });
+  }
+
+  // Toggle four-square grid via keyboard (Enter / Space) while previewing a node -> preserves focus & selected node
+  const gridToggle = page.locator('#toggleTimelineGrid');
+  await gridToggle.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'thumbs');
+  assert.equal(await gridToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(await gridToggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(await gridToggle.evaluate(el => el === document.activeElement), true, 'toggling to thumbs keeps focus on grid button');
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.process.frames[0].dataUrl, 'toggling view preserves preview node');
+  assert.equal(await page.locator('#processFrames .process-frame-thumb img').first().isVisible(), true);
+  if (process.env.BOOTH_SCREENSHOTS === '1') {
+    await page.screenshot({ path: path.join(shots, 'classroom-stage-thumbs.png') });
+  }
+  await page.keyboard.press('Space');
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'line');
+  assert.equal(await gridToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await gridToggle.evaluate(el => el === document.activeElement), true);
+
+  await page.locator('#processReturnFinal').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.dataUrl);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('alt'), '已固定的本次作答');
+  assert.equal(await page.locator('#processPreviewTools').isVisible(), false);
+
+  // Playback + mid-playback toggle to thumbs must not stop playback or lose progress
+  await page.locator('#playProcess').click();
+  assert.equal(await page.locator('#playProcess').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.process.frames[0].dataUrl);
+  await gridToggle.click();
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'thumbs');
+  assert.equal(await page.locator('#playProcess').getAttribute('aria-pressed'), 'true', 'switching to thumbs mid-playback keeps playback running');
+  await page.waitForFunction(expected => document.getElementById('frozenFrame').getAttribute('src') === expected &&
+    document.getElementById('playProcess').getAttribute('aria-pressed') === 'false', frame.dataUrl, { timeout: 8000 });
+  await gridToggle.click();
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'line');
+
+  await page.locator('#toggleReview').click();
+  assert.equal(await page.locator('#reviewDetails').isVisible(), false);
+  const expandedMedia = await page.locator('#mediaFrame').boundingBox();
+  assert.ok(expandedMedia.width > mediaBox.width + 250, 'collapsing review widens the unobstructed answer canvas');
+  assert.ok(expandedMedia.height >= mediaBox.height - 1, 'collapse cannot shrink a height-limited answer');
+  assert.equal(await page.locator('#toggleReview:focus').count(), 1);
+  if (process.env.BOOTH_SCREENSHOTS === '1') {
+    await page.screenshot({ path: path.join(shots, 'classroom-stage-collapsed.png') });
+  }
+  await page.locator('#toggleReview').click();
+  assert.equal(await page.locator('#reviewDetails').isVisible(), true);
+
+  await page.locator('#toggleReviewStage').click();
+  assert.equal(await page.evaluate(() => window.__messages.findLast(
+    m => m.type === 'window' && m.payload.action === 'review_stage')?.payload.open), false);
+  assert.equal(await page.evaluate(() => document.body.classList.contains('review-stage')), false);
+  assert.equal(await page.locator('#processTimeline').isVisible(), false);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.dataUrl);
+
+  await page.locator('#toggleReviewStage').click();
+  assert.equal(await page.evaluate(() => window.__messages.findLast(
+    m => m.type === 'window' && m.payload.action === 'review_stage')?.payload.open), true);
+  assert.equal(await page.evaluate(() => document.body.classList.contains('review-stage-split')), true);
+
+  // Switch to thumbs then start a new question -> new question must restore default line mode
+  await gridToggle.click();
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'thumbs');
+  await page.locator('#resumeReview').click();
+  assert.equal(await page.locator('#reviewPanel').isVisible(), false);
+  assert.equal(await page.locator('#processTimeline').isVisible(), false);
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'line');
+  assert.equal(await page.evaluate(() => window.__messages.findLast(
+    m => m.type === 'window' && m.payload.action === 'review_stage')?.payload.open), false);
+});
+
+test('P1-6: WritingTimeline status() and snapshot() share identical eligibility for short bursts followed by idle wait', async () => {
+  const { WritingTimeline } = await import('../plugins/VideoBooth/Site/process-recorder.js');
+  const makeSheet = strokes => {
+    const data = new Uint8Array(160 * 90);
+    data.fill(245);
+    for (let s = 0; s < strokes; s++) {
+      const y = 14 + s * 16;
+      for (let x = 20; x < 90; x += 2) data[y * 160 + x] = 20;
+    }
+    return data;
+  };
+  let captures = 0;
+  const encode = at => {
+    captures++;
+    return { dataUrl: `data:image/jpeg;base64,fake${captures}`, width: 640, height: 480, capturedAt: at };
+  };
+  const timeline = new WritingTimeline();
+  const base = makeSheet(1);
+  const stroke1 = makeSheet(2);
+  const stroke2 = makeSheet(3);
+  const stroke3 = makeSheet(4);
+
+  // Settle initial base frame at t=0..1000, stroke1 at t=2000..3000, stroke2 at t=3500..4500, then idle to 12000
+  timeline.sample(0, base, encode);
+  timeline.sample(500, base, encode);
+  timeline.sample(1000, base, encode);
+  timeline.sample(1500, stroke1, encode);
+  timeline.sample(2000, stroke1, encode);
+  timeline.sample(2500, stroke1, encode);
+  timeline.sample(3000, stroke2, encode);
+  timeline.sample(3500, stroke2, encode);
+  timeline.sample(4000, stroke2, encode);
+  for (let at = 4500; at <= 12000; at += 500) timeline.sample(at, stroke2, encode);
+
+  const capturesBeforeStatus = captures;
+  const st12 = timeline.status(12000);
+  assert.equal(captures, capturesBeforeStatus, 'status() must remain read-only and never encode frames');
+  assert.equal(st12.ready, false, 'idle waiting cannot satisfy minimum writing span');
+  assert.equal(timeline.snapshot(12000, stroke2), undefined, 'snapshot() matches status().ready === false');
+
+  // Terminal-only new stroke at 14000 qualifies for snapshot while status() before sampling stays not ready
+  assert.equal(timeline.status(14000).ready, false, 'before sampling stroke3, status still reports not ready');
+  const snapTerminalOnly = timeline.snapshot(14000, stroke3);
+  assert.ok(snapTerminalOnly && snapTerminalOnly.frames.length >= 2, 'terminal-only new stroke at 14s qualifies for snapshot');
+
+  // After sampling stroke3 and letting it settle, both status() and snapshot() agree ready === true
+  timeline.sample(13000, stroke3, encode);
+  timeline.sample(13500, stroke3, encode);
+  timeline.sample(14000, stroke3, encode);
+  const st14 = timeline.status(14000);
+  const snap14 = timeline.snapshot(14000, stroke3);
+  assert.equal(st14.ready, true);
+  assert.ok(snap14 && snap14.frames.length >= 2 && snap14.durationMs >= 8000);
+  assert.equal(st14.nodes, snap14.frames.length + 1);
+
+  // History older than 5-minute window expires cleanly
+  assert.equal(timeline.status(14000 + 305000).ready, false);
+  assert.equal(timeline.snapshot(14000 + 305000, stroke3), undefined);
+});
+
+test('P1-1: small-screen expanded review keeps shrink-to-float reachable and threshold resizes emit no review_stage loop', async t => {
+  for (const [width, height] of [[771, 534], [863, 437]]) {
+    const { page } = await environment(t, { width, height });
+    await start(page);
+    const generation = await request(page);
+    await freeze(page, generation);
+    await page.evaluate(g => window.booth.setReviewState({
+      generation: g, state: 'complete', verdict: 'incorrect',
+      strength: '已移项整理。', nextStep: '除以负数需变号。',
+      knowledgePoints: ['不等式性质'], hasQuestion: true
+    }), generation);
+
+    assert.equal(await page.evaluate(() => document.body.classList.contains('review-stage')), false, `${width}x${height} uses compact layout`);
+    const stageBtn = page.locator('#toggleReviewStage');
+    assert.equal(await stageBtn.isVisible(), true);
+    assert.equal(await stageBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(await stageBtn.getAttribute('aria-label'), '缩回浮窗');
+    assert.ok(await inFirstView(page, 'toggleReviewStage'), `${width}x${height} shrink button directly hittable`);
+
+    const countBefore = await page.evaluate(() => window.__messages.filter(m => m.type === 'window' && m.payload.action === 'review_stage').length);
+    await stageBtn.click();
+    const afterShrink = await page.evaluate(() => window.__messages.filter(m => m.type === 'window' && m.payload.action === 'review_stage'));
+    assert.equal(afterShrink.length, countBefore + 1);
+    assert.equal(afterShrink.at(-1).payload.open, false, `${width}x${height} clicking shrink sends open: false`);
+    assert.equal(await stageBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(await stageBtn.getAttribute('aria-label'), '展开讲评视图');
+
+    await stageBtn.click();
+    const afterReopen = await page.evaluate(() => window.__messages.filter(m => m.type === 'window' && m.payload.action === 'review_stage'));
+    assert.equal(afterReopen.length, countBefore + 2);
+    assert.equal(afterReopen.at(-1).payload.open, true);
+
+    // Resizing across 780x460 threshold changes layout ONLY and must never emit review_stage messages
+    const beforeResize = afterReopen.length;
+    for (const [rw, rh, expectStage] of [[779, 460, false], [780, 459, false], [780, 460, true], [779, 460, false]]) {
+      await page.setViewportSize({ width: rw, height: rh });
+      await page.waitForFunction(({ rw, rh, expectStage }) =>
+        innerWidth === rw && innerHeight === rh && document.body.classList.contains('review-stage') === expectStage,
+      { rw, rh, expectStage }, { timeout: 3000 });
+    }
+    const afterResize = await page.evaluate(() => window.__messages.filter(m => m.type === 'window' && m.payload.action === 'review_stage').length);
+    assert.equal(afterResize, beforeResize, 'threshold resizes must not send review_stage');
+
+    // Host sync must not echo back review_stage
+    await page.evaluate(() => window.booth.setReviewStage(false));
+    await page.evaluate(() => window.booth.setReviewStage(true));
+    assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'window' && m.payload.action === 'review_stage').length), beforeResize);
+  }
+});
+
+test('P1-3: collapsed review with recorded process keeps every control unobstructed and hittable', async t => {
+  for (const [width, height] of [[1200, 700], [780, 460]]) {
+    const { page } = await environment(t, { width, height });
+    await page.evaluate(() => { window.__writingSheet = 10; });
+    await start(page);
+    await page.waitForTimeout(2000);
+    await page.evaluate(() => { window.__writingSheet = 11; });
+    await page.waitForTimeout(2600);
+    await page.evaluate(() => { window.__writingSheet = 12; });
+    await page.waitForTimeout(6000);
+    await page.evaluate(() => { window.__writingSheet = 13; });
+    await showTools(page);
+    await page.waitForFunction(() => document.getElementById('liveProcess').dataset.ready === 'true', null, { timeout: 6000 });
+    const g2 = await request(page);
+    const f2 = await freeze(page, g2);
+    await page.evaluate(({ g2, d }) => window.booth.setReviewState({
+      generation: g2, state: 'complete', verdict: 'incorrect',
+      strength: '步骤一正确移项。', nextStep: '注意不等式两边除以负数要改变不等号方向。',
+      knowledgePoints: ['不等式性质', '符号法则'], processDurationMs: d, hasTranscript: false
+    }), { g2, d: f2.process.durationMs });
+
+    // Start playback, then collapse review -> must stop playback and return to final PNG
+    await page.locator('#playProcess').click();
+    assert.equal(await page.locator('#frozenFrame').getAttribute('src'), f2.process.frames[0].dataUrl);
+    await page.locator('#toggleReview').click();
+    assert.equal(await page.locator('#playProcess').getAttribute('aria-pressed'), 'false', 'collapse stops playback');
+    assert.equal(await page.locator('#frozenFrame').getAttribute('src'), f2.dataUrl, 'collapse restores final PNG');
+    assert.equal(await page.locator('#processPreviewTools').isVisible(), false);
+
+    // Re-select a historical node while collapsed -> preview tools sit cleanly in timeline, zero overlap anywhere
+    await page.locator('#processFrames button').first().click();
+    assert.equal(await page.locator('#frozenFrame').getAttribute('src'), f2.process.frames[0].dataUrl);
+    assert.equal(await page.locator('#processPreviewTools').isVisible(), true);
+    for (const id of ['toggleReview', 'playProcess', 'processReturnFinal', 'toggleTimelineGrid', 'resumeReview', 'stopVideo', 'toggleReviewStage', 'minimizeWindow', 'closeWindow', 'resizeGrip']) {
+      assert.ok(await inFirstView(page, id, id === 'resizeGrip' ? 48 : 44), `${width}x${height} collapsed preview: ${id} unobstructed`);
+    }
+    const lastNodeOk = await page.locator('#processFrames button').last().evaluate(node => {
+      const r = node.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return r.width >= 44 && r.height >= 44 && node.contains(hit);
+    });
+    assert.equal(lastNodeOk, true, `${width}x${height} last timeline node directly hittable`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+    // Keyboard navigation across timeline nodes does not zoom/pan stage
+    await page.locator('#processFrames button').first().focus();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await page.locator('#processFrames button').nth(1).evaluate(el => el === document.activeElement), true);
+  }
+});
+
+test('P1-4: minimum live heights 360x200 and 360x203 keep 44px controls and 48px grip unobstructed', async t => {
+  for (const [width, height] of [[360, 200], [360, 203], [360, 280], [580, 440]]) {
+    const { page } = await environment(t, { width, height });
+    await start(page);
+    await page.locator('#pauseVideo').click();
+    const generation = await request(page);
+    await freeze(page, generation, true);
+    // Test complete with question, complete without question (对照 PPT), error (重试), and zoomed badge
+    for (const payload of [
+      { state: 'complete', verdict: 'incorrect', strength: '列式正确。', nextStep: '除以负数需变号。', knowledgePoints: ['一元一次不等式'], hasQuestion: true },
+      { state: 'complete', verdict: 'correct', strength: '推导完整准确。', nextStep: '', knowledgePoints: ['不等式解集'], hasQuestion: false },
+      { state: 'awaiting_selection' },
+      { state: 'error', message: '网络暂时不可用，请重试。' }
+    ]) {
+      await page.evaluate(({ generation, payload }) => window.booth.setReviewState({ generation, ...payload }), { generation, payload });
+      const required = ['toggleReview', 'toggleReviewStage', 'minimizeWindow', 'closeWindow', 'resumeReview', 'stopVideo', 'resizeGrip'];
+      if (payload.state === 'complete' && payload.hasQuestion) required.push('reviewQuestion');
+      if (payload.state === 'complete' && !payload.hasQuestion) required.push('reviewCompare');
+      if (payload.state === 'error') {
+        required.push('reviewRetry');
+        assert.equal(await page.getByRole('button', { name: '重试', exact: true }).isVisible(), true);
+      }
+      required.push('pauseVideo', 'moreButton');
+      for (const id of required) {
+        assert.ok(await inFirstView(page, id, id === 'resizeGrip' ? 48 : 44), `${width}x${height} ${payload.state}: ${id} >= 44px & unobstructed`);
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${width}x${height} no horizontal scroll`);
+      const layout = await page.evaluate(() => {
+        const top = document.querySelector('.topbar').getBoundingClientRect();
+        const panel = document.getElementById('reviewPanel').getBoundingClientRect();
+        const bar = document.getElementById('toolbar').getBoundingClientRect();
+        return { aboveBar: panel.bottom <= bar.top + 1, belowTop: panel.top >= top.bottom - 1 };
+      });
+      assert.equal(layout.aboveBar, true, `${width}x${height} reviewPanel stays above toolbar`);
+      assert.equal(layout.belowTop, true, `${width}x${height} reviewPanel stays below topbar`);
+      if (process.env.BOOTH_SCREENSHOTS === '1' && payload.state === 'complete' && payload.hasQuestion &&
+          ((width === 360 && height === 200) || (width === 580 && height === 440))) {
+        await page.screenshot({ path: path.join(shots, `classroom-review-${width}x${height}.png`) });
+      }
+    }
+    // Collapse review -> wheel zoom on canvas -> expand review -> zoomed topbar still fits without collision
+    await page.locator('#toggleReview').click();
+    await page.mouse.move(width / 2, height / 2);
+    await page.mouse.wheel(0, -180);
+    await page.locator('#zoomBadge').waitFor();
+    await page.locator('#toggleReview').click();
+    for (const id of ['zoomBadge', 'sourceButton', 'toggleReviewStage', 'minimizeWindow', 'closeWindow', 'reviewRetry', 'pauseVideo', 'moreButton']) {
+      assert.ok(await inFirstView(page, id), `${width}x${height} zoomed topbar: ${id}`);
+    }
+  }
+});
+
+test('P1-5: interrupting playback/preview via retry, compare, shrink, phone collapse, and delayed resume never leaves stale JPEG', async t => {
+  const { page, phone, signalMessages } = await approvedPhone(t);
+  await page.setViewportSize({ width: 1200, height: 700 });
+  await phone.evaluate(() => { window.__writingSheet = 0; });
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await page.waitForTimeout(1800);
+  await phone.evaluate(() => { window.__writingSheet = 1; });
+  await page.waitForTimeout(8200);
+  await phone.evaluate(() => { window.__writingSheet = 2; });
+  await showTools(page);
+  await page.waitForFunction(() => document.getElementById('liveProcess').dataset.ready === 'true', null, { timeout: 6000 });
+
+  await phone.locator('#displayAction').click();
+  await phone.getByText('大屏已定格原作业').waitFor();
+  await phone.locator('#mobileReview').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
+  let generation = signalMessages.findLast(m => m.type === 'board_state').payload.generation;
+  const frozen = await freeze(page, generation, true);
+  assert.ok(frozen.process?.frames?.length >= 2);
+  const origPng = frozen.dataUrl;
+  const origCapturedAt = frozen.capturedAt;
+
+  // 1) Error state -> preview historical node -> retry -> immediately restores final PNG & preserves capturedAt
+  await page.evaluate(g => window.booth.setReviewState({ generation: g, state: 'error', message: '点评超时，请重试。' }), generation);
+  await page.locator('#processFrames button').first().click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen.process.frames[0].dataUrl);
+  await page.locator('#reviewRetry').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), origPng, 'retry immediately returns to final PNG');
+  assert.equal(await page.locator('#processPreviewTools').isVisible(), false);
+  const retryReq = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload);
+  assert.equal(retryReq.heldAnswer.capturedAt, origCapturedAt, 'retry preserves original capturedAt');
+  generation = retryReq.generation;
+  await freeze(page, generation, true);
+
+  // 2) Complete single-image -> start playback -> compare PPT -> immediately stops playback & restores PNG
+  await page.evaluate(({ g, d }) => window.booth.setReviewState({
+    generation: g, state: 'complete', verdict: 'incorrect',
+    strength: '列式清晰。', nextStep: '注意符号变化。', knowledgePoints: ['不等式'],
+    hasQuestion: false, processDurationMs: d, hasTranscript: false
+  }), { g: generation, d: frozen.process.durationMs });
+  await page.locator('#playProcess').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen.process.frames[0].dataUrl);
+  await page.locator('#reviewCompare').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), origPng, 'compare PPT immediately restores final PNG');
+  assert.equal(await page.locator('#playProcess').getAttribute('aria-pressed'), 'false');
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), origPng, 'stale playback timer cannot flip back to JPEG after compare');
+
+  // 3) Start playback -> phone collapses review -> desktop stops playback & restores final PNG
+  await page.locator('#playProcess').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen.process.frames[0].dataUrl);
+  await phone.locator('#dismissReview').click();
+  await page.locator('#reviewDetails').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#playProcess').getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), origPng, 'phone collapse restores final PNG');
+  await phone.locator('#dismissReview').click();
+  await page.locator('#reviewDetails').waitFor();
+
+  // 4) Start playback -> click Continue while phone offer is dropped -> immediately exits playback, disables timeline during wait, timeout preserves work
+  await phone.evaluate(() => {
+    const send = WebSocket.prototype.send;
+    window.__dropOffer = true;
+    WebSocket.prototype.send = function (value) {
+      const packet = JSON.parse(value);
+      if (window.__dropOffer && packet.type === 'offer' && packet.payload.resumeId) return;
+      return send.call(this, value);
+    };
+  });
+  await page.locator('#playProcess').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen.process.frames[0].dataUrl);
+  await page.locator('#resumeReview').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), origPng, 'resume click exits playback immediately');
+  assert.equal(await page.locator('#playProcess').isDisabled(), true, 'playback disabled while waiting for new frame');
+  assert.equal(await page.locator('#reviewCompare').isDisabled(), true);
+  const compareCount = () => page.evaluate(() => window.__messages.filter(m => m.type === 'compare_review_requested').length);
+  const sent = await compareCount();
+  await page.locator('#reviewCompare').dispatchEvent('click');
+  assert.equal(await compareCount(), sent, 'a queued comparison cannot submit the previous work');
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), origPng, 'old timer cannot re-enter playback while waiting');
+  await page.getByText(/未收到新画面，已保留原作业/).waitFor({ timeout: 13000 });
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), origPng, 'timeout preserves original PNG');
+  assert.equal(await page.locator('#reviewMessage').textContent(), '列式清晰。注意符号变化。');
+  assert.equal(await page.locator('#playProcess').isDisabled(), false, 'timeline re-enabled after timeout');
+  assert.equal(await page.locator('#reviewCompare').isDisabled(), false);
+
+  // 5) Restore offer -> complete next-question swap -> timeline cleared and default line view restored
+  await phone.evaluate(() => { window.__dropOffer = false; });
+  await page.locator('#toggleTimelineGrid').click();
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'thumbs');
+  await page.locator('#resumeReview').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  assert.equal(await page.locator('#frozenFrame').isVisible(), false);
+  assert.equal(await page.locator('#processTimeline').isVisible(), false);
+  assert.equal(await page.locator('#processFrames button').count(), 0);
+  assert.equal(await page.locator('#processTimeline').getAttribute('data-view'), 'line');
+});
+
+test('switching work rejects local and phone retry until the new frame or disconnect', async t => {
+  const { page, phone, signalMessages, sockets } = await approvedPhone(t);
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await phone.locator('#displayAction').click();
+  await phone.getByText('大屏已定格原作业').waitFor();
+  await phone.locator('#mobileReview').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
+  const generation = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload.generation);
+  const frame = await freeze(page, generation, true);
+  await page.evaluate(g => window.booth.setReviewState({ generation: g, state: 'error', message: '上次点评失败' }), generation);
+  await phone.evaluate(() => {
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (value) {
+      const packet = JSON.parse(value);
+      if (packet.type === 'offer' && packet.payload.resumeId) { window.__lostOffer = true; return; }
+      return send.call(this, value);
+    };
+  });
+  await page.locator('#resumeReview').click();
+  await phone.waitForFunction(() => window.__lostOffer);
+  assert.equal(await page.locator('#reviewRetry').isDisabled(), true);
+  await page.locator('#reviewRetry').dispatchEvent('click');
+  const board = signalMessages.findLast(m => m.type === 'board_state').payload;
+  assert.equal(board.phase, 'resuming');
+  const cmdId = 'retry-pending';
+  sockets.get('viewer').send(JSON.stringify({ type: 'control_cmd', payload: { action: 'review_retry',
+    cmdId, baseStateVersion: board.stateVersion, workItemId: board.workItemId } }));
+  const ack = () => signalMessages.find(m => m.type === 'cmd_ack' && m.payload.cmdId === cmdId);
+  const deadline = Date.now() + 2500;
+  while (!ack() && Date.now() < deadline) await page.waitForTimeout(20);
+  assert.equal(ack()?.payload.ok, false);
+  assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'review_requested').length), 1);
+  sockets.get('viewer').send(JSON.stringify({ type: 'peer', present: false }));
+  await page.locator('#status.error').waitFor();
+  assert.equal(await page.locator('#reviewRetry').isDisabled(), false);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.dataUrl);
+});
+
+test('Design D 1920x1080, all 4 verdicts, max 160-char scroll, no-process reclaim, truthful audio status, forced-colors', async t => {
+  const { page } = await environment(t, { width: 1920, height: 1080 });
+  await page.evaluate(() => { window.__writingSheet = 15; });
+  await start(page);
+
+  // P2-4: Truthful audio status — clicking listenLesson without host confirmation must NOT show 听讲题中
+  await page.locator('#listenLesson').click();
+  assert.equal(await page.locator('#liveProcess').isVisible(), false, 'intent alone must not display 听讲题中');
+  const audioReq = await page.evaluate(() => window.__messages.findLast(m => m.type === 'lesson_audio_state').payload);
+  await page.evaluate(epoch => window.booth.audioStatus({ epoch, state: 'waiting', message: '等待手机声音' }), audioReq.epoch);
+  assert.equal(await page.locator('#liveProcess').isVisible(), false, 'waiting state must not display 听讲题中');
+  await page.evaluate(epoch => window.booth.audioStatus({ epoch: epoch - 1, state: 'recording' }), audioReq.epoch);
+  assert.equal(await page.locator('#liveProcess').isVisible(), false, 'stale epoch must not display 听讲题中');
+  await page.evaluate(epoch => window.booth.audioStatus({ epoch, state: 'recording' }), audioReq.epoch);
+  assert.equal(await page.locator('#status').textContent(), '正在展示');
+  assert.equal(await page.locator('#liveProcess').isVisible(), true);
+  assert.match(await page.locator('#liveProcessText').textContent(), /听讲题中/);
+  await page.evaluate(epoch => window.booth.audioStatus({ epoch, state: 'unavailable', message: '未检测到麦克风' }), audioReq.epoch);
+  assert.equal(await page.locator('#liveProcess').isVisible(), false, 'unavailable state hides 听讲题中');
+
+  // No-process review: timeline hidden, mediaFrame reclaims full left column height
+  const generation = await request(page);
+  const frame = await freeze(page, generation);
+  assert.equal(frame.process, undefined);
+  assert.equal(await page.locator('#processTimeline').isVisible(), false);
+  const noProcMedia = await page.locator('#mediaFrame').boundingBox();
+  const noProcBar = await page.locator('#toolbar').boundingBox();
+  assert.ok(noProcMedia.y + noProcMedia.height >= noProcBar.y + noProcBar.height - 4,
+    'without process timeline, mediaFrame reclaims bottom-left space down to toolbar bottom');
+
+  // All 4 verdicts & empty-slot collapse + 160-char max copy + 2x24-char knowledge points
+  const maxStrength = '你已经把原不等式正确化简为一次不等式并清楚写出了移项和合并同类项的每一步，字迹工整、思路连贯、条理清楚，前半段代数变形完全准确，值得保持。';
+  const maxNext = '最后一步两边同时除以负数系数负二时，不等号方向没有同步翻转，请改为小于号并重新写出最终解集，再代回原式检验端点与区间内特值。';
+  const longNext = maxNext + '还可以把各项运算逐行对齐，方便同学们核对每一步的符号变化。';
+  assert.equal([...(maxStrength + longNext)].length, 160);
+  const kp1 = '一元一次不等式两边同乘除负数的变号规律与应用总结';
+  const kp2 = '不等式解集的区间表示与代入特值检验结果的正确方法';
+  assert.deepEqual([[...kp1].length, [...kp2].length], [24, 24]);
+
+  const cases = [
+    { verdict: 'correct', strength: '推导完整准确。', nextStep: '', knowledgePoints: ['等价变形'], title: '作答正确' },
+    { verdict: 'incomplete', strength: '', nextStep: '请补充最终解集的集合或区间写法。', knowledgePoints: ['解集表达'], title: '还差一步' },
+    { verdict: 'uncertain', strength: '', nextStep: '题目条件未拍全，请调整镜头露出题干。', knowledgePoints: [], title: '暂无法判断' },
+    { verdict: 'incorrect', strength: maxStrength, nextStep: longNext, knowledgePoints: [kp1, kp2], hasTranscript: true, title: '有需修正的地方' }
+  ];
+  for (const c of cases) {
+    await page.evaluate(({ generation, c }) => window.booth.setReviewState({
+      generation, state: 'complete', verdict: c.verdict, strength: c.strength, nextStep: c.nextStep,
+      knowledgePoints: c.knowledgePoints, hasQuestion: true,
+      hasTranscript: c.hasTranscript
+    }), { generation, c });
+    assert.equal(await page.locator('#reviewTitle').textContent(), c.title);
+    assert.equal(await page.locator('#reviewMessage').textContent(), (c.strength || '') + (c.nextStep || ''));
+    assert.equal(await page.locator('#reviewMessage .review-block[data-kind="strength"]').count(), c.strength ? 1 : 0);
+    assert.equal(await page.locator('#reviewMessage .review-block[data-kind="next-step"]').count(), c.nextStep ? 1 : 0);
+    assert.equal(await page.locator('#reviewKnowledge li').count(), c.knowledgePoints.length);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+  if (process.env.BOOTH_SCREENSHOTS === '1') {
+    await page.screenshot({ path: path.join(shots, 'classroom-stage-1920x1080.png') });
+  }
+
+  // Zoom clips only inside #mediaFrame and does not overlap right review panel
+  await page.mouse.move(noProcMedia.x + noProcMedia.width / 2, noProcMedia.y + noProcMedia.height / 2);
+  await page.mouse.wheel(0, -240);
+  await page.locator('#zoomBadge').waitFor();
+  assert.ok(await inFirstView(page, 'resumeReview'), 'zoomed canvas never blocks bottom actions');
+  assert.ok(await inFirstView(page, 'toggleReview'), 'zoomed canvas never blocks right review panel');
+  await page.locator('#zoomBadge').click();
+  assert.equal(await page.locator('#zoomBadge').isVisible(), false);
+
+  // Forced-colors wide stage check
+  const hc = await environment(t, { width: 1200, height: 700, forcedColors: 'active' });
+  await start(hc.page);
+  const hg = await request(hc.page);
+  await freeze(hc.page, hg);
+  await hc.page.evaluate(g => window.booth.setReviewState({
+    generation: g, state: 'complete', verdict: 'incorrect',
+    strength: '移项正确。', nextStep: '除以负数需变号。', knowledgePoints: ['不等式性质'], hasQuestion: true
+  }), hg);
+  assert.equal(await hc.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.notEqual(await hc.page.locator('#reviewPanel').evaluate(el => getComputedStyle(el).borderTopWidth), '0px');
+  for (const id of ['toggleReview', 'toggleReviewStage', 'resumeReview', 'stopVideo']) {
+    assert.ok(await inFirstView(hc.page, id), `forced-colors 1200x700: ${id}`);
+  }
+});
+
+test('5 historical frames + final + 5 pauses, portrait aspect, awaiting_selection and dense-pause accessibility', async t => {
+  const { page } = await environment(t, { width: 1200, height: 700 });
+  await page.addInitScript(() => {
+    const realNow = Date.now.bind(Date);
+    window.__shiftMs = 0;
+    Date.now = () => realNow() + window.__shiftMs;
+  });
+  await page.reload();
+  await page.waitForFunction(() => window.booth?.ready);
+  // Start the synthetic camera directly in portrait (480x640) so portrait 100% framing & 5-step recording are clean
+  await page.evaluate(() => { window.__cameraSize = [480, 640]; window.__writingSheet = 10; });
+  await start(page);
+  await page.waitForTimeout(2000);
+  for (let step = 11; step <= 15; step++) {
+    const expectedNodes = step - 9;
+    await page.evaluate(s => { window.__shiftMs += 9000; window.__writingSheet = s; }, step);
+    await showTools(page);
+    await page.waitForFunction(n => {
+      const text = document.getElementById('liveProcessText').textContent || '';
+      const match = text.match(/(\d+)\s*节点/);
+      return match && Number(match[1]) >= n;
+    }, expectedNodes, { timeout: 6000 });
+  }
+  await showTools(page);
+  await page.waitForFunction(() => document.getElementById('liveProcess').dataset.ready === 'true', null, { timeout: 6000 });
+
+  await page.locator('#pauseVideo').click();
+  const generation = await request(page);
+  const frame = await freeze(page, generation, true);
+  assert.equal(frame.width < frame.height, true, 'portrait frame captured intact');
+  assert.equal(frame.process.frames.length, 5, 'capped at 5 historical JPEG frames');
+  assert.equal(frame.process.pauses.length, 5, '5 real pauses preserved');
+
+  // Verify awaiting_selection state cleanly before completion
+  await page.evaluate(g => window.booth.setReviewState({ generation: g, state: 'awaiting_selection' }), generation);
+  assert.equal(await page.locator('#reviewPhase').textContent(), '待框选');
+  assert.equal(await page.locator('#reviewMessage').textContent(), '请框选本次题目');
+
+  await page.evaluate(({ g, d }) => window.booth.setReviewState({
+    generation: g, state: 'complete', verdict: 'incorrect',
+    strength: '已正确写出移项后的不等式。', nextStep: '两边同除以 −2 时不等号要变向，结果应为 x < 3。',
+    knowledgePoints: ['不等式性质', '符号法则'], hasQuestion: true, processDurationMs: d, hasTranscript: false
+  }), { g: generation, d: frame.process.durationMs });
+
+  assert.equal(await page.locator('#processFrames button').count(), 6, '5 historical + 1 final node');
+  assert.equal(await page.locator('#processPauses li').count(), 5, '5 pause chips rendered');
+  assert.equal(await page.locator('#processTimelineMeta').isVisible(), true, 'dense pauses expose readable summary row');
+  const firstLabel = await page.locator('#processFrames button').nth(1).getAttribute('aria-label');
+  assert.match(firstLabel, /停顿/, 'focusable node carries full pause detail in accessible name');
+
+  // Verify portrait image is fully contained inside #mediaFrame at 100% without cropping
+  const portraitCheck = await page.evaluate(() => {
+    const frameRect = document.getElementById('mediaFrame').getBoundingClientRect();
+    const img = document.getElementById('frozenFrame');
+    const imgRect = img.getBoundingClientRect();
+    return {
+      fit: getComputedStyle(img).objectFit,
+      inside: imgRect.left >= frameRect.left - 1 && imgRect.right <= frameRect.right + 1 &&
+        imgRect.top >= frameRect.top - 1 && imgRect.bottom <= frameRect.bottom + 1,
+      overflowX: document.documentElement.scrollWidth > innerWidth
+    };
+  });
+  assert.equal(portraitCheck.fit, 'contain');
+  assert.equal(portraitCheck.inside, true);
+  assert.equal(portraitCheck.overflowX, false);
+
+  // Previewing a historical node must NOT emit a new picture_aspect message
+  const aspectsBefore = await page.evaluate(() => window.__messages.filter(m => m.type === 'window' && m.payload.action === 'picture_aspect').length);
+  await page.locator('#processFrames button').first().click();
+  await page.locator('#toggleTimelineGrid').click();
+  const aspectsAfter = await page.evaluate(() => window.__messages.filter(m => m.type === 'window' && m.payload.action === 'picture_aspect').length);
+  assert.equal(aspectsAfter, aspectsBefore, 'previewing process nodes never alters native picture_aspect');
+  if (process.env.BOOTH_SCREENSHOTS === '1') {
+    await page.screenshot({ path: path.join(shots, 'classroom-portrait-5pauses-thumbs.png') });
+  }
+  const duration = await page.locator('#processTimelineDuration').textContent();
+  assert.equal(await page.locator('#reviewPhase').textContent(), duration.replace('总用时 ', '全程 · '));
+  const assertTargets = async () => {
+    const nodes = await page.locator('#processFrames button').evaluateAll(buttons => buttons.map(node => {
+      const r = node.getBoundingClientRect();
+      const x = r.x + r.width / 2, y = r.y + r.height / 2;
+      return r.width >= 44 && r.height >= 44 && [x, r.left + 1, r.right - 1].every(px => node.contains(document.elementFromPoint(px, y)));
+    }));
+    assert.deepEqual(nodes, Array(6).fill(true), JSON.stringify(page.viewportSize()));
+    for (const id of ['toggleReview', 'toggleTimelineGrid', 'pauseVideo', 'moreButton', 'stopVideo', 'resumeReview', 'playProcess', 'resizeGrip']) {
+      assert.ok(await inFirstView(page, id, id === 'resizeGrip' ? 48 : 44), id);
+    }
+    assert.ok((await page.locator('#mediaFrame').boundingBox()).height >= 200);
+  };
+  for (const [width, height] of [[780, 460], [960, 540], [1060, 600], [1200, 700], [1920, 1080]]) {
+    await page.setViewportSize({ width, height });
+    await page.locator('#processFrames button').first().click();
+    await assertTargets();
+    assert.ok(await inFirstView(page, 'processReturnFinal'));
+    await page.locator('#toggleReview').click();
+    await assertTargets();
+    await page.locator('#processFrames button').first().click();
+    await page.locator('#processReturnFinal').click();
+    assert.equal(await page.locator('#processFrames button[data-final="true"]:focus').count(), 1);
+    await page.locator('#toggleReview').click();
+    await page.locator('#toggleTimelineGrid').click();
+    await assertTargets();
+    await page.locator('#toggleTimelineGrid').click();
+  }
+  await page.locator('#processFrames button').first().focus();
+  await page.setViewportSize({ width: 779, height: 460 });
+  await page.locator('#toggleReviewStage:focus').waitFor();
+  await page.setViewportSize({ width: 1200, height: 700 });
+  await page.locator('#processFrames button').first().focus();
+  await page.evaluate(() => window.booth.setReviewStage(false));
+  assert.equal(await page.locator('#toggleReviewStage:focus').count(), 1);
 });

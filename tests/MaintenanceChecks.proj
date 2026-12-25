@@ -1,0 +1,14 @@
+<Project DefaultTargets="Check" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <UsingTask TaskName="Microsoft.CodeAnalysis.BuildTasks.Csc" AssemblyFile="$(MSBuildToolsPath)\Roslyn\Microsoft.Build.Tasks.CodeAnalysis.dll" />
+  <Import Project="..\Shared\Maintenance\Maintenance.targets" />
+  <Target Name="Check">
+    <Error Condition="'$(ChecksRoot)' == '' Or Exists('$(ChecksRoot)')" Text="Specify a fresh ChecksRoot directory." />
+    <MakeDir Directories="$(ChecksRoot)" />
+    <Csc Sources="@(_MaintenanceSource);MaintenanceChecks.cs" References="@(_MaintenanceReference)" Resources="@(_MaintenanceIcon)" NoConfig="true"
+         OutputAssembly="$(ChecksRoot)\ICeClass.dll" MainEntryPoint="MaintenanceChecks"
+         Win32Icon="..\branding\app.ico" TargetType="exe" NoStandardLib="true" LangVersion="latest" />
+    <!-- Preserve the OriginalFilename metadata a real apphost carries for discovery. -->
+    <Copy SourceFiles="$(ChecksRoot)\ICeClass.dll" DestinationFiles="$(ChecksRoot)\MaintenanceChecks.exe" />
+    <Exec Command="&quot;$(ChecksRoot)\MaintenanceChecks.exe&quot;" />
+  </Target>
+</Project>

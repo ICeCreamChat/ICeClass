@@ -78,6 +78,26 @@ function render() {
   }
   if (config?.requireApproval) renderBoard();
 }
+let expandedTopics = false, topicGeneration;
+function renderTopics() {
+  const feedback = board?.review;
+  const points = Array.isArray(feedback?.points) ? feedback.points : [];
+  const toggle = $('mobileTopicsToggle');
+  if (feedback?.state !== 'complete' || topicGeneration !== board?.generation || points.length <= 3) expandedTopics = false;
+  topicGeneration = board?.generation;
+  const shown = expandedTopics || !toggle ? points : points.slice(0, 3);
+  $('mobileTopics').textContent = [feedback?.label, ...shown].filter(Boolean).join(' · ');
+  if (!toggle) return;
+  toggle.hidden = points.length <= 3 || feedback?.state !== 'complete';
+  if (toggle.hidden) return;
+  toggle.textContent = expandedTopics ? '收起知识点' : `+${points.length - 3}`;
+  toggle.setAttribute('aria-expanded', String(expandedTopics));
+  toggle.setAttribute('aria-label', expandedTopics ? '收起更多知识点' : `展开其余 ${points.length - 3} 个知识点`);
+}
+$('mobileTopicsToggle')?.addEventListener('click', () => {
+  expandedTopics = !expandedTopics;
+  renderTopics();
+});
 function renderBoard() {
   const active = !!(stream && ready && board && approved && !fatal);
   const preparing = !board || board.phase === 'preview_ready';
@@ -101,9 +121,10 @@ function renderBoard() {
   $('mobileFeedback').hidden = !feedback;
   $('mobileVerdict').textContent = feedback?.title || (feedback?.state === 'error' ? '点评未完成' : 'AI 点评');
   $('mobileText').textContent = feedback?.message || (feedback ? '正在准备点评…' : '');
-  $('mobileTopics').textContent = [feedback?.label, ...(feedback?.points || [])].filter(Boolean).join(' · ');
+  renderTopics();
   const dismiss = $('dismissReview'), complete = feedback?.state === 'complete';
   const collapsed = complete && feedback.collapsed === true;
+  if (collapsed && $('mobileDetails').contains(document.activeElement)) dismiss.focus({ preventScroll: true });
   $('mobileDetails').hidden = collapsed;
   dismiss.hidden = !complete && !['preparing', 'analysing', 'awaiting_selection'].includes(feedback?.state);
   dismiss.disabled = !!command || !!waiting;

@@ -17,6 +17,8 @@ internal static class Program
         if (args.Any(arg => arg.StartsWith("--portable", StringComparison.Ordinal)) || File.Exists(Path.Combine(AppContext.BaseDirectory, "portable-only.txt")))
             return 2;
         Options = LaunchOptions.Parse(args);
+        if (args is ["--register-maintenance"])
+            return Maintenance.ClientMaintenance.Register(DesktopLog.Write);
         if (Receiver.ClassroomWebViewPackage.DirectLaunch) Receiver.ClassroomWebViewPackage.UsePrivateFolders();
         ProcessFailures.Register(DesktopLog.WriteLocal);
         using var instance = new Mutex(true, @"Local\" + InstanceName, out var first);

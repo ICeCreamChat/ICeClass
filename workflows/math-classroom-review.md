@@ -4,7 +4,7 @@
 
 ## 目标、触发与边界
 
-高一数学公开课中，老师点击“AI 点评”，系统配对当前放映题目与学生书面作答，指出一个关键问题并给出 1-2 个知识点，直接向全班展示。
+高一数学公开课中，老师点击“AI 点评”，系统配对当前放映题目与学生书面作答，指出一个关键问题并列出相关知识点，直接向全班展示。
 
 - ICeClass 教室端、视频展台及已授权的 WPS 演示或 Microsoft PowerPoint 在同一台 Windows 教室电脑上运行。
 - 插件运行及安装见 [展台插件工作流](video-booth-plugin.md)。
@@ -28,7 +28,7 @@
 
 终稿和过程帧只证明相应时刻可见的内容。看不到完整题干、步骤或符号时应说明缺少的信息。是否卡顿由可核实的书写和讲解共同判断。
 
-公开输出使用一个结论状态、简短正文和 1-2 个知识点。结果点评最多 120 字、2 句，带过程或讲题时最多 160 字、3 句，按实际输入标注「全程」「含讲题」或「全程含讲题」。知识点每项不超过 24 字。
+同一画面有多题时综合点评可核实的作答，优先提示一个关键问题。知识点按模型给出的顺序去重，最多 12 个，首次显示 3 个，点“+N”展开。普通点评以 120 字、2 句为目标，带过程或讲题时以 160 字、3 句为目标，按实际输入标注「全程」「含讲题」或「全程含讲题」。知识点每项不超过 24 字。
 
 结论状态使用下列四种：
 
@@ -91,7 +91,7 @@
 }
 ~~~
 
-complete 沿用示例中的六项。`strength` 和 `nextStep` 合计最多 120 字、2 句，过程点评最多 160 字、3 句。correct 的 nextStep 可为空，无可核验优点时 strength 可为空。incorrect、incomplete、uncertain 的 nextStep 须说明关键问题或缺少的信息。observations 为 0-3 条，每条不超过 100 字，correct / incorrect 至少有一条。
+complete 沿用示例中的六项。新版展台通过 `review_requested` 的 `reviewFormat` 数字 2 声明支持扩展结果。教室端在 analyse 和 selection 请求中传递 `X-ICeClass-Review-Format: 2`。新版允许省略知识点，服务端补为空列表。`strength` 和 `nextStep` 合计最多 160 字、3 句，带过程或讲题时最多 200 字、4 句。旧版沿用 120 字、2 句或 160 字、3 句的上限，最多接收 2 个知识点。correct 的 nextStep 可为空，无可核验优点时 strength 可为空。incorrect、incomplete、uncertain 的 nextStep 须说明关键问题或缺少的信息。observations 为 0-3 条，每条不超过 100 字，correct / incorrect 至少有一条。
 
 needs_question_selection 的字段固定为 state 和 reason，reason 为不超过 80 字的匹配失败原因，不包含正误结论或点评正文。两种结果均拒绝未知字段或错误类型。用纯文本/Unicode 展示数学表达式，不引入新公式渲染依赖或把模型输出作为 HTML。observations 仅是可见作答的短依据，保留在本次处理内存，不公开展示或持久化。
 

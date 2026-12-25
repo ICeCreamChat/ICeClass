@@ -362,6 +362,11 @@ def verify(args):
                             item.lower().endswith(('.cmd', '.bat', '.ps1')) for item in members):
                         raise ValueError(f'{kind}: expected one EXE and Resources, no installation scripts')
                     directory += 'Resources/'
+                    if 'maintenance' in classroom_install:
+                        if any(name.rsplit('/', 1)[-1] == '重置与卸载.exe' and not name.endswith('/Resources/重置与卸载.exe')
+                               for name in archive.namelist()):
+                            raise ValueError(f'{kind}: maintenance helper must stay inside Resources')
+                        verify_archive_file(archive, directory + '重置与卸载.exe', classroom_install['maintenance'])
                     verify_archive_file(archive, directory + 'VoiceResources/WebView2-x64.cab', runtime)
                     checks.append(kind + ': direct EXE and pinned fixed WebView2 for ' + filename)
                 if filename == "ICeClass.exe" and tuple(map(int, version.split("."))) >= (2, 5, 1):

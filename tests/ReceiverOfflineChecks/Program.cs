@@ -300,6 +300,10 @@ try
     Check(!bindings.CanUseDefaultBinding(installed), "a fresh installation has no default binding to reuse");
     var originalLegacy = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(installed);
     File.WriteAllBytes(installedPath, originalLegacy);
+    var maintenance = ICeClass.Maintenance.ClientMaintenance.InstallTool(installDir);
+    Check(File.Exists(maintenance) && Path.GetDirectoryName(maintenance) == installDir &&
+        !Directory.Exists(Path.Combine(installDir, "Resources")) && File.ReadAllBytes(installedPath).SequenceEqual(originalLegacy),
+        "legacy classroom update supplies standalone maintenance without moving resources or binding");
     Check(ReceiverConfig.TryRead(installedPath, out var explicitBinding), "the synthetic classroom binding is readable");
     explicitBinding.DeviceToken += "-other";
     Check(bindings.CanUseDefaultBinding(explicitBinding) && !bindings.CanUseDefaultBinding(userBinding) &&

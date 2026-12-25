@@ -1,0 +1,46 @@
+<Project>
+  <!-- The standalone helper must still work if the Avalonia client or its runtime cannot start.
+       Both clients include the same copy so a core-only update can repair an old installation. -->
+  <PropertyGroup>
+    <_MaintenanceFramework>$(SystemRoot)\Microsoft.NET\Framework64\v4.0.30319</_MaintenanceFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <_MaintenanceSource Include="$(MSBuildThisFileDirectory)*.cs"
+                        Exclude="$(MSBuildThisFileDirectory)ClientMaintenance.cs;$(MSBuildThisFileDirectory)MaintenancePanel.cs" />
+    <_MaintenanceIcon Include="$(MSBuildThisFileDirectory)..\..\branding\app.ico" LogicalName="Classroom.ico" />
+    <_MaintenanceIcon Include="$(MSBuildThisFileDirectory)..\..\branding\teacher\app.ico" LogicalName="Teacher.ico" />
+    <Compile Include="$(MSBuildThisFileDirectory)WindowsInstall.cs;$(MSBuildThisFileDirectory)ClientMaintenance.cs;$(MSBuildThisFileDirectory)MaintenancePanel.cs;$(MSBuildThisFileDirectory)Discovery.cs;$(MSBuildThisFileDirectory)RemovalPlan.cs;$(MSBuildThisFileDirectory)MaintenanceRequest.cs" Link="Shared\Maintenance\%(Filename)%(Extension)" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\branding\teacher\app-icon.png"
+                      Condition="'$(AssemblyName)' == 'ICeClass'" LogicalName="ICeClass.Maintenance.Other.png" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\web_controller\assets\classroom-icon.webp"
+                      Condition="'$(AssemblyName)' == 'ICeClass.Desktop'" LogicalName="ICeClass.Maintenance.Other.webp" />
+    <_MaintenanceReference Include="$(_MaintenanceFramework)\mscorlib.dll;$(_MaintenanceFramework)\System.dll;$(_MaintenanceFramework)\System.Core.dll;$(_MaintenanceFramework)\System.Drawing.dll;$(_MaintenanceFramework)\System.Windows.Forms.dll;$(_MaintenanceFramework)\System.Web.Extensions.dll;$(_MaintenanceFramework)\Microsoft.CSharp.dll" />
+  </ItemGroup>
+  <Target Name="IncludeMaintenance" BeforeTargets="AssignTargetPaths" DependsOnTargets="BuildMaintenance">
+    <ItemGroup>
+      <EmbeddedResource Include="$(IntermediateOutputPath)ICeClass.Maintenance.exe" LogicalName="ICeClass.Maintenance.exe" />
+      <Content Include="$(IntermediateOutputPath)ICeClass.Maintenance.exe" Link="ICeClass.Maintenance.exe" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    </ItemGroup>
+  </Target>
+  <Target Name="BuildMaintenance" DependsOnTargets="PrepareForBuild"
+          Inputs="@(_MaintenanceSource);@(_MaintenanceIcon);$(MSBuildThisFileFullPath);$(MSBuildProjectFullPath)"
+          Outputs="$(IntermediateOutputPath)ICeClass.Maintenance.exe">
+    <ItemGroup>
+      <_MaintenanceAttribute Include="System.Reflection.AssemblyVersionAttribute">
+        <_Parameter1>$(Version)</_Parameter1>
+      </_MaintenanceAttribute>
+      <_MaintenanceAttribute Include="System.Reflection.AssemblyFileVersionAttribute">
+        <_Parameter1>$(Version).0</_Parameter1>
+      </_MaintenanceAttribute>
+      <_MaintenanceAttribute Include="System.Reflection.AssemblyInformationalVersionAttribute">
+        <_Parameter1>$(Version)</_Parameter1>
+      </_MaintenanceAttribute>
+    </ItemGroup>
+    <WriteCodeFragment AssemblyAttributes="@(_MaintenanceAttribute)" Language="C#"
+                       OutputFile="$(IntermediateOutputPath)MaintenanceVersion.cs" />
+    <Csc Sources="@(_MaintenanceSource);$(IntermediateOutputPath)MaintenanceVersion.cs" References="@(_MaintenanceReference)" Resources="@(_MaintenanceIcon)"
+         OutputAssembly="$(IntermediateOutputPath)ICeClass.Maintenance.exe" TargetType="winexe" NoStandardLib="true"
+         NoConfig="true" Deterministic="true" Optimize="true" LangVersion="latest"
+         Win32Icon="$(MSBuildThisFileDirectory)..\..\branding\app.ico" />
+  </Target>
+</Project>

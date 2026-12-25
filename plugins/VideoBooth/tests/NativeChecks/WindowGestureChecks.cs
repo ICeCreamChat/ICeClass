@@ -37,6 +37,74 @@ internal static class WindowGestureChecks
             smallReference.Fit(smallArea, minimum, Portrait, 96) == new Rectangle(280, 0, 432, 768) &&
             smallReference.Fit(smallArea, minimum, Landscape, 96) == landscape,
             "1024×768 monitor: fit the first 16:9 picture within the selection, rotate, and restore it exactly");
+
+        foreach (var (workArea, dpi, label) in new[]
+        {
+            (new Rectangle(0, 0, 1920, 1040), 96, "1080p 96 DPI"),
+            (new Rectangle(0, 0, 1920, 1020), 120, "1080p 120 DPI (125%)"),
+            (new Rectangle(0, 0, 1920, 1020), 144, "1080p 144 DPI (150%)"),
+            (new Rectangle(0, 0, 3840, 2080), 192, "4K 192 DPI (200%)"),
+            (new Rectangle(0, 0, 1024, 728), 96, "1024×728 96 DPI"),
+            (new Rectangle(-1920, 0, 1920, 1040), 96, "left negative monitor"),
+            (new Rectangle(0, -1080, 1920, 1040), 144, "top negative monitor 150%"),
+        })
+        {
+            var stage = WorkbenchForm.ReviewStageBounds(workArea, dpi);
+            Program.Expect(workArea.Contains(stage) &&
+                stage.Width >= Math.Min(workArea.Width - (int)Math.Round(48 * dpi / 96d), (int)Math.Round(960 * dpi / 96d)) &&
+                stage.Height >= Math.Min(workArea.Height - (int)Math.Round(48 * dpi / 96d), (int)Math.Round(580 * dpi / 96d)) &&
+                Math.Abs((stage.Left + stage.Right) - (workArea.Left + workArea.Right)) <= 2 &&
+                Math.Abs((stage.Top + stage.Bottom) - (workArea.Top + workArea.Bottom)) <= 2,
+                $"review stage centers within working area on {label}: {stage}");
+        }
+
+        // Multi-monitor & mixed-DPI restore checks (negative left/top coords, DPI scaling, unplugged monitor).
+        var primary = new WorkbenchForm.MonitorArea(@"\\.\DISPLAY1", new Rectangle(0, 0, 1920, 1080), new Rectangle(0, 0, 1920, 1040));
+        var leftMon = new WorkbenchForm.MonitorArea(@"\\.\DISPLAY2", new Rectangle(-1920, 0, 1920, 1080), new Rectangle(-1920, 0, 1920, 1040));
+        var topMon = new WorkbenchForm.MonitorArea(@"\\.\DISPLAY3", new Rectangle(0, -1440, 2560, 1440), new Rectangle(0, -1440, 2560, 1380));
+        var monitors = new[] { primary, leftMon, topMon };
+
+        var leftBounds = new Rectangle(-1400, 160, 640, 360);
+        var leftSaved = new WorkbenchForm.SavedPlacement(leftBounds, leftMon.DeviceName, 96);
+        var leftRef = new WorkbenchForm.PicturePlacement(leftBounds, Landscape, 96);
+        var resolvedLeft = WorkbenchForm.ResolveMonitor(leftSaved, monitors, primary);
+        Program.Expect(resolvedLeft.DeviceName == leftMon.DeviceName, "resolve keeps original left negative monitor");
+        var restoredLeft = WorkbenchForm.RestorePlacementBounds(leftSaved, leftRef, Landscape, resolvedLeft, new Size(360, 200), new Size(360, 280), 96);
+        Program.Expect(restoredLeft == leftBounds && restoredLeft.X < 0,
+            $"left negative monitor restores exact float without clamping X to zero: {restoredLeft}");
+
+        var topBounds = new Rectangle(320, -1100, 960, 540);
+        var topSaved = new WorkbenchForm.SavedPlacement(topBounds, topMon.DeviceName, 144);
+        var topRef = new WorkbenchForm.PicturePlacement(topBounds, Landscape, 144);
+        var resolvedTop = WorkbenchForm.ResolveMonitor(topSaved, monitors, primary);
+        Program.Expect(resolvedTop.DeviceName == topMon.DeviceName, "resolve keeps original top negative monitor");
+        var restoredTop = WorkbenchForm.RestorePlacementBounds(topSaved, topRef, Landscape, resolvedTop, new Size(540, 300), new Size(540, 420), 144);
+        Program.Expect(restoredTop == topBounds && restoredTop.Y < 0,
+            $"top negative monitor restores exact float without clamping Y to zero: {restoredTop}");
+
+        // Mixed DPI scaling: 96 DPI saved float restored onto a 144 DPI (150%) monitor scales logical size by 1.5x.
+        var scaled150 = WorkbenchForm.RestorePlacementBounds(leftSaved, leftRef, Landscape,
+            new WorkbenchForm.MonitorArea(leftMon.DeviceName, leftMon.Bounds, leftMon.WorkingArea),
+            new Size(540, 300), new Size(540, 420), 144);
+        Program.Expect(Math.Abs(scaled150.Width - 960) <= 2 && Math.Abs(scaled150.Height - 540) <= 2 && leftMon.Bounds.Contains(scaled150),
+            $"96->144 DPI scales float proportionally while staying inside negative monitor: {scaled150}");
+        var noReference = WorkbenchForm.RestorePlacementBounds(leftSaved, null, Landscape, leftMon,
+            new Size(540, 300), new Size(540, 420), 144);
+        Program.Expect(noReference == scaled150, "a cleared picture reference preserves the same physical center across DPI changes");
+
+        // Idle restore when aspect became 0 (stop during review stage) enforces idle minimum at saved center.
+        var tinyBounds = new Rectangle(-1200, 220, 360, 200);
+        var tinySaved = new WorkbenchForm.SavedPlacement(tinyBounds, leftMon.DeviceName, 96);
+        var idleRestored = WorkbenchForm.RestorePlacementBounds(tinySaved, null, 0, leftMon, new Size(360, 200), new Size(360, 280), 96);
+        Program.Expect(idleRestored.Width == 360 && idleRestored.Height == 280 && idleRestored.X == -1200 && idleRestored.Y == 180 && leftMon.WorkingArea.Contains(idleRestored),
+            $"idle restore expands 360x200 live float symmetrically to 360x280 on negative monitor: {idleRestored}");
+
+        // Unplugged secondary monitor falls back cleanly into primary working area.
+        var unplugged = WorkbenchForm.ResolveMonitor(leftSaved, [primary], primary);
+        Program.Expect(unplugged.DeviceName == primary.DeviceName, "unplugged secondary monitor falls back to primary");
+        var fallbackRestored = WorkbenchForm.RestorePlacementBounds(leftSaved, leftRef, Landscape, unplugged, new Size(360, 200), new Size(360, 280), 96);
+        Program.Expect(primary.Bounds.Contains(fallbackRestored) && fallbackRestored.Size == leftBounds.Size,
+            $"unplugged monitor fallback clamps into primary while preserving float size: {fallbackRestored}");
     }
 
     private static Rectangle LandscapeWithin(Rectangle selection)
@@ -188,6 +256,135 @@ internal static class WindowGestureChecks
             await ExpectBounds(At(settled.X, settled.Y - (int)(40 * scale), 360, 280), "source panel temporarily raises the minimum");
             await Script("document.getElementById('closeSource').click()");
             await ExpectBounds(settled, "closing source restores the exact picture rectangle");
+            await Post(new { action = "review_stage", open = true });
+            var stageBounds = WorkbenchForm.ReviewStageBounds(Screen.FromControl(window).WorkingArea, dpi);
+            await ExpectBounds(stageBounds, "review stage expands cleanly within the current working area");
+            await Post(new { action = "review_stage", open = false });
+            await ExpectBounds(settled, "closing review stage restores the exact picture rectangle");
+
+            // P1-2: Dragging and resizing inside review stage, interrupted by exit + late stale end, must never pollute float reference.
+            await Post(new { action = "review_stage", open = true });
+            await ExpectBounds(stageBounds, "re-entering review stage for drag-interrupt check");
+            await Post(new { action = "review_stage", open = true }); // Duplicate open must not overwrite preReviewRestore.
+            await Gesture("move", "start");
+            await Gesture("move", "move", 48, 36);
+            await Post(new { action = "review_stage", open = false });
+            await ExpectBounds(settled, "exiting review stage mid-drag immediately restores exact float");
+            await Gesture("move", "move", 96, 72);
+            await Gesture("move", "end", 96, 72);
+            await Task.Delay(80);
+            await ExpectBounds(settled, "late stale move/end after stage exit does not move restored float");
+
+            // P1-2: Resizing inside stage then exiting mid-resize must not pollute referencePicture.
+            await Post(new { action = "review_stage", open = true });
+            await ExpectBounds(stageBounds, "re-entering review stage for resize-interrupt check");
+            await Gesture("resize", "start");
+            await Gesture("resize", "move", -80, -60);
+            await Post(new { action = "review_stage", open = false });
+            await ExpectBounds(settled, "exiting review stage mid-resize restores exact float");
+            await Gesture("resize", "end", -80, -60);
+            await Task.Delay(80);
+            await ExpectBounds(settled, "late stale resize/end after stage exit does not alter restored float");
+
+            // P1-2: source_panel open before entering review_stage must not overwrite preReviewRestore.
+            await Post(new { action = "source_panel", open = true });
+            await ExpectBounds(At(settled.X, settled.Y - (int)(40 * scale), 360, 280), "source panel expands narrow float before stage");
+            await Post(new { action = "review_stage", open = true });
+            await ExpectBounds(stageBounds, "review stage opens cleanly while source panel is open");
+            await Post(new { action = "review_stage", open = false });
+            await Post(new { action = "source_panel", open = false });
+            await ExpectBounds(settled, "closing stage then source panel restores exact original float");
+
+            await Post(new { action = "review_stage", open = true });
+            await ExpectBounds(stageBounds, "review opens before source change");
+            await Post(new { action = "source_panel", open = true });
+            await Post(new { action = "picture_aspect", ratio = 0 });
+            await Post(new { action = "review_stage", open = false });
+            await ExpectBounds(At(settled.X, settled.Y - (int)(40 * scale), 360, 280), "source panel retains temporary minimum");
+            await Post(new { action = "picture_aspect", ratio = 1.8 });
+            await Post(new { action = "source_panel", open = false });
+            await ExpectBounds(settled, "source change and stage exit share the original float restore");
+
+            // P1-2: Minimizing while in review stage, exiting stage while minimized, then restoring to Normal executes once cleanly.
+            await Post(new { action = "review_stage", open = true });
+            await ExpectBounds(stageBounds, "enter stage before minimize");
+            window.WindowState = FormWindowState.Minimized;
+            await Task.Delay(120);
+            await Post(new { action = "review_stage", open = false });
+            await Task.Delay(120);
+            Program.Expect(window.WindowState == FormWindowState.Minimized, "exiting review stage while minimized stays minimized");
+            window.WindowState = FormWindowState.Normal;
+            await ExpectBounds(settled, "restoring from minimized applies deferred float restore once");
+
+            // P1-2: stop / picture_aspect=0 arriving BEFORE review_stage=false clears aspect while restoring near original float (not stage size).
+            await Post(new { action = "review_stage", open = true });
+            await ExpectBounds(stageBounds, "enter stage before aspect=0 stop");
+            await Post(new { action = "picture_aspect", ratio = 0 });
+            await Post(new { action = "review_stage", open = false });
+            var expectedIdle = At(settled.X, settled.Y - (int)(40 * scale), 360, 280);
+            await ExpectBounds(expectedIdle, "aspect=0 before stage exit restores idle minimum at original float position");
+            // Re-establish live aspect (360x200 at settled) before continuing touch checks.
+            await Post(new { action = "picture_aspect", ratio = 1.8 });
+            await ExpectBounds(settled, "re-applying 1.8 aspect returns to exact settled float");
+
+            // P1-2: Explicit activate with a new selection wins over pending restore and clears review stage cleanly.
+            await Post(new { action = "review_stage", open = true });
+            await ExpectBounds(stageBounds, "enter stage before explicit activate");
+            window.WindowState = FormWindowState.Minimized;
+            await Task.Delay(100);
+            await Post(new { action = "review_stage", open = false });
+            await Task.Delay(80);
+            var explicitSelection = At(area.Left + 140, area.Top + 120, 480, 320);
+            using (var doc = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                x = explicitSelection.X, y = explicitSelection.Y,
+                width = explicitSelection.Width, height = explicitSelection.Height
+            })))
+            {
+                await window.ActivateWindow(doc.RootElement);
+            }
+            // ActivateWindow fits the active 1.8 picture into the explicit selection rectangle.
+            var expectedExplicitBounds = new Rectangle(
+                explicitSelection.X + (explicitSelection.Width - At(0, 0, 480, 267).Width) / 2,
+                explicitSelection.Y + (explicitSelection.Height - At(0, 0, 480, 267).Height) / 2,
+                At(0, 0, 480, 267).Width, At(0, 0, 480, 267).Height);
+            Program.Expect(window.WindowState == FormWindowState.Normal &&
+                Math.Abs(window.Bounds.X - expectedExplicitBounds.X) <= 2 &&
+                Math.Abs(window.Bounds.Y - expectedExplicitBounds.Y) <= 2 &&
+                Math.Abs(window.Bounds.Width - expectedExplicitBounds.Width) <= 2 &&
+                Math.Abs(window.Bounds.Height - expectedExplicitBounds.Height) <= 2,
+                $"explicit activate wins over pending stage restore: actual {window.Bounds}, expected ~{expectedExplicitBounds}");
+
+            // Exercise the HWND boundary itself, including a stale move arriving after activate.
+            await Post(new { action = "review_stage", open = true });
+            await ExpectBounds(stageBounds, "stage opens before WM_ENTERSIZEMOVE");
+            SendMessage(window.Handle, 0x0231, 0, 0);
+            try
+            {
+                using var activation = JsonDocument.Parse(JsonSerializer.Serialize(new
+                {
+                    x = explicitSelection.X, y = explicitSelection.Y,
+                    width = explicitSelection.Width, height = explicitSelection.Height
+                }));
+                await window.ActivateWindow(activation.RootElement);
+                window.Location = new Point(window.Left + 12, window.Top + 13);
+            }
+            finally { SendMessage(window.Handle, 0x0232, 0, 0); }
+            await ExpectBounds(new Rectangle(explicitSelection.X, explicitSelection.Y +
+                (explicitSelection.Height - (int)Math.Round(explicitSelection.Width / 1.8)) / 2,
+                explicitSelection.Width, (int)Math.Round(explicitSelection.Width / 1.8)),
+                "explicit activate survives a late native movement");
+
+            // Restore settled float bounds for the subsequent Windows touch checks.
+            using (var doc = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                x = settled.X, y = settled.Y, width = settled.Width, height = settled.Height
+            })))
+            {
+                await window.ActivateWindow(doc.RootElement);
+            }
+            await ExpectBounds(settled, "explicit activate returns cleanly to settled float before touch checks");
+
             await Script("document.activeElement?.blur()");
             await CheckTouch(window, ExpectBounds);
             var afterTouch = window.Bounds;
@@ -293,4 +490,7 @@ internal static class WindowGestureChecks
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool InjectTouchInput(uint count, [In] TouchContact[] contacts);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern nint SendMessage(nint window, int message, nint wParam, nint lParam);
 }

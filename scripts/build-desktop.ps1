@@ -28,6 +28,7 @@ $desktopPackage = Join-Path $delivery 'Windows教师端'
 New-Item -ItemType Directory -Path $desktopPackage | Out-Null
 Copy-Item -LiteralPath $desktopExecutable -Destination $desktopPackage
 Copy-TeacherResources $desktopPackage $WebView2Cab
+Copy-Item -LiteralPath (Join-Path $desktopOutput 'ICeClass.Maintenance.exe') -Destination (Join-Path $desktopPackage 'Resources\重置与卸载.exe')
 $desktopProject = [xml](Get-Content -LiteralPath 'Desktop\ICeClass.Desktop.csproj' -Raw -Encoding UTF8)
 $desktopVersion = [string]$desktopProject.Project.PropertyGroup.Version
 $desktopZip = Join-Path $delivery "ICeClass-$desktopVersion-desktop-windows-x64-offline.zip"
