@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Input;
@@ -48,6 +49,33 @@ internal static class MathDialogChecks
             submit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var selected = await selection;
             Check(selected is { X: 299, Y: 160, Width: 21, Height: 10 }, "submit preserves the displayed crop exactly");
+            var abandoned = ClassroomMathDialogs.SelectQuestionAsync(image, CancellationToken.None);
+            window = desktop.Windows.Single();
+            await Task.Delay(100);
+            var cancel = window.GetVisualDescendants().OfType<Button>().Single(button =>
+                button.Content is string text && text.StartsWith("取消", StringComparison.Ordinal));
+            cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(await abandoned is null && desktop.Windows.Count == 0 && Equals(cancel.Content, "取消点评，保留定格"),
+                "cancel returns no selection and tells the teacher the answer stays frozen");
+            var blank = ClassroomMathDialogs.ChoosePageAsync(false, CancellationToken.None, true, []);
+            window = desktop.Windows.Single();
+            await Task.Delay(100);
+            var options = window.GetVisualDescendants().OfType<Button>().Where(button => button.Content is string).ToArray();
+            Check(options.Select(button => button.Content).SequenceEqual(["用定格时的课件页", "仅点评作业", "取消"]) &&
+                window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "当前放映页无法读取"),
+                "an unreadable current slide offers the pin and work only without claiming the window closed");
+            options[1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(await blank == "single", "work only is selectable from a blank slide");
+            var replacement = ClassroomMathDialogs.ChoosePageAsync(false, CancellationToken.None, false,
+                [new("B", "合成放映 B"), new("C", "合成放映 C")]);
+            window = desktop.Windows.Single();
+            await Task.Delay(100);
+            var alternate = window.GetVisualDescendants().OfType<Button>().Single(button =>
+                AutomationProperties.GetName(button)?.Contains("合成放映 B") == true);
+            Check(!replacement.IsCompleted && alternate.Focus() && alternate.IsFocused,
+                "a replacement window is named, keyboard accessible and never chosen automatically");
+            alternate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(await replacement == "B", "only the selected replacement id is returned");
             using var cancelled = new CancellationTokenSource();
             var viewing = ClassroomMathDialogs.ShowQuestionAsync(image, cancelled.Token); cancelled.Cancel(); await viewing;
             Check(desktop.Windows.Count == 0, "review invalidation closes the retained question window");

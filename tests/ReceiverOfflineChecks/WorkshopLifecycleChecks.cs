@@ -895,7 +895,7 @@ internal static partial class WorkshopLifecycleChecks
                 }
                 throw new InvalidOperationException("Unavailable booth button: " + name);
             });
-            await WaitForButton("选择摄像头", invoke: true);
+            await WaitForButton("更多设备", invoke: true);
             await WaitForButton("刷新摄像头列表", invoke: true);
             // The old automatic request could arrive late while gathering ICE.
             await Task.Delay(2200);

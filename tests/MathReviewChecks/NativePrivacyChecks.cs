@@ -93,7 +93,7 @@ namespace ICeClass.Receiver
                         Marshal.Copy(row, 0, bits + y * row.Length, row.Length);
                     }
                 }
-                return EncodeMathPng(bits, width, height, token);
+                return EncodeMathPng(bits, width, height, token) ?? throw new Exception("Unexpected blank test pattern");
             }
             finally { DeleteObject(bitmap); }
         }

@@ -2,7 +2,8 @@
     [string]$DistributionDirectory = '',
     [string]$VideoBoothArchive = '',
     [string]$VideoBoothManifest = '',
-    [string]$BuildScratchDirectory = ''
+    [string]$BuildScratchDirectory = '',
+    [switch]$KeepBuildScratch
 )
 $ErrorActionPreference = 'Stop'
 $classroomProjectRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
@@ -85,7 +86,7 @@ try {
 } finally {
     # Only remove our unique temporary directory, after validating its absolute ancestry.
     Assert-ClassroomWorkDirectory $classroomWorkDirectory
-    if (Test-Path -LiteralPath $classroomWorkDirectory) {
+    if (!$KeepBuildScratch -and (Test-Path -LiteralPath $classroomWorkDirectory)) {
         Remove-Item -LiteralPath $classroomWorkDirectory -Recurse -ErrorAction Stop
     }
 }

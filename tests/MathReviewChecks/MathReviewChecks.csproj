@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0-windows</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
     <PackageReference Include="SkiaSharp" Version="2.88.9" />
     <Compile Include="../../Receiver/ClassroomAgentPolicy.cs" Link="ClassroomAgentPolicy.cs" />
     <Compile Include="../../Receiver/ReceiverPaths.cs" Link="ReceiverPaths.cs" />
@@ -10,5 +11,6 @@
     <Compile Include="../../Receiver/ClassroomMathReview.cs" Link="ClassroomMathReview.cs" />
     <Compile Include="../../Receiver/ClassroomMathReviewInput.cs" Link="ClassroomMathReviewInput.cs" />
     <Compile Include="../../plugins/VideoBooth/Transport/WritingProcess.cs" Link="WritingProcess.cs" />
+    <Compile Include="../../plugins/VideoBooth/Transport/ReviewFrameContext.cs" Link="ReviewFrameContext.cs" />
   </ItemGroup>
 </Project>

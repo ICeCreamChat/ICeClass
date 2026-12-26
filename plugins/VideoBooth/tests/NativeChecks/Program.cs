@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ICeClass.VideoBooth;
 using ICeClass.VideoBooth.Transport;
 using ICeClass.WebViews;
@@ -18,6 +19,8 @@ internal static class Program
             const string userDataFolder = "WEBVIEW2_USER_DATA_FOLDER";
             if (Environment.GetEnvironmentVariable(userDataFolder) == "")
                 Environment.SetEnvironmentVariable(userDataFolder, null);
+            if (args is ["--teacher-preview"]) return TeacherPreview.Run();
+            if (args is ["--teacher-preview-check", var output]) return TeacherPreview.Run(Path.GetFullPath(output));
             var fix1 = args.Contains("--fix1");
             var cameraPermission = args.Contains("--camera-permission");
             var windowGestures = args.Contains("--window-gestures");
@@ -57,6 +60,7 @@ internal static class Program
     private static void ProtocolChecks()
     {
         var id = Guid.NewGuid().ToString("N");
+        ReviewFrameChecks(id);
         var packet = IceClassProtocol.Encode("activate", new { }, id);
         Expect(BinaryPrimitives.ReadInt32LittleEndian(packet) == packet.Length - 4, "little endian length prefix");
         var decoded = IceClassProtocol.Decode(packet[4..]);
@@ -199,6 +203,119 @@ internal static class Program
             WorkbenchForm.CreateBrowserOptions(directory, remoteProxy).AdditionalBrowserArguments == numericIce,
             "workbench bypasses only a configured loopback proxy with either camera mode");
         WindowGestureChecks.CheckGeometry();
+    }
+
+    private static void ReviewFrameChecks(string id)
+    {
+        using var bitmap = new Bitmap(16, 32);
+        using var pngBytes = new MemoryStream();
+        using var jpgBytes = new MemoryStream();
+        bitmap.Save(pngBytes, System.Drawing.Imaging.ImageFormat.Png);
+        bitmap.Save(jpgBytes, System.Drawing.Imaging.ImageFormat.Jpeg);
+        var jpeg = "data:image/jpeg;base64," + Convert.ToBase64String(jpgBytes.ToArray());
+        var sample = new { dataUrl = jpeg, width = 16, height = 32 };
+        using var detailBytes = new MemoryStream();
+        using (var graphics = Graphics.FromImage(bitmap)) graphics.Clear(Color.White);
+        bitmap.Save(detailBytes, System.Drawing.Imaging.ImageFormat.Jpeg);
+        var detail = new { dataUrl = "data:image/jpeg;base64," + Convert.ToBase64String(detailBytes.ToArray()), width = 16, height = 32 };
+        var frame = JsonSerializer.SerializeToNode(new
+        {
+            dataUrl = "data:image/png;base64," + Convert.ToBase64String(pngBytes.ToArray()),
+            width = 16, height = 32, rotation = 270, mirrored = true, generation = 2, capturedAt = 12000,
+            processEpoch = 42, process = new { durationMs = 9000, pauses = Array.Empty<object>(),
+                frames = new[] { new { dataUrl = jpeg, width = 16, height = 32, capturedAt = 5000 } } },
+            focus = new { x = 15, y = 31, width = 1, height = 1 },
+            comparisons = new[] { sample }, detail
+        })!.AsObject();
+        var checkedFrame = ProtocolValidation.Frame(JsonSerializer.SerializeToElement(frame));
+        var packet = IceClassProtocol.Encode("frame", checkedFrame, id);
+        var decoded = IceClassProtocol.Decode(packet[4..]).GetProperty("payload");
+        Expect(decoded.GetProperty("focus").GetProperty("y").GetInt32() == 31 &&
+            decoded.GetProperty("comparisons")[0].GetProperty("dataUrl").GetString() == jpeg &&
+            decoded.GetProperty("detail").EnumerateObject().Count() == 3 &&
+            decoded.GetProperty("process").GetProperty("frames").GetArrayLength() == 1,
+            "upright pixel focus, anonymous JPEGs and writing process travel together over IPC");
+        void Invalid(string reason, Action<JsonObject> edit)
+        {
+            var invalid = frame.DeepClone().AsObject();
+            edit(invalid);
+            Reject(() => ProtocolValidation.Frame(JsonSerializer.SerializeToElement(invalid)), reason);
+        }
+        Invalid("unknown frame property", f => f["teacher"] = "private");
+        Invalid("missing epoch with process", f => f.Remove("processEpoch"));
+        Invalid("no second rotation of focus rectangle", f => f["focus"]!["x"] = 16);
+        Invalid("invalid PNG dimensions cannot widen the focus bounds", f => f["width"] = 17);
+        Invalid("zero width", f => f["focus"]!["width"] = 0);
+        Invalid("negative origin", f => f["focus"]!["y"] = -1);
+        Invalid("no decimal focus", f => f["focus"]!["x"] = 0.5);
+        Invalid("no implicit string conversion", f => f["focus"]!["x"] = "1");
+        Invalid("no extra focus properties", f => f["focus"]!["extra"] = true);
+        Invalid("empty comparison list", f => f["comparisons"] = new JsonArray());
+        Invalid("a comparison cannot double as an enhanced view", f => f["detail"] = JsonSerializer.SerializeToNode(sample));
+        Invalid("one sample cannot count twice", f => f["comparisons"] = JsonSerializer.SerializeToNode(new[] { sample, sample }));
+        Invalid("no fourth comparison", f => f["comparisons"] = JsonSerializer.SerializeToNode(Enumerable.Repeat(sample, 4)));
+        Invalid("no comparison timestamp", f => f["comparisons"]![0]!["capturedAt"] = 42);
+        Invalid("no detail identity", f => f["detail"]!["name"] = "private");
+        Invalid("detail must be a single image", f => f["detail"] = new JsonArray());
+        Invalid("base64 cannot contain whitespace", f => f["detail"]!["dataUrl"] = jpeg + " ");
+        Invalid("JPEG dimensions must agree", f => f["detail"]!["height"] = 31);
+        Invalid("wrong JPEG MIME", f => f["detail"]!["dataUrl"] = jpeg.Replace("jpeg", "png"));
+        Invalid("JPEG without scan data", f => f["detail"]!["dataUrl"] = "data:image/jpeg;base64,/9j/2Q==");
+        Invalid("two concatenated JPEGs are not one view", f => f["detail"]!["dataUrl"] =
+            "data:image/jpeg;base64," + Convert.ToBase64String([.. jpgBytes.ToArray(), .. jpgBytes.ToArray()]));
+        var raw = detailBytes.ToArray();
+        void ExtraSegment(string label, byte marker, byte[] body) => Invalid(label, f =>
+            f["detail"]!["dataUrl"] = "data:image/jpeg;base64," + Convert.ToBase64String(
+                [0xff, 0xd8, 0xff, marker, 0, (byte)(body.Length + 2), .. body, .. raw[2..]]));
+        ExtraSegment("no EXIF metadata", 0xe1, "Exif\0\0private"u8.ToArray());
+        ExtraSegment("no JPEG comments", 0xfe, "private"u8.ToArray());
+        ExtraSegment("no hidden JFIF thumbnail", 0xe0, [.. "JFIF\0"u8, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0]);
+        ExtraSegment("no invalid colour profile", 0xe2, [.. "ICC_PROFILE\0"u8, 1, 1, .. "private"u8]);
+        var profile = new byte[132];
+        BinaryPrimitives.WriteInt32BigEndian(profile, profile.Length);
+        "acsp"u8.CopyTo(profile.AsSpan(36));
+        byte[] Part(byte number, byte[] chunk) =>
+            [0xff, 0xe2, 0, (byte)(chunk.Length + 16), .. "ICC_PROFILE\0"u8, number, 2, .. chunk];
+        var first = Part(1, profile[..20]);
+        var last = Part(2, profile[20..]);
+        string Tagged(params byte[] segments) => "data:image/jpeg;base64," + Convert.ToBase64String(
+            [0xff, 0xd8, .. segments, .. raw[2..]]);
+        Invalid("missing colour profile fragment", f => f["detail"]!["dataUrl"] = Tagged(first));
+        Invalid("out-of-order colour profile", f => f["detail"]!["dataUrl"] = Tagged([.. last, .. first]));
+        var tagged = frame.DeepClone().AsObject();
+        tagged["detail"]!["dataUrl"] = Tagged([.. first, .. last]);
+        var cleaned = ProtocolValidation.Frame(JsonSerializer.SerializeToElement(tagged));
+        Expect(JsonSerializer.SerializeToElement(cleaned).GetProperty("detail").GetProperty("dataUrl").GetString() == detail.dataUrl,
+            "canvas colour profiles are removed before IPC without re-encoding the JPEG");
+        string Padded(int length) => "data:image/jpeg;base64," + Convert.ToBase64String(
+            [.. raw[..^2], .. Enumerable.Repeat((byte)0xff, length - raw.Length), 0xff, 0xd9]);
+        var maximum = Padded(131072);
+        var atLimit = frame.DeepClone().AsObject();
+        atLimit["detail"]!["dataUrl"] = maximum;
+        var atLimitFrame = ProtocolValidation.Frame(JsonSerializer.SerializeToElement(atLimit));
+        Expect(JsonSerializer.SerializeToElement(atLimitFrame).GetProperty("detail").GetProperty("dataUrl").GetString() == maximum,
+            "a genuine 128 KiB JPEG with legal fill bytes is preserved");
+        Invalid("one byte beyond 128 KiB", f => f["detail"]!["dataUrl"] = Padded(131073));
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        var alias = maximum[..^2] + alphabet[alphabet.IndexOf(maximum[^2]) + 1] + "=";
+        Invalid("nonzero base64 padding bits", f => f["detail"]!["dataUrl"] = alias);
+        var duplicate = frame.ToJsonString().Replace("\"x\":15", "\"x\":0,\"x\":15");
+        Reject(() => ProtocolValidation.Frame(JsonSerializer.Deserialize<JsonElement>(duplicate)), "no repeated context coordinates");
+        foreach (var name in new[] { "detail", "comparisons", "focus", "unknown" })
+        {
+            var request = new JsonObject { ["generation"] = 2, [name] = frame[name]?.DeepClone() };
+            Reject(() => ProtocolValidation.EventPayload("review_requested", JsonSerializer.SerializeToElement(request)),
+                "review events cannot bypass frame validation via " + name);
+        }
+        Reject(() => ProtocolValidation.EventPayload("review_requested", JsonSerializer.SerializeToElement(
+            new { generation = 2, heldAnswer = new { capturedAt = 12000, selectedAt = 14000, detail = sample } })),
+            "heldAnswer cannot contain image data");
+        Reject(() => ProtocolValidation.EventPayload("review_requested", JsonSerializer.Deserialize<JsonElement>(
+            "{\"generation\":2" + new string(' ', 32 * 1024) + "}")), "oversized review event");
+        var heldEvent = ProtocolValidation.EventPayload("review_requested", JsonSerializer.Deserialize<JsonElement>(
+            """{"generation":2,"reviewFormat":2,"heldAnswer":{"capturedAt":1.72e12,"selectedAt":1.720000001e12}}"""));
+        Expect(JsonSerializer.SerializeToElement(heldEvent).GetProperty("heldAnswer").GetProperty("selectedAt").GetInt64() == 1720000001000,
+            "WebView timestamps in a held request arrive as exact integers");
     }
 
     internal static void Expect(bool condition, string message)

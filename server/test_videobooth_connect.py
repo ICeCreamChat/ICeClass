@@ -221,7 +221,8 @@ class VideoBoothChecks(IsolatedAsyncioTestCase):
         self.assertIsNone(self.service.rooms[self.room].controller)
 
     async def test_public_asset_allowlist_and_camera_policy(self):
-        self.assertTrue({'booth-media.js', 'process-recorder.js', 'lesson-audio.js', 'lesson-audio-worklet.js'} <= ASSETS.keys())
+        self.assertTrue({'booth-media.js', 'process-recorder.js', 'lesson-audio.js', 'lesson-audio-worklet.js',
+                         'phone-tools.css'} <= ASSETS.keys())
         paths = ['/phone', *('/assets/' + name for name in ASSETS)]
         for path in paths:
             async with self.client.get(PREFIX + path) as response:
@@ -234,7 +235,8 @@ class VideoBoothChecks(IsolatedAsyncioTestCase):
                 if path == '/phone':
                     self.assertIn("img-src 'self' blob:;", response.headers['Content-Security-Policy'])
                 self.assertTrue(await response.read())
-        for path in ('/assets/desktop.js', '/assets/app.py', '/assets/%2e%2e%2fapi%2frooms', '/assets/Site%5Cphone.js'):
+        for path in ('/assets/desktop.js', '/assets/answer-detail.js', '/assets/answer-tools.js',
+                     '/assets/app.py', '/assets/%2e%2e%2fapi%2frooms', '/assets/Site%5Cphone.js'):
             await self.api(path, 404)
 
     async def test_card_quiz_prefers_independent_local_credentials(self):

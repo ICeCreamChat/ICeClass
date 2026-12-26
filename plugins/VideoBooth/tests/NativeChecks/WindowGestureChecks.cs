@@ -252,7 +252,7 @@ internal static class WindowGestureChecks
             var settled = window.Bounds;
             await Script("document.getElementById('toggleControls').click(); document.activeElement?.blur()");
             await WaitLayout(new Size(360, 200), live: true);
-            await Script("document.getElementById('sourceButton').click()");
+            await Script("document.getElementById('moreButton').click();document.getElementById('sourceButton').click()");
             await ExpectBounds(At(settled.X, settled.Y - (int)(40 * scale), 360, 280), "source panel temporarily raises the minimum");
             await Script("document.getElementById('closeSource').click()");
             await ExpectBounds(settled, "closing source restores the exact picture rectangle");

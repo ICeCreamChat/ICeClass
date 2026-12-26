@@ -131,13 +131,10 @@ a { color: var(--action); text-underline-offset: 3px }
   box-shadow: inset 0 1px 0 #fff, inset 0 -1px 0 #a5c8e37a, 0 5px 12px -7px #2571b769;
 }
 .qr-steps { display: none }
-.stage-emblem, .stage-brand-name, .source-kind-icon, .review-stage-head { display: none }
-.source-button {
-  justify-content: space-between;
-  min-width: 104px;
-  max-width: clamp(108px, 31vw, 172px);
-}
-.source-button span, #startCameraCaption, #connectCameraCaption {
+.stage-emblem, .stage-brand-name, .review-stage-head { display: none }
+.source-button span { text-align: start; min-width: 0; line-height: 1.25 }
+#sourceName { display: block; font-size: 12px; font-weight: 400 }
+#sourceName, #startCameraCaption, #connectCameraCaption {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -151,7 +148,7 @@ a { color: var(--action); text-underline-offset: 3px }
   flex: none;
 }
 .stage-size-button svg { width: 17px; height: 17px }
-:is(.source-button:not([hidden]), .stage-size-button:not([hidden])) + .window-controls::before {
+.stage-size-button:not([hidden]) + .window-controls::before {
   content: "";
   flex: none;
   width: 1px;
@@ -174,6 +171,18 @@ a { color: var(--action); text-underline-offset: 3px }
   background: var(--idle-canvas);
 }
 .media-frame { position: absolute; inset: 0; overflow: hidden }
+.answer-focus {
+  position: absolute;
+  pointer-events: none;
+  border: 2px solid #0076d6;
+  border-radius: 4px;
+  outline: 1px solid #fff;
+  box-shadow: inset 0 0 0 1px white, 0 0 0 100vmax #0d355625;
+}
+:root .answer-focus:focus-visible {
+  outline: 3px solid #fff;
+  box-shadow: inset 0 0 0 1px white, 0 0 0 5px #0076d6, 0 0 0 100vmax #0d355630;
+}
 .media-plane { position: absolute; inset: 0 }
 .stage:is(.has-video, .is-frozen) .media-plane { touch-action: none; user-select: none }
 .media-plane.zoomed { cursor: var(--edge-cursor, grab) }
@@ -823,24 +832,8 @@ a { color: var(--action); text-underline-offset: 3px }
   box-shadow: var(--glass-edge), 0 4px 16px #0e263e24;
   pointer-events: none;
 }
-.floating .source-button {
-  padding-inline: 6px;
-  gap: 4px;
-  font-size: 15px;
-}
-.floating .topbar:has(.zoom-badge:not([hidden])) .source-button {
-  min-width: 84px;
-  max-width: clamp(84px, calc(100vw - 258px), 172px);
-}
-.floating:not(.review-stage) .topbar:has(.stage-size-button:not([hidden])) .source-button {
-  min-width: 64px;
-  max-width: clamp(64px, calc(100vw - 246px), 172px);
-}
-.floating:not(.review-stage) .topbar:has(.zoom-badge:not([hidden])):has(.stage-size-button:not([hidden])) .source-button {
-  min-width: 60px;
-  max-width: clamp(60px, calc(100vw - 270px), 140px);
-}
-.floating .source-button svg { width: 14px }
+.floating .more-panel .source-button { padding-block: 2px }
+.floating .source-button svg { flex: none; width: 18px }
 .floating .topbar .icon-button, .floating .toolbar .icon-button { border-radius: 20px }
 .floating .zoom-badge {
   min-width: 52px;
@@ -877,9 +870,9 @@ a { color: var(--action); text-underline-offset: 3px }
 .floating .float-grip { display: block; width: 19px; height: 19px; color: #39698f }
 .floating .toolbar > div:not(:has(button:not(:disabled, [hidden]))), .floating .toolbar button:disabled { display: none }
 .floating .primary-tools { margin-inline-start: auto }
-.floating .primary-tools > .primary { min-width: 108px; color: #fff; font-size: 15px; padding-inline: 10px; gap: 5px }
-.floating .primary-tools > .primary::before { background: var(--blue-button); box-shadow: var(--blue-shadow) }
-.floating .primary-tools > .primary:enabled:is(:hover, :focus-visible)::before {
+.floating .toolbar .primary { min-width: 108px; color: #fff; font-size: 15px; padding-inline: 10px; gap: 5px }
+.floating .toolbar .primary::before { background: var(--blue-button); box-shadow: var(--blue-shadow) }
+.floating .toolbar .primary:enabled:is(:hover, :focus-visible)::before {
   background: linear-gradient(175deg, #0d70ce, #005dc7 76%);
 }
 .floating .primary-tools .stop-button { color: #8a3248; padding-inline: 9px; gap: 3px; font-size: 14px }
@@ -902,6 +895,10 @@ a { color: var(--action); text-underline-offset: 3px }
 }
 .floating.controls-collapsed .toolbar button, .floating.controls-collapsed .brand,
 .floating.controls-collapsed .source-and-window button { pointer-events: none }
+.floating.managed.controls-collapsed .toolbar { display: flex; opacity: 1 }
+.floating.managed.controls-collapsed .toolbar button { pointer-events: auto }
+.floating #pauseVideo { padding-inline: 10px; gap: 4px; white-space: nowrap; font-size: 14px }
+.floating #pauseVideo svg { width: 17px }
 .floating.controls-collapsed .topbar { top: 0 }
 .floating.controls-collapsed .movement-tools { display: contents }
 .floating.controls-collapsed .movement-tools::before { display: none }
@@ -968,12 +965,18 @@ a { color: var(--action); text-underline-offset: 3px }
   inset-inline: var(--float-inset);
   max-width: calc(100% - 2 * var(--float-inset));
 }
+.floating .stage-status.below-focus { top: auto; bottom: calc(var(--controls-clearance) + 4px) }
 .floating .source-panel {
   top: var(--controls-clearance);
   right: var(--float-inset);
   max-width: calc(100% - 2 * var(--float-inset));
   max-height: calc(100% - var(--controls-clearance) - var(--float-inset));
   padding: 10px;
+}
+/* While showing work, the source sheet must leave the stop button and its full touch target clear. */
+.floating:not(.review-stage):has(.stage:is(.has-video, .is-frozen)) .source-panel {
+  top: var(--float-inset);
+  max-height: calc(100% - var(--controls-clearance) - var(--float-inset));
 }
 .floating .panel-heading { margin-bottom: 7px }
 .floating .source-tabs { font-size: 14px; padding-block: 0 }
@@ -984,7 +987,24 @@ a { color: var(--action); text-underline-offset: 3px }
   bottom: var(--controls-clearance);
   left: var(--float-inset);
   max-height: calc(100% - 2 * var(--controls-clearance));
+  width: min(318px, calc(100% - 2 * var(--float-inset)));
 }
+.floating :is(.picture-tools, .sample-tools) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: inherit;
+}
+.floating .sample-tools p { grid-column: 1 / -1 }
+.floating .picture-tools .picture-actions { display: contents }
+.floating .picture-tools #openWorkshop { margin: 0 }
+.floating .picture-tools #openWorkshop::before { display: none }
+.floating .more-panel button { gap: 6px; font-size: 14px; padding-inline: 9px; white-space: nowrap }
+.floating .sample-tools :is(#sampleSave, #sampleCompare) { justify-content: center }
+.floating #sampleClear { color: #8a3248; justify-content: flex-end }
+.floating .sample-tools p { padding: 5px 9px 10px; color: #395673; font-size: 14px; line-height: 1.45 }
+.floating .sample-tools #sampleBack svg { transform: rotate(-90deg); width: 16px }
+.floating .picture-tools :is(#selectFocus, #comparisonTools, #dismissReview, #pptReview) { color: #0058aa }
+.floating .picture-tools .picture-zoom { background: #cee5f866; border-radius: 12px }
 .floating .review-panel {
   left: var(--float-inset);
   right: var(--resize-clearance);
@@ -1048,31 +1068,9 @@ a { color: var(--action); text-underline-offset: 3px }
   color: var(--ink);
   white-space: nowrap;
 }
-.floating.review-stage .source-button {
-  order: 2;
-  position: relative;
-  margin-inline-end: auto;
-  min-width: 0;
-  max-width: clamp(132px, 26vw, 300px);
-  padding-inline: 12px 10px;
-  gap: 6px;
-  color: var(--ink);
-  font-size: 15px;
-  font-weight: 500;
-}
-.floating.review-stage .source-button::after {
-  content: "";
-  position: absolute;
-  left: -4px;
-  top: 11px;
-  bottom: 11px;
-  width: 1px;
-  background: var(--divider);
-  pointer-events: none;
-}
-.floating.review-stage .source-kind-icon { display: block; width: 18px; height: 18px; color: #365c7a }
 .floating.review-stage .stage-size-button {
   order: 3;
+  margin-inline-start: auto;
   padding-inline: 12px;
   color: var(--ink);
   font-size: 14px;
@@ -1372,8 +1370,11 @@ a { color: var(--action); text-underline-offset: 3px }
 }
 @media (max-width: 400px) {
   .floating .toolbar { gap: 4px }
-  .floating .primary-tools > .primary { min-width: 90px; padding-inline: 6px }
+  .floating .toolbar .primary { min-width: 90px; padding-inline: 6px }
   .floating .primary-tools .stop-button { padding-inline: 6px }
+  .floating #pauseVideo { padding-inline: 7px }
+  .floating #pauseVideo svg, .floating #requestReview svg { display: none }
+  .floating #requestReview { min-width: 70px }
 }
 @media (max-height: 380px) {
   .floating .empty-emblem { width: 43px; height: 43px; border-radius: 14px; margin-bottom: 5px }
@@ -1537,6 +1538,8 @@ a { color: var(--action); text-underline-offset: 3px }
   }
 }
 @media (forced-colors: active) {
+  .floating .answer-focus { outline: 3px solid Canvas; border: 3px solid Highlight }
+  .floating .answer-focus:focus-visible { outline: 3px dashed CanvasText }
   :is(.phone, .setup, .stage, .phone-stage, .popover, .review-panel, .setup-shell, .process-timeline, .live-process, .review-block, .floating.review-stage .media-frame, .floating.review-stage .toolbar, .stage-emblem, .play-process-circle) {
     background: Canvas;
     color: CanvasText;

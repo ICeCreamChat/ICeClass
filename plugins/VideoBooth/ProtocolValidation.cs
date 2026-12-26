@@ -50,10 +50,19 @@ internal static class ProtocolValidation
     internal static Dictionary<string, object?> EventPayload(string type, JsonElement payload)
     {
         if (payload.ValueKind != JsonValueKind.Object) throw new InvalidDataException("展台事件信息无效。");
+        if (type == "review_requested") ReviewFrameContext.CheckRequest(payload);
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var property in payload.EnumerateObject())
         {
-            if (!values.TryAdd(property.Name, property.Name is "generation" or "capturedAt" or "workItemId" ? Integer(property.Value) : property.Value.Clone()))
+            object value = property.Name switch
+            {
+                "generation" or "capturedAt" or "workItemId" => Integer(property.Value),
+                "heldAnswer" when type == "review_requested" => new {
+                    capturedAt = Integer(property.Value.GetProperty("capturedAt"), 1),
+                    selectedAt = Integer(property.Value.GetProperty("selectedAt"), 1) },
+                _ => property.Value.Clone()
+            };
+            if (!values.TryAdd(property.Name, value))
                 throw new InvalidDataException("展台事件字段重复。");
         }
         if (type != "open_workshop" && !values.ContainsKey("generation")) throw new InvalidDataException("展台事件缺少代次。");
@@ -64,12 +73,8 @@ internal static class ProtocolValidation
 
     internal static object Frame(JsonElement frame)
     {
+        var context = ReviewFrameContext.Parse(frame);
         var hasProcess = frame.TryGetProperty("process", out var process);
-        WritingProcess.RequireFields(frame, hasProcess
-            ? ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation", "process", "processEpoch"]
-            : frame.TryGetProperty("processEpoch", out _)
-                ? ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation", "processEpoch"]
-                : ["dataUrl", "width", "height", "capturedAt", "rotation", "mirrored", "generation"]);
         var data = frame.GetProperty("dataUrl").GetString();
         if (data is null || !data.StartsWith("data:image/png;base64,", StringComparison.Ordinal) || data.Length > 2800000)
             throw new InvalidDataException("固定画面信息无效或过大。");
@@ -88,6 +93,7 @@ internal static class ProtocolValidation
         }
         if (hasProcess || frame.TryGetProperty("processEpoch", out _))
             result["processEpoch"] = WritingProcess.ReadInteger(frame, "processEpoch");
+        context.AddTo(result, supported: true);
         return result;
     }
 }

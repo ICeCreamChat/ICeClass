@@ -1,5 +1,9 @@
 const verdicts = { correct: '作答正确', incorrect: '有需修正的地方', incomplete: '还差一步', uncertain: '暂无法判断' };
 const states = { awaiting_selection: '请框选本次题目', error: '点评未完成，请重试。' };
+// The synchronous native bridge can only use pixels already decoded when it asks for a frame.
+// Keep the canvas local and release it with its exact PNG, including when a better still replaces it.
+const sources = new WeakMap();
+export function frozenCanvas(frame) { return sources.get(frame); }
 
 export function formatDurationText(ms) {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -31,7 +35,7 @@ export function captureFrame(video, { rotation = 0, mirrored = false, lastFrameA
   const capturedAt = Date.now();
   const png = encodeFramePng(video, width, height, rotation, mirrored, createCanvas());
   if (!png) throw new Error('画面未能保存为 2 MiB 以内的 PNG，请调整镜头后重试。');
-  return { ...png, capturedAt, rotation, mirrored };
+  return Object.assign(png, { capturedAt, rotation, mirrored });
 }
 
 // Width and height are already oriented. A supplemental still must never shrink the held work.
@@ -49,7 +53,11 @@ export function encodeFramePng(source, width, height, rotation, mirrored, canvas
     drawOrientedFrame(context, canvas, source, rotation, mirrored);
     const dataUrl = canvas.toDataURL('image/png');
     if (!dataUrl.startsWith(prefix)) break;
-    if (imageBytes(dataUrl, prefix) <= 2 * 1024 * 1024) return { dataUrl, width: canvas.width, height: canvas.height };
+    if (imageBytes(dataUrl, prefix) <= 2 * 1024 * 1024) {
+      const frame = { dataUrl, width: canvas.width, height: canvas.height };
+      sources.set(frame, canvas);
+      return frame;
+    }
   }
   return null;
 }
@@ -62,8 +70,12 @@ export class ManagedReview {
       throw new Error('本次点评已失效，请重新点击AI 点评。');
   }
   clear() { this.active = false; this.state = null; this.hasQuestion = false; this.frame = null; this.render({ frame: null, title: '', message: '', strength: '', nextStep: '', knowledgePoints: [], busy: false, active: false }); }
-  request(heldAnswer) {
-    if (this.active) return;
+  request(heldAnswer, replaceCompleted = false) {
+    if (this.active) {
+      if (!replaceCompleted || this.state !== 'complete') return;
+      // A comparison is a new request on the same held work, not a retry of the ordinary result.
+      this.frame = null;
+    }
     this.begin(heldAnswer);
   }
   retry(heldAnswer) {
@@ -82,7 +94,13 @@ export class ManagedReview {
   freeze(frame, payload) { this.requireCurrent(payload); this.frame = { ...frame, generation: this.generation }; this.render({ frame: this.frame, state: 'analysing', title: '', message: '', strength: '', nextStep: '', knowledgePoints: [], busy: true, active: true }); return this.frame; }
   invalidate(reason) { this.advance(); this.clear(); this.send('review_invalidated', { reason, generation: this.generation }); }
   resume() { this.advance(); this.clear(); this.send('resume_requested', { generation: this.generation }); }
-  hostResume(payload) { this.requireCurrent(payload, false); if (this.active) { this.advance(); this.clear(); } }
+  hostResume(payload) {
+    this.requireCurrent(payload, false);
+    if (!this.active) return false; // A late acknowledgement can arrive after the next freeze.
+    this.advance();
+    this.clear();
+    return true;
+  }
   question() { if (this.state === 'complete' && this.hasQuestion) this.send('question_requested', { generation: this.generation }); }
   compare() {
     if (this.state === 'complete' && !this.hasQuestion && this.frame)

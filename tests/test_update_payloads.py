@@ -351,7 +351,7 @@ class UpdatePayloadTests(unittest.TestCase):
         booth_site = Path("plugins/VideoBooth/Site")
         booth_assets = ("phone.html", "phone.js", "phone-camera.js", "shared.js", "orientation.js",
                         "preparation-client.js", "booth-media.js", "process-recorder.js", "lesson-audio.js", "lesson-audio-worklet.js",
-                        "styles.css", "control-focus.css")
+                        "styles.css", "control-focus.css", "phone-tools.css")
         portrait = Path("web_controller/assets/banban/portrait.webp")
         public_assets = [booth_site / name for name in booth_assets] + [portrait]
         for asset in public_assets:

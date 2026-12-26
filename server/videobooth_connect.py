@@ -32,7 +32,7 @@ AUTHORITY = re.compile(r'(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]{1,5})?')
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = {
     'styles.css': 'text/css', 'control-focus.css': 'text/css',
-    'phone.js': 'text/javascript', 'shared.js': 'text/javascript',
+    'phone.js': 'text/javascript', 'shared.js': 'text/javascript', 'phone-tools.css': 'text/css',
     'orientation.js': 'text/javascript', 'phone-camera.js': 'text/javascript',
     'preparation-client.js': 'text/javascript', 'banban-portrait.webp': 'image/webp',
     'process-recorder.js': 'text/javascript', 'lesson-audio.js': 'text/javascript',

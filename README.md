@@ -12,14 +12,14 @@
 
 | 组件 | 源码版本 | 技术 |
 | --- | --- | --- |
-| Windows 教室端 | 2.5.49 | .NET 8 / Avalonia / WebView2 |
-| Windows 教师端 | 2.5.49 | .NET 8 / Avalonia / WebView2 |
-| 学校服务 | 2.5.49 | Python / aiohttp / SQLite / WebSocket |
-| 视频展台插件 | 1.2.2 | .NET 8 / Windows Forms / WebView2 |
+| Windows 教室端 | 2.5.50 | .NET 8 / Avalonia / WebView2 |
+| Windows 教师端 | 2.5.50 | .NET 8 / Avalonia / WebView2 |
+| 学校服务 | 2.5.50 | Python / aiohttp / SQLite / WebSocket |
+| 视频展台插件 | 1.3.0 | .NET 8 / Windows Forms / WebView2 |
 
 本仓库包含教室端创意工坊中的视频展台和纸卡答题。源码、Release 附件和学校服务器分别更新，公开下载入口以实际发布内容为准。
 
-升级前请先阅读 [2.5.49 变更与升级顺序](docs/releases/发布记录-2.5.49.md)，在学校服务和客户端都升级后再改班或重绑。
+升级前请先阅读 [2.5.50 变更与升级顺序](docs/releases/发布记录-2.5.50.md)，在学校服务和客户端都升级后再改班或重绑。
 
 ## 三端分工
 
@@ -49,25 +49,20 @@ Windows x64 完整包自带 .NET、固定版 WebView2 和各端所需语音资�
 
 ~~~mermaid
 flowchart LR
-    A[展示作业] --> B[定格白板]
-    B --> C[可选：听讲题]
-    B --> D[AI 点评]
-    C --> D
-    D --> E{需要框选题目吗}
-    E -->|需要| F[白板或获准的手机框选]
-    E -->|不需要| G[显示点评]
-    F --> G
-    G --> H[继续展示]
-    B --> H
-    H --> A
+    A[对准作业] --> B[AI 点评]
+    A -->|只讲一道题| C[长按并框选作答]
+    C --> B
+    B --> D[白板定格并显示点评]
+    D --> E[继续展示]
+    E --> A
 ~~~
 
-- 手机定格后仍能移动和取景，白板保留原作业。听学生口述不要求录到书写过程；点「AI 点评」会自动结束收音。也可以只展示，不使用 AI。
-- 读取 PPT 与在手机查看题图分开授权。已授权时优先使用定格时的放映页，课件改变时由老师确认；未授权时只点评作业。新版手机配对需要支持核码授权的学校服务。
-- 使用该班唯一有效班主任选择的班班连接，模型需支持图片输入；首次受理分析计一次设备月度次数，同次框选续评不重复计次。
-- 打开插件不会自动开启摄像头。普通视频展示不调用 AI，电脑与 USB 摄像头可离线展示；手机连接按需准备，依赖实际网络与证书配置。
-- 题图、作答和点评仅在本次内存会话中保留；继续展示、停止、退出或身份变化后清空。插件不接收模型密钥或设备令牌。
-- 当前源码包含摄像头授权及旧拒绝记录恢复修复。真实摄像头、手机、WPS 遮挡取图和模型数学准确率仍需在课堂设备上验收。
+- 对准作业直接点「AI 点评」，不用选学科或先定格。算式、短句、习作、多题或混合内容都优先点评能核实的部分。可按麦克风补充「班班，只给提示」等教学要求，再点点评会自动结束收音。
+- 定格后手机可继续取景，白板保留原作业。两端点「收起」可隐藏整段点评及结论。老师对准下一份作业再点「继续展示」，白板收到新画面后才切换。
+- 读取 PPT 与在手机查看题图分开授权。有权限时优先关联定格时的放映页，课件改变时由老师确认。缺原题才需补题，无关课件不作为判分依据。
+- 从更多菜单主动「加入对比」，最多暂存三份同题作业。请先遮住姓名，框选时只保留框内。换题后这些样本留在本机内存，仅点「对比点评」时随本份作业发送，点「清空对比」、换来源、停止或超时会清空。
+- 展示、定格和本地框选不调用模型。点评使用该班唯一有效班主任选择的视觉模型连接。首次受理计一次设备月度次数，同次框选课件续评不重复计次，主动对比会新开一轮。
+- 打开插件不会自动开启摄像头。电脑与 USB 摄像头可离线展示，手机连接依赖学校服务与网络。插件不接收模型密钥或设备令牌。实际摄像头、手机、放映取图与模型效果需在课堂设备上验收。
 
 安装、额度、卸载保留资料、构建和验证见[视频展台插件](docs/视频展台插件.md)，工程见[plugins/VideoBooth](plugins/VideoBooth/README.md)。
 
@@ -199,7 +194,7 @@ dotnet run --project tests/WorkshopChecks -c Release
 dotnet run --project tests/MathReviewChecks -c Release
 dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release -p:EmbedVoiceResources=false -- --workshop-checks
 dotnet run --project tests/ReceiverOfflineChecks/ReceiverOfflineChecks.csproj -c Release -p:EmbedVoiceResources=false -- --math-dialog-checks
-node --test scripts/test-workshop-ui.cjs scripts/test-video-booth-workbench.cjs
+node --test scripts/test-workshop-ui.cjs scripts/test-video-booth-workbench.cjs scripts/test-video-booth-phone.cjs scripts/test-video-booth-detail.cjs
 ~~~
 
 纸卡答题与学生账号的聚焦回归：

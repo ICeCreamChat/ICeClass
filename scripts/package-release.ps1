@@ -6,7 +6,8 @@
     [switch]$RequireSignedUpdates,
     [string]$VideoBoothArchive = '',
     [string]$VideoBoothManifest = '',
-    [switch]$RequireAuthenticode
+    [switch]$RequireAuthenticode,
+    [switch]$KeepStage
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -35,7 +36,7 @@ function Invoke-ReleaseSigning([string[]]$SignerArguments) {
 if ($signUpdates) { Invoke-ReleaseSigning -SignerArguments @('check-key') }
 $distributionRoot = if ($DistributionDirectory) { [IO.Path]::GetFullPath($DistributionDirectory) } else { Join-Path $projectRoot 'dist' }
 if (-not $SkipBuild) {
-    & (Join-Path $PSScriptRoot 'build-classroom.ps1') -DistributionDirectory $distributionRoot -BuildScratchDirectory (Join-Path $distributionRoot 'build') @videoBoothArguments
+    & (Join-Path $PSScriptRoot 'build-classroom.ps1') -DistributionDirectory $distributionRoot -BuildScratchDirectory (Join-Path $distributionRoot 'build') -KeepBuildScratch:$KeepStage @videoBoothArguments
     & (Join-Path $PSScriptRoot 'build-desktop.ps1') -DistributionDirectory $distributionRoot -ProgramOnly
     if ($LASTEXITCODE -ne 0) { throw 'Windows 教师端构建失败。' }
 }
@@ -108,7 +109,7 @@ try {
     $boothSite = Join-Path $serverRoot 'plugins\VideoBooth\Site'
     New-Item -ItemType Directory -Path $boothSite -Force | Out-Null
     $boothRuntimeFiles = [ordered]@{}
-    foreach ($name in @('phone.html', 'phone.js', 'phone-camera.js', 'shared.js', 'orientation.js', 'preparation-client.js',
+    foreach ($name in @('phone.html', 'phone.js', 'phone-camera.js', 'phone-tools.css', 'shared.js', 'orientation.js', 'preparation-client.js',
                          'booth-media.js', 'process-recorder.js', 'lesson-audio.js', 'lesson-audio-worklet.js', 'styles.css', 'control-focus.css')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot "plugins\VideoBooth\Site\$name") -Destination $boothSite
         $boothRuntimeFiles["plugins/VideoBooth/Site/$name"] = (Get-FileHash -LiteralPath (Join-Path $boothSite $name)).Hash.ToLowerInvariant()
@@ -213,7 +214,9 @@ try {
 } finally {
     $resolvedStage = [IO.Path]::GetFullPath($stage)
     $resolvedReleaseRoot = [IO.Path]::GetFullPath($releaseRoot).TrimEnd('\') + '\'
-    if ($resolvedStage.StartsWith($resolvedReleaseRoot, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolvedStage)) {
+    if ($KeepStage) {
+        Write-Host "Staging retained for local verification: $resolvedStage"
+    } elseif ($resolvedStage.StartsWith($resolvedReleaseRoot, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolvedStage)) {
         Remove-Item -LiteralPath $resolvedStage -Recurse -Force
     }
 }

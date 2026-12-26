@@ -134,6 +134,14 @@ async function environment(t, { width = 580, height = 440, managed = true, force
         ctx.fillStyle = '#fffefa'; ctx.fillRect(0, 0, w, h);
         const sheet = window.__writingSheet;
         if (sheet !== undefined) {
+          if (sheet === 'mixed') {
+            ctx.fillStyle = '#27486c';
+            ctx.font = 'italic 38px "Segoe Print", cursive';
+            ctx.fillText('good morning', 98, 154);
+            ctx.font = '44px "Segoe Print", cursive';
+            ctx.fillText('3 + 2 = 5', 98, 286);
+            return;
+          }
           if (sheet >= 10) {
             ctx.fillStyle = '#1f2833'; ctx.font = 'bold 28px "Microsoft YaHei UI", sans-serif';
             ctx.fillText('解不等式：-2x + 6 > 0', 64, 88);
@@ -340,6 +348,7 @@ test('writing on live video attaches valid historical JPEGs after 定格 and AI 
     assert.ok(node.capturedAt < frame.capturedAt);
   }
   assert.ok(frame.process.frames[0].capturedAt < frame.process.frames[1].capturedAt);
+  await completeReview(page, generation);
   await page.locator('#resumeReview').press('Enter');
   await showSheet(3); await page.waitForTimeout(2200);
   const next = await freeze(page, await request(page));
@@ -350,12 +359,14 @@ for (const deviceScaleFactor of [1, 1.5]) test(`lesson controls and compact proc
   const { page } = await environment(t, { width: 360, height: 280, deviceScaleFactor });
   await start(page, { clean: true });
   const listen = page.locator('#listenLesson');
-  assert.equal(await listen.isVisible(), false);
+  assert.equal(await listen.isVisible(), true);
   await showTools(page);
   const box = await listen.boundingBox();
   assert.ok(box.width >= 44 && box.height >= 44 && box.x >= 0 && box.x + box.width <= 360);
   assert.equal(await listen.getAttribute('aria-pressed'), 'false');
   await page.locator('#pauseVideo').focus(); await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'requestReview');
+  await page.keyboard.press('Tab');
   assert.equal(await listen.evaluate(button => button === document.activeElement && button.matches(':focus-visible')), true);
   await page.keyboard.press('Space');
   assert.equal(await listen.getAttribute('aria-pressed'), 'true');
@@ -476,9 +487,264 @@ async function request(page) {
   await page.locator('#requestReview').click();
   return page.evaluate(() => window.__messages.findLast(message => message.type === 'review_requested').payload.generation);
 }
-async function freeze(page, generation, acceptHeldFrame = false) {
+async function completeReview(page, generation) {
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete',
+    verdict: 'correct', strength: '算式正确。', hasQuestion: false, knowledgePoints: [] }), generation);
+}
+async function freeze(page, generation, acceptHeldFrame = true) {
   return page.evaluate(payload => window.booth.freezeFrame(payload), { generation, acceptHeldFrame });
 }
+async function freezeWithTools(page, generation) {
+  return page.evaluate(generation => window.booth.freezeFrame({
+    generation, acceptHeldFrame: true, supportsReviewContext: true
+  }), generation);
+}
+async function moreAction(page, id) {
+  await showTools(page);
+  await page.locator('#moreButton').click();
+  if (id.startsWith('sample')) await page.locator('#comparisonTools').click();
+  await page.locator('#' + id).click();
+}
+async function selectArea(page, from, to) {
+  await page.mouse.move(...from);
+  await page.mouse.down();
+  await page.waitForTimeout(560);
+  await page.mouse.move(...to, { steps: 5 });
+  await page.mouse.up();
+}
+test('teacher mixed-subject example has one visible action, no PPT interruption and one screen of grounded feedback', async t => {
+  const { page } = await environment(t, { width: 580, height: 440 });
+  page.setDefaultTimeout(4000);
+  await page.evaluate(() => { window.__writingSheet = 'mixed'; });
+  await start(page, { clean: true });
+  const buttons = () => page.locator('#toolbar button:visible').evaluateAll(nodes => nodes.map(n => n.id));
+  assert.deepEqual(await buttons(), ['pauseVideo', 'requestReview', 'listenLesson', 'moreButton', 'stopVideo']);
+  const capture = async name => {
+    if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, name + '.png') });
+  };
+  await capture('demo-live');
+  await page.locator('#requestReview').click();
+  assert.deepEqual(await buttons(), ['moreButton', 'resumeReview', 'stopVideo']);
+  const request = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload);
+  const answer = await freezeWithTools(page, request.generation);
+  assert.equal(answer.capturedAt, request.heldAnswer.capturedAt);
+  assert.ok(answer.detail?.dataUrl.startsWith('data:image/jpeg;base64,'), 'the mixed sheet sends an actual local detail');
+  assert.equal((await freeze(page, request.generation)).detail, undefined, 'legacy callers get only the original');
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete',
+    verdict: 'correct', strength: '3＋2＝5，计算正确。good 和 morning 的拼写也正确。',
+    nextStep: '把问候语单独写成一句话，开头和结尾各要注意什么？',
+    hasQuestion: false, knowledgePoints: ['整数加法', '英语问候语', '大小写与标点'] }), request.generation);
+  assert.equal(await page.locator('#reviewCompare').isVisible(), false);
+  assert.equal(await page.locator('#reviewCopy').evaluate(el => el.scrollHeight <= el.clientHeight + 1), true);
+  assert.equal(await page.locator('#reviewKnowledge li:visible').count(), 3);
+  assert.deepEqual(await buttons(), ['moreButton', 'resumeReview', 'stopVideo']);
+  await capture('demo-feedback');
+  await page.locator('#toggleReview').click();
+  assert.equal(await page.locator('#reviewVerdict').isVisible(), false);
+  await capture('demo-collapsed');
+  await page.locator('#resumeReview').click();
+  assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'review_requested').length), 1);
+});
+test('teacher controls keep a single-tap entry, cancel holds work, and dismissal is deliberate', async t => {
+  const { page } = await environment(t, { width: 580, height: 440 });
+  page.setDefaultTimeout(3500);
+  await start(page, { clean: true });
+  const direct = page.getByRole('button', { name: 'AI 点评', exact: true });
+  assert.ok(await direct.isVisible(), 'review must be reachable without revealing controls');
+  await direct.click();
+  const generation = await page.evaluate(() => window.__messages.findLast(i => i.type === 'review_requested').payload.generation);
+  const frame = await freezeWithTools(page, generation);
+  assert.equal(await page.locator('#resumeReview').innerText(), '取消点评');
+  assert.equal(await page.locator('#pauseVideo').isVisible(), false);
+  await page.locator('#resumeReview').click();
+  await rejectOld(page, generation);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.dataUrl);
+  const next = await request(page);
+  await freezeWithTools(page, next);
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete',
+    verdict: 'uncertain', nextStep: '请靠近一些，让数字更清楚。', hasQuestion: false, knowledgePoints: [] }), next);
+  assert.equal(await page.locator('#resumeReview').innerText(), '重新拍摄');
+  assert.equal(await page.locator('#reviewCompare').isVisible(), false, 'blur is not a missing PPT');
+  await page.locator('#toggleReview').click();
+  assert.equal(await page.getByText('暂无法判断').isVisible(), false);
+  assert.equal(await page.getByText('请靠近一些，让数字更清楚。').isVisible(), false);
+  await moreAction(page, 'dismissReview');
+  assert.equal(await page.locator('#reviewPanel').isVisible(), false);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.dataUrl);
+  assert.equal(await page.evaluate(() => window.__messages.filter(i => i.type === 'review_requested').length), 2);
+});
+test('late acknowledgements of continue cannot release the next held work', async t => {
+  const { page } = await environment(t);
+  await start(page);
+  const gen = await request(page);
+  await freezeWithTools(page, gen);
+  await completeReview(page, gen);
+  await page.locator('#resumeReview').click();
+  await page.locator('#pauseVideo').click();
+  const nextPage = await page.locator('#frozenFrame').getAttribute('src');
+  assert.ok(nextPage);
+  const releases = () => page.evaluate(() => window.__messages.filter(i => i.type === 'frame_released').length);
+  const before = await releases();
+  await page.evaluate(() => {
+    const payload = window.__messages.findLast(i => i.type === 'resume_requested').payload;
+    window.booth.resumeReview(payload);
+    window.booth.resumeReview(payload);
+  });
+  assert.equal(await releases(), before);
+  assert.ok(await page.locator('#frozenFrame').getAttribute('src') === nextPage);
+});
+test('teacher can stop after losing the camera and cancelling a review of a held page', async t => {
+  const { page } = await environment(t);
+  await start(page);
+  const frame = await freezeWithTools(page, await request(page));
+  await page.evaluate(() => window.__captures.at(-1).getVideoTracks()[0].dispatchEvent(new Event('ended')));
+  await page.locator('#resumeReview').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.dataUrl);
+  assert.ok(await page.locator('#stopVideo').isEnabled());
+  await page.locator('#stopVideo').click();
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), null);
+});
+test('Escape during a new drag keeps the previous confirmed crop instead of minimizing the workbench', async t => {
+  const { page } = await environment(t, { width: 640, height: 480 });
+  await start(page);
+  await moreAction(page, 'selectFocus');
+  const before = await page.locator('#focusBox').boundingBox();
+  await page.mouse.move(106, 101); await page.mouse.down();
+  await page.waitForTimeout(500); await page.mouse.move(350, 200);
+  await page.keyboard.press('Escape'); await page.mouse.up();
+  assert.ok(!await page.evaluate(() => window.__messages.some(i => i.type === 'window' && i.payload.action === 'minimize')));
+  assert.deepEqual(await page.locator('#focusBox').boundingBox(), before);
+});
+test('teacher long press sets an upright bounded focus without losing the full frozen PNG or spending a review', async t => {
+  const { page } = await environment(t, { width: 800, height: 480 });
+  page.setDefaultTimeout(4000);
+  await start(page, { clean: true });
+  // The 640x480 source has an 80px margin on each side in this window.
+  await selectArea(page, [240, 120], [560, 360]);
+  assert.ok(await page.locator('#frozenFrame').isVisible(), 'a long press freezes in place');
+  assert.ok(await page.locator('#focusBox').isVisible());
+  assert.equal(await page.evaluate(() => window.__messages.some(m => m.type === 'review_requested')), false);
+  const original = await page.locator('#frozenFrame').getAttribute('src');
+  const generation = await request(page);
+  await assert.rejects(freeze(page, generation, true), /更新教室端/);
+  const answer = await freezeWithTools(page, generation);
+  assert.equal(answer.dataUrl, original);
+  assert.deepEqual(answer.focus, { x: 160, y: 120, width: 320, height: 240 });
+  await page.evaluate(generation => window.booth.setReviewState({ generation, state: 'complete', verdict: 'correct',
+    strength: '这一步成立。', hasQuestion: false, knowledgePoints: ['加法'] }), generation);
+  await moreAction(page, 'dismissReview');
+  await page.mouse.click(160, 200);
+  assert.equal(await page.locator('#focusBox').isVisible(), false);
+  const second = await request(page);
+  assert.equal((await freezeWithTools(page, second)).focus, undefined);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), original);
+});
+test('teacher focus follows viewport zoom, is keyboard accessible and cannot survive a new sheet', async t => {
+  const { page } = await environment(t, { width: 640, height: 480 });
+  page.setDefaultTimeout(3500);
+  await start(page);
+  await page.locator('#stage').press('+');
+  await selectArea(page, [160, 120], [480, 360]);
+  assert.ok(await page.locator('#focusBox').isVisible());
+  const frame = await freezeWithTools(page, await request(page));
+  assert.deepEqual(frame.focus, { x: 192, y: 144, width: 256, height: 192 });
+  await page.locator('#resumeReview').click();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#focusBox').isVisible(), false);
+  await moreAction(page, 'selectFocus');
+  const box = page.locator('#focusBox');
+  const before = await box.boundingBox();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('Shift+ArrowDown');
+  const after = await box.boundingBox();
+  assert.ok(after.x > before.x && after.height > before.height);
+  await page.keyboard.press('Enter');
+  assert.ok(await box.isVisible());
+  await page.locator('#pauseVideo').click();
+  assert.equal(await box.isVisible(), false);
+});
+test('teacher comparison is explicit, cropped when selected, absent on normal reviews and erased on stop', async t => {
+  const { page } = await environment(t, { width: 640, height: 480 });
+  page.setDefaultTimeout(4000);
+  await start(page);
+  await selectArea(page, [80, 80], [400, 240]);
+  assert.ok(await page.locator('#focusBox').isVisible());
+  await moreAction(page, 'sampleSave');
+  assert.equal(await page.evaluate(() => window.__messages.some(i => i.type === 'review_requested')), false);
+  await page.locator('#pauseVideo').click();
+  await showTools(page);
+  await page.locator('#pauseVideo').click();
+  const normal = await freezeWithTools(page, await request(page));
+  assert.equal(normal.comparisons, undefined);
+  await page.locator('#resumeReview').click();
+  await moreAction(page, 'sampleCompare');
+  const gen = await page.evaluate(() => window.__messages.findLast(i => i.type === 'review_requested').payload.generation);
+  const comparison = await freezeWithTools(page, gen);
+  assert.equal(comparison.comparisons.length, 1);
+  assert.equal(comparison.comparisons[0].width, 320);
+  assert.equal(comparison.comparisons[0].height, 160);
+  assert.match(comparison.comparisons[0].dataUrl, /^data:image\/jpeg;base64,/);
+  assert.ok(Buffer.from(comparison.comparisons[0].dataUrl.split(',')[1], 'base64').length <= 128 * 1024);
+  assert.equal(comparison.dataUrl, normal.dataUrl);
+  await assert.rejects(freeze(page, gen), /更新教室端/, 'a second request cannot retrieve context as a legacy host');
+  assert.equal(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, window.__messages]).includes('data:image/')), false);
+  await page.locator('#stopVideo').click();
+  await start(page);
+  await page.locator('#moreButton').click();
+  if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, 'more-controls.png') });
+  await page.locator('#comparisonTools').click();
+  assert.ok(await page.locator('#sampleCompare').isDisabled());
+  assert.ok(await page.locator('#sampleClear').isDisabled());
+});
+test('three saved samples leave the fourth sheet available for comparison and expire without interrupting review', async t => {
+  const { page } = await environment(t, { width: 640, height: 480 });
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.evaluate(() => { window.__writingSheet = 11; });
+  await start(page);
+  for (let i = 1; i <= 3; ++i) {
+    await moreAction(page, 'sampleSave');
+    assert.match(await page.locator('#sampleBack').textContent(), new RegExp(i + ' / 3'));
+    assert.ok(await page.locator('#sampleSave').isDisabled());
+    // Wait for the new sheet's ink in the video, independent of the host's frame rate.
+    await page.evaluate(step => { window.__writingSheet = step; }, 11 + i);
+    await page.locator('#pauseVideo').click();
+    await page.locator('#frozenFrame').waitFor({ state: 'hidden' });
+    await page.waitForFunction(y => {
+      const line = document.createElement('canvas');
+      line.width = 116; line.height = 40;
+      const ctx = line.getContext('2d');
+      ctx.drawImage(document.getElementById('video'), 60, y - 32, 116, 40, 0, 0, 116, 40);
+      return ctx.getImageData(0, 0, 116, 40).data.some((v, n) => n % 4 === 0 && v < 100);
+    }, [212, 272, 332][i - 1]);
+  }
+  await showTools(page);
+  await page.locator('#pauseVideo').click();
+  await page.locator('#moreButton').click();
+  await page.locator('#comparisonTools').click();
+  assert.ok(await page.locator('#sampleSave').isDisabled(), 'the fourth sheet stays current');
+  assert.ok(await page.locator('#sampleCompare').isEnabled());
+  assert.equal(await page.evaluate(() => window.__messages.some(m => m.type === 'review_requested')), false);
+  if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, 'comparison-full.png') });
+  await page.locator('#sampleCompare').click();
+  const gen = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload.generation);
+  const frame = await freezeWithTools(page, gen);
+  assert.equal(frame.comparisons.length, 3);
+  assert.equal(new Set(frame.comparisons.map(item => item.dataUrl)).size, 3);
+  assert.match(frame.dataUrl, /^data:image\/png;base64,/);
+  await page.clock.fastForward('44:00');
+  assert.match(await page.locator('#sampleBack').textContent(), /3 \/ 3/);
+  await page.clock.fastForward('01:01');
+  assert.match(await page.locator('#sampleBack').textContent(), /3 \/ 3/, 'do not discard an in-flight review');
+  await completeReview(page, gen);
+  await page.clock.fastForward('00:31');
+  assert.match(await page.locator('#sampleBack').textContent(), /0 \/ 3/);
+  assert.ok(await page.locator('#sampleClear').isDisabled());
+  assert.ok(await page.locator('#sampleCompare').isDisabled());
+  assert.ok(await page.locator('#frozenFrame').isVisible(), 'expiry keeps the current sheet frozen');
+  assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'review_requested').length), 1);
+});
 async function rejectOld(page, generation) {
   assert.deepEqual(await page.evaluate(generation => ['freezeFrame', 'resumeReview', 'setReviewState'].map(name => {
     try { window.booth[name]({ generation, state: 'complete', verdict: 'correct', strength: '旧结论', knowledgePoints: ['因式分解'] }); return false; }
@@ -491,7 +757,9 @@ test('opt-in capture, synchronous bridge, frozen image, manual continuation and 
   assert.equal(requests.filter(url => url.includes('preparation')).length, 0);
   assert.equal(await page.locator('video').count(), 1);
   assert.equal(await page.locator('#empty').isVisible(), true);
-  await start(page); const generation = await request(page), frame = await freeze(page, generation);
+  await start(page); const generation = await request(page);
+  await assert.rejects(freeze(page, generation, false), /确认当前定格作答/);
+  const frame = await freeze(page, generation);
   assert.equal(await page.locator('#stage.is-frozen').count(), 1);
   assert.equal(await page.locator('#reviewPhase').textContent(), '分析中…');
   assert.equal(frame.width, 640); assert.equal(frame.height, 480); assert.equal(frame.generation, generation);
@@ -522,6 +790,7 @@ test('pause and review use identical transformed pixels, no transformed frozen i
   assert.equal(frame.dataUrl, paused); assert.equal(frame.width, 480); assert.equal(frame.height, 640); assert.equal(frame.rotation, 90); assert.equal(frame.mirrored, true);
   assert.equal(await page.locator('#frozenFrame').evaluate(node => getComputedStyle(node).transform), 'none');
   assert.equal(await page.locator('#rotateVideo').isDisabled(), true);
+  await completeReview(page, generation);
   await page.locator('#resumeReview').click(); await rejectOld(page, generation);
   assert.equal(await page.locator('#frozenFrame').getAttribute('src'), paused, 'a stalled local camera retains the last work');
   await page.evaluate(() => { window.__synthRunning = true; });
@@ -721,7 +990,7 @@ test('placement waits for a manual camera start, supports a refreshed USB select
   await page.evaluate(() => { window.__liveHostedStream = document.getElementById('video').srcObject; });
   await page.waitForFunction(() => document.getElementById('sourcePanel').hidden);
   await page.getByRole('button', { name: '显示展台工具栏' }).click();
-  await page.locator('#sourceButton').click();
+  await moreAction(page, 'sourceButton');
   const whileLive = await hostedMessage(page, 'list_cameras', 2);
   await replyWithDevices(page, whileLive.id, [usb, onboard]);
   const settledBeforeRefresh = await page.evaluate(() => window.__messages.filter(m => /^camera_(requested|settled|stopped)$/.test(m.type)).length);
@@ -742,15 +1011,23 @@ test('placement waits for a manual camera start, supports a refreshed USB select
     window.__messages.some(m => m.type === 'camera_stopped' && m.payload.id === id), second.id);
   await assertCameraError('教室端摄像头已断开，请重试。');
 });
-test('two seconds without decoded frames invalidates once and rejects old completion', async t => {
-  const { page } = await environment(t); await start(page); const generation = await request(page); await freeze(page, generation);
+test('two seconds without decoded frames preserves held work, cancels explicitly, and invalidates unheld live video once', async t => {
+  const { page } = await environment(t); await start(page); const generation = await request(page); const held = await freeze(page, generation);
   const ratios = () => page.evaluate(() => window.__messages.filter(message =>
     message.type === 'window' && message.payload.action === 'picture_aspect').map(message => message.payload.ratio));
   const before = await ratios();
   await page.evaluate(() => { window.__synthRunning = false; });
   await page.waitForFunction(() => document.getElementById('status').textContent.includes('画面已中断'));
-  const count = await page.evaluate(() => window.__messages.filter(message => message.type === 'review_invalidated').length);
+  assert.equal((await freeze(page, generation)).dataUrl, held.dataUrl);
+  await page.locator('#resumeReview').click();
   await rejectOld(page, generation);
+  await page.evaluate(() => { window.__synthRunning = true; });
+  await page.waitForFunction(() => document.getElementById('video').getVideoPlaybackQuality().totalVideoFrames > 0);
+  await page.locator('#pauseVideo').click();
+  await page.waitForFunction(() => document.getElementById('frozenFrame').hidden);
+  const count = await page.evaluate(() => window.__messages.filter(message => message.type === 'review_invalidated').length + 1);
+  await page.evaluate(() => { window.__synthRunning = false; });
+  await page.waitForFunction(() => document.getElementById('status').textContent.includes('画面已中断'));
   await page.evaluate(() => { window.__synthRunning = true; });
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
   assert.equal(await page.evaluate(() => window.__messages.filter(message => message.type === 'review_invalidated').length), count);
@@ -771,9 +1048,12 @@ test('permissions, no devices, track end and canceled pending camera remain reco
   await page.evaluate(() => { window.booth.stop(); window.__resolveCamera(); });
   await page.waitForFunction(() => window.__captures.at(-1).getVideoTracks()[0].readyState === 'ended');
   await page.evaluate(() => { window.__delayCamera = false; }); await start(page);
-  const generation = await request(page); await freeze(page, generation);
+  const generation = await request(page); const saved = await freeze(page, generation);
   await page.evaluate(() => window.__captures.at(-1).getVideoTracks()[0].dispatchEvent(new Event('ended')));
-  await rejectOld(page, generation); assert.match(await page.locator('#status').textContent(), /已断开/);
+  assert.match(await page.locator('#status').textContent(), /已断开/);
+  assert.equal((await freeze(page, generation)).dataUrl, saved.dataUrl);
+  await page.locator('#stopVideo').click();
+  await rejectOld(page, generation);
 });
 function preparationAttempts(page) {
   return page.evaluate(() => window.__messages.filter(message => message.type === 'prepare_phone').length);
@@ -782,7 +1062,7 @@ test('phone selection releases the local camera and allows manual retry after au
   const env = await environment(t), { page } = env; await start(page);
   const generation = await request(page); await freeze(page, generation);
   assert.equal(await preparationAttempts(page), 0);
-  await page.locator('#sourceButton').click(); await page.locator('#phoneSource').click();
+  await moreAction(page, 'sourceButton'); await page.locator('#phoneSource').click();
   assert.equal(await page.evaluate(() => window.__captures[0].getVideoTracks()[0].readyState), 'ended'); await rejectOld(page, generation);
   assert.equal(await page.getByRole('button', { name: '正在准备…' }).isDisabled(), true);
   assert.equal(await preparationAttempts(page), 1);
@@ -931,7 +1211,7 @@ test('online QR stays open until a presented frame and a delayed frame clears th
   assert.equal(await page.locator('#stage.has-video').count(), 1, 'steady playback is present throughout the polling check');
   assert.equal(polls(), settled, 'stable display does not poll the desktop config');
   await showTools(page);
-  await page.locator('#sourceButton').click();
+  await moreAction(page, 'sourceButton');
   await page.clock.runFor(2300);
   assert.ok(polls() > settled, 'opening sources refreshes the desktop config');
 });
@@ -999,10 +1279,12 @@ test('LAN WebRTC camera replacement keeps live status off the picture and report
   await phone.waitForFunction(() => document.querySelector('video').style.getPropertyValue('--video-angle') === '90deg');
   await page.waitForFunction(() => document.getElementById('video').style.getPropertyValue('--video-angle') === '90deg');
   const generation = await request(page); await freeze(page, generation);
+  await phone.locator('#phoneMore').click();
   await phone.locator('#frontCamera').click();
   await phone.waitForFunction(() => window.__cameraCalls >= 2);
   await page.waitForFunction(() => document.getElementById('status').textContent === '手机正在展示。');
   assert.equal(await page.locator('#reviewPanel').isVisible(), true);
+  await completeReview(page, generation);
   await page.locator('#resumeReview').click();
   await rejectOld(page, generation);
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
@@ -1072,6 +1354,7 @@ test('phone stats show the selected route and report sanitized rates even with t
   const line = page.locator('#sourceStats');
   assert.equal(await line.isVisible(), false);
   await showTools(page);
+  await page.locator('#moreButton').press('Enter');
   await page.locator('#sourceButton').press('Enter');
   await line.filter({ hasText: '局域网直连 · 1920×1080 · 24 fps · 8 Mbps · H.264 · 网络受限' }).waitFor();
   assert.ok(await inFirstView(page, 'sourceStats', 12), 'stats visible in the narrow phone panel');
@@ -1109,7 +1392,7 @@ test('phone stats show the selected route and report sanitized rates even with t
   await page.keyboard.press('ArrowRight');
   await page.waitForFunction(() => document.getElementById('sourceStats').scrollLeft > 0);
   await page.keyboard.press('Escape');
-  await page.locator('#sourceButton:focus').waitFor();
+  await page.locator('#moreButton:focus').waitFor();
   assert.equal(await line.isVisible(), false);
   assert.equal(await page.evaluate(() => window.__messages.some(m => m.type === 'report_status')), false);
   await page.evaluate(() => {
@@ -1336,6 +1619,7 @@ test('R2 waits for the new frame and switch, keeping the picture, transforms, he
   assert.deepEqual([reports[1].freezeCount, reports[1].totalFreezesDuration, reports[1].availKbps, reports[1].recoveries], [2, 1, 1888.125, 1]);
   const latest = await page.evaluate(() => window.booth.diagnostics());
   assert.deepEqual([latest.availKbps, latest.recoveries, latest.encoderImplementation], [1888.125, 1, 'D3D12VideoEncodeAccelerator']);
+  await completeReview(page, generation);
   await page.locator('#resumeReview').click();
   assert.equal(await visiblePhonePixels(page), true, 'resuming review shows actual pixels from the replacement stream');
 });
@@ -1444,7 +1728,7 @@ for (const ending of ['stop', 'phone-off', 'source-switch', 'disconnect']) test(
   if (ending === 'stop') { await showTools(page); await page.locator('#stopVideo').click(); }
   if (ending === 'phone-off') await phone.locator('#stopPhone').click();
   if (ending === 'source-switch') {
-    await showTools(page); await page.locator('#sourceButton').click(); await page.locator('#localSource').click();
+    await moreAction(page, 'sourceButton'); await page.locator('#localSource').click();
   }
   if (ending === 'disconnect') sockets.get('viewer').send(JSON.stringify({ type: 'peer', present: false }));
   const summary = await page.waitForFunction(() => window.__messages.find(m => m.type === 'report_status')?.payload).then(result => result.jsonValue());
@@ -1493,6 +1777,7 @@ test('public receiver keeps same stream and frozen review across replaceTrack', 
   assert.equal(await page.locator('#video').evaluate(video => video.srcObject.id), streamId);
   await page.waitForFunction(() => document.getElementById('status').textContent === '手机摄像头已打开。');
   assert.equal(await page.locator('#reviewPanel').isVisible(), true);
+  await completeReview(page, generation);
   await page.locator('#resumeReview').click(); await rejectOld(page, generation);
   await page.waitForFunction(() => !document.getElementById('requestReview').disabled);
   assert.equal(await page.locator('#status').evaluate(node => getComputedStyle(node).clipPath), 'inset(50%)');
@@ -1884,8 +2169,9 @@ test('restoring a minimized window keeps live state and still rejects stale snap
   });
   assert.equal(await page.locator('#empty').isVisible(), false);
   await page.evaluate(() => document.getElementById('requestReview').click());
-  const generation = await page.evaluate(() => window.__messages.findLast(message => message.type === 'review_requested').payload.generation);
-  await assert.rejects(freeze(page, generation), /新鲜画面/);
+  assert.match(await page.locator('#status').textContent(), /新鲜画面|恢复|中断/);
+  assert.equal(await page.evaluate(() => window.__messages.some(message => message.type === 'review_requested')), false,
+    'stale pixels are rejected before any billable request');
   await page.evaluate(() => { window.__synthRunning = true; });
   await page.waitForFunction(() => document.getElementById('stage').classList.contains('has-video'));
 });
@@ -1929,7 +2215,9 @@ test('a second touch ends the window drag before pinching, and a zoomed picture 
   const panned = await transform();
   assert.equal(panned[0], zoomed[0]);
   assert.ok(panned[1] > zoomed[1]);
-  assert.equal(await page.locator('#stopVideo').isVisible(), false);
+  assert.equal(await page.locator('#stopVideo').isVisible(), true);
+  assert.equal(await page.locator('#moreButton').isVisible(), true);
+  assert.equal(await page.locator('#sourceButton').isVisible(), false);
   assert.deepEqual(await windowMoves(page), drag);
 });
 
@@ -2070,7 +2358,7 @@ test('pixel, line and page wheels remain proportional and the toolbar zoom badge
   assert.ok(smallStep > 1.01 && smallStep < 1.02, `one -4 CSS-pixel step gave ${smallStep}×`);
   assert.equal(await badge.textContent(), '101%');
   assert.ok(await inFirstView(page, 'zoomBadge'));
-  assert.ok(await inFirstView(page, 'sourceButton'));
+  assert.ok(await inFirstView(page, 'moreButton'));
   await badge.press('Enter');
   assert.equal(await scale(), 1);
   assert.equal(await badge.isVisible(), false);
@@ -2142,7 +2430,7 @@ function inFirstView(page, id, size = 44) {
   }, size);
 }
 async function assertPicturePanelFits(page) {
-  for (const id of ['rotateVideo', 'mirrorVideo', 'zoomOut', 'zoomReset', 'zoomIn', 'resetProcess', 'openWorkshop']) {
+  for (const id of ['selectFocus', 'comparisonTools', 'rotateVideo', 'mirrorVideo', 'sourceButton', 'zoomOut', 'zoomReset', 'zoomIn', 'resetProcess', 'openWorkshop']) {
     assert.ok(await inFirstView(page, id), `${id} has a fully reachable 44px target`);
   }
   const layout = await page.locator('#morePanel').evaluate(panel => {
@@ -2216,7 +2504,7 @@ for (const [width, height, deviceScaleFactor] of [[580, 440, 1], [360, 280, 1], 
   await page.locator('#connectCamera').click();
   await page.locator('#sourcePanel').waitFor({ state: 'hidden' });
   await page.getByRole('button', { name: '显示展台工具栏' }).press('Enter');
-  await page.locator('#sourceButton').click();
+  await moreAction(page, 'sourceButton');
   await stats.filter({ hasText: /电脑 \/ USB · 640×480 · [\d.]+\s+fps/ }).waitFor({ timeout: 5000 });
   assert.ok(await inFirstView(page, 'sourceStats', 12));
   assert.equal(await stats.getAttribute('tabindex'), null);
@@ -2319,7 +2607,8 @@ for (const [width, height] of [[580, 440], [360, 280]]) test(`layout, keyboard a
   await assertBorderless();
   const show = page.getByRole('button', { name: '显示展台工具栏' });
   await show.waitFor();
-  assert.equal(await page.locator('#stopVideo').isVisible(), false);
+  for (const id of ['pauseVideo', 'requestReview', 'listenLesson', 'moreButton', 'stopVideo']) assert.ok(await reachable(id), id);
+  assert.equal(await page.locator('#sourceButton').isVisible(), false);
   assert.ok(await reachable('resizeGrip'));
   assert.ok(await reachable('toggleControls'));
   assert.equal(await show.getAttribute('aria-expanded'), 'false');
@@ -2336,16 +2625,19 @@ for (const [width, height] of [[580, 440], [360, 280]]) test(`layout, keyboard a
       return glass.borderWidth === '1px' && glass.backdropFilter === 'none';
     }), true, group);
   }
-  for (const id of ['dragHandle', 'toggleControls', 'sourceButton', 'minimizeWindow', 'closeWindow', 'pauseVideo', 'moreButton', 'requestReview', 'stopVideo', 'resizeGrip']) {
+  for (const id of ['dragHandle', 'toggleControls', 'minimizeWindow', 'closeWindow', 'pauseVideo', 'moreButton', 'requestReview', 'stopVideo', 'resizeGrip']) {
     assert.ok(await reachable(id), id);
     assert.equal(await page.locator('#' + id).evaluate(node => getComputedStyle(node).borderWidth), '0px', id);
   }
   assert.equal(await page.locator('#stopVideo span').isVisible(), true);
   assert.equal(await page.getByRole('button', { name: '停止展示' }).count(), 1);
   await page.touchscreen.tap(width / 2, height / 2);
-  assert.equal(await page.locator('#stopVideo').isVisible(), false);
+  assert.equal(await page.locator('#stopVideo').isVisible(), true);
   await page.locator('#resizeGrip').focus();
-  await page.keyboard.press('Shift+Tab');
+  for (const id of ['stopVideo', 'moreButton', 'listenLesson', 'requestReview', 'pauseVideo', 'toggleControls']) {
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.id), id);
+  }
   await page.locator('#toggleControls:focus-visible').waitFor();
   assert.equal(await show.evaluate(node => getComputedStyle(node, '::before').opacity), '1');
   await page.keyboard.press('Enter');
@@ -2410,11 +2702,11 @@ test('floating controls time out only on an unobstructed live picture', async t 
   const afterHideDelay = () => new Promise(resolve => setTimeout(resolve, 3700));
   await show.waitFor();
   await tapPaper();
-  await page.locator('#sourceButton').waitFor();
+  await page.locator('#windowControls').waitFor();
   await show.waitFor({ timeout: 5200 });
 
   await tapPaper();
-  await page.locator('#sourceButton').click();
+  await moreAction(page, 'sourceButton');
   await page.locator('#localSource:focus').waitFor();
   await afterHideDelay();
   assert.equal(await page.locator('#sourcePanel').isVisible(), true);
@@ -2426,7 +2718,7 @@ test('floating controls time out only on an unobstructed live picture', async t 
   await afterHideDelay();
   assert.equal(await page.locator('#frozenFrame').isVisible(), true);
   assert.equal(await show.count(), 0);
-  await page.getByRole('button', { name: '取消定格' }).click();
+  await page.getByRole('button', { name: '继续展示' }).click();
   await show.waitFor();
   assert.equal(await page.locator('#toggleControls:focus-visible').count(), 0);
   await page.evaluate(() => window.booth.setNativeStatus('无法连接摄像头，请重试。'));
@@ -2458,12 +2750,14 @@ test('touch and mouse tool actions still time out while keyboard navigation hold
     await page.locator('#moreButton:focus').waitFor();
     await timesOut('moreButton');
   }
-  for (const closer of ['closeSource', 'sourceButton']) {
+  for (const closer of ['closeSource', 'moreButton']) {
     await open();
-    await control('sourceButton').click();
+    await moreAction(page, 'sourceButton');
+    assert.ok(await inFirstView(page, 'stopVideo'), 'source chooser never covers Stop');
+    assert.ok(await inFirstView(page, 'moreButton'), 'the same button can dismiss the chooser');
     await control(closer).click();
-    await page.locator('#sourceButton:focus').waitFor();
-    await timesOut('sourceButton');
+    await page.locator('#moreButton:focus').waitFor();
+    await timesOut('moreButton');
   }
   await open();
   const grip = await control('resizeGrip').boundingBox();
@@ -2474,13 +2768,16 @@ test('touch and mouse tool actions still time out while keyboard navigation hold
   assert.deepEqual(await page.evaluate(() => window.__messages.filter(message => message.payload.action?.startsWith('resize')).map(message => message.payload.action)), ['resize_mouse']);
   await timesOut('resizeGrip');
 
-  // Navigate from the still-focused resize handle back to the wake target by keyboard.
-  await page.keyboard.press('Shift+Tab');
+  // Walk through every direct action before returning to the wake target.
+  for (const id of ['stopVideo', 'moreButton', 'listenLesson', 'requestReview', 'pauseVideo', 'toggleControls']) {
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.id), id);
+  }
   await page.locator('#toggleControls:focus-visible').waitFor();
   await page.keyboard.press('Enter');
   await hide.waitFor();
   await page.keyboard.press('Tab');
-  await page.locator('#sourceButton:focus-visible').waitFor();
+  await page.locator('#minimizeWindow:focus-visible').waitFor();
   await new Promise(resolve => setTimeout(resolve, 3700));
   assert.equal(await hide.isVisible(), true);
   await page.keyboard.press('Shift+Tab');
@@ -2499,16 +2796,17 @@ test('narrow float keeps the USB camera label and inset keyboard outline within 
     await start(page, { clean: true });
     const wake = page.getByRole('button', { name: '显示展台工具栏' });
     await wake.click();
+    await page.locator('#moreButton').press('Enter');
     const source = page.locator('#sourceButton');
-    assert.equal(await source.getAttribute('title'), '选择画面来源：' + label);
-    assert.equal(await source.getAttribute('aria-label'), label + '，选择画面来源');
-    assert.equal(await source.locator('span').evaluate(name => name.scrollWidth > name.clientWidth), truncated);
-    await page.keyboard.press('Tab');
+    assert.equal(await source.getAttribute('title'), '切换设备，当前为' + label);
+    assert.equal(await source.getAttribute('aria-label'), '切换设备，当前为' + label);
+    assert.equal(await source.locator('#sourceName').evaluate(name => name.scrollWidth > name.clientWidth), truncated);
+    await page.locator('#mirrorVideo').focus(); await page.keyboard.press('Tab');
     await page.locator('#sourceButton:focus-visible').waitFor();
     assert.deepEqual(await source.evaluate(button => {
       const style = getComputedStyle(button);
-      return [style.outlineOffset, style.boxShadow];
-    }), ['-4px', 'none']);
+      return [style.outlineOffset, style.outlineWidth !== '0px'];
+    }), ['-4px', true]);
     const [left, right] = await Promise.all([page.locator('.movement-tools').boundingBox(), page.locator('.source-and-window').boundingBox()]);
     assert.ok(left.x + left.width + 7 <= right.x && right.x + right.width <= 360 - 8, 'top groups fit without collision');
     assert.ok(await inFirstView(page, 'sourceButton'));
@@ -2527,9 +2825,9 @@ test('narrow forced-color float keeps its borderless stage and keyboard targets'
   await page.getByRole('button', { name: '显示展台工具栏' }).press('Enter');
   assert.deepEqual(await page.locator('.movement-tools, .source-and-window, .display-tools, .primary-tools, .window-controls')
     .evaluateAll(groups => groups.map(group => getComputedStyle(group, '::before').display)), Array(5).fill('none'));
+  await page.locator('#moreButton').press('Enter');
   assert.equal(await page.locator('#sourceButton').evaluate(node => getComputedStyle(node).borderTopWidth), '1px');
   assert.equal(await page.locator('#sourceName').evaluate(name => name.scrollWidth > name.clientWidth), false);
-  await page.locator('#moreButton').press('Enter');
   await assertPicturePanelFits(page);
   await page.keyboard.press('Escape');
   const generation = await request(page);
@@ -2620,6 +2918,186 @@ async function approvedPhone(t, { share = false } = {}) {
   return { page, phone, sockets, signalMessages };
 }
 
+test('teacher last successful phone use wins on reopen without automatically turning on any sensor', async t => {
+  const { page, phone } = await approvedPhone(t);
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await page.locator('#stopVideo').click();
+  await page.reload();
+  await page.waitForFunction(() => window.booth?.ready);
+  assert.equal(await page.evaluate(() => document.querySelector('.empty-actions button:first-child').id), 'choosePhone');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'choosePhone');
+  assert.deepEqual(await page.evaluate(() => [window.__cameraCalls, window.__microphoneCalls.length]), [0, 0]);
+  await start(page);
+  await page.locator('#stopVideo').click();
+  await page.reload();
+  await page.waitForFunction(() => window.booth?.ready);
+  assert.equal(await page.evaluate(() => document.querySelector('.empty-actions button:first-child').id), 'startCamera');
+  assert.equal(await page.evaluate(() => window.__cameraCalls), 0);
+});
+test('identity labels are rejected before the board or the paired phone can publish them', async t => {
+  const { page, phone, signalMessages } = await approvedPhone(t);
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await phone.locator('#mobileReview').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
+  const generation = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload.generation);
+  await freeze(page, generation);
+  const deliver = fields => page.evaluate(({ generation, fields }) => window.booth.setReviewState({
+    generation, state: 'complete', verdict: 'correct', strength: '等式成立。', nextStep: '', knowledgePoints: [], ...fields
+  }), { generation, fields });
+  for (const fields of [
+    { strength: '姓名 虚构甲，学号 0001，3+2=5 成立。' }, { nextStep: '学号０００１。' },
+    { strength: '姓名虚构甲，3+2=5 成立。' }, { nextStep: '请检查，姓名Alex。' },
+    { knowledgePoints: ['姓名虚构甲'] }, { strength: '等式成立，姓', nextStep: '名虚构甲。' },
+    { strength: '姓名', nextStep: '虚构甲。' }, { knowledgePoints: ['姓名 虚构甲'] },
+    { knowledgePoints: ['学', '号', '0001'] }, { nextStep: '学号', knowledgePoints: ['A0001'] },
+    { knowledgePoints: ['姓', '名', '虚', '构甲'] }, { strength: '等式成立，姓', nextStep: '名 虚 构 甲。' }
+  ]) {
+    await assert.rejects(deliver(fields), /点评结果.*无效/);
+    assert.doesNotMatch(await page.locator('#reviewPanel').textContent(), /虚构甲|0001|０００１/);
+  }
+  await deliver({ strength: '学号是否属于定量数据？', knowledgePoints: ['姓名的拼写', '姓名书写规范', '姓名首字母'] });
+  await phone.getByText('学号是否属于定量数据？').waitFor();
+  assert.doesNotMatch(JSON.stringify(signalMessages.filter(m => m.type === 'board_state').map(m => m.payload.review)), /虚构甲|0001|０００１/);
+});
+
+test('orientation lock and rotation preserve the selected sample across live phone work', async t => {
+  const { page, phone, signalMessages, sockets } = await approvedPhone(t);
+  const state = () => signalMessages.findLast(m => m.type === 'board_state').payload;
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await moreAction(page, 'sampleSave');
+  await phone.getByRole('button', { name: '继续展示', exact: true }).click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  assert.equal(state().sampleCount, 1);
+  for (const [id, angle] of [['lockOrientation', 0], ['rotateVideo', 90]]) {
+    const count = signalMessages.filter(m => m.type === 'orientation').length;
+    if (!await phone.locator('#phoneTools').isVisible()) await phone.locator('#phoneMore').click();
+    await phone.locator('#' + id).click();
+    for (let i = 0; i < 50 && signalMessages.filter(m => m.type === 'orientation').length === count; ++i) await phone.waitForTimeout(20);
+    assert.ok(signalMessages.filter(m => m.type === 'orientation').length > count);
+    // A stale command after the orientation message requests the board's authoritative state without changing it.
+    sockets.get('viewer').send(JSON.stringify({ type: 'control_cmd', payload: { cmdId: id, action: 'sample_save', workItemId: -1 } }));
+    const ack = () => signalMessages.find(m => m.type === 'cmd_ack' && m.payload.cmdId === id);
+    for (let i = 0; i < 50 && !ack(); ++i) await phone.waitForTimeout(20);
+    assert.equal(ack()?.payload.ok, false);
+    assert.equal(state().angle, angle);
+    assert.equal(state().sampleCount, 1, id);
+    assert.equal(state().canCompare, true);
+  }
+  await moreAction(page, 'sampleCompare');
+  const generation = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload.generation);
+  const frame = await freezeWithTools(page, generation);
+  assert.equal(frame.comparisons.length, 1);
+  assert.equal(frame.rotation, 90);
+});
+
+test('local rotation and mirror keep saved upright work until the source changes', async t => {
+  const { page } = await environment(t);
+  page.setDefaultTimeout(4000);
+  await start(page);
+  await moreAction(page, 'sampleSave');
+  await page.locator('#pauseVideo').click();
+  for (const id of ['rotateVideo', 'mirrorVideo']) {
+    await moreAction(page, id);
+    assert.match(await page.locator('#comparisonTools').textContent(), /1/, id);
+  }
+  await moreAction(page, 'sourceButton');
+  await page.locator('#phoneSource').click();
+  assert.doesNotMatch(await page.locator('#comparisonTools').textContent(), /1/);
+});
+
+test('teacher phone and board agree on a real WebRTC selection, explicit sample comparison, privacy and work boundaries', async t => {
+  const { page, phone, signalMessages, sockets } = await approvedPhone(t);
+  const lastBoard = () => signalMessages.findLast(m => m.type === 'board_state')?.payload;
+  const reviews = () => page.evaluate(() => window.__messages.filter(m => m.type === 'review_requested').map(m => m.payload));
+  const menu = async id => {
+    if (!await phone.locator('#phoneTools').isVisible()) await phone.locator('#phoneMore').click();
+    await phone.locator('#' + id).click();
+  };
+  await phone.evaluate(() => { window.__writingSheet = 2; });
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await phone.waitForFunction(() => window.__mediaPeers.at(-1)?.sctp?.state === 'connected');
+  assert.equal(lastBoard().boothTools, 1);
+  assert.equal(lastBoard().sampleCount, 0);
+  const video = await phone.locator('#phoneVideo').boundingBox();
+  const at = (x, y) => [video.x + x * video.width, video.y + y * video.height];
+  await selectArea(phone, at(.1, .1), at(.8, .57));
+  try {
+    await page.locator('#focusBox').waitFor();
+  } catch (error) {
+    t.diagnostic(JSON.stringify({ video, messages: signalMessages.filter(m => m.type === 'control_cmd' || m.type === 'cmd_ack'),
+      lastBoard: lastBoard(), phone: await phone.locator('body').innerText() }));
+    throw error;
+  }
+  await phone.locator('#thumbFocus').waitFor();
+  const first = lastBoard(), focus = first.focus;
+  assert.ok(Math.abs(focus.x - 1000) < 65 && Math.abs(focus.width - 7000) < 65, JSON.stringify(focus));
+  assert.equal(first.canSave, true);
+  assert.equal(first.canCompare, false);
+  assert.deepEqual(await reviews(), []);
+  const hint = await page.locator('#status').boundingBox(), mark = await page.locator('#focusBox').boundingBox();
+  assert.ok(hint.y > mark.y + mark.height || hint.y + hint.height < mark.y, 'the hint stays clear of the selected formula');
+  if (process.env.BOOTH_SCREENSHOTS === '1') {
+    await page.screenshot({ path: path.join(shots, 'board-focus.png') });
+    await phone.screenshot({ path: path.join(shots, 'phone-focus.png') });
+  }
+  await menu('sampleSave');
+  await phone.getByText('1 / 3', { exact: true }).waitFor();
+  assert.equal(lastBoard().canSave, false);
+  assert.equal(lastBoard().canCompare, false);
+  assert.deepEqual(await reviews(), []);
+  const previous = signalMessages.find(m => m.type === 'control_cmd' && m.payload.action === 'focus_set');
+  if (await phone.locator('#phoneTools').isVisible()) await phone.locator('#phoneMore').click();
+  await phone.evaluate(() => { window.__writingSheet = 1; });
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  assert.notEqual(lastBoard().workItemId, first.workItemId);
+  assert.equal(lastBoard().focus, null);
+  assert.equal(lastBoard().sampleCount, 1);
+  assert.equal(lastBoard().canCompare, true);
+  assert.equal(await page.locator('#focusBox').isVisible(), false);
+  await phone.locator('#mobileReview').click();
+  await page.locator('#reviewPanel').waitFor();
+  const normal = (await reviews()).at(-1).generation;
+  const work = await freezeWithTools(page, normal);
+  assert.ok(!work.comparisons && !work.focus);
+  await completeReview(page, normal);
+  await phone.getByText('算式正确。').waitFor();
+  assert.equal(lastBoard().canCompare, true, 'a completed ordinary review can be compared without dismissal');
+  await menu('sampleCompare');
+  await page.waitForFunction(() => window.__messages.filter(m => m.type === 'review_requested').length === 2);
+  const current = (await reviews()).at(-1).generation;
+  await rejectOld(page, normal);
+  const comparison = await freezeWithTools(page, current);
+  assert.equal(comparison.dataUrl, work.dataUrl);
+  assert.equal(comparison.comparisons.length, 1);
+  assert.ok(Math.abs(comparison.comparisons[0].width / work.width - .7) < .02);
+  assert.equal(lastBoard().comparing, true);
+  await completeReview(page, current);
+  await phone.getByText('算式正确。').waitFor();
+  await menu('sampleClear');
+  await page.locator('#reviewPanel').waitFor({ state: 'hidden' });
+  await rejectOld(page, current);
+  const after = lastBoard();
+  assert.equal(after.phase, 'frozen');
+  assert.equal(after.comparing, false);
+  assert.equal(after.sampleCount, 0);
+  assert.equal(after.focus, null);
+  sockets.get('viewer').send(JSON.stringify({ ...previous, payload: { ...previous.payload, cmdId: 'late-focus' } }));
+  sockets.get('viewer').send(JSON.stringify({ type: 'control_cmd', payload: { action: 'focus_set', cmdId: 'bad-area',
+    baseStateVersion: after.stateVersion, workItemId: after.workItemId, payload: { focus: { ...focus, width: 10001 } } } }));
+  await page.waitForTimeout(250);
+  for (const cmdId of ['late-focus', 'bad-area'])
+    assert.equal(signalMessages.find(m => m.type === 'cmd_ack' && m.payload.cmdId === cmdId)?.payload.ok, false);
+  assert.equal(lastBoard().focus, null);
+  assert.equal((await reviews()).length, 2);
+  assert.ok(!JSON.stringify(signalMessages).includes('data:image/'), 'pictures stay off the signaling socket');
+  assert.ok(!JSON.stringify(await reviews()).includes('data:image/'), 'review events contain only small metadata');
+});
+
 test('a stable live scene change resets only the writing history, not the phone microphone', async t => {
   const { page, phone, signalMessages } = await approvedPhone(t);
   await observeWritingScene(page);
@@ -2643,6 +3121,148 @@ test('a stable live scene change resets only the writing history, not the phone 
   assert.ok(signalMessages.findLast(m => m.type === 'board_state').payload.workItemId > epoch);
 });
 
+test('stopping a phone before its first frame cancels the missing video warning', async t => {
+  const { page, sockets } = await approvedPhone(t);
+  await page.evaluate(() => {
+    const schedule = window.setTimeout.bind(window);
+    window.setTimeout = (fn, delay, ...rest) => {
+      if (delay === 11000) window.__waitingForFirst = true;
+      return schedule(fn, delay === 11000 ? 500 : delay, ...rest);
+    };
+  });
+  const viewer = sockets.get('viewer');
+  viewer.send(JSON.stringify({ type: 'state', payload: { stage: 'connecting', streaming: true } }));
+  await page.waitForFunction(() => window.__waitingForFirst);
+  viewer.send(JSON.stringify({ type: 'state', payload: { stage: 'stopped', streaming: false } }));
+  await page.waitForTimeout(640);
+  assert.doesNotMatch(await page.locator('#status').textContent(), /收不到手机画面/);
+});
+test('a phone cannot save the whole sheet mid-drag, and an explicit stopped report releases a held comparison', async t => {
+  const { page, phone, signalMessages, sockets } = await approvedPhone(t);
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  const state = () => signalMessages.findLast(m => m.type === 'board_state').payload;
+  await page.mouse.move(110, 118); await page.mouse.down();
+  await page.waitForTimeout(540); await page.mouse.move(410, 238);
+  await page.locator('#focusBox').waitFor();
+  const during = state();
+  assert.equal(during.phase, 'frozen');
+  assert.equal(during.canSave, false);
+  sockets.get('viewer').send(JSON.stringify({ type: 'control_cmd', payload: { cmdId: 'mid-drag-save',
+    action: 'sample_save', workItemId: during.workItemId, baseStateVersion: during.stateVersion } }));
+  await page.waitForTimeout(200);
+  assert.equal(signalMessages.find(m => m.type === 'cmd_ack' && m.payload.cmdId === 'mid-drag-save')?.payload.ok, false);
+  await page.mouse.up();
+  await page.waitForTimeout(120);
+  assert.equal(state().canSave, true);
+  assert.ok(state().focus);
+  await moreAction(page, 'sampleSave');
+  await phone.getByText('1 / 3', { exact: true }).waitFor({ state: 'attached' });
+  assert.equal(state().sampleCount, 1);
+  const stopped = JSON.stringify({ type: 'state', payload: { stage: 'stopped', streaming: false } });
+  sockets.get('viewer').send(stopped);
+  await page.waitForTimeout(200);
+  assert.equal(state().sampleCount, 0);
+  assert.equal(state().phase, 'preview_ready');
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), null);
+  const released = state().workItemId;
+  sockets.get('viewer').send(stopped);
+  await page.waitForTimeout(150);
+  assert.equal(state().workItemId, released, 'redundant stop is idempotent');
+});
+test('stopping on the whiteboard never publishes one review under another work item', async t => {
+  const { page, phone, signalMessages } = await approvedPhone(t);
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  const generation = await request(page);
+  await freezeWithTools(page, generation);
+  await completeReview(page, generation);
+  await phone.getByText('算式正确。').waitFor();
+  const item = signalMessages.findLast(m => m.type === 'board_state').payload.workItemId;
+  await page.locator('#stopVideo').click();
+  await page.waitForTimeout(200);
+  for (const { type, payload } of signalMessages) {
+    if (type === 'board_state' && payload.review) {
+      assert.equal(payload.workItemId, item);
+      assert.equal(payload.phase, 'frozen');
+    }
+  }
+});
+test('permanent phone pairing loss clears the held sheet, samples and permission to share a question', async t => {
+  const { page, phone, sockets } = await approvedPhone(t, { share: true });
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await moreAction(page, 'sampleSave');
+  assert.ok(await page.locator('#frozenFrame').isVisible());
+  await sockets.get('viewer').close({ code: 4001 });
+  await page.waitForFunction(() => document.querySelector('#frozenFrame').hidden, null, { timeout: 2500 });
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), null);
+  assert.ok(await page.locator('#sampleClear').isDisabled());
+  assert.equal(await page.locator('#sessionShareQuestion').isChecked(), false);
+});
+test('tiny minus-to-plus and decimal changes reject late full-resolution stills', async t => {
+  const { page } = await environment(t);
+  const matches = await page.evaluate(async () => {
+    const { sameHeldPage } = await import('/assets/answer-tools.js');
+    const { encodeFramePng } = await import('/assets/managed-review.js');
+    const canvas = document.createElement('canvas');
+    canvas.width = 1920; canvas.height = 1080;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 1920, 1080);
+    ctx.fillStyle = '#173349'; ctx.font = '56px sans-serif';
+    ctx.fillText('3', 415, 500); ctx.fillText('2 = 1', 530, 500); ctx.fillRect(463, 482, 39, 3);
+    const frame = Object.assign(encodeFramePng(canvas, 1920, 1080, 0, false, document.createElement('canvas')),
+      { rotation: 0, mirrored: false });
+    const smaller = Object.assign(encodeFramePng(canvas, 640, 360, 0, false, document.createElement('canvas')),
+      { rotation: 0, mirrored: false });
+    const match = async () => {
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .93));
+      const bitmap = await createImageBitmap(blob);
+      try { return [sameHeldPage(frame, bitmap), sameHeldPage(smaller, bitmap)]; } finally { bitmap.close(); }
+    };
+    const result = [await match()];
+    for (const width of [1, 2, 4]) {
+      ctx.fillRect(482, 468, width, 32);
+      result.push(await match());
+    }
+    ctx.fillStyle = 'white'; ctx.fillRect(480, 460, 8, 51);
+    ctx.fillStyle = '#173349'; ctx.fillRect(463, 482, 39, 3); ctx.fillRect(454, 498, 3, 3);
+    result.push(await match());
+    return result;
+  });
+  assert.deepEqual(matches, [[true, true], [false, false], [false, false], [false, false], [false, false]]);
+});
+for (const changed of ['3 + 2 = 5', 'x² - 5x + 8 = 0']) test('a different formula on otherwise identical paper must never replace the held page via a phone still: ' + changed, async t => {
+  const { page, phone } = await approvedPhone(t);
+  await phone.evaluate(() => { window.__writingSheet = 0; });
+  await phone.waitForTimeout(150);
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await phone.waitForFunction(() => window.__mediaPeers.at(-1)?.sctp?.state === 'connected');
+  await phone.evaluate(async changed => {
+    const paper = document.createElement('canvas');
+    paper.width = 960; paper.height = 720;
+    const ctx = paper.getContext('2d');
+    ctx.drawImage(window.__cameraCanvas, 0, 0, 960, 720);
+    ctx.fillStyle = '#fffefa'; ctx.fillRect(110, 80, 440, 90);
+    ctx.fillStyle = '#252b34'; ctx.font = '45px sans-serif'; ctx.fillText(changed, 135, 143);
+    const jpeg = await new Promise(done => paper.toBlob(done, 'image/jpeg', .98));
+    const toBlob = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (done, type, ...rest) {
+      if (type === 'image/jpeg') { window.__sentOther = true; return setTimeout(() => done(jpeg), 300); }
+      return toBlob.call(this, done, type, ...rest);
+    };
+  }, changed);
+  await phone.locator('#displayAction').click();
+  await phone.waitForFunction(() => window.__sentOther);
+  const image = page.locator('#frozenFrame');
+  await image.waitFor();
+  await image.evaluate(img => img.decode());
+  const held = await image.getAttribute('src');
+  await page.waitForTimeout(3100);
+  assert.equal(await image.evaluate(img => img.naturalWidth), 640);
+  assert.ok(await image.getAttribute('src') === held, 'unrelated text must not replace even a small area of the held page');
+});
 test('a detailed 1080p phone still upgrades a downscaled live freeze within the PNG limit', async t => {
   const { page, phone, signalMessages } = await approvedPhone(t);
   const sizes = await phone.evaluate(async () => {
@@ -2705,16 +3325,173 @@ test('a detailed 1080p phone still upgrades a downscaled live freeze within the 
   t.diagnostic(`Phone still: ${sizes.png} byte PNG at 1920 → ${pngBytes} at ${frame.width}, replacing ${liveWidth}`);
 });
 
+test('returning from writing history restores an authorized phone crop after the host rechecks the original', async t => {
+  const { page, phone, signalMessages } = await approvedPhone(t, { share: true });
+  await page.setViewportSize({ width: 1200, height: 700 });
+  await phone.evaluate(() => { window.__writingSheet = 0; });
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await page.waitForTimeout(1800);
+  await phone.evaluate(() => { window.__writingSheet = 1; });
+  await page.waitForTimeout(8200);
+  await phone.evaluate(() => { window.__writingSheet = 2; });
+  await showTools(page);
+  await page.waitForFunction(() => document.getElementById('liveProcess').dataset.ready === 'true', null, { timeout: 6000 });
+  await phone.locator('#mobileReview').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
+  const state = () => signalMessages.findLast(m => m.type === 'board_state').payload;
+  const generation = state().generation, reviewId = 'timeline-slide';
+  const frozen = await freeze(page, generation, true);
+  assert.ok(frozen.process?.frames?.length >= 2);
+  const invite = workItemId => page.evaluate(({ generation, reviewId, workItemId, dataUrl }) =>
+    window.booth.setReviewState({ generation, state: 'awaiting_selection', reviewId, workItemId,
+      preview: { width: 640, height: 480, dataUrl } }),
+  { generation, reviewId, workItemId, dataUrl: frozen.dataUrl });
+  const shares = () => page.evaluate(() => window.__messages.filter(m => m.type === 'phone_question_share').map(m => m.payload));
+  const select = phone.locator('#selectQuestion');
+  const history = async () => {
+    await page.locator('#processFrames button').first().click();
+    await select.waitFor({ state: 'hidden', timeout: 3000 });
+    assert.equal(state().review.reviewId, undefined);
+  };
+  // A legacy host can restore its locally checked question after playback.
+  await invite(undefined);
+  await select.waitFor();
+  await history();
+  await page.locator('#processFrames button').last().click();
+  await select.waitFor();
+  assert.equal((await shares()).length, 0);
+  await invite(frozen.processEpoch);
+  await select.waitFor();
+  await history();
+  // A late answer to the previous invitation must not jump back to the
+  // final page or show a question while a historical frame is on screen.
+  await invite(frozen.processEpoch);
+  assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen.process.frames[0].dataUrl);
+  assert.equal(await select.isVisible(), false);
+  await page.locator('#processReturnFinal').click();
+  assert.deepEqual(await shares(), [{ generation, reviewId, workItemId: frozen.processEpoch }]);
+  assert.equal(await select.isVisible(), false, 'cached page cannot appear before the native grant');
+  await invite(undefined);
+  await page.waitForTimeout(200);
+  assert.equal(state().review.reviewId, undefined, 'a late invitation cannot remove the work identity requirement');
+  assert.equal(await select.isVisible(), false);
+  await invite(frozen.processEpoch);
+  await select.waitFor();
+  assert.equal(state().review.reviewId, reviewId, 'the work-bound grant must publish the original invitation');
+  await history();
+  await page.locator('#toggleReview').click();
+  assert.equal((await shares()).length, 1, 'collapsing while on a historical node does not resend the invitation');
+  await page.locator('#toggleReview').click();
+  assert.equal((await shares()).length, 2);
+  await invite(frozen.processEpoch);
+  await select.waitFor();
+  await history();
+  await moreAction(page, 'sourceButton');
+  await page.locator('#sessionShareQuestion').uncheck();
+  await page.keyboard.press('Escape');
+  await page.locator('#processReturnFinal').click();
+  await page.waitForTimeout(200);
+  assert.equal((await shares()).filter(m => m.reviewId).length, 2, 'withdrawal blocks history refresh');
+  assert.equal(await select.isVisible(), false);
+  assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'review_requested').length), 1);
+});
+
+test('expanding a pending question restores only the authorized original on the held work', async t => {
+  const { page, phone, signalMessages, sockets } = await approvedPhone(t, { share: true });
+  const state = () => signalMessages.findLast(m => m.type === 'board_state').payload;
+  const transfers = () => page.evaluate(() => window.__questionTransfers);
+  await page.evaluate(() => {
+    window.__questionTransfers = [];
+    const send = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (data) {
+      if (typeof data === 'string' && data.includes('question_preview')) window.__questionTransfers.push(JSON.parse(data));
+      return send.call(this, data);
+    };
+  });
+  await phone.locator('#displayAction').click();
+  await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
+  await phone.waitForFunction(() => window.__mediaPeers.at(-1)?.sctp?.state === 'connected');
+  await phone.locator('#mobileReview').click();
+  await page.waitForFunction(() => window.__messages.some(m => m.type === 'review_requested'));
+  const generation = await page.evaluate(() => window.__messages.findLast(m => m.type === 'review_requested').payload.generation);
+  const { processEpoch } = await freeze(page, generation);
+  const reviewId = 'pending-slide';
+  const preview = () => page.evaluate(({ generation, reviewId }) => window.booth.setReviewState({
+    generation, state: 'awaiting_selection', reviewId,
+    preview: { width: 640, height: 480, dataUrl: document.querySelector('#frozenFrame').src }
+  }), { generation, reviewId });
+  const toggle = () => page.locator('#toggleReview').press('Enter');
+  const select = phone.locator('#selectQuestion');
+  await preview();
+  await select.click();
+  await phone.locator('#pictureDialog[open]').waitFor();
+  await toggle();
+  await phone.locator('#pictureDialog[open]').waitFor({ state: 'detached' });
+  assert.deepEqual(state().review, { state: 'awaiting_selection', collapsed: true });
+  assert.equal(await select.isVisible(), false);
+  const forged = { cmdId: 'hidden-selection', action: 'select_question', workItemId: processEpoch,
+    baseStateVersion: state().stateVersion, payload: { x: 0, y: 0, width: 2, height: 2, reviewId } };
+  await toggle();
+  await select.waitFor({ timeout: 3000 });
+  const [first, second, ...extra] = await transfers();
+  assert.equal(first.workItemId, processEpoch);
+  assert.equal(first.reviewId, reviewId);
+  assert.deepEqual(second, first);
+  assert.deepEqual(extra, []);
+  // A host that binds its invitation to the work can recheck the native
+  // window grant. The previous preview cannot be sent before it replies.
+  const invite = (workItemId, id = reviewId) => page.evaluate(({ generation, reviewId, workItemId }) =>
+    window.booth.setReviewState({ generation, state: 'awaiting_selection', reviewId, workItemId,
+      preview: { width: 640, height: 480, dataUrl: document.querySelector('#frozenFrame').src } }),
+  { generation, reviewId: id, workItemId });
+  await assert.rejects(invite(processEpoch + 1), /失效/);
+  await assert.rejects(invite(processEpoch, 'different-id'), /失效/);
+  await toggle();
+  await select.waitFor({ state: 'hidden' });
+  await invite(processEpoch);
+  await toggle();
+  const refresh = await page.evaluate(() => window.__messages.findLast(m => m.type === 'phone_question_share')?.payload);
+  assert.deepEqual(refresh, { generation, reviewId, workItemId: processEpoch });
+  assert.equal(state().review.reviewId, undefined);
+  assert.equal((await transfers()).length, 2);
+  await invite(processEpoch);
+  await select.waitFor();
+  assert.equal((await transfers()).length, 3);
+  await toggle();
+  await select.waitFor({ state: 'hidden' });
+  forged.baseStateVersion = state().stateVersion;
+  sockets.get('viewer').send(JSON.stringify({ type: 'control_cmd', payload: forged }));
+  await preview();
+  await page.waitForTimeout(200);
+  assert.equal(signalMessages.find(m => m.type === 'cmd_ack' && m.payload.cmdId === forged.cmdId)?.payload.ok, false);
+  assert.equal((await transfers()).length, 3, 'neither a repeated preview nor a hidden crop may share the question');
+  await moreAction(page, 'sourceButton');
+  await page.locator('#sessionShareQuestion').uncheck();
+  await page.keyboard.press('Escape');
+  await toggle();
+  await phone.getByText('请在白板上框选本题。').waitFor();
+  assert.equal(state().review.reviewId, undefined);
+  assert.equal(await select.isVisible(), false);
+  assert.equal((await transfers()).length, 3);
+  assert.equal(await page.evaluate(() => window.__messages.filter(m => m.type === 'review_requested').length), 1);
+  assert.equal(await page.evaluate(() => window.__messages.some(m => m.type === 'remote_selection')), false);
+  assert.doesNotMatch(JSON.stringify(signalMessages), /data:image|question_preview/);
+});
+
 test('session question sharing can be granted after approval, withdrawn during selection and cleared on revoke', async t => {
   const { page, phone, signalMessages } = await approvedPhone(t);
   await phone.locator('#displayAction').click();
   await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
-  await showTools(page); await page.locator('#sourceButton').press('Enter');
+  await showTools(page); await page.locator('#moreButton').press('Enter'); await page.locator('#sourceButton').press('Enter');
   const share = page.locator('#phonePanel').getByRole('checkbox', { name: '本次允许手机查看并框选课件题图' });
   await share.waitFor(); assert.equal(await share.isChecked(), false);
+  const boardConsent = () => signalMessages.findLast(m => m.type === 'board_state').payload.allowPhoneQuestion;
+  assert.equal(boardConsent(), false);
   if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, 'session-share-580.png') });
   await page.setViewportSize({ width: 360, height: 280 });
   await share.press('Space'); assert.equal(await share.isChecked(), true);
+  assert.equal(boardConsent(), true);
   if (process.env.BOOTH_SCREENSHOTS === '1') await page.screenshot({ path: path.join(shots, 'session-share-360.png') });
   assert.ok(await share.evaluate(input => input.parentElement.scrollWidth <= input.parentElement.clientWidth && input.parentElement.clientHeight >= 44));
   await page.keyboard.press('Escape');
@@ -2727,13 +3504,15 @@ test('session question sharing can be granted after approval, withdrawn during s
   const preview = () => page.evaluate(generation => window.booth.setReviewState({ generation, state: 'awaiting_selection', reviewId: 'sample',
     preview: { width: 640, height: 480, dataUrl: document.querySelector('#frozenFrame').src } }), generation);
   await preview(); await phone.locator('#selectQuestion').click(); await phone.locator('#pictureDialog[open]').waitFor();
-  await page.locator('#sourceButton').press('Enter'); await share.uncheck();
+  await page.locator('#moreButton').press('Enter'); await page.locator('#sourceButton').press('Enter'); await share.uncheck();
   await phone.locator('#pictureDialog[open]').waitFor({ state: 'detached' });
   await phone.getByText('请在白板上框选本题。').waitFor();
+  assert.equal(boardConsent(), false);
   await preview();
   assert.equal(await phone.locator('#selectQuestion').isVisible(), false);
   assert.equal(signalMessages.findLast(m => m.type === 'board_state').payload.review.reviewId, undefined);
   await share.check();
+  assert.equal(boardConsent(), true);
   assert.deepEqual(await page.evaluate(() => window.__messages.filter(m => m.type === 'phone_question_share').map(m => m.payload)),
     [{ generation, allowed: false }, { generation, allowed: true }]);
   await preview(); await phone.locator('#selectQuestion').waitFor();
@@ -2748,6 +3527,9 @@ test('session question sharing can be granted after approval, withdrawn during s
 
 test('approved teacher previews privately, freezes, explains, selects a PPT question and resumes only on a fresh frame', async t => {
   const { page, phone, signalMessages, sockets } = await approvedPhone(t, { share: true });
+  // A matching still has static writing. The default fixture contains a changing frame counter.
+  await phone.evaluate(() => { window.__writingSheet = 2; });
+  await phone.waitForTimeout(150);
   await phone.locator('#displayAction').click();
   await phone.getByRole('button', { name: '定格', exact: true }).waitFor();
   await phone.waitForFunction(() => window.__mediaPeers.at(-1)?.sctp?.state === 'connected');
@@ -2767,7 +3549,9 @@ test('approved teacher previews privately, freezes, explains, selects a PPT ques
   await phone.locator('#frozenThumb').click(); await phone.locator('#closePicture').click();
   const freezeCmd = signalMessages.find(msg => msg.type === 'control_cmd' && msg.payload.action === 'freeze');
   sockets.get('viewer').send(JSON.stringify(freezeCmd));
+  await phone.locator('#phoneMore').click();
   await phone.locator('#rotateVideo').click();
+  if (!await phone.locator('#frontCamera').isVisible()) await phone.locator('#phoneMore').click();
   await phone.locator('#frontCamera').click();
   await phone.waitForFunction(() => window.__cameraCalls >= 2);
   assert.equal(await page.locator('#frozenFrame').getAttribute('src'), held);
@@ -2825,12 +3609,12 @@ test('approved teacher previews privately, freezes, explains, selects a PPT ques
   await phone.getByRole('button', { name: '展开点评' }).waitFor();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
   assert.equal(await phone.locator('#mobileText').isVisible(), false);
-  assert.equal(await phone.locator('#mobileText').textContent(), '讲解清楚。');
+  assert.ok(!(await phone.locator('#mobileText').textContent()).includes('讲解清楚。'));
   assert.equal(await phone.locator('#mobileTopics').isVisible(), false);
   if (process.env.BOOTH_SCREENSHOTS === '1') await phone.screenshot({ path: path.join(shots, 'phone-review-folded.png') });
   assert.equal(await page.locator('#frozenFrame').getAttribute('src'), held);
   const folded = signalMessages.findLast(m => m.type === 'board_state').payload;
-  assert.equal(folded.review.collapsed, true);
+  assert.deepEqual(folded.review, { state: 'complete', collapsed: true });
   const again = { action: 'review_collapse', cmdId: 'repeat-fold', payload: { collapsed: true },
     baseStateVersion: folded.stateVersion, workItemId: frozen.processEpoch };
   sockets.get('viewer').send(JSON.stringify({ type: 'control_cmd', payload: again }));
@@ -2947,7 +3731,9 @@ test('wide classroom review stage displays live writing status, process timeline
   }
 
   // Click historical node -> verify preview tools inside timeline and accurate img alt
+  assert.ok(await page.locator('#sampleSave').isEnabled());
   await page.locator('#processFrames button').first().click();
+  assert.ok(await page.locator('#sampleSave').isDisabled(), 'cannot add a historical writing step to comparisons');
   assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.process.frames[0].dataUrl);
   assert.match(await page.locator('#frozenFrame').getAttribute('alt'), /做题过程预览：节点 1/);
   assert.equal(await page.locator('#processPreviewTools').isVisible(), true);
@@ -2974,6 +3760,7 @@ test('wide classroom review stage displays live writing status, process timeline
   assert.equal(await gridToggle.evaluate(el => el === document.activeElement), true);
 
   await page.locator('#processReturnFinal').click();
+  assert.ok(await page.locator('#sampleSave').isEnabled(), 'can save the actual final work again');
   assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frame.dataUrl);
   assert.equal(await page.locator('#frozenFrame').getAttribute('alt'), '已固定的本次作答');
   assert.equal(await page.locator('#processPreviewTools').isVisible(), false);
@@ -3196,7 +3983,7 @@ test('P1-4: minimum live heights 360x200 and 360x203 keep 44px controls and 48px
     // Test complete with question, complete without question (对照 PPT), error (重试), and zoomed badge
     for (const payload of [
       { state: 'complete', verdict: 'incorrect', strength: '列式正确。', nextStep: '除以负数需变号。', knowledgePoints: ['一元一次不等式'], hasQuestion: true },
-      { state: 'complete', verdict: 'correct', strength: '推导完整准确。', nextStep: '', knowledgePoints: ['不等式解集'], hasQuestion: false },
+      { state: 'complete', verdict: 'uncertain', strength: '', nextStep: '请补充原题。', knowledgePoints: [], hasQuestion: false },
       { state: 'awaiting_selection' },
       { state: 'error', message: '网络暂时不可用，请重试。' }
     ]) {
@@ -3208,7 +3995,8 @@ test('P1-4: minimum live heights 360x200 and 360x203 keep 44px controls and 48px
         required.push('reviewRetry');
         assert.equal(await page.getByRole('button', { name: '重试', exact: true }).isVisible(), true);
       }
-      required.push('pauseVideo', 'moreButton');
+      assert.equal(await page.locator('#pauseVideo').isVisible(), false);
+      required.push('moreButton');
       for (const id of required) {
         assert.ok(await inFirstView(page, id, id === 'resizeGrip' ? 48 : 44), `${width}x${height} ${payload.state}: ${id} >= 44px & unobstructed`);
       }
@@ -3232,7 +4020,7 @@ test('P1-4: minimum live heights 360x200 and 360x203 keep 44px controls and 48px
     await page.mouse.wheel(0, -180);
     await page.locator('#zoomBadge').waitFor();
     await page.locator('#toggleReview').click();
-    for (const id of ['zoomBadge', 'sourceButton', 'toggleReviewStage', 'minimizeWindow', 'closeWindow', 'reviewRetry', 'pauseVideo', 'moreButton']) {
+    for (const id of ['zoomBadge', 'toggleReviewStage', 'minimizeWindow', 'closeWindow', 'reviewRetry', 'resumeReview', 'moreButton']) {
       assert.ok(await inFirstView(page, id), `${width}x${height} zoomed topbar: ${id}`);
     }
   }
@@ -3281,7 +4069,8 @@ test('P1-5: interrupting playback/preview via retry, compare, shrink, phone coll
   }), { g: generation, d: frozen.process.durationMs });
   await page.locator('#playProcess').click();
   assert.equal(await page.locator('#frozenFrame').getAttribute('src'), frozen.process.frames[0].dataUrl);
-  await page.locator('#reviewCompare').click();
+  assert.equal(await page.locator('#reviewCompare').isVisible(), false, 'an already justified result needs no inline PPT action');
+  await moreAction(page, 'pptReview');
   assert.equal(await page.locator('#frozenFrame').getAttribute('src'), origPng, 'compare PPT immediately restores final PNG');
   assert.equal(await page.locator('#playProcess').getAttribute('aria-pressed'), 'false');
   await page.waitForTimeout(1500);
@@ -3547,7 +4336,7 @@ test('5 historical frames + final + 5 pauses, portrait aspect, awaiting_selectio
       return r.width >= 44 && r.height >= 44 && [x, r.left + 1, r.right - 1].every(px => node.contains(document.elementFromPoint(px, y)));
     }));
     assert.deepEqual(nodes, Array(6).fill(true), JSON.stringify(page.viewportSize()));
-    for (const id of ['toggleReview', 'toggleTimelineGrid', 'pauseVideo', 'moreButton', 'stopVideo', 'resumeReview', 'playProcess', 'resizeGrip']) {
+    for (const id of ['toggleReview', 'toggleTimelineGrid', 'moreButton', 'stopVideo', 'resumeReview', 'playProcess', 'resizeGrip']) {
       assert.ok(await inFirstView(page, id, id === 'resizeGrip' ? 48 : 44), id);
     }
     assert.ok((await page.locator('#mediaFrame').boundingBox()).height >= 200);

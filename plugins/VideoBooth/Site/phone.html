@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#e4f2fc">
   <title>视频展台 · 手机摄像头</title>
   <link rel="stylesheet" href="assets/styles.css">
+  <link rel="stylesheet" href="assets/phone-tools.css">
   <link rel="stylesheet" href="assets/control-focus.css">
   <script type="module" src="assets/phone.js"></script>
 </head>
@@ -20,8 +21,13 @@
   <button id="retryPhone" class="secondary wide phone-retry" type="button" hidden>重试连接</button>
   <section id="phoneSheet" class="sheet phone-sheet" aria-label="手机展示" hidden>
     <div class="phone-stage viewfinder">
-      <button id="frozenThumb" type="button" aria-label="放大查看大屏定格画面" hidden><img id="thumbImage" alt="定格作业"></button>
+      <button id="frozenThumb" type="button" aria-label="放大查看大屏定格画面" aria-haspopup="dialog" hidden>
+        <img id="thumbImage" alt="定格作业" draggable="false">
+        <span id="thumbFocus" class="phone-selection" aria-hidden="true" hidden></span>
+      </button>
       <video id="phoneVideo" autoplay muted playsinline aria-label="手机摄像头取景"></video>
+      <canvas id="dragStill" width="1" height="1" aria-hidden="true" hidden></canvas>
+      <span id="dragFocus" class="phone-selection" aria-hidden="true" hidden></span>
       <div class="sight-marks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       <div id="phoneEmpty" class="empty-state">
         <svg class="phone-camera-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg>
@@ -30,44 +36,75 @@
       <span id="phoneOnBoard" class="phone-on-board" role="status" hidden>白板展示中 · 仅画面静音</span>
     </div>
     <div class="phone-controls">
+      <div class="phone-dock">
+        <button id="retryVideo" class="primary wide" type="button" aria-describedby="phoneStatus" hidden>重试画面</button>
+        <button id="startPhone" class="primary wide" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 4 12 8-12 8z"/></svg><span id="startPhoneCaption">开启摄像头</span></button>
+        <div class="phone-main-actions" id="mobileActions" hidden>
+          <button type="button" id="mobileReview" class="primary" hidden>AI 点评</button>
+          <button type="button" id="displayAction" class="primary">开始展示</button>
+          <button type="button" id="dismissReview" class="secondary" hidden>收起点评</button>
+        </div>
+        <div class="phone-utilities">
+          <button id="phoneAudio" class="secondary icon-button" type="button" aria-pressed="false" aria-label="手机收音" title="手机收音" aria-describedby="phoneAudioStatus" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg>
+          </button>
+          <button type="button" id="phoneMore" class="secondary" aria-expanded="false" aria-controls="phoneTools" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h.1m7.9 0h.1m7.9 0h.1" stroke-width="4"/></svg>更多
+          </button>
+          <button id="stopPhone" class="secondary" type="button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>停止展示</button>
+        </div>
+      </div>
+      <p id="phoneAudioStatus" class="phone-status" role="status"></p>
+      <p id="phoneStatus" class="phone-status" role="status"></p>
+      <div id="focusStatus" hidden>
+        <p id="focusHint" role="status"></p>
+        <button id="clearFocus" class="secondary" type="button" hidden>清除选区</button>
+      </div>
       <section id="mobileFeedback" hidden aria-label="大屏点评">
-        <h2 id="mobileVerdict"></h2>
         <div id="mobileDetails">
+          <h2 id="mobileVerdict"></h2>
           <p id="mobileText" role="status"></p>
           <p id="mobileTopics"></p>
           <button id="mobileTopicsToggle" type="button" class="secondary" aria-controls="mobileTopics" aria-expanded="false" hidden></button>
         </div>
         <button type="button" id="selectQuestion" class="secondary" hidden>框选题目</button>
-        <button type="button" id="dismissReview" class="secondary">收起点评</button>
       </section>
-      <div id="phoneHardware" class="phone-hardware" role="group" aria-label="摄像头设置" hidden>
-        <button id="phoneTorch" class="secondary" aria-pressed="false" type="button" hidden>补光灯</button>
-        <label id="phoneZoomLabel" for="phoneZoom" hidden><span>变焦</span><input id="phoneZoom" name="zoom" type="range" min="1" max="1" step="any" value="1"><output id="phoneZoomValue" for="phoneZoom" aria-hidden="true">1.0×</output></label>
-      </div>
-      <p id="phoneHardwareStatus" class="phone-status error" role="status"></p>
-      <div id="facingControls" class="facing-tabs" role="group" aria-label="手机摄像头" hidden>
-        <button id="backCamera" aria-pressed="true" type="button">后置摄像头</button>
-        <button id="frontCamera" aria-pressed="false" type="button">前置摄像头</button>
-      </div>
-      <div class="orientation-controls" role="group" aria-label="画面方向">
-        <button id="lockOrientation" aria-pressed="false" type="button" disabled>锁定方向</button>
-        <button id="rotateVideo" type="button" disabled>旋转 90°</button>
-      </div>
-      <button id="phoneAudio" class="secondary wide" type="button" aria-pressed="false" aria-describedby="phoneAudioStatus" hidden>手机收音</button>
-      <p id="phoneAudioStatus" class="phone-status" role="status"></p>
-      <p id="phoneStatus" class="phone-status" role="status"></p>
-      <button id="retryVideo" class="primary wide" type="button" aria-describedby="phoneStatus" hidden>重试画面</button>
-      <button id="startPhone" class="primary wide" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 4 12 8-12 8z"/></svg><span id="startPhoneCaption">开启摄像头</span></button>
-      <div class="phone-main-actions" id="mobileActions" hidden>
-        <button type="button" id="displayAction" class="primary">开始展示</button>
-        <button type="button" id="mobileReview" class="secondary" hidden>AI 点评</button>
-      </div>
-      <button id="stopPhone" class="secondary wide" type="button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>停止展示</button>
+      <section id="phoneTools" aria-label="更多操作" hidden>
+        <div class="phone-tool-row" id="reviewTools" hidden>
+          <button id="chooseFocus" class="secondary" type="button" aria-haspopup="dialog" hidden>框选作业</button>
+          <button id="phonePpt" class="secondary" type="button" hidden>对照 PPT</button>
+          <button id="exitReview" class="secondary" type="button" hidden>退出点评</button>
+        </div>
+        <section id="phoneSamples" aria-label="同题作业对比" hidden>
+          <h2>同题作业对比 <span id="sampleCount" role="status"></span></h2>
+          <p id="sampleHint">只对比同一道题的匿名作业。<br>请先遮住姓名，框选后只保存框内。</p>
+          <div class="phone-tool-row">
+            <button id="sampleSave" class="secondary" type="button" aria-describedby="sampleHint">加入对比</button>
+            <button id="sampleCompare" class="secondary" type="button">对比点评</button>
+            <button id="sampleClear" class="secondary" type="button">清空对比</button>
+          </div>
+        </section>
+        <div id="phoneHardware" class="phone-hardware" role="group" aria-label="摄像头设置" hidden>
+          <button id="phoneTorch" class="secondary" aria-pressed="false" type="button" hidden>补光灯</button>
+          <label id="phoneZoomLabel" for="phoneZoom" hidden><span>变焦</span><input id="phoneZoom" name="zoom" type="range" min="1" max="1" step="any" value="1"><output id="phoneZoomValue" for="phoneZoom" aria-hidden="true">1.0×</output></label>
+        </div>
+        <p id="phoneHardwareStatus" class="phone-status error" role="status"></p>
+        <div id="facingControls" class="facing-tabs" role="group" aria-label="手机摄像头" hidden>
+          <button id="backCamera" aria-pressed="true" type="button">后置摄像头</button>
+          <button id="frontCamera" aria-pressed="false" type="button">前置摄像头</button>
+        </div>
+        <div class="orientation-controls" role="group" aria-label="画面方向">
+          <button id="lockOrientation" aria-pressed="false" type="button" disabled>锁定方向</button>
+          <button id="rotateVideo" type="button" disabled>旋转 90°</button>
+        </div>
+      </section>
     </div>
   </section>
   <dialog id="pictureDialog" aria-labelledby="pictureTitle">
     <h2 id="pictureTitle">大屏已定格</h2>
-    <canvas id="questionCanvas" tabindex="0" aria-label="拖动框选题目，方向键移动，按住 Shift 调整范围"></canvas>
+    <canvas id="questionCanvas" tabindex="0" aria-describedby="pictureHelp pictureRange"></canvas>
+    <p id="pictureHelp" hidden>拖动框选，或用方向键移动，按住 Shift 和方向键调整大小。</p>
+    <output id="pictureRange" class="sr-only" aria-live="polite"></output>
     <div class="pair-actions"><button id="closePicture" class="secondary" type="button">关闭</button>
     <button id="submitQuestion" class="primary" type="button" hidden>确认题目</button></div>
   </dialog>

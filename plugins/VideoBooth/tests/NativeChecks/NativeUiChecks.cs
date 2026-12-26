@@ -335,7 +335,14 @@ internal static class NativeUiChecks
             (()=>{
               const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180;
               const context=canvas.getContext('2d');let count=0;
-              function draw(){context.fillStyle='#ee2020';context.fillRect(0,0,160,180);context.fillStyle='#2020ee';context.fillRect(160,0,160,180);context.fillStyle='white';context.font='15px sans-serif';context.fillText('SYNTHETIC VIDEO',25,32);context.fillRect(20+(count++%80),50,5,5);}
+              function draw(){
+                if(window.__nextWork){
+                  context.fillStyle='white'; context.fillRect(0,0,320,180);
+                  context.fillStyle='#203954'; context.font='bold 23px sans-serif'; context.fillText('3 + 2 = 5',103,98);
+                  return;
+                }
+                context.fillStyle='#ee2020';context.fillRect(0,0,160,180);context.fillStyle='#2020ee';context.fillRect(160,0,160,180);context.fillStyle='white';context.font='15px sans-serif';context.fillText('SYNTHETIC VIDEO',25,32);context.fillRect(20+(count++%80),50,5,5);
+              }
               draw();const stream=canvas.captureStream(24);const timer=setInterval(draw,40);
               const track=stream.getVideoTracks()[0];const stop=track.stop.bind(track);track.stop=()=>{clearInterval(timer);stop();};
               Object.defineProperty(track, 'label', { value: '合成 USB 摄像头' });
@@ -359,7 +366,7 @@ internal static class NativeUiChecks
             Program.Expect(Is(await Command("activate", placementSize), "ack") && window.Width == physicalWidth,
                 $"real WebView2 places the {width} DIP fixture");
             var pictureBounds = window.Bounds;
-            await Script("document.getElementById('sourceButton').click()");
+            await Script("document.getElementById('moreButton').click();document.getElementById('sourceButton').click()");
             await Wait(async () => await Script($$"""
                 (() => {
                   const stats = document.getElementById('sourceStats');
@@ -470,19 +477,67 @@ internal static class NativeUiChecks
                 return rect.width >= 44 && rect.height >= 44 && Math.abs(rect.x + rect.width / 2 - innerWidth / 2) <= 1
                     && hint.width === '36px' && hint.height === '4px' && hint.opacity === '0'
                     && toggle.getAttribute('aria-label') === '显示展台工具栏'
-                    && document.getElementById('toolbar').inert;
+                    && !document.getElementById('toolbar').inert
+                    && ['requestReview', 'pauseVideo', 'stopVideo', 'listenLesson', 'moreButton'].every(id => {
+                        const button = document.getElementById(id), box = button.getBoundingClientRect();
+                        return box.width >= 44 && box.height >= 44 && !button.disabled
+                            && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+                    });
             })()
             """) == "true");
-        Program.Expect(true, "live native float starts clean with a centered, accessible 44px wake target");
+        Program.Expect(true, "compact toolbar keeps freeze, review and stop directly accessible alongside the 44px wake target");
         await CheckLivePictureEdges(window);
         await Script("document.getElementById('video').click()");
         Program.Expect(await Script("!document.body.classList.contains('controls-collapsed') && !document.getElementById('toolbar').inert") == "true",
             "tapping the native canvas restores the full tool layer");
+        await Script("document.getElementById('moreButton').click(); document.getElementById('selectFocus').click()");
+        Program.Expect(await Script("!document.getElementById('focusBox').hidden && document.activeElement.id === 'focusBox'") == "true",
+            "keyboard focus action holds a frame and exposes the selection");
         await Script("document.getElementById('requestReview').click()"); await Event("review_requested");
         Program.Expect(Is(await Command("freeze_frame",new { generation=firstGeneration }),"error")
             && Is(await Command("review_state",new { generation=firstGeneration,state="complete",verdict="correct",strength="旧结论",knowledgePoints=new[]{"定义域"} }),"error")
             && Is(await Command("resume",new { generation=firstGeneration }),"error"), "native commands reject old generation freeze/result/resume against actual page");
-        Program.Expect(Is(await Command("freeze_frame", new { acceptHeldFrame = true }),"frame"), "current generation still freezes after stale commands rejected");
+        Program.Expect(Is(await Command("freeze_frame", new { acceptHeldFrame = true }), "error"), "incompatible host cannot silently omit an explicit focus");
+        var selected = await Command("freeze_frame", new { acceptHeldFrame = true, supportsReviewContext = true });
+        Program.Expect(Is(selected, "frame") && selected.GetProperty("payload").TryGetProperty("focus", out var cropArea)
+            && cropArea.GetProperty("x").GetInt32() == 80 && cropArea.GetProperty("y").GetInt32() == 45
+            && cropArea.GetProperty("width").GetInt32() == 160 && cropArea.GetProperty("height").GetInt32() == 90,
+            "the same held 320x180 crop survives real WebView2 and IPC after stale commands were rejected");
+        Program.Expect(Is(await Command("review_state", new {state="complete", verdict="incorrect",
+            strength="等式左边已经列出。", nextStep="注意加号。", knowledgePoints=new[]{"加法"} }), "ack"),
+            "a focused ordinary review can finish before a teacher saves the sample");
+        await Script("""
+            window.__more = id => {
+                for (const key of ['moreButton', 'comparisonTools', id]) document.getElementById(key).click();
+            };
+            window.__more('sampleSave');
+            window.__nextWork = true;
+            """);
+        Program.Expect(await Script("document.getElementById('sampleSave').disabled && !document.getElementById('sampleClear').disabled") == "true",
+            "the teacher can save this crop only once and without a second review");
+        await Wait(async () => await Script("""
+            (() => {
+              const c = document.createElement('canvas').getContext('2d');
+              c.drawImage(document.getElementById('video'), 0, 0);
+              return c.getImageData(18, 18, 1, 1).data[1] > 220;
+            })()
+            """) == "true");
+        await Script("document.getElementById('resumeReview').click()");
+        await Event("resume_requested");
+        await Script("document.getElementById('moreButton').click(); document.getElementById('selectFocus').click()");
+        await Event("frame_held");
+        await Script("window.__more('sampleCompare')");
+        await Event("review_requested");
+        var comparison = await Command("freeze_frame", new { acceptHeldFrame = true, supportsReviewContext = true });
+        Program.Expect(Is(comparison, "frame"), "WebView2 transfers the selected answer, prior crop and enhancement over the native pipe");
+        var work = comparison.GetProperty("payload");
+        var options = ReviewFrameContext.Parse(work);
+        Program.Expect(options.Comparisons is [{ Width: 160, Height: 90 }] &&
+            options.Focus is { X: 80, Y: 45, Width: 160, Height: 90 } && options.Detail is not null &&
+            work.GetProperty("processEpoch").GetInt64() != selected.GetProperty("payload").GetProperty("processEpoch").GetInt64(),
+            "only the earlier crop is retained alongside an independently focused new page and a real JPEG detail");
+        if (Environment.GetCommandLineArgs().Contains("--school-contract"))
+            await CheckSchoolContract(work, options);
         await Script("window.__realFreeze=window.booth.freezeFrame;window.booth.freezeFrame=async()=>({});");
         Program.Expect(Is(await Command("freeze_frame"),"error"), "native bridge explicitly rejects Promise methods");
         await Script("window.booth.freezeFrame=window.__realFreeze;");
@@ -502,6 +557,27 @@ internal static class NativeUiChecks
         await Wait(() => Task.FromResult(window.IsDisposed));
         Program.Expect(window.IsDisposed, "managed exit disposes actual window");
         await DisconnectedWindow(owner);
+    }
+
+    private static async Task CheckSchoolContract(JsonElement frame, ReviewFrameContext options)
+    {
+        // Only the synthetic test page enters this local pipe. No recordings or temporary payload files.
+        var body = new Dictionary<string, object>
+        {
+            ["mode"] = "single",
+            ["answer"] = new[] { "width", "height", "capturedAt", "dataUrl" }.ToDictionary(k => k, k => frame.GetProperty(k))
+        };
+        options.AddTo(body, supported: true);
+        var info = new ProcessStartInfo(Environment.GetEnvironmentVariable("ICECLASS_PYTHON") ?? "python")
+        {
+            RedirectStandardInput = true, UseShellExecute = false, CreateNoWindow = true,
+            ArgumentList = { "-B", "-X", "utf8", "scripts/check-video-booth-review.py" }
+        };
+        using var service = Process.Start(info) ?? throw new InvalidOperationException("Cannot start school input checks.");
+        await JsonSerializer.SerializeAsync(service.StandardInput.BaseStream, body);
+        service.StandardInput.Close();
+        await service.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Program.Expect(service.ExitCode == 0, "school parser and model request accept real WebView2 PNG/JPEGs in the right order");
     }
 
     private static bool MatchesAspect(Size size, double aspect) =>
@@ -710,19 +786,28 @@ internal static class NativeUiChecks
                 new Rectangle(enlarged.Location, floor.Size), exact: true);
             Program.Expect(window.ClientSize == floor.Size, "minimum picture size agrees with the borderless frame");
 
-            await core.ExecuteScriptAsync("document.getElementById('sourceButton').click()");
+            await core.ExecuteScriptAsync("document.getElementById('moreButton').click();document.getElementById('sourceButton').click()");
             var freeMinimum = new Size(minimum.Width, (int)Math.Round(280 * scale));
             await Wait(() => Task.FromResult(window.MinimumSize == freeMinimum));
             await WaitForWebViewSize(window);
             Program.Expect(window.Width >= freeMinimum.Width && window.Height >= freeMinimum.Height &&
                 !MatchesAspect(window.Size, aspect), "opening sources restores the free rectangle for the QR and camera controls");
+            Program.Expect(await core.ExecuteScriptAsync("""
+                (() => {
+                    const stop = document.getElementById('stopVideo'), r = stop.getBoundingClientRect();
+                    return r.width >= 44 && r.height >= 44 && stop.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+                })()
+                """) == "true", "the normal device sheet leaves the stop button accessible at minimum size");
 
             var panel = await core.ExecuteScriptAsync("""
                 (() => {
                     window.removeEventListener('pointerdown', window.__blockEdgeResize, true);
                     const point = [innerWidth - 26, innerHeight - 24];
                     const panel = document.getElementById('sourcePanel');
-                    // Exercise the source panel over the grip regardless of available, camera-dependent content.
+                    // Deliberately overlap the grip for this native hit-test only.
+                    // In normal use the sheet clears the entire bottom toolbar.
+                    panel.style.top = 'auto';
+                    panel.style.bottom = '8px';
                     panel.style.height = 'calc(100% - 68px)';
                     if (!panel.contains(document.elementFromPoint(...point))) return null;
                     window.__sourcePanelHasPointer = false;
@@ -742,7 +827,7 @@ internal static class NativeUiChecks
             finally { MouseEvent(4, 0, 0, 0, 0); }
             Program.Expect(!native.Entered.Task.IsCompletedSuccessfully, "the source panel receives the real press over the resize grip");
             await core.ExecuteScriptAsync("""
-                document.getElementById('sourcePanel').style.height = '';
+                Object.assign(document.getElementById('sourcePanel').style, { height: '', top: '', bottom: '' });
                 document.getElementById('closeSource').click();
                 """);
             await Wait(() => Task.FromResult(window.MinimumSize.IsEmpty && MatchesAspect(window.Size, aspect)));

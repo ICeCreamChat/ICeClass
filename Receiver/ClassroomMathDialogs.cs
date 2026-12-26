@@ -54,13 +54,16 @@ internal static class ClassroomMathDialogs
         return await Run(window, result, token) == "allow";
     }
 
-    internal static Task<string?> ChoosePageAsync(bool currentAvailable, CancellationToken token)
+    internal static Task<string?> ChoosePageAsync(bool currentAvailable, CancellationToken token,
+        bool unreadable, IReadOnlyList<ClassroomQuestionWindow> alternatives)
     {
         var result = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var window = Create("选择本题课件页", 480, 360);
+        var window = Create("选择本题课件页", 480, alternatives.Count == 0 ? 360 : 440);
         window.MinHeight = 300;
         var list = new StackPanel { Margin = new Thickness(24), Spacing = 12 };
-        list.Children.Add(ClassroomStyle.SectionTitle(currentAvailable ? "课件页已变化" : "原放映窗口已关闭"));
+        var title = unreadable ? "当前放映页无法读取" : !currentAvailable ? "原放映窗口已关闭" :
+            alternatives.Count == 0 ? "课件页已变化" : "选择本次点评的课件页";
+        list.Children.Add(ClassroomStyle.SectionTitle(title));
         Button Add(string label, string? choice, bool primary = false)
         {
             var button = ClassroomStyle.Button(label, primary);
@@ -71,6 +74,13 @@ internal static class ClassroomMathDialogs
         }
         var pinned = Add("用定格时的课件页", "pinned", true);
         if (currentAvailable) Add("用当前课件页", "current");
+        foreach (var windowChoice in alternatives)
+        {
+            var label = "改用放映窗口 · " + windowChoice.Title;
+            var button = Add(label, windowChoice.Id);
+            button.Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap };
+            AutomationProperties.SetName(button, label);
+        }
         Add("仅点评作业", "single");
         Add("取消", null);
         window.Opened += (_, _) => pinned.Focus();
@@ -126,7 +136,7 @@ internal static class ClassroomMathDialogs
             Grid.SetColumn(pair, index); fields.Children.Add(pair);
         }
         var submit = ClassroomStyle.Button("点评所选题目", true); submit.IsDefault = true;
-        var cancel = ClassroomStyle.Button("取消并继续展示");
+        var cancel = ClassroomStyle.Button("取消点评，保留定格");
         submit.Click += (_, _) => { result.TrySetResult(surface.Selection); window.Close(); };
         cancel.Click += (_, _) => window.Close();
         var layout = new Grid { Margin = new Thickness(24), RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto") };

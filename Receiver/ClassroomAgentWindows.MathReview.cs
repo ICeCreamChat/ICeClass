@@ -59,12 +59,7 @@ internal sealed partial class ClassroomAgentWindows
                 throw new InvalidOperationException("取图时放映窗口发生变化，请继续展示后重新点评。");
         }
 
-        var capturedAt = 0L;
-        var (encoded, imageWidth, imageHeight) = WithWindowPixels(target, width, height, token, bits =>
-        {
-            capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            return EncodeMathPng(bits, width, height, token);
-        }, () =>
+        var page = WithWindowPixels(target, width, height, token, bits => EncodeMathPage(bits, width, height, token), () =>
         {
             RequireObservedMathAuthorization();
             if (MathWindowIdentity(target).Id != id)
@@ -73,15 +68,24 @@ internal sealed partial class ClassroomAgentWindows
             token.ThrowIfCancellationRequested();
             onAuthorized?.Invoke();
         });
-        using var png = encoded;
         RequireSameWindowSize(ValidateMathTarget(id, apps));
         token.ThrowIfCancellationRequested();
         // This branch never creates or replaces the general computer-control screenshot credential.
-        return new JsonObject { ["dataUrl"] = ClassroomMathImage.DataUrlPrefix + Convert.ToBase64String(png.AsSpan()),
-            ["width"] = imageWidth, ["height"] = imageHeight, ["capturedAt"] = capturedAt };
+        return page;
     }, token, ApartmentState.STA);
 
-    private static (SKData Png, int Width, int Height) EncodeMathPng(nint bits, int width, int height, CancellationToken token)
+    private static JsonObject EncodeMathPage(nint bits, int width, int height, CancellationToken token)
+    {
+        var capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        // Only a successful capture with uniform pixels can return this marker.
+        // Adapter errors (including authorization changes) stay on the error path.
+        if (EncodeMathPng(bits, width, height, token) is not { } page) return new JsonObject { ["unreadable"] = true };
+        using var png = page.Png;
+        return new JsonObject { ["dataUrl"] = ClassroomMathImage.DataUrlPrefix + Convert.ToBase64String(png.AsSpan()),
+            ["width"] = page.Width, ["height"] = page.Height, ["capturedAt"] = capturedAt };
+    }
+
+    private static (SKData Png, int Width, int Height)? EncodeMathPng(nint bits, int width, int height, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         using var source = new SKBitmap();
@@ -97,7 +101,7 @@ internal sealed partial class ClassroomAgentWindows
             hasContent = true;
             break;
         }
-        if (!hasContent) throw new InvalidOperationException("放映窗口未返回可读的题目画面，请检查放映后重试。");
+        if (!hasContent) return null;
 
         var longEdge = Math.Max(width, height);
         var previousEdge = 0;

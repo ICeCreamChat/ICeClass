@@ -11,8 +11,10 @@ static async Task Wait(Func<bool> condition) { using var limit = new Cancellatio
 
 try
 {
+await ReviewContextChecks.RunAsync(Check);
 await PrivacyChecks.RunAsync(Check);
-NativePrivacyChecks.Run(Check);
+if (args.Contains("--no-gui")) Console.WriteLine("SKIP NativePrivacyChecks (creates a Win32 test window)");
+else NativePrivacyChecks.Run(Check);
 
 await using (var fixture = new Fixture())
 {
@@ -66,6 +68,7 @@ await using (var fixture = new Fixture { WrongResultId = true })
 await using (var fixture = new Fixture { RequireSelection = true })
 {
     ClassroomMathDialogs.WaitForPhone = true;
+    fixture.Workshop.WithEpoch = true;
     var pending = fixture.StartAsync();
     await Wait(() => fixture.Workshop.States.Any(s => s.GetProperty("state").GetString() == "awaiting_selection"));
     var selection = fixture.Workshop.States.Last();
@@ -77,7 +80,19 @@ await using (var fixture = new Fixture { RequireSelection = true })
     fixture.Workshop.Fire("phone_question_share", new { generation = 1, allowed = true });
     Check(fixture.Workshop.States.Last().GetProperty("preview").GetProperty("width").GetInt32() == 1,
         "late consent shares the original authorized page while selection is pending");
+    var shared = fixture.Workshop.States.Last();
+    var refresh = new { generation = 1, reviewId, workItemId = 42 };
+    var beforeRefresh = fixture.Workshop.States.Count();
+    fixture.Workshop.Fire("phone_question_share", new { generation = 1, reviewId, workItemId = 43 });
+    fixture.Workshop.Fire("phone_question_share", new { generation = 1, reviewId = "another-review", workItemId = 42 });
+    Check(fixture.Workshop.States.Count() == beforeRefresh, "mismatched work or review cannot refresh the phone invitation");
+    fixture.Workshop.Fire("phone_question_share", refresh);
+    Check(fixture.Workshop.States.Count() == beforeRefresh + 1 && fixture.Workshop.States.Last().GetRawText() == shared.GetRawText() &&
+        shared.GetProperty("workItemId").GetInt64() == 42 && ClassroomAgentWorker.Captured.Count == 1 &&
+        fixture.Paths.Count(path => path.EndsWith("/analyse")) == 1, "expanding a pending selection rechecks and resends the same authorized question once");
     fixture.Workshop.Fire("phone_question_share", new { generation = 1, allowed = false });
+    fixture.Workshop.Fire("phone_question_share", refresh);
+    Check(fixture.Workshop.States.Count() == beforeRefresh + 1, "refresh cannot grant phone access after withdrawal");
     fixture.Workshop.Fire("remote_selection", crop);
     await Task.Delay(100);
     Check(!pending.IsCompleted && fixture.SelectionBody is null, "revoked phone cannot submit a previously shared crop");
@@ -86,6 +101,28 @@ await using (var fixture = new Fixture { RequireSelection = true })
     await pending.WaitAsync(TimeSpan.FromSeconds(5));
     Check(fixture.SelectionBody is not null && fixture.PreparedKeys.Count == 1 && ClassroomAgentWorker.Captured.Count == 1,
         "the current phone can finish the original review without re-preparing or re-capturing");
+    var finalCount = fixture.Workshop.States.Count();
+    fixture.Workshop.Fire("phone_question_share", refresh);
+    Check(fixture.Workshop.States.Count() == finalCount, "a completed selection cannot be reopened by a delayed refresh");
+}
+
+foreach (var change in new[] { "revoke", "revision", "binding", "cancel" })
+{
+    await using var fixture = new Fixture { RequireSelection = true };
+    ClassroomMathDialogs.WaitForPhone = true;
+    fixture.Workshop.WithEpoch = true;
+    var pending = fixture.Review.StartAsync(1, JsonSerializer.SerializeToElement(new { allowPhoneQuestion = true }));
+    await Wait(() => fixture.Workshop.States.Any(s => s.GetProperty("state").ValueEquals("awaiting_selection")));
+    var selection = fixture.Workshop.States.Last();
+    var reviewId = selection.GetProperty("reviewId").GetString();
+    if (change == "binding") fixture.Binding.BindingVersion++;
+    else if (change == "cancel") fixture.Review.Invalidate();
+    else fixture.UpdatePolicy(policy => policy.AllowWindowCapture = change != "revoke");
+    fixture.Workshop.Fire("phone_question_share", new { generation = 1, reviewId, workItemId = 42 });
+    await pending.WaitAsync(TimeSpan.FromSeconds(5));
+    Check(selection.GetProperty("preview").ValueKind == JsonValueKind.Object &&
+        fixture.Workshop.States.Count(s => s.TryGetProperty("preview", out _)) == 1 && fixture.SelectionBody is null &&
+        ClassroomAgentWorker.Captured.Count == 1, "no preview refresh or selection after " + change);
 }
 
 await using (var fixture = new Fixture { RequireSelection = true })
@@ -430,17 +467,20 @@ internal sealed class Fixture : IAsyncDisposable
     internal bool WrongResultId, RequireSelection, HoldAnalysis, RequestedHeldSupport;
     internal bool AcceptsHeldAnswer = true, SupportsSingleImage = true;
     internal bool SupportsProcess, Modern;
+    internal object? ReviewContextCapability;
+    internal Action<JsonObject>? EditResult;
     internal string[] Topics = ["等价变形"];
     internal string Feedback = "等价变形正确。";
+    internal string SpeechText = "移项后检查符号";
     internal string? Format;
     internal string? ErrorCode;
-    internal int TranscriptCalls;
+    internal int TranscriptCalls, SpeechCalls;
     internal string IssuedProof = "synthetic-csrf";
     internal HttpStatusCode StaleProofStatus = HttpStatusCode.Unauthorized;
     internal HttpStatusCode? AnalysisError;
     internal JsonElement? SelectionBody, AnalysisBody;
     private string _id = "";
-    internal Fixture()
+    internal Fixture(Action<string, ReceiverConfig>? authorizePpt = null)
     {
         ClassroomAgentWorker.ResetFixture(); ClassroomMathDialogs.ResetFixture();
         using var port = new TcpListener(IPAddress.Loopback, 0); port.Start();
@@ -463,7 +503,11 @@ internal sealed class Fixture : IAsyncDisposable
             if (end - start != 9000 || epoch != 42) throw new Exception("wrong transcript window");
             TranscriptCalls++;
             return Task.FromResult<ClassroomMathTranscript[]>([new(2300, "两边同时移项")]);
-        }, (epoch, _) => Task.FromResult<ClassroomMathSpeech?>(epoch == 42 ? new(3000, [new(1100, "移项后检查符号", true)], false) : null));
+        }, (epoch, _) =>
+        {
+            SpeechCalls++;
+            return Task.FromResult<ClassroomMathSpeech?>(epoch == 42 ? new(3000, [new(1100, SpeechText, true)], false) : null);
+        }, authorizePpt);
     }
     private async Task HandleAsync(HttpListenerContext context)
     {
@@ -507,6 +551,8 @@ internal sealed class Fixture : IAsyncDisposable
                         acceptsHeldAnswer = RequestedHeldSupport && AcceptsHeldAnswer, supportsSingleImage = SupportsSingleImage })!.AsObject();
                     if (SupportsProcess) prepared["supportsProcessReview"] = true;
                     if (Modern) { prepared["supportsRelativeFreshness"] = true; prepared["supportsStandaloneSpeech"] = true; }
+                    if (ReviewContextCapability is not null)
+                        prepared["supportsReviewContext"] = JsonSerializer.SerializeToNode(ReviewContextCapability);
                     response = prepared;
                 }
                 else if (path.EndsWith("/cancel")) { Cancellations.Enqueue(body.GetProperty("requestKey").GetString()!); response = new { cancelled = true }; }
@@ -519,6 +565,12 @@ internal sealed class Fixture : IAsyncDisposable
                     if (HoldAnalysis && path.EndsWith("/analyse")) await ReleaseAnalysis.Task;
                     object result = RequireSelection && path.EndsWith("/analyse") ? new { state = "needs_question_selection", reason = "同页多题" }
                         : new { state = "complete", verdict = "correct", strength = Feedback, nextStep = "", knowledgePoints = Topics, observations = new[] { "两边同时减去相同数。" } };
+                    if (EditResult is not null)
+                    {
+                        var edited = JsonSerializer.SerializeToNode(result)!.AsObject();
+                        EditResult(edited);
+                        result = edited;
+                    }
                     response = new { reviewId = WrongResultId ? Guid.NewGuid().ToString("N") : id, result, quota = new { used = 1 } };
                 }
             }
@@ -563,16 +615,33 @@ namespace ICeClass.Receiver
     }
     internal record ClassroomQuestionWindow(string Id, string Title);
     internal record ClassroomQuestionSelection(int X, int Y, int Width, int Height);
+    internal static class ClassroomMathReviewNotice
+    {
+        internal static readonly List<string> Messages = [];
+        internal static void Show(string message) => Messages.Add(message);
+    }
     internal static class ClassroomMathDialogs
     {
         internal static readonly Queue<string?> Choices = new(); internal static int ChoiceCount; internal static ClassroomQuestionSelection? Selection;
+        internal static readonly List<(bool Current, bool Unreadable, string[] Alternatives)> Pages = [];
         internal static Action? Choosing, Selecting;
         internal static bool WaitForPhone;
         internal static Func<bool>? Confirming;
         internal static Func<ClassroomMathImage, CancellationToken, Task>? Showing;
-        internal static void ResetFixture() { WaitForPhone = false; Choices.Clear(); ChoiceCount = 0; Selection = null; Choosing = Selecting = null; Showing = null; Confirming = null; }
+        internal static void ResetFixture()
+        {
+            WaitForPhone = false; Choices.Clear(); Pages.Clear(); ChoiceCount = 0; Selection = null;
+            Choosing = Selecting = null; Showing = null; Confirming = null;
+            ClassroomMathReviewNotice.Messages.Clear();
+        }
         internal static Task<bool> ConfirmPptComparisonAsync(CancellationToken token) => Task.FromResult(Confirming?.Invoke() ?? false);
-        internal static Task<string?> ChoosePageAsync(bool currentAvailable, CancellationToken token) => Task.FromResult(Choices.Dequeue());
+        internal static Task<string?> ChoosePageAsync(bool currentAvailable, CancellationToken token,
+            bool unreadable = false, IReadOnlyList<ClassroomQuestionWindow>? alternatives = null)
+        {
+            Pages.Add((currentAvailable, unreadable, alternatives?.Select(window => window.Id).ToArray() ?? []));
+            Choosing?.Invoke();
+            return Task.FromResult(Choices.Dequeue());
+        }
         internal static Task<string?> ChooseWindowAsync(IReadOnlyList<ClassroomQuestionWindow> windows, CancellationToken token)
         {
             ChoiceCount++;
@@ -594,7 +663,9 @@ namespace ICeClass.Receiver
         internal event Action? ReviewInvalidated;
         internal readonly List<(string Type, JsonElement Payload)> Commands = [];
         internal Action<string, JsonElement>? OnCommand;
+        internal Action<JsonObject>? EditFrame;
         internal Func<CancellationToken, Task>? WaitForFreeze;
+        internal Func<string, Task>? WaitForStateAck;
         internal long? FrameCapturedAt, FrameGeneration;
         internal bool IncludeProcess, WithEpoch, Suspended;
         internal IEnumerable<JsonElement> States => Commands.Where(command => command.Type == "review_state").Select(command => command.Payload);
@@ -606,6 +677,7 @@ namespace ICeClass.Receiver
             var data = JsonSerializer.SerializeToElement(payload);
             Commands.Add((type, data));
             OnCommand?.Invoke(type, data);
+            if (type == "review_state" && WaitForStateAck is { } ack) await ack(data.GetProperty("state").GetString()!);
             if (type == "freeze_frame" && WaitForFreeze is { } wait) await wait(token);
             var frame = JsonSerializer.SerializeToNode(ClassroomAgentWorker.Image())!.AsObject();
             if (data.TryGetProperty("generation", out var generation)) frame["generation"] = FrameGeneration ?? generation.GetInt64();
@@ -622,9 +694,19 @@ namespace ICeClass.Receiver
                 }, pauses = new[] { new { startMs = 0, endMs = 8000 } } });
                 frame["processEpoch"] = 42L;
             }
+            if (type == "freeze_frame") EditFrame?.Invoke(frame);
             return new ClassroomPluginMessage(JsonSerializer.SerializeToElement(frame));
         }
         internal void Suspend() { Suspended = true; ReviewInvalidated?.Invoke(); }
+    }
+    internal sealed partial class ClassroomAgentWindows
+    {
+        internal static JsonObject SolidSlide(CancellationToken token)
+        {
+            using var bitmap = new SkiaSharp.SKBitmap(64, 32);
+            bitmap.Erase(SkiaSharp.SKColors.White);
+            return EncodeMathPage(bitmap.GetPixels(), 64, 32, token);
+        }
     }
     internal class ClassroomAgentWorker
     {
@@ -634,10 +716,11 @@ namespace ICeClass.Receiver
         internal static CancellationToken DescribedToken;
         internal static Action<int>? OnDescribe;
         internal static Func<CancellationToken, Task>? WaitForCapture;
+        internal static Func<CancellationToken, JsonObject>? Slide;
         internal static void ResetFixture()
         {
             Windows = [new("A", "原题A")]; Captured.Clear(); QuestionOffset = Observed = Described = Resets = 0; OnDescribe = null;
-            WaitForCapture = null;
+            WaitForCapture = null; Slide = null;
         }
         internal static object Image(int offset = 0) => new { dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQ0AAAAASUVORK5CYII=", width = 1, height = 1, capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + offset };
         internal Task<JsonObject> MathWindowsAsync(IReadOnlyList<AgentApplication> apps, string consentBinding, Guid consentRevision, CancellationToken token)
@@ -655,7 +738,7 @@ namespace ICeClass.Receiver
             if (WaitForCapture is { } wait) await wait(token);
             CheckTarget(id, apps, token);
             Captured.Add(id);
-            return JsonSerializer.SerializeToNode(Image(QuestionOffset))!.AsObject();
+            return Slide?.Invoke(token) ?? JsonSerializer.SerializeToNode(Image(QuestionOffset))!.AsObject();
         }
         internal Task<JsonObject> OperateAsync(string action, JsonElement args, IReadOnlyList<AgentApplication> apps, CancellationToken token)
         {

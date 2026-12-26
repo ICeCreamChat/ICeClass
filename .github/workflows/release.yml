@@ -179,7 +179,7 @@ jobs:
           $ideas = @(Get-ChildItem -LiteralPath scripts -Filter 'test-ideas-*.cjs' -File | Select-Object -ExpandProperty FullName)
           $tests = $ideas + @(
             'scripts/test-student-accounts.cjs', 'scripts/test-student-accounts-ui.cjs',
-            'scripts/test-video-booth-phone.cjs'
+            'scripts/test-video-booth-phone.cjs', 'scripts/test-video-booth-detail.cjs'
           )
           # Older tags can predate individual test files.
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
@@ -417,7 +417,7 @@ jobs:
           $project = 'plugins/VideoBooth/tests/NativeChecks/ICeClass.VideoBooth.NativeChecks.csproj'
           dotnet run --project $project -c Release --no-launch-profile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet run --project $project -c Release --no-build --no-launch-profile -- --ui
+          dotnet run --project $project -c Release --no-build --no-launch-profile -- --ui --school-contract
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project $project -c Release --no-build --no-launch-profile -- --camera-permission
 
